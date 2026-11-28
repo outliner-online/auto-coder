@@ -439,3 +439,18 @@ def test_claude_linker_does_not_adopt_retired_provider_binding(tmp_path):
     assert "close #101" not in pr_data["body"]
     assert "close #202" in pr_data["body"]
     assert pr_data["_provider_task_id"] == "session_claude_owner"
+
+
+def test_cross_provider_session_collision_does_not_link_issue(tmp_path):
+    repo_name = "owner/repo"
+    manager = CloudManager(repo_name, cloud_file_path=tmp_path / "cloud.csv")
+    manager.add_session(101, "session_shared", provider="jules")
+    manager.add_session(202, "session_shared", provider="claude-routine")
+    github = FakeGitHubClient()
+    body = "https://claude.ai/code/session_shared"
+    pr_data = {"number": 9304, "body": body, "user": {"login": "claude[bot]"}}
+    with patch("src.auto_coder.pr_processor.CloudManager", return_value=manager):
+        linked = _link_supported_provider_pr_to_issue(repo_name, pr_data, github)
+    assert linked is False
+    assert pr_data["body"] == body
+    assert github.pr_update_calls == []
