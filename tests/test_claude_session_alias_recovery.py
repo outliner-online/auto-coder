@@ -454,3 +454,15 @@ def test_cross_provider_session_collision_does_not_link_issue(tmp_path):
     assert linked is False
     assert pr_data["body"] == body
     assert github.pr_update_calls == []
+
+
+def test_quoted_jules_url_cannot_link_claude_issue(tmp_path):
+    manager = CloudManager("owner/repo", cloud_file_path=tmp_path / "cloud.csv")
+    manager.add_session(42, "session_legacy", provider="claude-routine")
+    github = FakeGitHubClient()
+    body = "> https://jules.google.com/session/session_legacy"
+    pr = {"number": 9305, "user": {"login": "claude[bot]"}, "body": body}
+    with patch("src.auto_coder.pr_processor.CloudManager", return_value=manager):
+        assert not _link_supported_provider_pr_to_issue("owner/repo", pr, github)
+    assert pr["body"] == body
+    assert github.pr_update_calls == []
