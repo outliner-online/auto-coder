@@ -9730,10 +9730,10 @@ def _resolve_supported_provider_issue_number(repo_name: str, pr_data: Dict[str, 
             foreign_provider_tasks.add(task_id)
             continue
         issues = manager.get_issues_by_session(task_id)
-        if len(issues) > 1:
+        supported_issues = tuple(issue_number for issue_number in issues if (binding := manager.get_binding(issue_number)) is not None and binding.provider == "claude-routine")
+        if len(issues) > 1 and supported_issues:
             ambiguous = True
             continue
-        supported_issues = tuple(issue_number for issue_number in issues if (binding := manager.get_binding(issue_number)) is not None and binding.provider == "claude-routine")
         if issues and not supported_issues:
             # A durable binding owned by a retired or different provider is
             # negative provenance.  Do not let a later prose search reinterpret

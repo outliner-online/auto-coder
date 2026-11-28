@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from auto_coder.automation_config import AutomationConfig
-from auto_coder.cloud_manager import CloudTaskBinding
+from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
 from auto_coder.pr_processor import _link_supported_provider_pr_to_issue, process_pull_request
 from auto_coder.speculative_jules_lifecycle import LifecycleDecision
 from tests.pr_automation_fakes import install_pr_history
@@ -102,3 +102,54 @@ def test_ordinary_ingress_keeps_codex_prose_out_of_claude_recovery():
     assert claude_pr["_provider_task_id"] == "session_claude_recovery"
     assert "close #42" in claude_pr["body"]
     claude_github.get_repository.return_value.get_pull.return_value.edit.assert_called_once()
+
+
+def test_ordinary_ingress_ignores_unrelated_retired_binding_ambiguity(tmp_path):
+    """Retired ambiguity cannot veto a separately evidenced Claude session."""
+    repo_name = "owner/repo"
+    issue_number = 5314
+    manager = CloudManager(repo_name, cloud_file_path=tmp_path / "cloud.csv")
+    manager.add_session(7001, "legacy-42", provider="jules")
+    manager.add_session(7002, "legacy-42", provider="jules")
+
+    body = "Session ID: legacy-42\nhttps://claude.ai/code/session_Genuine"
+    pr = {
+        "number": 5414,
+        "title": "Claude implementation after recovery",
+        "body": body,
+        "state": "open",
+        "labels": [],
+        "user": {"login": "claude[bot]"},
+        "head": {"ref": "claude/issue-5314", "sha": "head"},
+        "base": {"ref": "main", "sha": "base"},
+        "changed_files": 1,
+    }
+    github = MagicMock()
+    github._auth_provider = None
+    github.search_issues_strict.side_effect = lambda query, **_kwargs: [{"number": issue_number}] if "session_Genuine" in query else []
+    github.get_issue_strict.return_value = {"number": issue_number, "body": "Recovered Claude work"}
+    github.get_issue_comments_strict.return_value = [{"body": "Claude Routine started\nSession ID: session_Genuine"}]
+    github.get_issue.return_value = {"number": issue_number, "body": "Recovered Claude work"}
+    install_pr_history(github, "head")
+
+    with (
+        patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
+        patch(
+            "auto_coder.pr_processor._reject_unsafe_codex_cloud_pr",
+            return_value=SimpleNamespace(closed=False, metadata_error=None, actions=(), authoritative_pr_data=pr),
+        ),
+        patch("auto_coder.pr_processor._record_non_jules_pr_attribution"),
+        patch("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None),
+        patch("auto_coder.pr_processor.CloudManager", return_value=manager),
+        patch(
+            "auto_coder.pr_processor._close_empty_pr",
+            return_value=SimpleNamespace(closed=True, actions=(), issue_numbers=()),
+        ),
+    ):
+        process_pull_request(github, AutomationConfig(), repo_name, pr)
+
+    assert pr["_provider_task_id"] == "session_Genuine"
+    assert f"close #{issue_number}" in pr["body"]
+    assert "close #7001" not in pr["body"]
+    assert "close #7002" not in pr["body"]
+    github.get_repository.return_value.get_pull.return_value.edit.assert_called_once()

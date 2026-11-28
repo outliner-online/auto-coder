@@ -10,9 +10,9 @@ Codex Cloud and Claude Routine retain their provider bindings and exact-head
 repair routes. Local PRs still require established local publication evidence,
 and dependency bots remain governed by the dependency-bot gates. Shared session
 parsing accepts supported Claude and Codex forms but no longer extracts retired
-Jules session or task URLs. A session identifier associated with multiple Issues
-is ambiguous even when only one binding belongs to Claude; it cannot create a
-Claude Issue link by filtering out the other provider's binding.
+Jules session or task URLs. Competing bindings for a Claude session remain
+ambiguous, while unrelated retired-provider-only bindings cannot veto recovery
+from a separate, uniquely evidenced Claude session.
 
 The speculative-artifact lifecycle remains an independent negative fence at PR
 ingress and immediately before merge. An exact historical provider-bot author
