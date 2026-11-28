@@ -76,6 +76,18 @@ def test_ordinary_ingress_keeps_codex_prose_out_of_claude_recovery():
     codex_github.search_issues_strict.assert_not_called()
     codex_github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
 
+    codex_field = "Session ID: task_e_codex_history"
+    field_github, field_pr = process(codex_field, 43)
+    assert field_pr["body"] == codex_field
+    assert "_provider_task_id" not in field_pr
+    field_github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
+
+    codex_url_field = "Session ID: https://chatgpt.com/remote/task_e_codex_history"
+    url_github, url_pr = process(codex_url_field, 44)
+    assert url_pr["body"] == codex_url_field
+    assert "_provider_task_id" not in url_pr
+    url_github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
+
     claude_body = "https://claude.ai/code/session_claude_recovery"
     claude_github, claude_pr = process(claude_body, 42)
     assert claude_pr["_provider_task_id"] == "session_claude_recovery"

@@ -9713,7 +9713,9 @@ def _resolve_supported_provider_issue_number(repo_name: str, pr_data: Dict[str, 
     ambiguous = False
     foreign_provider_tasks: set[str] = set()
     for pattern_name, task_id in candidates:
-        if pattern_name in {"Pattern 3c (Codex Task URL)", "Pattern 7 (Codex task_ prefix)"}:
+        if pattern_name in {"Pattern 3c (Codex Task URL)", "Pattern 7 (Codex task_ prefix)"} or re.fullmatch(
+            r"(?:https?://[^\s/]+/(?:remote|codex/(?:cloud/)?tasks)/)?task_[a-zA-Z0-9_-]+", task_id, re.IGNORECASE
+        ):
             # The shared extractor serves multiple providers.  Preserve its
             # explicit Codex provenance instead of allowing a Claude-authored
             # PR to reinterpret an unrelated Codex token through Issue prose.
