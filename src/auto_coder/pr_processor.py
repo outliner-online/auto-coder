@@ -9166,6 +9166,12 @@ def _update_with_base_branch(
     return actions
 
 
+_CODEX_TASK_URL_PATTERN = re.compile(
+    r"(?:chatgpt\.com|chat\.openai\.com|[^\s/]+)/(?:remote|codex/(?:cloud/)?tasks)/(task_[a-zA-Z0-9_-]+)",
+    re.IGNORECASE,
+)
+
+
 def _extract_session_id_candidates(pr_body: str) -> List[Tuple[str, str]]:
     """Extract candidate (pattern_name, session_id) pairs in order of priority.
 
@@ -9227,8 +9233,7 @@ def _extract_session_id_candidates(pr_body: str) -> List[Tuple[str, str]]:
         _add("Pattern 3b (GitHub PR URL)", match.group(0).strip())
 
     # Pattern 3c: Look for current and historical Codex Cloud task URLs.
-    codex_session_url_pattern = r"(?:chatgpt\.com|chat\.openai\.com|[^\s/]+)/(?:remote|codex/(?:cloud/)?tasks)/(task_[a-zA-Z0-9_-]+)"
-    match = re.search(codex_session_url_pattern, pr_body, re.IGNORECASE)
+    match = _CODEX_TASK_URL_PATTERN.search(pr_body)
     if match:
         _add("Pattern 3c (Codex Task URL)", match.group(1).strip())
 
@@ -9713,7 +9718,12 @@ def _resolve_supported_provider_issue_number(repo_name: str, pr_data: Dict[str, 
     ambiguous = False
     foreign_provider_tasks: set[str] = set()
     for pattern_name, task_id in candidates:
-        if pattern_name in {"Pattern 3c (Codex Task URL)", "Pattern 7 (Codex task_ prefix)"} or re.fullmatch(r"(?:https?://[^\s/]+/(?:remote|codex/(?:cloud/)?tasks)/)?task_[a-zA-Z0-9_-]+", task_id, re.IGNORECASE):
+        if (
+            pattern_name in {"Pattern 3c (Codex Task URL)", "Pattern 7 (Codex task_ prefix)"}
+            or extract_codex_cloud_task_id(task_id) is not None
+            or _CODEX_TASK_URL_PATTERN.search(task_id) is not None
+            or re.fullmatch(r"(?:https?://[^\s/]+/(?:remote|codex/(?:cloud/)?tasks)/)?task_[a-zA-Z0-9_-]+", task_id, re.IGNORECASE)
+        ):
             # The shared extractor serves multiple providers.  Preserve its
             # explicit Codex provenance instead of allowing a Claude-authored
             # PR to reinterpret an unrelated Codex token through Issue prose.
