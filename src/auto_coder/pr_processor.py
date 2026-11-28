@@ -9712,7 +9712,13 @@ def _resolve_supported_provider_issue_number(repo_name: str, pr_data: Dict[str, 
     manager = CloudManager(repo_name)
     ambiguous = False
     foreign_provider_tasks: set[str] = set()
-    for _, task_id in candidates:
+    for pattern_name, task_id in candidates:
+        if pattern_name in {"Pattern 3c (Codex Task URL)", "Pattern 7 (Codex task_ prefix)"}:
+            # The shared extractor serves multiple providers.  Preserve its
+            # explicit Codex provenance instead of allowing a Claude-authored
+            # PR to reinterpret an unrelated Codex token through Issue prose.
+            foreign_provider_tasks.add(task_id)
+            continue
         issues = manager.get_issues_by_session(task_id)
         if len(issues) > 1:
             ambiguous = True
