@@ -12787,6 +12787,20 @@ def _delegate_cloud_merge_conflict_repair_locked(
             return CloudConflictDelegationResult(reason=f"prior repair delivery state could not be read: {exc}")
 
         existing = delivered.get(fingerprint)
+        if existing is None:
+            # Refs were added to the identity after the original journal had
+            # already shipped. A legacy pending send has unknown delivery and
+            # therefore still fences replay for the same H/B SHA and owner. A
+            # legacy confirmed receipt cannot establish acceptance for this
+            # ref-specific identity, so it deliberately does not match here.
+            legacy_fingerprints = (
+                f"{repo_name}#{pr_number}:{target.head_sha}:{base_state}:{task_id}",
+                f"{repo_name}#{pr_number}:{target.head_sha}:{base_state}",
+            )
+            existing = next(
+                (record for key in legacy_fingerprints if (record := delivered.get(key)) is not None and record.status == "pending" and record.task_id == task_id),
+                None,
+            )
         if existing and existing.status == "pending" and existing.logical_identity and existing.logical_identity == logical_identity and callable(delivery_reader):
             from .codex_wham_client import FollowUpDeliveryOutcome
 
@@ -12857,6 +12871,14 @@ def _delegate_cloud_merge_conflict_repair_locked(
         with _pr_automation_client_scope(github_client):
             accepted = _send_followup_with_quota_admission(client, repo_name, task_id, message, (logical_identity,) if logical_identity else (), repair_target=target)
     except ClaudeFollowupHoldActive as exc:
+        # This hold is raised before provider invocation. Remove only this
+        # attempt's exact new reservation; an older ambiguous reservation was
+        # returned above and can never reach this handler.
+        with _cloud_conflict_delivery_lock:
+            current = delivered.get(fingerprint)
+            if current == CloudConflictDeliveryRecord(task_id=task_id, status="pending", logical_identity=logical_identity):
+                delivered.pop(fingerprint)
+                _record_cloud_conflict_deliveries(state_path, delivered)
         return CloudConflictDelegationResult(reason=str(exc), deferred=True, retry_not_before=exc.retry_not_before)
     except ClaudeFollowupUsageLimitError as exc:
         retry_at = _retain_claude_quota_deferral(exc, pr_number, task_id, "merge-conflict-repair", fingerprint)
