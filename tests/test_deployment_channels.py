@@ -291,7 +291,9 @@ def test_workflows_route_only_latest_successful_build_through_tested_provenance(
     promote = (workflow_root / "promote-release.yml").read_text(encoding="utf-8")
     rollback = (workflow_root / "rollback-release.yml").read_text(encoding="utf-8")
 
-    assert "bash scripts/test.sh" in publish
+    assert "workflow_dispatch:" in publish
+    assert "--verify-only" in publish
+    assert "bash scripts/test.sh" not in publish
     assert ":sha-${{ github.sha }}" in publish
     assert ":beta" not in publish
     assert "workflow_run:" in advance
