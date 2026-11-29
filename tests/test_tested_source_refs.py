@@ -180,6 +180,9 @@ class FakeGitData:
         self.run_conclusion: object = "success"
         self.current_attempt = 2
         self.source_sha = SHA
+        self.recorded_event = "push"
+        self.recorded_branch = "main"
+        self.recorded_conclusion = "success"
         self.unavailable_attempts: set[int] = set()
         self.missing_job: str | None = None
         self.job_outcomes: dict[str, tuple[str, object]] = {name: ("completed", "success") for name in REQUIRED_JOBS}
@@ -213,11 +216,13 @@ class FakeGitData:
                 {
                     "id": 17,
                     "run_attempt": attempt,
+                    "event": self.recorded_event,
+                    "head_branch": self.recorded_branch,
                     "workflow_id": 23,
                     "head_sha": self.source_sha,
                     "path": WORKFLOW_PATH,
                     "status": "completed",
-                    "conclusion": "success",
+                    "conclusion": self.recorded_conclusion,
                 },
             )
         if method == "GET" and "/attempts/" in path and path.endswith("/jobs?per_page=100"):
@@ -923,3 +928,57 @@ def test_checkout_record_uses_real_clean_git_identity_and_locked_input(tmp_path:
     (tmp_path / "uv.lock").write_text("version = 2\n", encoding="utf-8")
     with pytest.raises(SourceEvidenceError, match="clean exact source"):
         record_from_checkout("owner/repo", sha, 17, 2, 23, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("qualified", None),
+        ("missing", "evidence is missing"),
+        ("wrong_sha", "conflicts with the requested source"),
+        ("other_branch", "exact completed successful source run"),
+        ("manual_source_run", "exact completed successful source run"),
+        ("failed_run", "exact completed successful source run"),
+        ("failed_job", "required workflow job did not succeed"),
+        ("wrong_lock", "does not match the image checkout"),
+    ],
+)
+def test_image_verification_cli_consumes_exact_recorded_main_push(tmp_path, monkeypatch, case, reason, _use_real_commands):
+    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+    subprocess.run(["git", "-C", tmp_path, "remote", "add", "origin", "https://github.com/owner/repo.git"], check=True)
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", tmp_path, "add", "uv.lock"], check=True)
+    subprocess.run(["git", "-C", tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"], check=True)
+    sha = subprocess.check_output(["git", "-C", tmp_path, "rev-parse", "HEAD"], text=True).strip()
+    monkeypatch.setattr("auto_coder.tested_source_refs.platform.python_version_tuple", lambda: ("3", "12", "0"))
+    receipt = record_from_checkout("owner/repo", sha, 17, 2, 23, tmp_path)
+    if case == "wrong_lock":
+        receipt = replace(receipt, lock_sha256="e" * 64)
+    remote = FakeGitData()
+    remote.source_sha = sha
+    remote.recorded_event = "workflow_dispatch" if case == "manual_source_run" else "push"
+    remote.recorded_branch = "branch" if case == "other_branch" else "main"
+    remote.recorded_conclusion = "failure" if case == "failed_run" else "success"
+    if case == "failed_job":
+        remote.job_outcomes["Complete source tests with Chromium"] = ("completed", "failure")
+    if case != "missing":
+        tag = f"auto-coder-tested-{sha}"
+        remote.ref = {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": TAG_OID}}
+        remote.tags[TAG_OID] = {
+            "tag": tag,
+            "message": serialize_record(receipt),
+            "object": {"type": "commit", "sha": OTHER_SHA if case == "wrong_sha" else sha},
+        }
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "not-logged")
+    monkeypatch.setenv("AUTO_CODER_PUBLICATION_REPOSITORY", "owner/repo")
+    monkeypatch.setattr("auto_coder.tested_source_refs.GitHubGitDataClient", lambda *_: remote)
+    monkeypatch.setattr(sys, "argv", ["tested_source_refs", "--verify-only", "--repository", "owner/repo", "--source-sha", sha])
+    if reason is None:
+        assert publication_main() == 0
+        assert ("GET", "actions/runs/17/attempts/2") in remote.requests
+        assert ("GET", "actions/runs/17/attempts/2/jobs?per_page=100") in remote.requests
+    else:
+        with pytest.raises(SourceEvidenceError, match=reason):
+            publication_main()
+    assert remote.requests and {method for method, _ in remote.requests} == {"GET"}
