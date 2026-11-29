@@ -152,7 +152,7 @@ class TestedSourcePublisher:
         self.client = client
         self.repository = repository
 
-    def verify_run(self, record: TestedSourceRecord, *, recorded_attempt: bool = False) -> None:
+    def verify_run(self, record: TestedSourceRecord, *, recorded_attempt: bool = False, require_main_push: bool = False) -> None:
         validate_record(record)
         if record.repository != self.repository:
             raise TestedSourceError("run repository does not match publication repository")
@@ -167,6 +167,8 @@ class TestedSourcePublisher:
             "status": "completed",
             "conclusion": "success",
         }
+        if require_main_push:
+            expected.update(event="push", head_branch="main")
         if any(run.get(key) != value for key, value in expected.items()):
             raise TestedSourceError("workflow run is not the exact completed successful source run")
 
@@ -301,23 +303,47 @@ def record_from_checkout(repository: str, source_sha: str, run_id: int, run_atte
     )
 
 
+def verify_checkout_for_image(publisher: TestedSourcePublisher, source_sha: str) -> TestedSourceReadback:
+    proof = publisher.read(source_sha)
+    if proof is None:
+        raise TestedSourceError("immutable tested-source evidence is missing")
+    record = proof.record
+    checkout = record_from_checkout(publisher.repository, source_sha, record.run_id, record.run_attempt, record.workflow_id)
+    if checkout != record:
+        raise TestedSourceError("tested-source evidence does not match the image checkout")
+    publisher.verify_run(record, recorded_attempt=True, require_main_push=True)
+    return proof
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--source-sha", required=True)
-    parser.add_argument("--run-id", required=True, type=int)
-    parser.add_argument("--run-attempt", required=True, type=int)
-    parser.add_argument("--workflow-id", required=True, type=int)
-    parser.add_argument("--tagger-date", required=True)
+    parser.add_argument("--run-id", type=int)
+    parser.add_argument("--run-attempt", type=int)
+    parser.add_argument("--workflow-id", type=int)
+    parser.add_argument("--tagger-date")
+    parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
+    publication_arguments = (args.run_id, args.run_attempt, args.workflow_id, args.tagger_date)
+    if args.verify_only:
+        if any(value is not None for value in publication_arguments):
+            parser.error("--verify-only does not take publication arguments")
+    elif any(value is None for value in publication_arguments):
+        parser.error("publication requires --run-id, --run-attempt, --workflow-id, and --tagger-date")
     configured_repository = os.environ.get("AUTO_CODER_PUBLICATION_REPOSITORY")
     if configured_repository != args.repository:
         raise TestedSourceError("publication repository does not match the configured repository")
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
         raise TestedSourceError("GITHUB_TOKEN is unavailable")
-    record = record_from_checkout(args.repository, args.source_sha, args.run_id, args.run_attempt, args.workflow_id)
-    result = TestedSourcePublisher(GitHubGitDataClient(token, args.repository), args.repository).publish(record, args.tagger_date)
+    if args.verify_only:
+        publisher = TestedSourcePublisher(GitHubGitDataClient(token, args.repository), args.repository)
+        result = verify_checkout_for_image(publisher, args.source_sha)
+    else:
+        record = record_from_checkout(args.repository, args.source_sha, args.run_id, args.run_attempt, args.workflow_id)
+        publisher = TestedSourcePublisher(GitHubGitDataClient(token, args.repository), args.repository)
+        result = publisher.publish(record, args.tagger_date)
     logger.info(f"Verified immutable tested-source ref {result.tag_ref} at {result.direct_commit_sha}")
     return 0
 
