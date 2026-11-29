@@ -32,6 +32,20 @@ Issue #2911's qualifying run `45330611896`, job `138230761660`, used one runner
 and two workers: workflow 717 seconds, queue 2 seconds, job 696 seconds, image preparation 63 seconds,
 test step 607 seconds, and native pytest 602.92 seconds (18 passed, 9 skipped).
 The native duration report identifies a 236.62-second longest indivisible test.
+Seven skips exhausted three attempts inside their pytest call phases. Their
+measured native call durations were 10.36, 10.10, 9.66, 9.58, 9.54, 9.36, and
+6.45 seconds: **65.05 seconds of retry-bearing worker occupancy in total**.
+This is deliberately reported separately from ordinary test work. The baseline
+runner recorded one aggregate duration per pytest node, not an interval for each
+attempt, and the skip report retained only the final exception. Consequently,
+65.05 seconds is the measured retry-bearing envelope (initial plus two retry
+attempts), not a fabricated retry-only estimate; the exact retry-only subset is
+not recoverable from that run. The other two skips were writer-settlement
+decisions and did not use those retry loops. Even treating the entire 65.05-second
+envelope as non-redistributable retry overhead leaves the measured independent
+ordinary and container work, including the 236.62-second case, as the dominant
+worker occupancy. The third worker was therefore selected from the remaining
+work distribution rather than from an assumption that retry time would improve.
 One worker remained occupied by that test and its following 85.66-second case,
 while the other processed the remaining independent cases; both workers were
 active until the end of the session. The independent call durations total much

@@ -53,6 +53,11 @@ def test_scheduling_report_includes_measured_workflow_durations():
     baseline = report.split("Issue #2911's qualifying run", 1)[1].split("The changed pull-request run", 1)[0]
     changed = report.split("The changed pull-request run", 1)[1].split("Issue #2871's cited run", 1)[0]
     assert "45330611896" in baseline and "workflow 717 seconds" in baseline
+    assert "Seven skips exhausted three attempts" in baseline
+    assert "65.05 seconds of retry-bearing worker occupancy" in baseline
+    assert "not a fabricated retry-only estimate" in baseline
+    assert "exact retry-only subset is\nnot recoverable" in baseline
+    assert "other two skips were writer-settlement" in baseline
     assert "45906998276" in changed and "679 seconds" in changed and "measured workflow" in changed
 
 
