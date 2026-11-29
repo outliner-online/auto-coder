@@ -122,7 +122,9 @@ def test_codex_indeterminate_send_remains_deferred_after_journal_reopen(tmp_path
     assert first.repair_result.disposition is RepairDisposition.DEFERRED
     assert second.repair_result.disposition is RepairDisposition.DEFERRED
     assert first.repair_result.attempt_started and second.repair_result.attempt_started
-    assert len(cloud.sends) == 1
+    assert first.repair_result.receipt
+    assert second.repair_result.receipt == first.repair_result.receipt
+    assert cloud.sends == [("task_e_existing", (first.repair_result.receipt,))]
     checkout.assert_not_called()
     local.assert_not_called()
 
