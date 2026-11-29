@@ -15,7 +15,7 @@ import yaml
 ROOT = Path(__file__).parents[1]
 
 
-def _run_publish_beta_steps(tmp_path: Path, *, tests_pass: bool) -> list[list[str]]:
+def _run_publish_beta_steps(tmp_path: Path, *, proof_pass: bool) -> list[list[str]]:
     """Execute the workflow's real run blocks with controlled external effects."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/publish-beta.yml").read_text(encoding="utf-8"))
     steps = workflow["jobs"]["build-tested-artifact"]["steps"]
@@ -28,8 +28,8 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ["EFFECT_LOG"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps([name, *sys.argv[1:]]) + "\\n")
-if name == "bash" and sys.argv[1:3] == ["scripts/test.sh", "-m"]:
-    raise SystemExit(0 if os.environ["TESTS_PASS"] == "1" else 23)
+if name == "uv" and "--verify-only" in sys.argv:
+    raise SystemExit(0 if os.environ["PROOF_PASS"] == "1" else 23)
 if name == "bash":
     raise SystemExit(subprocess.call(["/bin/bash", *sys.argv[1:]]))
 if name == "uv" and "resolve_build_identity" in " ".join(sys.argv):
@@ -52,17 +52,17 @@ raise SystemExit(0)
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "EFFECT_LOG": str(effects),
-        "TESTS_PASS": "1" if tests_pass else "0",
+        "PROOF_PASS": "1" if proof_pass else "0",
         "GITHUB_SHA": "a" * 40,
         "GITHUB_ENV": str(tmp_path / "github-env"),
     }
     for step in steps:
         if step.get("uses") == "docker/build-push-action@v7":
-            subprocess.run(["docker", "build"], cwd=ROOT, env=env, check=True)
+            subprocess.run(["docker", "build"], cwd=tmp_path, env=env, check=True)
         if "run" not in step:
             continue
         command = step["run"].replace("${{ github.sha }}", env["GITHUB_SHA"]).replace("${{ github.repository }}", "owner/repo")
-        result = subprocess.run(["/bin/bash", "-Eeuo", "pipefail", "-c", command], cwd=ROOT, env=env)
+        result = subprocess.run(["/bin/bash", "-Eeuo", "pipefail", "-c", command], cwd=tmp_path, env=env)
         if result.returncode:
             break
     return [json.loads(line) for line in effects.read_text(encoding="utf-8").splitlines()]
@@ -114,32 +114,36 @@ def test_source_aggregate_rejects_every_unsuccessful_prerequisite(dependency: st
     assert result.returncode == (0 if outcome == "success" else 1), result.stdout + result.stderr
 
 
-def test_publish_beta_always_enters_tested_build_path() -> None:
+def test_publish_beta_dispatches_tested_build_only_from_main() -> None:
     text = (ROOT / ".github/workflows/publish-beta.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
 
     assert set(workflow["jobs"]) == {"build-tested-artifact"}
     job = workflow["jobs"]["build-tested-artifact"]
-    assert "if" not in job and "needs" not in job
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert job["if"] == "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+    assert "needs" not in job
+    assert job["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    assert not any("scripts/test.sh" in step.get("run", "") or "pytest" in step.get("run", "") for step in job["steps"])
     actions = [step.get("run") or step.get("uses") for step in job["steps"]]
-    test_index = next(index for index, action in enumerate(actions) if action and "scripts/test.sh" in action)
+    test_index = next(index for index, action in enumerate(actions) if action and "--verify-only" in action)
     build_index = next(index for index, action in enumerate(actions) if action and "docker/build-push-action" in action)
     push_index = next(index for index, action in enumerate(actions) if action and "docker push" in action)
     assert test_index < build_index < push_index
 
 
-def test_publish_beta_commands_stop_all_build_and_publication_effects_on_test_failure(tmp_path: Path) -> None:
-    effects = _run_publish_beta_steps(tmp_path, tests_pass=False)
+def test_publish_beta_commands_stop_all_build_and_publication_effects_on_proof_failure(tmp_path: Path) -> None:
+    effects = _run_publish_beta_steps(tmp_path, proof_pass=False)
 
-    assert ["bash", "scripts/test.sh", "-m", "not opencode_live"] in effects
+    assert any("--verify-only" in effect and effect[-1] == "a" * 40 for effect in effects)
     assert not any(effect[:2] == ["docker", "build"] for effect in effects)
     assert not any(effect[:2] == ["docker", "push"] for effect in effects)
 
 
-def test_publish_beta_commands_reach_build_and_publication_after_tests_pass(tmp_path: Path) -> None:
-    effects = _run_publish_beta_steps(tmp_path, tests_pass=True)
+def test_publish_beta_commands_reach_build_and_publication_after_proof_pass(tmp_path: Path) -> None:
+    effects = _run_publish_beta_steps(tmp_path, proof_pass=True)
 
-    test_index = effects.index(["bash", "scripts/test.sh", "-m", "not opencode_live"])
+    test_index = next(i for i, effect in enumerate(effects) if "--verify-only" in effect and effect[-1] == "a" * 40)
     build_index = effects.index(["docker", "build"])
     push_index = next(index for index, effect in enumerate(effects) if effect[:2] == ["docker", "push"])
     assert test_index < build_index < push_index
