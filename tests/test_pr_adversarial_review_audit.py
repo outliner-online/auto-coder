@@ -304,15 +304,12 @@ class TestReq010OneCallExecution:
         client = _build_github_client(head_sha, repo=repo)
         pr_data = _build_pr_data(head_sha, repo=repo)
         config = _build_config()
-        ready = tmp_path / "muse-ready"
-        release = tmp_path / "muse-release"
         invocation_count = tmp_path / "muse-invocations"
         executable = tmp_path / "muse-reviewer"
         executable.write_text("""#!/usr/bin/env python3
 import json
 import os
 import sys
-import time
 from pathlib import Path
 
 if sys.argv[1:] == ["--version"]:
@@ -331,9 +328,6 @@ for line in sys.stdin:
         assert frame["params"]["approvalMode"] == "allowAll"
         emit({"jsonrpc":"2.0","id":frame["id"],"result":{"session":{"sessionId":"review-session","workspaceRoot":os.getcwd(),"modelId":"muse-spark-1.3","approvalMode":{"mode":"allowAll"}},"pendingRequests":[]}})
     elif method == "turn/start":
-        Path(os.environ["MUSE_READY"]).write_text("ready")
-        while not Path(os.environ["MUSE_RELEASE"]).exists():
-            time.sleep(0.01)
         turn = "review-turn"
         emit({"jsonrpc":"2.0","id":frame["id"],"result":{"commandId":frame["params"]["commandId"],"status":"accepted","turnId":turn,"startedNewTurn":True,"disposition":"started"}})
         emit({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"review-session","item":{"itemId":"answer","kind":"message","revision":1,"status":"completed","turnId":turn,"role":"assistant","text":os.environ["MUSE_VERDICT"]}}})
@@ -347,12 +341,11 @@ for line in sys.stdin:
                     backend_type="muse",
                     model="muse-spark-1.3",
                     options_for_noedit=["--no-edit"],
+                    timeout=30,
                 )
             }
         )
         monkeypatch.setenv("AUTOCODER_MUSE_CLI", str(executable))
-        monkeypatch.setenv("MUSE_READY", str(ready))
-        monkeypatch.setenv("MUSE_RELEASE", str(release))
         monkeypatch.setenv("MUSE_INVOCATION_COUNT", str(invocation_count))
         monkeypatch.setenv("MUSE_VERDICT", PASS_PAYLOAD)
 
@@ -384,31 +377,29 @@ for line in sys.stdin:
             return ReviewPublicationResult(True, "APPROVE", "")
 
         monkeypatch.setattr("auto_coder.pr_processor.publish_adversarial_review", publish)
-        outcomes: list[object] = []
+        from auto_coder.muse_client import MuseClient
 
-        def process_pr() -> None:
-            try:
-                outcomes.append(_handle_pr_merge(client, REPO_NAME, pr_data, config, {}))
-            except BaseException as exc:
-                outcomes.append(exc)
+        peer_heads: list[str] = []
+        send = MuseClient._msp_send
 
-        worker = threading.Thread(target=process_pr)
-        worker.start()
-        deadline = time.monotonic() + 30
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready.exists(), f"Muse did not pause after its invocation snapshot: {outcomes!r}"
+        def advance_peer_after_turn_submission(self, process, frame, deadline):
+            send(self, process, frame, deadline)
+            if frame.get("method") == "turn/start":
+                # The read-only fake must not make Git writes itself. Advance
+                # the peer after snapshot/turn submission, but before verdict
+                # consumption, without a second worker or a release barrier.
+                (repo / "peer.txt").write_text("peer progress\n")
+                _git(["add", "peer.txt"], repo)
+                _git(["commit", "-q", "-m", "peer commit"], repo)
+                peer_heads.append(_git(["rev-parse", "HEAD"], repo))
 
-        (repo / "peer.txt").write_text("peer progress\n")
-        _git(["add", "peer.txt"], repo)
-        _git(["commit", "-q", "-m", "peer commit"], repo)
-        peer_head = _git(["rev-parse", "HEAD"], repo)
-        release.write_text("continue")
-        worker.join(timeout=10)
+        monkeypatch.setattr(MuseClient, "_msp_send", advance_peer_after_turn_submission)
+        actions = _handle_pr_merge(client, REPO_NAME, pr_data, config, {})
 
-        assert not worker.is_alive()
-        assert len(outcomes) == 1 and not isinstance(outcomes[0], BaseException)
-        actions = outcomes[0]
+        assert len(peer_heads) == 1
+        peer_head = peer_heads[0]
+        assert peer_head != head_sha
+        assert _git(["rev-parse", f"{peer_head}^"], repo) == head_sha
         assert invocation_count.read_text().splitlines() == ["1"]
         assert len(publications) == 1
         published_repo, published_pr, published_head, published_result = publications[0]
