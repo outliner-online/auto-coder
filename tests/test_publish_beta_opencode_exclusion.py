@@ -1,7 +1,7 @@
-"""Regression coverage for Publish Beta's dedicated-live test exclusions.
+"""Regression coverage for the source selection used by legacy image publication.
 
-The publication gate excludes real-host suites without weakening publication,
-browser coverage, or either dedicated live workflow.
+Legacy publication consumes the source gate without narrowing browser coverage
+or changing the independent live workflows.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE_WORKFLOW = ROOT / ".github/workflows/test-source-for-runtime.yml"
 PUBLISH_BETA_WORKFLOW = ROOT / ".github/workflows/publish-beta.yml"
 OPENCODE_LIVE_WORKFLOW = ROOT / ".github/workflows/opencode-live-tests.yml"
 
@@ -22,49 +23,23 @@ def _workflow(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def _extract_test_sh_run_step(job: dict) -> str:
-    for step in job["steps"]:
-        run = step.get("run")
-        if isinstance(run, str) and "scripts/test.sh" in run:
-            return run.strip()
-    raise AssertionError("No step invoking scripts/test.sh found")
-
-
-def _extract_pytest_marker_args(test_sh_invocation: str) -> list[str]:
-    """Parse the shell tokens passed to scripts/test.sh, which local_test_log_collector.py
-    forwards verbatim to pytest via `"$@"`.
-    """
-    tokens = shlex.split(test_sh_invocation)
-    assert tokens[:2] == ["bash", "scripts/test.sh"], tokens
-    return tokens[2:]
-
-
-def test_publish_beta_invokes_test_sh_with_all_live_exclusions_only():
-    """The publication gate excludes dedicated live suites, unlike the PR-shard
-    selector which also excludes browser tests.
-    """
-    workflow = _workflow(PUBLISH_BETA_WORKFLOW)
-    job = workflow["jobs"]["build-tested-artifact"]
-    run_step = _extract_test_sh_run_step(job)
-
-    assert "bash scripts/test.sh" in run_step
-    forwarded_args = _extract_pytest_marker_args(run_step)
-    assert forwarded_args == ["-m", "not opencode_live"], forwarded_args
-
-    # Must not accidentally reuse the PR-shard expression, which would also drop
-    # browser-only tests from the publication gate.
-    assert "browser" not in run_step
+def _source_marker_expression() -> str:
+    steps = _workflow(SOURCE_WORKFLOW)["jobs"]["complete-source-shard"]["steps"]
+    command = next(step["run"] for step in steps if step.get("name") == "Run complete required source selection")
+    tokens = shlex.split(command)
+    assert tokens[:4] == ["uv", "run", "python", "-m"] and tokens[4] == "pytest"
+    return tokens[tokens.index("-m", 5) + 1]
 
 
 def test_publish_beta_gate_runs_before_docker_build_push():
-    """REQ-003, REQ-004: The test step still precedes login/build/push, and provenance
+    """REQ-003, REQ-004: The evidence check still precedes login/build/push, and provenance
     plus the source-SHA tag remain intact.
     """
     workflow = _workflow(PUBLISH_BETA_WORKFLOW)
     job = workflow["jobs"]["build-tested-artifact"]
     step_descriptors = [step.get("run") or step.get("uses") for step in job["steps"]]
 
-    test_index = next(i for i, d in enumerate(step_descriptors) if d and "scripts/test.sh" in d)
+    test_index = next(i for i, d in enumerate(step_descriptors) if d and "--verify-only" in d)
     build_index = next(i for i, d in enumerate(step_descriptors) if d and "build-push-action" in d)
     assert test_index < build_index
 
@@ -74,14 +49,11 @@ def test_publish_beta_gate_runs_before_docker_build_push():
     assert "AUTO_CODER_SOURCE_REVISION=${{ github.sha }}" in build_step["with"]["build-args"]
 
 
-def test_publish_beta_selection_excludes_all_live_tests_from_actual_collection():
-    """Using the workflow's exact expression excludes both dedicated live suites
+def test_source_selection_excludes_opencode_live_tests_from_actual_collection():
+    """Using the workflow's exact expression excludes the OpenCode live cases
     while retaining static OpenCode tests and browser-only tests.
     """
-    workflow = _workflow(PUBLISH_BETA_WORKFLOW)
-    job = workflow["jobs"]["build-tested-artifact"]
-    run_step = _extract_test_sh_run_step(job)
-    marker_expr = _extract_pytest_marker_args(run_step)[1]
+    marker_expr = _source_marker_expression()
     assert marker_expr == "not opencode_live"
 
     targets = [
@@ -141,7 +113,7 @@ def test_publish_beta_selection_excludes_all_live_tests_from_actual_collection()
     assert "test_actual_dependency_stage_rejects_a_stale_lock_without_rewriting_it" in live_names
 
 
-def test_publish_beta_selection_conserves_dynamically_added_live_and_browser_probes(tmp_path):
+def test_source_selection_conserves_dynamically_added_live_and_browser_probes(tmp_path):
     """New dedicated-live probes are excluded while ordinary/browser-only probes
     in the same file remain selected.
     """
