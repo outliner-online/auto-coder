@@ -293,7 +293,7 @@ def test_confirmed_delivery_for_old_recipient_does_not_suppress_verified_recipie
     assert client.messages and client.messages[0][0] == "task_e_verified"
     retained = json.loads(state_path.read_text(encoding="utf-8"))
     assert retained[old_fingerprint] == {"status": "confirmed", "task_id": "old-jules"}
-    assert retained["owner/repo#1589:H1:B1:task_e_verified"] == {
+    assert retained["owner/repo#1589:H1:release/2.x:B1:task_e_verified"] == {
         "status": "confirmed",
         "task_id": "task_e_verified",
     }
@@ -836,6 +836,7 @@ def test_local_conflict_repair_emits_confirmed_remediation_outcome(tmp_path, res
 
     with (
         patch("src.auto_coder.pr_processor._resolve_cloud_conflict_origin", return_value=None),
+        patch("src.auto_coder.pr_processor._offer_selected_local_pr_repair", return_value=None),
         patch("src.auto_coder.pr_processor.dispatch_pr_repair", side_effect=capture_dispatch),
         patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=tmp_path / "repairs.json"),
         patch("src.auto_coder.pr_processor.get_trace_collector", return_value=collector),
