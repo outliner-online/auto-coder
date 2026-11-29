@@ -125,6 +125,7 @@ def test_codex_indeterminate_send_remains_deferred_after_journal_reopen(tmp_path
     assert first.repair_result.receipt
     assert second.repair_result.receipt == first.repair_result.receipt
     assert cloud.sends == [("task_e_existing", (first.repair_result.receipt,))]
+    assert github.get_pull_request_metadata_strict.call_count == 2
     checkout.assert_not_called()
     local.assert_not_called()
 
