@@ -84,6 +84,49 @@ def test_cloud_owned_conflict_routes_before_any_checkout_from_non_repository_cwd
     git_command.assert_not_called()
 
 
+def test_codex_indeterminate_send_remains_deferred_after_journal_reopen(tmp_path, monkeypatch):
+    from src.auto_coder.codex_wham_client import FollowUpDeliveryOutcome
+
+    class IndeterminateClient:
+        backend_name = "codex-cloud"
+
+        def __init__(self):
+            self.sends = []
+
+        def send_followup(self, task_id, message, identities):
+            self.sends.append((task_id, identities))
+            return False
+
+        def get_followup_delivery(self, task_id, identity):
+            return FollowUpDeliveryOutcome.INDETERMINATE
+
+    cloud = IndeterminateClient()
+    admitted = _confirmed_conflict()
+    api = Mock()
+    api.pulls.get.return_value = admitted
+    github = _client()
+    github.api_for.side_effect = None
+    github.api_for.return_value = api
+    github.get_pull_request_metadata_strict.return_value = admitted
+    install_pr_history(github, admitted["head"]["sha"])
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch("src.auto_coder.pr_processor._resolve_cloud_task_origin", return_value=CloudTaskOriginResolution(origin=CloudTaskOrigin("codex-cloud", "task_e_existing", cloud))),
+        patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=tmp_path / "journal.json"),
+        patch("src.auto_coder.pr_processor._checkout_pr_branch") as checkout,
+        patch("src.auto_coder.pr_processor._offer_selected_local_pr_repair") as local,
+    ):
+        first = _start_mergeability_remediation(2918, "DIRTY", "owner/repo", github)
+        second = _start_mergeability_remediation(2918, "DIRTY", "owner/repo", github)
+
+    assert first.repair_result.disposition is RepairDisposition.DEFERRED
+    assert second.repair_result.disposition is RepairDisposition.DEFERRED
+    assert first.repair_result.attempt_started and second.repair_result.attempt_started
+    assert len(cloud.sends) == 1
+    checkout.assert_not_called()
+    local.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "change",
     [

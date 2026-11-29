@@ -12807,7 +12807,7 @@ def _delegate_cloud_merge_conflict_repair_locked(
             try:
                 delivery = delivery_reader(client, task_id, logical_identity)
             except Exception as exc:
-                return CloudConflictDelegationResult(reason=f"prior conflict delivery could not be reconciled: {exc}")
+                return CloudConflictDelegationResult(reason=f"prior conflict delivery could not be reconciled: {exc}", provider=provider, task_id=task_id, receipt_identity=logical_identity, attempt_started=True)
             if delivery is FollowUpDeliveryOutcome.DELIVERED:
                 existing = CloudConflictDeliveryRecord(task_id, "confirmed", logical_identity)
                 delivered[fingerprint] = existing
@@ -12895,6 +12895,24 @@ def _delegate_cloud_merge_conflict_repair_locked(
         logger.warning(f"Cloud conflict repair delegation failed for PR #{pr_number}: {exc}")
         accepted = False
         failure_reason = f"delivery to originating cloud session '{task_id}' failed: {exc}"
+    if not accepted:
+        if provider == "codex-cloud" and callable(delivery_reader):
+            from .codex_wham_client import FollowUpDeliveryOutcome
+
+            try:
+                delivery = delivery_reader(client, task_id, logical_identity)
+            except Exception:
+                delivery = FollowUpDeliveryOutcome.INDETERMINATE
+            if delivery is FollowUpDeliveryOutcome.DELIVERED:
+                accepted = True
+            elif delivery is not FollowUpDeliveryOutcome.NOT_DELIVERED:
+                return CloudConflictDelegationResult(
+                    reason=f"delivery to originating cloud session '{task_id}' is indeterminate; not resending a potentially accepted request",
+                    provider=provider,
+                    task_id=task_id,
+                    receipt_identity=logical_identity,
+                    attempt_started=True,
+                )
     if not accepted:
         if provider == "claude-routine":
             # Claude Routine has no authoritative acknowledgement reader. Once
