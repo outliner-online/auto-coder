@@ -9266,6 +9266,58 @@ def _handle_pr_merge(
         # Codex Cloud owns corrective work for its PRs regardless of the local
         # checkout state. Resolve this execution origin before inspecting the
         if _is_codex_pr(pr_data):
+            if _is_pr_review_thread_gate_enabled(config, repo_name):
+                thread_state = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config)
+                if thread_state.lookup_error:
+                    actions.append(f"Deferred Codex Cloud CI repair for PR #{pr_number}: review feedback could not be checked: {thread_state.lookup_error}")
+                    if processing_status is not None:
+                        processing_status.outcome = PRProcessingOutcome.DEFERRED
+                        processing_status.error = None
+                    _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.DEFERRED, {"reason": thread_state.lookup_error, "phase": "failed-ci-review-intake", "ci_failure": True, "head_sha": watched_head})
+                    return actions
+                if not _is_pr_adversarial_validation_enabled(config, repo_name):
+                    thread_state = _filter_unresolved_review_threads_for_disabled_validator(thread_state, repo_name)
+                repair_threads = tuple(thread for thread in thread_state.blocking_unresolved if not is_change_provenance_thread(thread))
+                if repair_threads:
+                    # New guidance must reach the owner even when the same CI
+                    # failure keeps the ordinary review coordinator closed.
+                    # Only receipt-only waits may fall through to CI repair;
+                    # that path must not also send a no-commit checkpoint.
+                    review_repair = _delegate_cloud_review_thread_repair(
+                        repo_name,
+                        pr_data,
+                        github_client=github_client,
+                        unresolved_threads=repair_threads,
+                        allow_no_commit_checkpoint=False,
+                    )
+                    actions.extend(review_repair)
+                    _record_pr_stage(
+                        pr_number,
+                        "pr.repair-delegation",
+                        f"pr#{pr_number} repair delegation",
+                        Outcome.ACCEPTED_HANDOFF if review_repair.delivered else Outcome.DEFERRED if review_repair.deferred else Outcome.FAILED,
+                        {
+                            "effect": "review-thread-repair",
+                            "phase": "failed-ci-review-intake",
+                            "thread_count": len(repair_threads),
+                            "route_disposition": review_repair.route_disposition,
+                            "local_phase": review_repair.local_phase,
+                            "reason": review_repair.diagnostic_reason,
+                            "head_sha": watched_head,
+                            "ci_failure": True,
+                        },
+                    )
+                    receipt_only = not review_repair.delivered and review_repair.deferred and review_repair.diagnostic_reason in {"actionable_feedback_already_delivered", "unclassified_same_author_reply"}
+                    if not receipt_only:
+                        actions.retry_not_before = review_repair.retry_not_before
+                        if processing_status is not None:
+                            if review_repair.delivered or review_repair.deferred:
+                                processing_status.outcome = PRProcessingOutcome.DEFERRED
+                                processing_status.error = None
+                            else:
+                                processing_status.outcome = PRProcessingOutcome.FAILED
+                                processing_status.error = review_repair[0] if review_repair else "Unresolved review repair was not delivered"
+                        return actions
             actions.append(f"PR #{pr_number} is a Codex-created PR, sending continuation request to Codex Cloud")
             codex_dispatch_result = _dispatch_codex_ci_failure_repair(
                 repo_name,
@@ -11742,6 +11794,7 @@ def _delegate_cloud_review_thread_repair(
     validated_head_sha: str = "",
     canonical_blocker_ids: Sequence[str] = (),
     allow_current_head_reassessment: bool = False,
+    allow_no_commit_checkpoint: bool = True,
 ) -> CloudReviewRepairResult:
     """Assign unresolved review feedback to its originating cloud task.
 
@@ -11899,7 +11952,7 @@ def _delegate_cloud_review_thread_repair(
 
     try:
         with _controller_review_feedback_scope(github_client, repo_name):
-            return _deliver_cloud_review_thread_feedback(repo_name, pr_data, github_client, unresolved_threads, selected_origin, allow_current_head_reassessment)
+            return _deliver_cloud_review_thread_feedback(repo_name, pr_data, github_client, unresolved_threads, selected_origin, allow_current_head_reassessment, allow_no_commit_checkpoint)
     except ControllerIdentityHistoryError as exc:
         logger.warning("Controller authority unavailable for review feedback on PR #{}: {}", pr_number, exc)
         return CloudReviewRepairResult([f"Review repair remains unresolved for PR #{pr_number}: {exc}"], deferred=True, wait_reason=WAIT_INDETERMINATE, diagnostic_reason="controller_authority_unavailable")
@@ -11912,6 +11965,7 @@ def _deliver_cloud_review_thread_feedback(
     unresolved_threads: Tuple[ReviewThread, ...],
     selected_origin: CloudTaskOrigin,
     allow_current_head_reassessment: bool,
+    allow_no_commit_checkpoint: bool = True,
 ) -> CloudReviewRepairResult:
     """Observe, dispatch and settle one ordinary feedback authority snapshot."""
     from .pr_no_commit_recovery import SUPPORTED_PROVIDERS
@@ -12014,7 +12068,7 @@ def _deliver_cloud_review_thread_feedback(
             readiness = _observe_cloud_review_feedback(repo_name, pr_data, github_client, selected_origin, tuple(sorted(identity for _thread, _comment, identity in findings)))
         completed_no_actionable_feedback = readiness == "completed"
         settled_no_actionable_feedback = readiness == "current_task_settled"
-        if not completed_no_actionable_feedback and not settled_no_actionable_feedback:
+        if allow_no_commit_checkpoint and not completed_no_actionable_feedback and not settled_no_actionable_feedback:
             _checkpoint_cloud_review_repair(repo_name, pr_data, github_client, selected_origin, acknowledged=acknowledged)
         return CloudReviewRepairResult(
             [f"{provider_label} review repair was already requested for PR #{pr_number} for all current actionable feedback"],
