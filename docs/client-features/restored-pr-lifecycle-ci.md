@@ -9,8 +9,9 @@ or maintenance selector.
 The browser, OpenCode-live, Muse-live, and version workflows remain independent
 and retain their existing selections.
 
-Every later push to `main` enters the normal Publish Beta tested-build job. Its
-non-OpenCode-live test command precedes image construction and publication. The
+The legacy Publish Beta tested-build job is manually dispatched from `main`.
+It verifies the exact main-push tested-source record before building, without
+repeating the complete source suite. The
 Advance Beta workflow still reads the jobs belonging to its exact triggering
 Publish Beta run and requires exactly one completed successful `Build tested
 artifact` job. Consequently, a delayed completion from a historical paused run

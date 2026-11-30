@@ -47,7 +47,11 @@ To investigate a conflict or unavailable result, inspect the recorded Actions
 run and attempt, both required job conclusions, `git/ref/tags/<name>`, and its
 `git/tags/<object-id>` object through the GitHub API. Do not delete or force-move
 the ref. Credentials and API response bodies are not placed in annotations or
-logs. The legacy `Publish Beta` image publication path and historical registry tags
+logs. The legacy `Publish Beta` workflow is manual-only on `main`: wait for
+`Publish Tested Source` to publish the proof for the selected commit before
+dispatching it. It refuses missing or mismatched source evidence and checks
+installed image version and source provenance before pushing, without rerunning
+the complete source suite. The legacy image publication path and historical registry tags
 remain available for bootstrap and operator use. Each complete source shard
 prepares the locked Python-only management fixture before its assigned tests;
 this is not an OpenCode live-runtime preparation or image publication.
