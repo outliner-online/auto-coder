@@ -2182,18 +2182,31 @@ def _dispatch_cloud_conflict_repair(
     repo_name: str,
     pr_data: Dict[str, Any],
     github_client: Any,
+    *,
+    resolved_origin: Optional["CloudTaskOrigin"] = None,
 ) -> PRRepairResult:
-    resolved_origin = _resolve_cloud_conflict_origin(repo_name, pr_data, github_client)
-    if resolved_origin is None:
+    legacy_origin = None if resolved_origin is not None else _resolve_cloud_conflict_origin(repo_name, pr_data, github_client)
+    if resolved_origin is None and legacy_origin is None:
+        provider = ""
         request = _repair_request(repo_name, pr_data, RepairKind.MERGE_CONFLICT, RepairOrigin.UNKNOWN)
     else:
-        client, task_id = resolved_origin
-        provider = str(getattr(client, "backend_name", "") or ("codex-cloud" if task_id.startswith("task_e_") else ""))
-        request_origin = RepairOrigin.CODEX_CLOUD if provider == "codex-cloud" else RepairOrigin.CLAUDE_ROUTINE if provider.startswith("claude-routine") else RepairOrigin.UNKNOWN
+        if resolved_origin is not None:
+            client, task_id = resolved_origin.client, resolved_origin.task_id
+        else:
+            assert legacy_origin is not None
+            client, task_id = legacy_origin
+        provider = resolved_origin.provider if resolved_origin is not None else str(getattr(client, "backend_name", "") or ("codex-cloud" if task_id.startswith("task_e_") else ""))
+        request_origin = RepairOrigin.CODEX_CLOUD if provider == "codex-cloud" else RepairOrigin.CLAUDE_ROUTINE if provider == "claude-routine" else RepairOrigin.UNKNOWN
         request = _repair_request(repo_name, pr_data, RepairKind.MERGE_CONFLICT, request_origin, owner_identity=task_id)
 
     def execute(_request: PRRepairRequest) -> PRRepairResult:
-        produced = _delegate_cloud_merge_conflict_repair_result(repo_name, pr_data, github_client, resolved_origin=resolved_origin)
+        produced = _delegate_cloud_merge_conflict_repair_result(
+            repo_name,
+            pr_data,
+            github_client,
+            resolved_origin=(client, task_id) if resolved_origin is not None else legacy_origin,
+            resolved_provider=provider,
+        )
         actions = (produced.accepted_action,) if produced.accepted_action else ()
         if produced.deferred:
             return PRRepairResult(RepairDisposition.DEFERRED, actions, produced.reason, retry_not_before=produced.retry_not_before)
@@ -4995,6 +5008,54 @@ def _get_mergeable_state(
     return {"mergeable": mergeable, "merge_state_status": merge_state_status}
 
 
+def _admit_ordinary_cloud_conflict_handoff(
+    repo_name: str,
+    pr_number: int,
+    admitted: Dict[str, Any],
+    github_client: Any,
+) -> Optional[PRRepairResult]:
+    """Route an exact, freshly confirmed conflict before checkout preparation."""
+    if any(marker in str(admitted.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS) or _is_jules_pr(admitted):
+        return None
+    resolution = _resolve_cloud_task_origin(repo_name, admitted, github_client)
+    origin = resolution.origin
+    if origin is None or origin.provider not in {"codex-cloud", "claude-routine"}:
+        return None
+
+    try:
+        live = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+    except Exception as exc:
+        return PRRepairResult(RepairDisposition.DEFERRED, reason=f"authoritative conflict evidence is unavailable: {exc}")
+
+    admitted_head = admitted.get("head") or {}
+    admitted_base = admitted.get("base") or {}
+    live_head = live.get("head") if isinstance(live, dict) else None
+    live_base = live.get("base") if isinstance(live, dict) else None
+    expected = (
+        admitted_head.get("ref"),
+        admitted_head.get("sha"),
+        admitted_base.get("ref"),
+        admitted_base.get("sha"),
+    )
+    observed = (
+        live_head.get("ref") if isinstance(live_head, dict) else None,
+        live_head.get("sha") if isinstance(live_head, dict) else None,
+        live_base.get("ref") if isinstance(live_base, dict) else None,
+        live_base.get("sha") if isinstance(live_base, dict) else None,
+    )
+    conflict_state = str(live.get("mergeable_state") or live.get("mergeStateStatus") or "").lower() if isinstance(live, dict) else ""
+    exact_conflict = all(isinstance(value, str) and value for value in expected) and observed == expected and live.get("state") == "open" and live.get("merged") is False and live.get("mergeable") is False and conflict_state == "dirty"
+    if not exact_conflict:
+        return PRRepairResult(RepairDisposition.DEFERRED, reason="authoritative PR metadata did not confirm the admitted open conflict tuple")
+
+    return _dispatch_cloud_conflict_repair(
+        repo_name,
+        {**live, "number": pr_number},
+        github_client,
+        resolved_origin=origin,
+    )
+
+
 def _start_mergeability_remediation(
     pr_number: int,
     merge_state_status: Optional[str],
@@ -5062,6 +5123,24 @@ def _start_mergeability_remediation(
                 error_msg = f"Failed to determine head branch for PR #{pr_number} (head.ref is missing)"
                 actions.append(error_msg)
                 log_action(error_msg, False)
+                return actions
+
+            # Resolve durable cloud ownership before local admission and before
+            # any implicit-cwd Git operation. Only a strict uncached read of the
+            # same open H/B tuple with an affirmative conflict can authorize the
+            # existing typed cloud dispatcher.
+            cloud_repair = _admit_ordinary_cloud_conflict_handoff(repo_name, pr_number, {**pr_details, "number": pr_number}, client)
+            if cloud_repair is not None:
+                actions.repair_result = cloud_repair
+                actions.quota_deferred = bool(cloud_repair.retry_not_before)
+                actions.retry_not_before = cloud_repair.retry_not_before
+                actions.extend(cloud_repair.actions)
+                actions.append(cloud_repair.reason)
+                if cloud_repair.disposition is RepairDisposition.ACCEPTED_OR_UNCERTAIN:
+                    actions.append(f"Mergeability remediation delegated for PR #{pr_number}; deferring until a later pass observes a new head")
+                    actions.append("ACTION_FLAG:SKIP_ANALYSIS")
+                elif cloud_repair.disposition is RepairDisposition.DEFERRED:
+                    actions.append("ACTION_FLAG:SKIP_ANALYSIS")
                 return actions
 
             # A complete authoritative H/B snapshot can be handed directly to
@@ -12671,6 +12750,7 @@ def _delegate_cloud_merge_conflict_repair_result(
     github_client: Optional[Any] = None,
     *,
     resolved_origin: Optional[Tuple[Any, str]] = None,
+    resolved_provider: str = "",
 ) -> CloudConflictDelegationResult:
     """Fence journal reconciliation and transport against overlapping senders."""
     state_path = _cloud_conflict_state_path(repo_name)
@@ -12680,7 +12760,13 @@ def _delegate_cloud_merge_conflict_repair_result(
         # Do not wait while an existing sender may hold an implementation lock.
         # This order avoids a journal/implementation-owner lock inversion.
         with file_lock(delivery_lock, timeout=0.0, reentrant=False):
-            return _delegate_cloud_merge_conflict_repair_locked(repo_name, pr_data, github_client, resolved_origin=resolved_origin)
+            return _delegate_cloud_merge_conflict_repair_locked(
+                repo_name,
+                pr_data,
+                github_client,
+                resolved_origin=resolved_origin,
+                resolved_provider=resolved_provider,
+            )
     except LockAcquisitionTimeout as exc:
         retry_not_before = time.time() + 1.0
         reason = f"cloud conflict delivery coordination is unavailable: {exc}"
@@ -12698,6 +12784,7 @@ def _delegate_cloud_merge_conflict_repair_locked(
     github_client: Optional[Any] = None,
     *,
     resolved_origin: Optional[Tuple[Any, str]] = None,
+    resolved_provider: str = "",
 ) -> CloudConflictDelegationResult:
     """Delegate a current conflict to its originating cloud session when possible.
 
@@ -12709,7 +12796,7 @@ def _delegate_cloud_merge_conflict_repair_locked(
     if origin is None:
         return CloudConflictDelegationResult(reason="no originating cloud implementation session could be resolved")
     client, task_id = origin
-    provider = str(getattr(client, "backend_name", "") or ("codex-cloud" if task_id.startswith("task_e_") else "unknown"))
+    provider = resolved_provider or str(getattr(client, "backend_name", "") or ("codex-cloud" if task_id.startswith("task_e_") else "unknown"))
 
     # An inherited default method means that the provider does not opt in to
     # follow-up work. Do not use continue_if_paused as a substitute.
@@ -12724,12 +12811,13 @@ def _delegate_cloud_merge_conflict_repair_locked(
     pr_number = raw_pr_number
     base = pr_data.get("base") or {}
     base_state = base.get("sha") or pr_data.get("base_sha") or pr_data.get("base_branch") or base.get("ref")
+    base_ref = base.get("ref") or pr_data.get("base_branch")
     target = resolve_existing_pr_repair_target(repo_name, pr_data)
-    if not target or not base_state:
+    if not target or not base_state or not base_ref:
         logger.warning(f"PR #{pr_number} lacks complete head/base metadata; cannot delegate conflict repair")
         return CloudConflictDelegationResult(reason="the PR head/base metadata required for repair is unavailable")
 
-    fingerprint = f"{repo_name}#{pr_number}:{target.head_sha}:{base_state}:{task_id}"
+    fingerprint = f"{repo_name}#{pr_number}:{target.head_sha}:{base_ref}:{base_state}:{task_id}"
     delivery_reader = getattr(type(client), "get_followup_delivery", None)
     logical_identity = "merge-conflict-repair:" + hashlib.sha256(fingerprint.encode("utf-8")).hexdigest() if callable(delivery_reader) else ""
     retained_wait = get_claude_followup_wait_store().get(repo_name, task_id, "merge-conflict-repair", fingerprint)
@@ -12754,13 +12842,27 @@ def _delegate_cloud_merge_conflict_repair_locked(
             return CloudConflictDelegationResult(reason=f"prior repair delivery state could not be read: {exc}")
 
         existing = delivered.get(fingerprint)
+        if existing is None:
+            # Refs were added to the identity after the original journal had
+            # already shipped. A legacy pending send has unknown delivery and
+            # therefore still fences replay for the same H/B SHA and owner. A
+            # legacy confirmed receipt cannot establish acceptance for this
+            # ref-specific identity, so it deliberately does not match here.
+            legacy_fingerprints = (
+                f"{repo_name}#{pr_number}:{target.head_sha}:{base_state}:{task_id}",
+                f"{repo_name}#{pr_number}:{target.head_sha}:{base_state}",
+            )
+            existing = next(
+                (record for key in legacy_fingerprints if (record := delivered.get(key)) is not None and record.status == "pending" and record.task_id == task_id),
+                None,
+            )
         if existing and existing.status == "pending" and existing.logical_identity and existing.logical_identity == logical_identity and callable(delivery_reader):
             from .codex_wham_client import FollowUpDeliveryOutcome
 
             try:
                 delivery = delivery_reader(client, task_id, logical_identity)
             except Exception as exc:
-                return CloudConflictDelegationResult(reason=f"prior conflict delivery could not be reconciled: {exc}")
+                return CloudConflictDelegationResult(reason=f"prior conflict delivery could not be reconciled: {exc}", provider=provider, task_id=task_id, receipt_identity=logical_identity, attempt_started=True)
             if delivery is FollowUpDeliveryOutcome.DELIVERED:
                 existing = CloudConflictDeliveryRecord(task_id, "confirmed", logical_identity)
                 delivered[fingerprint] = existing
@@ -12824,6 +12926,14 @@ def _delegate_cloud_merge_conflict_repair_locked(
         with _pr_automation_client_scope(github_client):
             accepted = _send_followup_with_quota_admission(client, repo_name, task_id, message, (logical_identity,) if logical_identity else (), repair_target=target)
     except ClaudeFollowupHoldActive as exc:
+        # This hold is raised before provider invocation. Remove only this
+        # attempt's exact new reservation; an older ambiguous reservation was
+        # returned above and can never reach this handler.
+        with _cloud_conflict_delivery_lock:
+            current = delivered.get(fingerprint)
+            if current == CloudConflictDeliveryRecord(task_id=task_id, status="pending", logical_identity=logical_identity):
+                delivered.pop(fingerprint)
+                _record_cloud_conflict_deliveries(state_path, delivered)
         return CloudConflictDelegationResult(reason=str(exc), deferred=True, retry_not_before=exc.retry_not_before)
     except ClaudeFollowupUsageLimitError as exc:
         retry_at = _retain_claude_quota_deferral(exc, pr_number, task_id, "merge-conflict-repair", fingerprint)
@@ -12841,6 +12951,34 @@ def _delegate_cloud_merge_conflict_repair_locked(
         accepted = False
         failure_reason = f"delivery to originating cloud session '{task_id}' failed: {exc}"
     if not accepted:
+        if provider == "codex-cloud" and callable(delivery_reader):
+            from .codex_wham_client import FollowUpDeliveryOutcome
+
+            try:
+                delivery = delivery_reader(client, task_id, logical_identity)
+            except Exception:
+                delivery = FollowUpDeliveryOutcome.INDETERMINATE
+            if delivery is FollowUpDeliveryOutcome.DELIVERED:
+                accepted = True
+            elif delivery is not FollowUpDeliveryOutcome.NOT_DELIVERED:
+                return CloudConflictDelegationResult(
+                    reason=f"delivery to originating cloud session '{task_id}' is indeterminate; not resending a potentially accepted request",
+                    provider=provider,
+                    task_id=task_id,
+                    receipt_identity=logical_identity,
+                    attempt_started=True,
+                )
+    if not accepted:
+        if provider == "claude-routine":
+            # Claude Routine has no authoritative acknowledgement reader. Once
+            # transport may have started, a false result is an indeterminate
+            # provider-owned send, not permission to replay or repair locally.
+            return CloudConflictDelegationResult(
+                reason=f"delivery to originating cloud session '{task_id}' is indeterminate; not resending a potentially accepted request",
+                provider=provider,
+                task_id=task_id,
+                attempt_started=True,
+            )
         if failure_reason is None:
             failure_reason = f"delivery to originating cloud session '{task_id}' was rejected"
         with _cloud_conflict_delivery_lock:
