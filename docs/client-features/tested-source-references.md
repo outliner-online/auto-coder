@@ -115,7 +115,7 @@ The complete `not opencode_live` selection is collected on the actual source
 checkout by `scripts/plan_ci_shards.py`, producing one immutable
 `ci-shard-plan-v1` with ordered inventory, fingerprint, semantic digest,
 disjoint contiguous assignments, a 420-second estimated work budget and at
-most twelve nonempty shards. There is no workflow-level `max-parallel` cap;
+most eighteen nonempty shards. There is no workflow-level `max-parallel` cap;
 GitHub schedules all planned shards subject to available runner capacity and
 account limits. The planner's partition bound is not a scheduling throttle.
 Main pushes use distinct concurrency groups per run, while deployment/channel
@@ -206,6 +206,21 @@ using the newly observed native test phases. This counterfactual excludes
 queue/setup and is not a separately measured old CI run. Ten minutes is an
 observational target, not a test timeout or guarantee; a complete real-source
 Actions execution is required before claiming an actual speedup.
+
+The eighteen-shard ceiling responds to hosted runs where independent pytest
+work, rather than setup, was the critical path. In the qualifying run
+`45722351320` attempt 1, the slowest shard spent 639 seconds in the test-command
+step, compared with 17 seconds preparing the management fixture and 11 seconds
+installing Chromium; its complete job took 687 seconds after a three-second
+queue. The test-command measurement includes harness and retry time, so it is
+not presented as native pytest phase timing, and the run supplied no separate
+retry-duration measurement. The former twelve-shard ceiling forced the planner
+to raise its effective grouping capacity above the 420-second target. Allowing
+up to eighteen assignments lets independent work retain that target when the
+measured inventory requires between thirteen and eighteen groups, without
+changing selection, retries, failure propagation, prerequisites, receipts, or
+the aggregate check. Queue capacity and duplicated per-shard setup still affect
+hosted end-to-end latency and remain visible in the current-attempt metrics.
 
 ### Historical four-way timing evidence (before this change)
 

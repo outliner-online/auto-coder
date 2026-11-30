@@ -181,11 +181,11 @@ def test_contiguous_minimal_budget_boundary_and_indivisible_long_test() -> None:
     assert shards[0]["estimated_ms"] == 420_000
 
 
-def test_more_than_twelve_groups_binary_searches_smallest_capacity() -> None:
-    inventory = tuple(f"test.py::test_{position}" for position in range(36))
+def test_more_than_eighteen_groups_binary_searches_smallest_capacity() -> None:
+    inventory = tuple(f"test.py::test_{position}" for position in range(54))
     estimates = [{"nodeid": node, "estimated_ms": 210_001} for node in inventory]
     shards, capacity, limited = allocate(inventory, estimates)
-    assert limited and len(shards) == 12  # Three contiguous nodes fit the minimum feasible capacity.
+    assert limited and len(shards) == 18  # Three contiguous nodes fit the minimum feasible capacity.
     assert capacity == 630_003
     assert Counter(node for group in shards for node in group["nodeids"]) == Counter(inventory)
 
@@ -620,7 +620,7 @@ def test_source_policy_actual_cli_full_collection_and_native_outcomes(tmp_path: 
     assert payload["duration_policy"] == "source-required-v1"
     assert payload["snapshot_source"]["status"] == "matched"
     assert payload["duration_source"]["status"] == "unavailable"
-    assert set(payload["inventory"]) == set(selected) and len(verified.shards) <= 12
+    assert set(payload["inventory"]) == set(selected) and len(verified.shards) <= 18
     assert payload["estimates"][2]["estimated_ms"] == 800000
     assert any(shard["over_budget_nodes"] for shard in payload["shards"])
     assert Counter(node for shard in verified.shards for node in shard) == Counter(selected)
