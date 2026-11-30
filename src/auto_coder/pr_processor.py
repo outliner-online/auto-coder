@@ -13672,7 +13672,7 @@ def _merge_pr(
     the PR body using GitHub's linking keywords (closes, fixes, resolves,
     etc.). Historical provider sessions remain unchanged.
     """
-    from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, reconcile_approval, reconcile_merge
+    from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, observe_required_approval, reconcile_approval, reconcile_merge
     from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
 
     try:
@@ -13837,7 +13837,7 @@ def _merge_pr(
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
-            store.get_or_create(
+            operation = store.get_or_create(
                 identity,
                 expected_head_sha=target_head_sha,
                 merge_method=method,
@@ -13846,9 +13846,19 @@ def _merge_pr(
                 needs_approval=needs_approval,
             )
             if needs_approval:
-                approval_result = _advance(EffectName.APPROVAL, attempt_approval, reconcile_approval)
+                approval_effect = operation.effect(EffectName.APPROVAL)
+                if approval_effect.state is EffectState.NOT_NEEDED:
+                    reviewer_credential = resolve_reviewer_mutation_credential(repo_name)
+                    approval_result = observe_required_approval(
+                        store,
+                        reviewer_credential.token,
+                        identity,
+                        reviewer_credential.bot_login,
+                    )
+                else:
+                    approval_result = _advance(EffectName.APPROVAL, attempt_approval, reconcile_approval)
                 approval_state = approval_result.operation.effect(EffectName.APPROVAL).state
-                if approval_state not in (EffectState.NOT_NEEDED, EffectState.CONFIRMED_COMPLETE):
+                if approval_result.kind is not AdapterOutcomeKind.CONFIRMED_COMPLETE and approval_state is not EffectState.CONFIRMED_COMPLETE:
                     return approval_result
             return _advance(EffectName.MERGE, attempt_merge, reconcile_merge)
 

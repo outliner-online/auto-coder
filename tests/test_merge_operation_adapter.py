@@ -638,6 +638,86 @@ def test_as006_duplicate_terminal_result_does_not_corrupt_state(tmp_path):
     assert store.get(identity).expected_head_sha == "newhead"
 
 
+@pytest.mark.parametrize("effect_name", [EffectName.APPROVAL, EffectName.MERGE])
+def test_late_http_success_is_historical_only_after_head_advance(tmp_path, effect_name):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity, needs_approval=effect_name is EffectName.APPROVAL)
+
+    def advance_head(request):
+        store.get_or_create(
+            identity,
+            expected_head_sha="newhead",
+            merge_method="squash",
+            approval_credential_role="bot-credential",
+            reviewer_identity=REVIEWER,
+            needs_approval=effect_name is EffectName.APPROVAL,
+        )
+        if effect_name is EffectName.APPROVAL:
+            return httpx.Response(
+                200,
+                json=approval_review(41, REVIEWER, "APPROVED", "deadbeef"),
+                request=request,
+            )
+        return httpx.Response(200, json={"merged": True, "sha": "old-merge"}, request=request)
+
+    handler, calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(200, json=[], request=request),
+        on_create_review=advance_head,
+        on_merge=advance_head,
+    )
+    with wired(governor, handler):
+        result = attempt_approval(store, "token", identity) if effect_name is EffectName.APPROVAL else attempt_merge(store, "token", identity)
+
+    assert result.kind is AdapterOutcomeKind.SUPERSEDED
+    active = store.get(identity)
+    assert active.expected_head_sha == "newhead"
+    assert active.effect(effect_name).state is EffectState.NOT_ATTEMPTED
+    assert len(calls["create_review"] if effect_name is EffectName.APPROVAL else calls["merge"]) == 1
+
+
+def test_late_reconciliation_observation_is_historical_only(tmp_path):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+    reservation = store.reserve_attempt(identity, EffectName.APPROVAL)
+    store.record_delivery_unknown(
+        identity,
+        EffectName.APPROVAL,
+        reservation.attempt_id,
+        reservation.generation,
+        detail="lost response",
+    )
+
+    def advance_during_read(request, page):
+        store.get_or_create(
+            identity,
+            expected_head_sha="newhead",
+            merge_method="squash",
+            approval_credential_role="bot-credential",
+            reviewer_identity=REVIEWER,
+            needs_approval=True,
+        )
+        return httpx.Response(
+            200,
+            json=[approval_review(42, REVIEWER, "APPROVED", "deadbeef")],
+            request=request,
+        )
+
+    handler, _calls = routing_handler(on_list_reviews=advance_during_read)
+    with wired(governor, handler):
+        result = reconcile_approval(store, "token", identity)
+
+    assert result.kind is AdapterOutcomeKind.SUPERSEDED
+    active = store.get(identity)
+    assert active.expected_head_sha == "newhead"
+    assert active.effect(EffectName.APPROVAL).state is EffectState.NOT_ATTEMPTED
+
+
 def test_review_list_page_size_constant_matches_default(tmp_path):
     # Sanity check that the monkeypatched constant in other tests targets the
     # module attribute actually consulted by _list_all_reviews.

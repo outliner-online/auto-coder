@@ -164,6 +164,87 @@ def _resolve(store: MergeOperationStore, identity: MergeOperationIdentity, fallb
     return store.get(identity) or fallback
 
 
+def _record_correlated_completion(
+    store: MergeOperationStore,
+    identity: MergeOperationIdentity,
+    effect_name: EffectName,
+    attempt_id: str,
+    generation: int,
+    receipt: EffectReceipt,
+    fallback: MergeOperation,
+    *,
+    reason: str,
+    http_status: Optional[int] = None,
+    delivery: str = "",
+) -> AdapterResult:
+    """Report completion only after exact active-attempt durable readback."""
+    recorded = store.record_confirmed_complete(identity, effect_name, attempt_id, generation, receipt)
+    current = store.get(identity)
+    if recorded and current is not None:
+        effect = current.effect(effect_name)
+        if current.generation == generation and effect.generation == generation and effect.attempt_id == attempt_id and effect.state is EffectState.CONFIRMED_COMPLETE and effect.receipt == receipt:
+            return AdapterResult(
+                AdapterOutcomeKind.CONFIRMED_COMPLETE,
+                current,
+                http_status=http_status,
+                delivery=delivery,
+                reason=reason,
+            )
+    return AdapterResult(
+        AdapterOutcomeKind.SUPERSEDED,
+        current or fallback,
+        http_status=http_status,
+        delivery=delivery,
+        reason="historical_only_settlement",
+    )
+
+
+def observe_required_approval(
+    store: MergeOperationStore,
+    token: str,
+    identity: MergeOperationIdentity,
+    reviewer_identity: str,
+) -> AdapterResult:
+    """Read the current approval gate without rewriting legacy settlement."""
+    operation = _require_operation(store, identity)
+    owner, repo = _owner_repo(identity)
+    api = get_ghapi_client(token)
+    try:
+        existing = _find_valid_approval(
+            api,
+            owner,
+            repo,
+            identity.pr_number,
+            operation.expected_head_sha,
+            reviewer_identity,
+        )
+    except Exception as exc:  # noqa: BLE001 - incomplete evidence defers
+        logger.info("Required approval observation failed for {}: {}", identity.key(), exc)
+        return AdapterResult(
+            AdapterOutcomeKind.INDETERMINATE,
+            operation,
+            reason="approval_observation_failed",
+        )
+    if existing is None:
+        return AdapterResult(
+            AdapterOutcomeKind.INDETERMINATE,
+            operation,
+            reason="required_approval_not_observed",
+        )
+    current = store.get(identity)
+    if current is None or current.generation != operation.generation or current.expected_head_sha != operation.expected_head_sha:
+        return AdapterResult(
+            AdapterOutcomeKind.SUPERSEDED,
+            current or operation,
+            reason="historical_only_observation",
+        )
+    return AdapterResult(
+        AdapterOutcomeKind.CONFIRMED_COMPLETE,
+        current,
+        reason="current_approval_observed",
+    )
+
+
 def _record_refusal(store: MergeOperationStore, identity: MergeOperationIdentity, effect_name: EffectName, attempt_id: str, generation: int, exc: GitHubRequestRefused, fallback: MergeOperation) -> AdapterResult:
     """A local admission refusal: definitely not sent (REQ-001/REQ-006)."""
     reason = getattr(exc, "reason", "") or (exc.outcome.message or "refused")
@@ -288,8 +369,7 @@ def attempt_approval(
         # some earlier lost POST -- recorded with a distinct
         # ConfirmationSource accordingly.
         receipt = EffectReceipt(ConfirmationSource.STATE_OBSERVATION, review_id=str(existing.review_id), reviewer_identity=existing.reviewer_identity, target_head_sha=existing.head_sha)
-        store.record_confirmed_complete(identity, EffectName.APPROVAL, attempt_id, generation, receipt)
-        return AdapterResult(AdapterOutcomeKind.CONFIRMED_COMPLETE, _resolve(store, identity, operation), reason="existing_approval_observed")
+        return _record_correlated_completion(store, identity, EffectName.APPROVAL, attempt_id, generation, receipt, operation, reason="existing_approval_observed")
 
     _authorize_new_effect(store, identity, EffectName.APPROVAL, attempt_id, generation, new_effect_authorizer)
     try:
@@ -310,8 +390,7 @@ def attempt_approval(
         # REQ-005: normal approval success requires a response for the
         # target head with a valid review id/state.
         receipt = EffectReceipt(ConfirmationSource.OWN_RESPONSE, review_id=str(review_id), reviewer_identity=login, target_head_sha=operation.expected_head_sha)
-        store.record_confirmed_complete(identity, EffectName.APPROVAL, attempt_id, generation, receipt)
-        return AdapterResult(AdapterOutcomeKind.CONFIRMED_COMPLETE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="own_response")
+        return _record_correlated_completion(store, identity, EffectName.APPROVAL, attempt_id, generation, receipt, operation, reason="own_response", http_status=200, delivery="http_response_received")
 
     # An HTTP success whose body is incomplete or contradicts the target
     # (wrong head/state/missing id) is never fabricated into a receipt
@@ -352,8 +431,7 @@ def attempt_merge(
         # REQ-005: normal merge success requires HTTP success with
         # merged=true and a non-empty merge commit SHA.
         receipt = EffectReceipt(ConfirmationSource.OWN_RESPONSE, target_head_sha=operation.expected_head_sha, merge_commit_sha=str(merge_commit_sha))
-        store.record_confirmed_complete(identity, EffectName.MERGE, attempt_id, generation, receipt)
-        return AdapterResult(AdapterOutcomeKind.CONFIRMED_COMPLETE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="own_response")
+        return _record_correlated_completion(store, identity, EffectName.MERGE, attempt_id, generation, receipt, operation, reason="own_response", http_status=200, delivery="http_response_received")
 
     # merged=false or a missing SHA in an HTTP-success body is an incomplete
     # success, never a confirmed failure (AS-006): the request was sent.
@@ -401,8 +479,7 @@ def reconcile_approval(
         return AdapterResult(AdapterOutcomeKind.INDETERMINATE, operation, reason="no_matching_approval_observed")
 
     receipt = EffectReceipt(ConfirmationSource.STATE_OBSERVATION, review_id=str(existing.review_id), reviewer_identity=existing.reviewer_identity, target_head_sha=existing.head_sha)
-    store.record_confirmed_complete(identity, EffectName.APPROVAL, effect.attempt_id, effect.generation, receipt)
-    return AdapterResult(AdapterOutcomeKind.CONFIRMED_COMPLETE, _resolve(store, identity, operation), reason="state_observation")
+    return _record_correlated_completion(store, identity, EffectName.APPROVAL, effect.attempt_id, effect.generation, receipt, operation, reason="state_observation")
 
 
 def reconcile_merge(store: MergeOperationStore, token: str, identity: MergeOperationIdentity) -> AdapterResult:
@@ -437,7 +514,6 @@ def reconcile_merge(store: MergeOperationStore, token: str, identity: MergeOpera
 
     if merged and head_sha == operation.expected_head_sha and merge_commit_sha:
         receipt = EffectReceipt(ConfirmationSource.STATE_OBSERVATION, target_head_sha=operation.expected_head_sha, merge_commit_sha=str(merge_commit_sha))
-        store.record_confirmed_complete(identity, EffectName.MERGE, effect.attempt_id, effect.generation, receipt)
-        return AdapterResult(AdapterOutcomeKind.CONFIRMED_COMPLETE, _resolve(store, identity, operation), reason="state_observation")
+        return _record_correlated_completion(store, identity, EffectName.MERGE, effect.attempt_id, effect.generation, receipt, operation, reason="state_observation")
 
     return AdapterResult(AdapterOutcomeKind.INDETERMINATE, operation, reason="not_confirmed_by_reconciliation")
