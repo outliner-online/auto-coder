@@ -13627,10 +13627,20 @@ def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> Non
 
     store = get_merge_operation_store()
     identity = MergeOperationIdentity("https://api.github.com", repo_name, pr_number)
-    for effect_name, reconcile in ((EffectName.APPROVAL, reconcile_approval), (EffectName.MERGE, reconcile_merge)):
-        current = store.get(identity)
-        if current is not None and current.effect(effect_name).state is EffectState.DELIVERY_UNKNOWN:
-            reconcile(store, client.token, identity)
+    current = store.get(identity)
+    if current is None:
+        return
+    if current.effect(EffectName.APPROVAL).state is EffectState.DELIVERY_UNKNOWN:
+        credential = resolve_reviewer_mutation_credential(repo_name)
+        reconcile_approval(
+            store,
+            credential.token,
+            identity,
+            reviewer_identity=credential.bot_login,
+        )
+    current = store.get(identity)
+    if current is not None and current.effect(EffectName.MERGE).state is EffectState.DELIVERY_UNKNOWN:
+        reconcile_merge(store, client.token, identity)
 
 
 def _merge_pr(
@@ -13776,9 +13786,6 @@ def _merge_pr(
         def _advance(effect_name: EffectName, attempt_fn, reconcile_fn) -> AdapterResult:
             current = store.get(identity)
             effect = current.effect(effect_name) if current is not None else None
-            if effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
-                return reconcile_fn(store, token, identity)
-            _authorize_new_merge_effect()
             mutation_token = token
             sender_binding = None
             if effect_name is EffectName.APPROVAL:
@@ -13794,7 +13801,17 @@ def _merge_pr(
                     reviewer_credential.installation_id,
                     reviewer_credential.bot_login,
                 )
-            elif isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
+                if effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
+                    return reconcile_fn(
+                        store,
+                        mutation_token,
+                        identity,
+                        reviewer_identity=reviewer_credential.bot_login,
+                    )
+            elif effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
+                return reconcile_fn(store, mutation_token, identity)
+            _authorize_new_merge_effect()
+            if effect_name is EffectName.MERGE and isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
                 controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
                 controller = client.get_authenticated_controller_identity(repo_name)
                 if controller_credential.mode != "app" or controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:

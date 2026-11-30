@@ -361,7 +361,13 @@ def attempt_merge(
     return AdapterResult(AdapterOutcomeKind.INDETERMINATE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="incomplete_merge_response")
 
 
-def reconcile_approval(store: MergeOperationStore, token: str, identity: MergeOperationIdentity) -> AdapterResult:
+def reconcile_approval(
+    store: MergeOperationStore,
+    token: str,
+    identity: MergeOperationIdentity,
+    *,
+    reviewer_identity: Optional[str] = None,
+) -> AdapterResult:
     """Resolve a delivery_unknown approval via a fresh, explicit read-only check (REQ-003/004/007).
 
     This never sends a new POST. It only ever makes progress in the positive
@@ -379,7 +385,14 @@ def reconcile_approval(store: MergeOperationStore, token: str, identity: MergeOp
     owner, repo = _owner_repo(identity)
     api = get_ghapi_client(token)
     try:
-        existing = _find_valid_approval(api, owner, repo, identity.pr_number, operation.expected_head_sha, operation.reviewer_identity)
+        existing = _find_valid_approval(
+            api,
+            owner,
+            repo,
+            identity.pr_number,
+            operation.expected_head_sha,
+            reviewer_identity or operation.reviewer_identity,
+        )
     except Exception as exc:  # noqa: BLE001 - the reconciliation read itself is inconclusive
         logger.info("Approval reconciliation read failed for {}: {}", identity.key(), exc)
         return AdapterResult(AdapterOutcomeKind.INDETERMINATE, operation, reason="reconciliation_read_failed")

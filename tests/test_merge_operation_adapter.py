@@ -357,6 +357,51 @@ def test_as003_lost_approval_response_is_reconciled_without_reposting(tmp_path):
     assert len(calls_ok["create_review"]) == 0
 
 
+def test_approval_reconciliation_uses_current_authenticated_reviewer(tmp_path):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+
+    def failing_create_review(request):
+        raise httpx.RemoteProtocolError("peer closed connection")
+
+    initial, _calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(200, json=[], request=request),
+        on_create_review=failing_create_review,
+    )
+    with wired(governor, initial):
+        attempt_approval(store, "old-token", identity)
+
+    visible, calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(
+            200,
+            json=[approval_review(9, "current-reviewer[bot]", "APPROVED", "deadbeef")],
+            request=request,
+        )
+    )
+    with wired(governor, visible):
+        unresolved = reconcile_approval(
+            store,
+            "current-reviewer-token",
+            identity,
+            reviewer_identity="different-reviewer[bot]",
+        )
+    assert unresolved.kind is AdapterOutcomeKind.INDETERMINATE
+    assert store.get(identity).effect(EffectName.APPROVAL).state is EffectState.DELIVERY_UNKNOWN
+
+    with wired(governor, visible):
+        resolved = reconcile_approval(
+            store,
+            "current-reviewer-token",
+            identity,
+            reviewer_identity="current-reviewer[bot]",
+        )
+    assert resolved.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    assert len(calls["create_review"]) == 0
+
+
 # --------------------------------------------------------------------------
 # AS-004: a lost merge response is reconciled from a fresh authoritative PR
 # read; open/unmerged/unreadable observations never flip it back, and a
