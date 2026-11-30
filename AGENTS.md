@@ -116,18 +116,12 @@ It retrieves issues and error-related PRs from GitHub to build and fix the appli
   For local work without the full CI prerequisites, run the relevant bounded tests.
   To execute the live suite locally, run `python scripts/prepare_opencode_image.py` and
   `pytest -m opencode_live`.
-* The `Publish Beta` workflow (`.github/workflows/publish-beta.yml`) runs the same
-  code-quality gates as `Test Source for Runtime` plus `bash scripts/test.sh -m "not opencode_live"`
-  on every push to `main`, before building and pushing the `sha-${{ github.sha }}`
-  image. This excludes only `@pytest.mark.opencode_live` real-CLI/real-container
-  tests, matching the unified source selection, so the publication gate never
-  installs the OpenCode CLI, prepares a live
-  runtime image, or launches real OpenCode tasks/containers. A green `Publish Beta`
-  run is a code-quality and non-live-test gate on the published artifact; it is not
-  evidence that the independent `OpenCode Live Tests` workflow (which still runs on
-  every PR and `workflow_dispatch`, unaffected by this exclusion) passed. A local
-  `bash scripts/test.sh` call without arguments still runs the full default
-  discovery, including `opencode_live`-marked tests.
+* The legacy `Publish Beta` workflow is manually dispatched on `main` for
+  bootstrap images. It requires immutable tested-source evidence and successful
+  required jobs from the recorded main-push attempt for the exact dispatch SHA.
+  It does not rerun the source suite. The image still has to pass installed
+  version and source provenance checks before publishing; the workflow is not
+  evidence of a passing independent OpenCode Live Tests run.
 * Branch protection should include the following required status checks:
   * `Test Source for Runtime / Source identity and quality`
   * `Test Source for Runtime / Complete source tests with Chromium`

@@ -38,23 +38,24 @@ class CIRepairAuthority:
     snapshot: CIObservationSnapshot | None = None
 
     @property
+    def current_facts(self) -> tuple[CIObservationFact, ...]:
+        return _current_attempt_facts(self.snapshot) if self.snapshot is not None else ()
+
+    @property
     def failure_identities(self) -> tuple[str, ...]:
-        if self.snapshot is None:
-            return ()
-        identities: list[str] = []
-        for fact in _current_attempt_facts(self.snapshot):
-            if not _is_repair_failure(fact):
-                continue
-            if isinstance(fact, WorkflowObservation):
-                workflow_execution = fact.execution
-                identities.append(f"workflow:{workflow_execution.workflow_id}:run:{workflow_execution.run_id}:attempt:{workflow_execution.attempt}")
-            elif isinstance(fact, CheckObservation):
-                check_execution = fact.execution
-                identities.append(f"check:{check_execution.app_id}:{check_execution.check_id}")
-        return tuple(identities)
+        return tuple(ci_fact_identity(fact) for fact in self.current_facts if _is_repair_failure(fact))
 
 
-def _current_attempt_facts(snapshot: CIObservationSnapshot) -> tuple[Any, ...]:
+def ci_fact_identity(fact: CIObservationFact) -> str:
+    """Identify native CI evidence without display names or observation clocks."""
+    if isinstance(fact, WorkflowObservation):
+        workflow_execution = fact.execution
+        return f"workflow:{workflow_execution.workflow_id}:run:{workflow_execution.run_id}:attempt:{workflow_execution.attempt}"
+    check_execution = fact.execution
+    return f"check:{check_execution.app_id}:{check_execution.check_id}"
+
+
+def _current_attempt_facts(snapshot: CIObservationSnapshot) -> tuple[CIObservationFact, ...]:
     """Discard explicitly superseded workflow attempts, without guessing identity."""
     newest: dict[tuple[str, str], int] = {}
     for fact in snapshot.facts:
@@ -165,10 +166,15 @@ def current_ci_failure_authority(
         return
     stack = ExitStack()
     try:
-        token = github_client.token
-        api = get_ghapi_client(token)
+        permissions = {"actions": "read", "checks": "read", "pull_requests": "read"}
+        if callable(getattr(type(github_client), "api_for", None)):
+            api = github_client.api_for(repository, required_permissions=permissions, subsystem="github-ci-observer", extra_headers={"Cache-Control": "no-cache"})
+            authority_key = github_client.authority_key_for(repository, required_permissions=permissions)
+        else:
+            api = get_ghapi_client(github_client.token, subsystem="github-ci-observer", extra_headers={"Cache-Control": "no-cache"})
+            authority_key = f"legacy:{repository}:{tuple(sorted(permissions.items()))}"
         stack.enter_context(ci_read_phase("ci-repair-final-admission"))
-        snapshot = observe_ci(api, token, repository, pr_number, expected_head)
+        snapshot = observe_ci(api, authority_key, repository, pr_number, expected_head)
         original_snapshot = snapshot
         allowed, reason = evaluate_ci_repair_snapshot(snapshot)
         if allowed and recovery_policies:

@@ -1,7 +1,7 @@
 # Complete source-publication test prerequisites
 
-`Publish Beta` and `Test Source for Runtime` prepare the required management test
-image before running their existing complete test selection. The preparation
+`Test Source for Runtime` prepares the required management test
+image before running its existing complete test selection. The preparation
 script extends only Dockerfile's locked `python-environment` stage with the existing source-provenance embed command, never the
 OpenCode/Codex production runtime stage. It requires a clean complete checkout,
 passes its authenticated build identity to the existing build backend, resolves

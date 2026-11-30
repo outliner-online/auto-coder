@@ -51,6 +51,15 @@ rejected identities retain deferred diagnostics. The production reconstruction
 and CI delivery regressions and runnable command are recorded in
 `docs/dashboard-observability.md`; no renderer or trace schema changes are needed.
 
+CI evidence-specific Codex continuations additionally emit
+`pr.ci-repair-request` with the canonical request and native failure identities.
+The `ACCEPTED_HANDOFF` event confirms delivery only: `attempt_started` remains
+unknown and `ci_success` remains false. `tests/test_ci_repair_feedback.py` drives
+the production sender, real native journal and accounting, and mounted detail
+view for accepted and refused requests. The runnable command and facts are
+recorded in `docs/dashboard-observability.md`; no renderer or schema change is
+needed.
+
 Automatic submitted-parent processing emits `issue.hierarchy-admission` as
 `deferred` after persisting independent open-child obligations. Its facts list
 `child_issue_numbers` and `authorizes_execution=false`; it establishes queue

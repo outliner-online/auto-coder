@@ -2664,6 +2664,23 @@ restart reconstruction. `tests/test_codex_cloud_pr_ci_flow.py` covers the existi
 delivery-success and deferred-failure trace boundary. Run
 `bash scripts/test.sh tests/test_codex_work_accounting.py tests/test_codex_work_reconstruction.py tests/test_codex_cloud_pr_ci_flow.py`.
 
+Codex CI correction delivery also emits `pr.ci-repair-request` through the
+production trace collector. Its `ACCEPTED_HANDOFF` event includes `task_id`,
+`head_sha`, `ci_request_identity`, `ci_failure_identities`,
+`delivery_confirmed=true`, `attempt_started=null`, and `ci_success=false`.
+These identify the accepted logical request, including durable duplicate replay;
+they never assert that a new provider turn started, implementation progressed,
+or CI passed. Deferred or rejected sends emit no accepted delivery event.
+The legacy `Codex Cloud Feedback` log uses the same receipt-limited wording and
+facts. The generic mounted detail view renders the new stage and evidence without
+changing the structured schema or renderer.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ci_repair_feedback.py
+ tests/test_codex_cloud_pr_ci_flow.py`. The native regression drives fresh CI
+observation, actual continuation/journal/accounting, and the mounted detail view;
+it distinguishes new same-head failures from stable evidence replay and confirms
+that indeterminate ownership and cancellation-only evidence cannot start work.
+
 Normal and startup reclamation now consume that same reconstructed accounting,
 fresh Codex/PR observations, and guarded settlement certificates before removing
 active capacity. This is observability-neutral: it introduces no processing
@@ -3731,6 +3748,29 @@ deferred outcome; a foreign-author reply receipt instead leaves the diagnostic
 unclassified. Both cases prove no receipt-file creation, no reconciliation of
 excluded IDs, no send and no GitHub mutation. The public fact allowlist and
 renderer remain unchanged.
+
+## Cloud review feedback during failed CI
+
+Failed-CI Codex intake emits the existing `pr.repair-delegation` stage with
+internal facts `effect=review-thread-repair`, `ci_failure=true`, `thread_count`,
+`route_disposition` and `local_phase`. The public allowlist retains
+`phase=failed-ci-review-intake`, `head_sha` and `reason`, allowing the existing
+detail renderer to identify this route without exposing those internal fields.
+Newly confirmed delivery is `ACCEPTED_HANDOFF`; prior receipts remain `DEFERRED`,
+and unavailable or failed preparation/delivery retains its existing outcome.
+The same phase identifies unavailable thread-read diagnostics. No new public
+schema, provider identity, comment prose or receipt content is introduced.
+
+Run `bash scripts/test.sh tests/test_codex_cloud_pr_review_flow.py`.
+`test_failed_ci_delivers_new_guidance_once_before_continuation` drives the actual
+PR entry, delegate, receipts, TraceCollector and public event projection through
+new guidance and repeated polls. It checks one-time delivery, receipt fallback,
+checkpoint suppression and unchanged validation/merge boundaries.
+`test_failed_ci_review_intake_preserves_delivery_boundaries` covers pending and
+rejected delivery, read errors, absent/provenance-only threads and a disabled
+gate. These controlled regressions do not establish live implementation progress.
+See [provider-aware review repair](client-features/provider-aware-unresolved-review-repair.md#ordinary-feedback-while-codex-ci-is-failing)
+for the routing contract; CI classification remains unchanged.
 
 ## Authenticated accepted-source release workflow dispatch
 

@@ -12,6 +12,7 @@ pytestmark = pytest.mark.pr_repair_contract
 
 from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.base_update_execution import BaseUpdateConflictExecutionService
+from src.auto_coder.claude_followup_waits import ClaudeFollowupHoldActive
 from src.auto_coder.claude_usage_checker import ClaudeStrictUsageObservation
 from src.auto_coder.cloud_run import CloudRun
 from src.auto_coder.cloud_task_client_base import CloudTaskClientBase
@@ -140,6 +141,7 @@ def test_named_claude_dispatch_survives_restart_through_conflict_delivery(tmp_pa
     pull_request = pr_data()
     pull_request["body"] = body
     pull_request["user"] = {"login": "claude[bot]"}
+    pull_request.update({"state": "open", "merged": False, "mergeable": False, "mergeable_state": "dirty"})
     monkeypatch.setenv("CLAUDE_CODE_ROUTINE_TOKEN", "token-b")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token-b")
 
@@ -154,11 +156,17 @@ def test_named_claude_dispatch_survives_restart_through_conflict_delivery(tmp_pa
         ),
         patch("src.auto_coder.issue_processor.get_commit_log", return_value="initial"),
         patch("src.auto_coder.claude_routine_client.CommandExecutor.run_command", return_value=CommandResult(True, "", "", 0)) as command,
+        patch("src.auto_coder.pr_processor._checkout_pr_branch") as checkout,
     ):
         _process_issue_claude_routine_mode("owner/repo", issue, AutomationConfig(), github, backend_name="claude-a")
-        result = _delegate_cloud_merge_conflict_repair_result("owner/repo", pull_request, github)
+        api = MagicMock()
+        api.pulls.get.return_value = pull_request
+        github.api_for.return_value = api
+        github.get_pull_request_metadata_strict.return_value = pull_request
+        result = _start_mergeability_remediation(1589, "DIRTY", "owner/repo", github).repair_result
 
-    assert result.delegated is True
+    assert result is not None and result.disposition is RepairDisposition.ACCEPTED_OR_UNCERTAIN
+    checkout.assert_not_called()
     args, kwargs = command.call_args
     assert args[0][2] == "--cloud=session-a"
     assert kwargs["env"]["CLAUDE_CODE_ROUTINE_TOKEN"] == "token-a"
@@ -267,10 +275,68 @@ def test_confirmed_delivery_for_old_recipient_does_not_suppress_verified_recipie
     assert client.messages and client.messages[0][0] == "task_e_verified"
     retained = json.loads(state_path.read_text(encoding="utf-8"))
     assert retained[old_fingerprint] == {"status": "confirmed", "task_id": "old-jules"}
-    assert retained["owner/repo#1589:H1:B1:task_e_verified"] == {
+    assert retained["owner/repo#1589:H1:release/2.x:B1:task_e_verified"] == {
         "status": "confirmed",
         "task_id": "task_e_verified",
     }
+
+
+def test_legacy_pending_reservation_fences_ref_aware_replay_after_reopen(tmp_path) -> None:
+    """REQ-002: an ambiguous pre-ref journal entry remains non-replayable."""
+    client = FollowupClient()
+    state_path = tmp_path / "repairs.json"
+    legacy = "owner/repo#1589:H1:B1:task_existing"
+    _record_cloud_conflict_deliveries(
+        state_path,
+        {legacy: CloudConflictDeliveryRecord("task_existing", "pending")},
+    )
+
+    with (
+        patch("src.auto_coder.pr_processor._resolve_cloud_conflict_origin", return_value=(client, "task_existing")),
+        patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=state_path),
+    ):
+        first = _delegate_cloud_merge_conflict_repair_result("owner/repo", pr_data(), _conflict_github())
+        reopened = _delegate_cloud_merge_conflict_repair_result("owner/repo", pr_data(), _conflict_github())
+
+    assert not first and not reopened
+    assert first.attempt_started and reopened.attempt_started
+    assert "not resending" in first.reason
+    assert client.messages == []
+    assert json.loads(state_path.read_text())[legacy]["status"] == "pending"
+
+
+def test_presend_quota_hold_releases_only_new_reservation_for_later_send(tmp_path) -> None:
+    """REQ-002: a conclusive pre-send hold does not strand an unknown send."""
+    client = FollowupClient()
+    client.backend_name = "claude-routine"
+    state_path = tmp_path / "repairs.json"
+    deadline = 9_999_999_999.0
+    admissions = 0
+
+    def quota_admission(_client, _repo, task_id, message, *_args, **_kwargs):
+        nonlocal admissions
+        admissions += 1
+        if admissions == 1:
+            raise ClaudeFollowupHoldActive(deadline)
+        return client.send_followup(task_id, message)
+
+    with (
+        patch("src.auto_coder.pr_processor._resolve_cloud_conflict_origin", return_value=(client, "task_existing")),
+        patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=state_path),
+        patch(
+            "src.auto_coder.pr_processor._send_followup_with_quota_admission",
+            side_effect=quota_admission,
+        ),
+    ):
+        blocked = _delegate_cloud_merge_conflict_repair_result("owner/repo", pr_data(), _conflict_github())
+        assert json.loads(state_path.read_text()) == {}
+        assert client.messages == []
+        reopened = _delegate_cloud_merge_conflict_repair_result("owner/repo", pr_data(), _conflict_github())
+
+    assert blocked.deferred and blocked.retry_not_before == deadline
+    assert reopened.delegated
+    assert len(client.messages) == 1
+    assert len(json.loads(state_path.read_text())) == 1
 
 
 def test_production_conflict_path_reports_confirmed_followup_in_actions_and_pr(tmp_path) -> None:
@@ -810,6 +876,7 @@ def test_local_conflict_repair_emits_confirmed_remediation_outcome(tmp_path, res
 
     with (
         patch("src.auto_coder.pr_processor._resolve_cloud_conflict_origin", return_value=None),
+        patch("src.auto_coder.pr_processor._offer_selected_local_pr_repair", return_value=None),
         patch("src.auto_coder.pr_processor.dispatch_pr_repair", side_effect=capture_dispatch),
         patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=tmp_path / "repairs.json"),
         patch("src.auto_coder.pr_processor.get_trace_collector", return_value=collector),

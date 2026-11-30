@@ -238,6 +238,14 @@ unresolved-thread gate. An explicit same-account guidance reply can produce one
 new handoff; its repeated polls are deferred. The existing trace schema and
 renderer remain unchanged; neither state establishes implementation completion.
 
+Failed-CI Codex review intake uses the same repair-delegation stage. Its internal
+facts include `effect=review-thread-repair` and `ci_failure=true`; the existing
+public projection exposes `phase=failed-ci-review-intake`, `head_sha` and
+`reason` with the accepted, deferred or failed outcome. Delivery while CI is
+failed adds no independent reviewer interaction, reassessment, closure or merge
+evidence. The existing detail renderer needs no new schema. Runnable regressions
+and the delivery limits are documented in `docs/dashboard-observability.md`.
+
 When unrelated requirement coverage remains unverified, an independently
 substantiated correction can still appear as a corrective handoff. The retained
 coverage and pending review obligations remain visible; a handoff is not an

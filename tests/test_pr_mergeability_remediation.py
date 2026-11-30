@@ -22,7 +22,7 @@ def _client():
 
 from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.github_controller_auth import ControllerIdentity
-from src.auto_coder.pr_processor import PRActionList, _get_mergeable_state, _handle_pr_merge, _start_mergeability_remediation
+from src.auto_coder.pr_processor import CloudTaskOrigin, CloudTaskOriginResolution, PRActionList, _get_mergeable_state, _handle_pr_merge, _start_mergeability_remediation
 from src.auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
 from tests.pr_automation_fakes import install_pr_history
 
@@ -34,6 +34,136 @@ class _CloudFollowupClient:
     def send_followup(self, task_id, message):
         self.messages.append((task_id, message))
         return True
+
+
+def _confirmed_conflict(number=2918, *, head_ref="issue-2918", head_sha="H1", base_ref="main", base_sha="B1"):
+    return {
+        "number": number,
+        "state": "open",
+        "merged": False,
+        "mergeable": False,
+        "mergeable_state": "dirty",
+        "body": "Closes #2918",
+        "head": {"ref": head_ref, "sha": head_sha},
+        "base": {"ref": base_ref, "sha": base_sha},
+    }
+
+
+def test_cloud_owned_conflict_routes_before_any_checkout_from_non_repository_cwd(tmp_path, monkeypatch):
+    """REQ-001/003: ordinary remediation reaches the typed owner without Git."""
+    cloud = _CloudFollowupClient()
+    cloud.backend_name = "team-routine"
+    admitted = _confirmed_conflict()
+    api = Mock()
+    api.pulls.get.return_value = admitted
+    github = _client()
+    github.api_for.side_effect = None
+    github.api_for.return_value = api
+    github.get_pull_request_metadata_strict.return_value = dict(admitted)
+    install_pr_history(github, admitted["head"]["sha"])
+    monkeypatch.chdir(tmp_path)
+
+    with (
+        patch(
+            "src.auto_coder.pr_processor._resolve_cloud_task_origin",
+            return_value=CloudTaskOriginResolution(origin=CloudTaskOrigin("claude-routine", "session-existing", cloud)),
+        ),
+        patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=tmp_path / "journal.json"),
+        patch("src.auto_coder.pr_processor._checkout_pr_branch") as checkout,
+        patch("src.auto_coder.pr_processor.BranchManager") as branch_manager,
+        patch("src.auto_coder.pr_processor.cmd.run_command") as git_command,
+    ):
+        actions = _start_mergeability_remediation(2918, "DIRTY", "owner/repo", github)
+
+    assert actions.repair_result.disposition is RepairDisposition.ACCEPTED_OR_UNCERTAIN
+    assert cloud.messages and cloud.messages[0][0] == "session-existing"
+    assert "issue-2918" in cloud.messages[0][1]
+    assert "main" in cloud.messages[0][1]
+    checkout.assert_not_called()
+    branch_manager.assert_not_called()
+    git_command.assert_not_called()
+
+
+def test_codex_indeterminate_send_remains_deferred_after_journal_reopen(tmp_path, monkeypatch):
+    from src.auto_coder.codex_wham_client import FollowUpDeliveryOutcome
+
+    class IndeterminateClient:
+        backend_name = "codex-cloud"
+
+        def __init__(self):
+            self.sends = []
+
+        def send_followup(self, task_id, message, identities):
+            self.sends.append((task_id, identities))
+            return False
+
+        def get_followup_delivery(self, task_id, identity):
+            return FollowUpDeliveryOutcome.INDETERMINATE
+
+    cloud = IndeterminateClient()
+    admitted = _confirmed_conflict()
+    api = Mock()
+    api.pulls.get.return_value = admitted
+    github = _client()
+    github.api_for.side_effect = None
+    github.api_for.return_value = api
+    github.get_pull_request_metadata_strict.return_value = admitted
+    install_pr_history(github, admitted["head"]["sha"])
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch("src.auto_coder.pr_processor._resolve_cloud_task_origin", return_value=CloudTaskOriginResolution(origin=CloudTaskOrigin("codex-cloud", "task_e_existing", cloud))),
+        patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=tmp_path / "journal.json"),
+        patch("src.auto_coder.pr_processor._checkout_pr_branch") as checkout,
+        patch("src.auto_coder.pr_processor._offer_selected_local_pr_repair") as local,
+    ):
+        first = _start_mergeability_remediation(2918, "DIRTY", "owner/repo", github)
+        second = _start_mergeability_remediation(2918, "DIRTY", "owner/repo", github)
+
+    assert first.repair_result.disposition is RepairDisposition.DEFERRED
+    assert second.repair_result.disposition is RepairDisposition.DEFERRED
+    assert first.repair_result.attempt_started and second.repair_result.attempt_started
+    assert first.repair_result.receipt
+    assert second.repair_result.receipt == first.repair_result.receipt
+    assert cloud.sends == [("task_e_existing", (first.repair_result.receipt,))]
+    assert github.get_pull_request_metadata_strict.call_count == 2
+    checkout.assert_not_called()
+    local.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"head": {"ref": "issue-2918", "sha": "H2"}},
+        {"base": {"ref": "release", "sha": "B1"}},
+        {"mergeable": None},
+        {"mergeable": True, "mergeable_state": "clean"},
+    ],
+    ids=["changed-head", "same-sha-changed-base", "unknown", "not-conflicting"],
+)
+def test_cloud_handoff_fails_closed_when_live_conflict_tuple_is_not_exact(tmp_path, change):
+    """REQ-001: changed or inconclusive strict evidence cannot reach transport."""
+    cloud = _CloudFollowupClient()
+    admitted = _confirmed_conflict()
+    live = {**admitted, **change}
+    api = Mock()
+    api.pulls.get.return_value = admitted
+    github = _client()
+    github.api_for.side_effect = None
+    github.api_for.return_value = api
+    github.get_pull_request_metadata_strict.return_value = live
+
+    with (
+        patch(
+            "src.auto_coder.pr_processor._resolve_cloud_task_origin",
+            return_value=CloudTaskOriginResolution(origin=CloudTaskOrigin("codex-cloud", "task_e_existing", cloud)),
+        ),
+        patch("src.auto_coder.pr_processor._checkout_pr_branch") as checkout,
+    ):
+        actions = _start_mergeability_remediation(2918, "DIRTY", "owner/repo", github)
+
+    assert actions.repair_result.disposition is RepairDisposition.DEFERRED
+    assert cloud.messages == []
+    checkout.assert_not_called()
 
 
 @patch("src.auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress")

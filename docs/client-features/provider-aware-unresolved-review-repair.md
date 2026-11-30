@@ -106,6 +106,29 @@ head is not a new authoritative head lookup, and no reason establishes provider
 liveness, completed repair, safe replay, or permission to merge. Private retained
 review/publication evidence remains the separate scope of #2753.
 
+## Ordinary feedback while Codex CI is failing
+
+The failed-CI Codex route checks existing ordinary blocking unresolved threads
+before broad CI continuation. With the review-thread gate enabled, new feedback
+uses the existing ownership checks, native identities, durable reservations and
+receipts. Selection still excludes provenance clarification, adjudication
+envelopes, addressed claims and unmarked implementer replies.
+
+Accepted feedback ends the pass. Unavailable thread evidence, unknown delivery
+of selected feedback or failed preparation also stops broad continuation. When
+no new actionable feedback remains, the poll can fall through to normal CI
+repair without replaying feedback. Existing addressed-feedback supersession
+rules remain intact. This intake suppresses its own no-commit checkpoint
+evaluation, avoiding two requests in one pass.
+Disabling the review-thread gate retains prior CI-failure behavior.
+
+This is delivery of existing feedback, not independent reassessment or
+validation. It does not reclassify failed workflows, perform local repair,
+force redelivery, close threads or permit merge. Accepted delivery proves
+handoff only; implementation progress and passing CI need separate evidence.
+Runnable regressions and the public projection are documented in
+[dashboard observability](../dashboard-observability.md#cloud-review-feedback-during-failed-ci).
+
 ## Independent reassessment after completed Codex feedback
 
 A completed cloud correction may have changed the head while leaving an honest
