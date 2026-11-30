@@ -19,6 +19,15 @@ import pytest
 
 from auto_coder import prompt_loader
 from auto_coder.automation_config import AutomationConfig
+from auto_coder.ci_observation import (
+    CIConclusion,
+    CIObservationSnapshot,
+    ObservationAvailability,
+    ObservationRequest,
+    ObservationSubject,
+    WorkflowExecutionIdentity,
+    WorkflowObservation,
+)
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.claude_usage_checker import ClaudeStrictUsageObservation
 from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
@@ -49,10 +58,21 @@ ALL_MARKERS = (SHORT_OBJECTIVE_MARKER, OBJECTIVE_REQUIREMENTS_MARKER, PARENT_CHI
 @pytest.fixture(autouse=True)
 def admitted_ci_repair():
     """Repair-prompt tests exercise behavior after exact-head admission."""
-    authority = CIRepairAuthority(True, "current exact-head CI failure", "test-head")
+
+    def admit(_github_client, repository, pr_number, expected_head, **_kwargs):
+        snapshot = CIObservationSnapshot(
+            ObservationSubject("https://api.github.test", repository, pr_number, expected_head),
+            ObservationRequest("github-actions", "checks+workflows"),
+            "controlled-bootstrap-ci",
+            0,
+            ObservationAvailability.KNOWN,
+            (WorkflowObservation(WorkflowExecutionIdentity("pr-tests", "701", 1), CIConclusion.FAILURE, "PR Tests"),),
+        )
+        return nullcontext(CIRepairAuthority(True, "current exact-head CI failure", expected_head, snapshot))
+
     with patch(
         "auto_coder.pr_processor.current_ci_failure_authority",
-        return_value=nullcontext(authority),
+        side_effect=admit,
     ):
         yield
 

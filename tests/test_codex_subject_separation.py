@@ -256,6 +256,15 @@ def test_real_ci_producer_retains_authority_and_separates_only_another_pr(ordina
     from unittest.mock import patch
 
     from auto_coder.automation_config import AutomationConfig
+    from auto_coder.ci_observation import (
+        CIConclusion,
+        CIObservationSnapshot,
+        ObservationAvailability,
+        ObservationRequest,
+        ObservationSubject,
+        WorkflowExecutionIdentity,
+        WorkflowObservation,
+    )
     from auto_coder.ci_repair_authority import CIRepairAuthority
     from auto_coder.pr_processor import _send_codex_cloud_error_feedback
     from auto_coder.util.gh_cache import PullRequestRepairMetadata
@@ -283,7 +292,16 @@ def test_real_ci_producer_retains_authority_and_separates_only_another_pr(ordina
     github.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(branch, "b" * 40, base)
     wham.resolve_latest_assistant_turn.side_effect = lambda task: task + "~assttrn_1"
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
-    with patch("auto_coder.pr_processor.current_ci_failure_authority", return_value=nullcontext(CIRepairAuthority(True, "current controlled exact-head CI failure", "b" * 40))):
+    snapshot = CIObservationSnapshot(
+        ObservationSubject("https://api.github.test", REPO, number, "b" * 40),
+        ObservationRequest("github-actions", "checks+workflows"),
+        "controlled-ci-subject",
+        0,
+        ObservationAvailability.KNOWN,
+        (WorkflowObservation(WorkflowExecutionIdentity("pr-tests", "701", 1), CIConclusion.FAILURE, "PR Tests"),),
+    )
+    authority = CIRepairAuthority(True, "current controlled exact-head CI failure", "b" * 40, snapshot)
+    with patch("auto_coder.pr_processor.current_ci_failure_authority", return_value=nullcontext(authority)):
         result = _send_codex_cloud_error_feedback(REPO, data, [{"name": "PR Tests", "conclusion": "failure"}], AutomationConfig(), github, force=force)
     assert result.delivered is separate, result.actions
     assert wham.send_follow_up.call_count == (2 if separate else 1)

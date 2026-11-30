@@ -53,11 +53,13 @@ class TestCodexCloudPRCIFlow:
     @pytest.fixture(autouse=True)
     def current_ci_failure(self):
         """These legacy delivery tests start after CI admission has succeeded."""
-        authority = CIRepairAuthority(True, "current exact-head CI failure", "test-head")
-        with patch(
-            "auto_coder.pr_processor.current_ci_failure_authority",
-            return_value=nullcontext(authority),
-        ):
+
+        def admit(_client, repository, pr_number, head_sha, **_kwargs):
+            assert repository == "owner/repo" and head_sha
+            observed = _failed_observation(pr_number, head_sha)
+            return nullcontext(CIRepairAuthority(True, "current exact-head CI failure", head_sha, observed))
+
+        with patch("auto_coder.pr_processor.current_ci_failure_authority", side_effect=admit):
             yield
 
     @pytest.fixture
@@ -103,7 +105,7 @@ class TestCodexCloudPRCIFlow:
             assert "Do not create a new pull request." in prompt
             assert result.delivered is True
             assert result.retryable is False
-            assert any("Sent continuation request to Codex Cloud task 'task_e_11223344'" in a for a in result.actions)
+            assert any("Confirmed continuation delivery to Codex Cloud task 'task_e_11223344'" in a for a in result.actions)
             assert any("Posted comment on PR #101" in a for a in result.actions)
             mock_github_client.add_comment_to_pr.assert_called_once()
             comment = mock_github_client.add_comment_to_pr.call_args[0][2]
@@ -140,6 +142,8 @@ class TestCodexCloudPRCIFlow:
         pr_data = {
             "number": 101,
             "body": "https://chatgpt.com/codex/tasks/task_e_11223344",
+            "head": {"ref": "codex/issue-101", "sha": "sha101"},
+            "base": {"ref": "main"},
         }
         install_pr_history(mock_github_client, pr_data.get("head", {}).get("sha") or f"controlled-pr-{pr_data['number']}")
 
@@ -167,6 +171,8 @@ class TestCodexCloudPRCIFlow:
             "number": 102,
             "title": "Resolve issue #50",
             "body": "This fixes #50",
+            "head": {"ref": "codex/issue-102", "sha": "sha102"},
+            "base": {"ref": "main"},
             "user": {"login": "octocat"},
         }
         install_pr_history(mock_github_client, pr_data.get("head", {}).get("sha") or f"controlled-pr-{pr_data['number']}")
@@ -183,9 +189,9 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-            mock_cont.assert_called_once_with("task_e_cloudmgr999", new_effect_authorizer=ANY)
+            mock_cont.assert_called_once_with("task_e_cloudmgr999", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
             assert result.delivered is True
-            assert any("Sent continuation request to Codex Cloud task 'task_e_cloudmgr999'" in a for a in result.actions)
+            assert any("Confirmed continuation delivery to Codex Cloud task 'task_e_cloudmgr999'" in a for a in result.actions)
 
     def test_send_codex_cloud_error_feedback_when_task_cannot_be_resumed(self, config, mock_github_client):
         """Test handling when continue_if_paused returns False."""
@@ -193,6 +199,8 @@ class TestCodexCloudPRCIFlow:
             "number": 103,
             "title": "Feature branch",
             "body": "https://chatgpt.com/codex/tasks/task_e_nonresumable",
+            "head": {"ref": "codex/issue-103", "sha": "sha103"},
+            "base": {"ref": "main"},
             "user": {"login": "octocat"},
         }
         install_pr_history(mock_github_client, pr_data.get("head", {}).get("sha") or f"controlled-pr-{pr_data['number']}")
@@ -206,7 +214,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-            mock_cont.assert_called_once_with("task_e_nonresumable", new_effect_authorizer=ANY)
+            mock_cont.assert_called_once_with("task_e_nonresumable", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
             assert result.delivered is False
             assert result.retryable is True
             assert any("could not be resumed" in a for a in result.actions)
@@ -218,6 +226,8 @@ class TestCodexCloudPRCIFlow:
             "title": "Codex Cloud PR",
             "body": "https://chatgpt.com/codex/tasks/task_e_real123",
             "_codex_task_id": "task_fake",
+            "head": {"ref": "codex/issue-1670", "sha": "sha1670"},
+            "base": {"ref": "main"},
             "user": {"login": "codex"},
         }
         install_pr_history(mock_github_client, pr_data.get("head", {}).get("sha") or f"controlled-pr-{pr_data['number']}")
@@ -231,7 +241,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-        mock_cont.assert_called_once_with("task_e_real123", new_effect_authorizer=ANY)
+        mock_cont.assert_called_once_with("task_e_real123", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
         assert result.delivered is True
         assert all("task_fake" not in action for action in result.actions)
 

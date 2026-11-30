@@ -38,23 +38,24 @@ class CIRepairAuthority:
     snapshot: CIObservationSnapshot | None = None
 
     @property
+    def current_facts(self) -> tuple[CIObservationFact, ...]:
+        return _current_attempt_facts(self.snapshot) if self.snapshot is not None else ()
+
+    @property
     def failure_identities(self) -> tuple[str, ...]:
-        if self.snapshot is None:
-            return ()
-        identities: list[str] = []
-        for fact in _current_attempt_facts(self.snapshot):
-            if not _is_repair_failure(fact):
-                continue
-            if isinstance(fact, WorkflowObservation):
-                workflow_execution = fact.execution
-                identities.append(f"workflow:{workflow_execution.workflow_id}:run:{workflow_execution.run_id}:attempt:{workflow_execution.attempt}")
-            elif isinstance(fact, CheckObservation):
-                check_execution = fact.execution
-                identities.append(f"check:{check_execution.app_id}:{check_execution.check_id}")
-        return tuple(identities)
+        return tuple(ci_fact_identity(fact) for fact in self.current_facts if _is_repair_failure(fact))
 
 
-def _current_attempt_facts(snapshot: CIObservationSnapshot) -> tuple[Any, ...]:
+def ci_fact_identity(fact: CIObservationFact) -> str:
+    """Identify native CI evidence without display names or observation clocks."""
+    if isinstance(fact, WorkflowObservation):
+        workflow_execution = fact.execution
+        return f"workflow:{workflow_execution.workflow_id}:run:{workflow_execution.run_id}:attempt:{workflow_execution.attempt}"
+    check_execution = fact.execution
+    return f"check:{check_execution.app_id}:{check_execution.check_id}"
+
+
+def _current_attempt_facts(snapshot: CIObservationSnapshot) -> tuple[CIObservationFact, ...]:
     """Discard explicitly superseded workflow attempts, without guessing identity."""
     newest: dict[tuple[str, str], int] = {}
     for fact in snapshot.facts:

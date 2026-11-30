@@ -2664,6 +2664,23 @@ restart reconstruction. `tests/test_codex_cloud_pr_ci_flow.py` covers the existi
 delivery-success and deferred-failure trace boundary. Run
 `bash scripts/test.sh tests/test_codex_work_accounting.py tests/test_codex_work_reconstruction.py tests/test_codex_cloud_pr_ci_flow.py`.
 
+Codex CI correction delivery also emits `pr.ci-repair-request` through the
+production trace collector. Its `ACCEPTED_HANDOFF` event includes `task_id`,
+`head_sha`, `ci_request_identity`, `ci_failure_identities`,
+`delivery_confirmed=true`, `attempt_started=null`, and `ci_success=false`.
+These identify the accepted logical request, including durable duplicate replay;
+they never assert that a new provider turn started, implementation progressed,
+or CI passed. Deferred or rejected sends emit no accepted delivery event.
+The legacy `Codex Cloud Feedback` log uses the same receipt-limited wording and
+facts. The generic mounted detail view renders the new stage and evidence without
+changing the structured schema or renderer.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_ci_repair_feedback.py
+ tests/test_codex_cloud_pr_ci_flow.py`. The native regression drives fresh CI
+observation, actual continuation/journal/accounting, and the mounted detail view;
+it distinguishes new same-head failures from stable evidence replay and confirms
+that indeterminate ownership and cancellation-only evidence cannot start work.
+
 Normal and startup reclamation now consume that same reconstructed accounting,
 fresh Codex/PR observations, and guarded settlement certificates before removing
 active capacity. This is observability-neutral: it introduces no processing

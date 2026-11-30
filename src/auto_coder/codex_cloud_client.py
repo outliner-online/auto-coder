@@ -713,7 +713,7 @@ class CodexCloudClient(CloudTaskClientBase):
             logger.warning(f"Failed to apply changes for Codex Cloud task {task_id}: {e}")
             return False
 
-    def continue_if_paused(self, task_id: str, prompt: Optional[str] = None, force: bool = False, *, repair_target: Optional[ExistingPrRepairTarget] = None, new_effect_authorizer: Optional[Callable[[], bool]] = None) -> bool:
+    def continue_if_paused(self, task_id: str, prompt: Optional[str] = None, force: bool = False, *, logical_identities: tuple[str, ...] = (), repair_target: Optional[ExistingPrRepairTarget] = None, new_effect_authorizer: Optional[Callable[[], bool]] = None) -> bool:
         """Attempt to continue a paused or waiting Codex Cloud task via WHAM follow-up.
 
         Resolves the latest usable assistant turn ID and sends a continuation prompt
@@ -724,9 +724,11 @@ class CodexCloudClient(CloudTaskClientBase):
             prompt: Optional custom continuation prompt. If None, renders the default
                     prompt from prompts.yaml (codex_cloud.continuation).
             force: If True, bypass cooldown and duplicate/indeterminate checks.
+            logical_identities: Stable request identities for durable delivery deduplication.
 
         Returns:
-            True if the continuation request was accepted, False otherwise.
+            True if this request has an accepted receipt, including prior delivery.
+            This does not establish a new provider execution or implementation progress.
         """
         if not is_valid_codex_cloud_task_id(task_id):
             logger.warning("continue_if_paused called with invalid task_id")
@@ -744,13 +746,17 @@ class CodexCloudClient(CloudTaskClientBase):
         else:
             continuation_prompt = prompt
 
-        if new_effect_authorizer is not None:
-            sent = self.send_followup(task_id, continuation_prompt, force=force, repair_target=repair_target, new_effect_authorizer=new_effect_authorizer)
-        else:
-            sent = self.send_followup(task_id, continuation_prompt, force=force, repair_target=repair_target) if repair_target is not None else self.send_followup(task_id, continuation_prompt, force=force)
+        sent = self.send_followup(
+            task_id,
+            continuation_prompt,
+            logical_identities=logical_identities,
+            force=force,
+            repair_target=repair_target,
+            new_effect_authorizer=new_effect_authorizer,
+        )
         if sent:
             self.last_continued_at[task_id] = now
-            logger.info(f"Successfully sent continuation follow-up to Codex Cloud task '{task_id}'")
+            logger.info(f"Confirmed continuation delivery to Codex Cloud task '{task_id}' (new or previously accepted)")
             return True
 
         logger.warning(f"Failed to send continuation follow-up to Codex Cloud task '{task_id}'")
