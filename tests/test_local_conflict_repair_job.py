@@ -447,6 +447,7 @@ def test_retired_provider_conflict_is_refused_at_ingress_and_durable_entry(tmp_p
     github.get_authenticated_controller_identity.return_value = None
     api = Mock()
     api.pulls.get.return_value = metadata
+    github.api_for.return_value = api
 
     with (
         pr_processor.local_pr_repair_context(pr_processor.LocalPRRepairContext(LocalJobStore(tmp_path / "ingress.sqlite3"), "execution-7")),
