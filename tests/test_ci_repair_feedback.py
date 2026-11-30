@@ -95,7 +95,14 @@ def native_ci_repair(ordinary, monkeypatch) -> NativeCIRepairHarness:
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
     github.token = "controlled-github-token"
     api = NativeCITransport()
-    monkeypatch.setattr("auto_coder.ci_repair_authority.get_ghapi_client", lambda _token: api)
+
+    def ci_observer_client(token: str, *, subsystem: str, extra_headers: dict[str, str]) -> NativeCITransport:
+        assert token == github.token
+        assert subsystem == "github-ci-observer"
+        assert extra_headers == {"Cache-Control": "no-cache"}
+        return api
+
+    monkeypatch.setattr("auto_coder.ci_repair_authority.get_ghapi_client", ci_observer_client)
     clients: list[CodexCloudClient] = []
     initialize = CodexCloudClient.__init__
 
