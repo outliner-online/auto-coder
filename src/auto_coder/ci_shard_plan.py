@@ -21,7 +21,8 @@ CONTEXT_SCHEMA = "ci-shard-context-v1"
 INVENTORY_SCHEMA = "ci-shard-inventory-v1"
 PLAN_SCHEMA = "ci-shard-plan-v1"
 TARGET_MS = 420_000
-SHARD_CAP = 18
+SHARD_CAP = 12
+SOURCE_SHARD_CAP = 18
 PLUGIN = "scripts.ci_shard_plugin"
 MANDATORY_ENVIRONMENT = ("PYTEST_ADDOPTS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_PLUGINS")
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -439,21 +440,22 @@ def _groups(weights: tuple[int, ...], capacity: int) -> list[tuple[int, int]]:
     return groups
 
 
-def allocate(inventory: tuple[str, ...], estimates: list[dict[str, object]]) -> tuple[list[dict[str, object]], int, bool]:
+def allocate(inventory: tuple[str, ...], estimates: list[dict[str, object]], *, shard_cap: int = SHARD_CAP) -> tuple[list[dict[str, object]], int, bool]:
     """Minimum contiguous groups at target; binary-search capacity only for the cap."""
     validate_inventory(inventory)
+    _number(shard_cap, "shard_cap")
     if [entry.get("nodeid") for entry in estimates] != list(inventory):
         raise ShardPlanError("estimates do not match ordered complete inventory")
     weights = tuple(_number(item.get("estimated_ms"), "estimated_ms") for item in estimates)
     # An indivisible long node is a full shard even above the target. Its
     # presence must not relax the target for unrelated, normally sized nodes.
     capacity = TARGET_MS
-    capacity_limited = len(_groups(weights, capacity)) > SHARD_CAP
+    capacity_limited = len(_groups(weights, capacity)) > shard_cap
     if capacity_limited:
         left, right = capacity, sum(weights)
         while left < right:
             midpoint = (left + right) // 2
-            if len(_groups(weights, midpoint)) <= SHARD_CAP:
+            if len(_groups(weights, midpoint)) <= shard_cap:
                 right = midpoint
             else:
                 left = midpoint + 1
@@ -484,7 +486,8 @@ def build_plan(
         estimates, source = duration_estimates(duration_path, profile, inventory, cold_start_fallback_ms=cold_start_fallback_ms)
     else:
         raise ShardPlanError("unknown duration estimation policy")
-    shards, capacity, limited = allocate(inventory, estimates)
+    shard_cap = SOURCE_SHARD_CAP if duration_policy == SOURCE_POLICY else SHARD_CAP
+    shards, capacity, limited = allocate(inventory, estimates, shard_cap=shard_cap)
     semantic = {
         "context": context.semantic_json(),
         "profile": profile,
@@ -493,7 +496,7 @@ def build_plan(
         "estimates": estimates,
         "duration_source": source,
         "budget_ms": TARGET_MS,
-        "shard_cap": SHARD_CAP,
+        "shard_cap": shard_cap,
         "effective_capacity_ms": capacity,
         "capacity_limited": limited,
         "predicted_total_ms": sum(cast(int, entry["estimated_ms"]) for entry in estimates),
@@ -535,7 +538,10 @@ def verify_plan(data: dict[str, object]) -> VerifiedPlan:
     validate_inventory(inventory)
     if semantic.get("inventory_digest") != _digest(list(inventory)):
         raise ShardPlanError("plan inventory digest mismatch")
-    if semantic.get("budget_ms") != TARGET_MS or semantic.get("shard_cap") != SHARD_CAP:
+    source_policy = semantic.get("duration_policy") == SOURCE_POLICY
+    shard_cap = semantic.get("shard_cap")
+    allowed_caps = (SHARD_CAP, SOURCE_SHARD_CAP) if source_policy else (SHARD_CAP,)
+    if semantic.get("budget_ms") != TARGET_MS or shard_cap not in allowed_caps:
         raise ShardPlanError("plan budget/cap altered")
     estimates_raw = semantic.get("estimates")
     if not isinstance(estimates_raw, list):
@@ -554,7 +560,7 @@ def verify_plan(data: dict[str, object]) -> VerifiedPlan:
                 raise ShardPlanError("unknown estimate provenance")
             if isinstance(estimate.get("sample_count"), bool) or not isinstance(estimate.get("sample_count"), int) or cast(int, estimate["sample_count"]) < 0:
                 raise ShardPlanError("invalid estimate sample count")
-    shards, capacity, limited = allocate(inventory, estimates)
+    shards, capacity, limited = allocate(inventory, estimates, shard_cap=cast(int, shard_cap))
     if semantic.get("shards") != shards or semantic.get("effective_capacity_ms") != capacity or semantic.get("capacity_limited") != limited:
         raise ShardPlanError("plan assignments violate deterministic complete partition")
     if semantic.get("predicted_total_ms") != sum(cast(int, item["estimated_ms"]) for item in estimates):

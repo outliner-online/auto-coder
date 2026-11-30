@@ -16,7 +16,7 @@ from scripts.plan_ci_shards import _collect
 from auto_coder.ci_duration_profile import BatchOrigin, DurationSample, ExecutionOrigin, ProfileIdentity
 from auto_coder.ci_duration_profile import _digest as native_digest
 from auto_coder.ci_duration_profile import _utc
-from auto_coder.ci_shard_plan import ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
+from auto_coder.ci_shard_plan import SOURCE_SHARD_CAP, ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -181,13 +181,24 @@ def test_contiguous_minimal_budget_boundary_and_indivisible_long_test() -> None:
     assert shards[0]["estimated_ms"] == 420_000
 
 
-def test_more_than_eighteen_groups_binary_searches_smallest_capacity() -> None:
-    inventory = tuple(f"test.py::test_{position}" for position in range(54))
+def test_more_than_twelve_groups_binary_searches_smallest_capacity() -> None:
+    inventory = tuple(f"test.py::test_{position}" for position in range(36))
     estimates = [{"nodeid": node, "estimated_ms": 210_001} for node in inventory]
     shards, capacity, limited = allocate(inventory, estimates)
-    assert limited and len(shards) == 18  # Three contiguous nodes fit the minimum feasible capacity.
+    assert limited and len(shards) == 12  # Three contiguous nodes fit the minimum feasible capacity.
     assert capacity == 630_003
     assert Counter(node for group in shards for node in group["nodeids"]) == Counter(inventory)
+
+
+def test_source_cap_allows_eighteen_groups_without_changing_generic_plans() -> None:
+    inventory = tuple(f"test.py::test_{position}" for position in range(18))
+    estimates = [{"nodeid": node, "estimated_ms": 420_000} for node in inventory]
+
+    source_shards, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP)
+
+    assert len(source_shards) == 18
+    assert capacity == 420_000 and not limited
+    assert Counter(node for group in source_shards for node in group["nodeids"]) == Counter(inventory)
 
 
 def test_external_control_paths_preserve_fresh_unsharded_config_and_selection(tmp_path: Path) -> None:
