@@ -222,6 +222,46 @@ changing selection, retries, failure propagation, prerequisites, receipts, or
 the aggregate check. Queue capacity and duplicated per-shard setup still affect
 hosted end-to-end latency and remain visible in the current-attempt metrics.
 
+### Hosted comparison for the eighteen-shard ceiling
+
+The first fully successful hosted attempt after the cap change was run
+`46399551325` attempt 1. The table compares it with the fully successful
+qualifying run `45722351320` attempt 1. Both measurements come from each
+attempt's native Actions job records and `source-ci-metrics-v1` artifact; job
+duration excludes queue time, while family elapsed time runs from the Actions
+run start through completion of `Complete source tests with Chromium`.
+
+| Observation | Before: `45722351320` | After: `46399551325` |
+| --- | ---: | ---: |
+| Tested source / run head | `6f885428` / `8cbc0eb4` | `8945841e` / `0029a200` |
+| Selected nodes / planned shards | 15,204 / 12 | 15,625 / 13 |
+| Queue range across shards | 2–5 s | 2–3 s |
+| Setup range before the test-command step | 39–59 s | 38–53 s |
+| Test-command step range | 335–639 s | 201–696 s |
+| Slowest complete shard job | 687 s | 745 s |
+| Total shard runner work | 6,239 s | 6,848 s |
+| Planning job / aggregate job | 140 s / 88 s | 110 s / 95 s |
+| Required-family elapsed time | 1,007 s | 1,013 s |
+
+The environment was materially the same: GitHub-hosted `ubuntu-24.04` shard
+runners, Python 3.12, locked test dependencies, the management fixture, real
+Chromium, the same pytest selector, and no workflow `max-parallel` throttle.
+All planned shards were eligible to run concurrently, subject to hosted-runner
+availability. Both were first attempts, and the workflow added no automatic
+retry. The test-command durations include harness activity and any retries
+inside a test, for which neither attempt provides a separate duration.
+
+This is representative operational evidence, not a controlled benchmark: the
+after attempt tested a different merge revision, selected 421 more nodes, and
+used a restored timing profile that produced 13 rather than 12 assignments.
+It completed the required family six seconds slower and increased both the
+observed native critical path (639 s to 696 s) and total runner work, so this
+pair does **not** demonstrate an end-to-end speedup or a universal ten-minute
+result. It does demonstrate that the supported plan → shard → aggregate path
+completed successfully with the expanded source cap while preserving the full
+selection and required aggregate. Further comparable successful attempts are
+needed before attributing a latency improvement to the higher ceiling.
+
 ### Historical four-way timing evidence (before this change)
 
 The first PR execution of the partition (run `41763251437`, attempt 1, revision
