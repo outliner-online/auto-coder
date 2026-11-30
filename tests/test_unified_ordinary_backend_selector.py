@@ -188,7 +188,7 @@ def test_cli_filters_jules_alias_and_dispatches_quota_ranked_supported_winner(tm
     }
     with (
         patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
-        patch("auto_coder.cli_commands_main.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.cli_commands_main.create_controller_client", return_value=github),
         patch("auto_coder.automation_engine.AutomationEngine._check_and_handle_closed_branch", return_value=True),
         patch("auto_coder.automation_engine.get_current_branch", return_value="main"),
         patch("auto_coder.cli_commands_main.get_current_branch", return_value="main"),
@@ -222,7 +222,7 @@ def test_cli_jules_only_policy_reports_no_dispatch_without_fallback(tmp_path, mo
     )
     with (
         patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
-        patch("auto_coder.cli_commands_main.GitHubClient.get_instance") as github_factory,
+        patch("auto_coder.cli_commands_main.create_controller_client") as github_factory,
         patch("auto_coder.issue_processor.JulesClient.start_session") as jules_send,
         patch("auto_coder.codex_cloud_client.CodexCloudClient.submit_task") as codex_send,
     ):
@@ -271,7 +271,7 @@ def test_cli_historical_jules_handoff_suppresses_supported_replacement(tmp_path,
     github = _ordinary_issue_github(issue_number)
     with (
         patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
-        patch("auto_coder.cli_commands_main.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.cli_commands_main.create_controller_client", return_value=github),
         patch("auto_coder.automation_engine.AutomationEngine._check_and_handle_closed_branch", return_value=True),
         patch("auto_coder.automation_engine.get_current_branch", return_value="main"),
         patch("auto_coder.cli_commands_main.get_current_branch", return_value="main"),
@@ -321,7 +321,7 @@ def test_cli_difficult_issue_retains_indeterminate_jules_handoff_before_claude_s
 
     with (
         patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
-        patch("auto_coder.cli_commands_main.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.cli_commands_main.create_controller_client", return_value=github),
         patch("auto_coder.automation_engine.AutomationEngine._check_and_handle_closed_branch", return_value=True),
         patch("auto_coder.automation_engine.get_current_branch", return_value="main"),
         patch("auto_coder.cli_commands_main.get_current_branch", return_value="main"),
@@ -367,7 +367,7 @@ def test_cli_difficult_issue_without_high_score_config_retains_indeterminate_jul
 
     with (
         patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
-        patch("auto_coder.cli_commands_main.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.cli_commands_main.create_controller_client", return_value=github),
         patch("auto_coder.automation_engine.AutomationEngine._check_and_handle_closed_branch", return_value=True),
         patch("auto_coder.automation_engine.get_current_branch", return_value="main"),
         patch("auto_coder.cli_commands_main.get_current_branch", return_value="main"),

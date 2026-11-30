@@ -13769,14 +13769,21 @@ def _merge_pr(
         controller_identity = None
         if getattr(client, "_auth_provider", None) is not None:
             controller_identity = client.get_authenticated_controller_identity(repo_name)
-        needs_approval = _is_dependabot_pr(pr_info, controller_identity)
+        author_login = get_pr_author_login(pr_info)
+        approval_applicability = None if not author_login else _is_dependabot_pr(pr_info, controller_identity)
+        needs_approval = approval_applicability is True
         reviewer_identity = ""
-        if needs_approval:
+        reviewer_app_identity = None
+        if needs_approval or controller_identity is not None:
             try:
-                reviewer_identity = resolve_reviewer_app_identity(repo_name).login
+                reviewer_app_identity = resolve_reviewer_app_identity(repo_name)
+                reviewer_identity = reviewer_app_identity.login
             except Exception as e:
-                logger.warning(f"Could not resolve reviewer identity for auto-approval of PR #{pr_number}: {e}")
+                logger.warning(f"Could not resolve reviewer App identity before processing merge for PR #{pr_number}: {e}")
                 return False
+        if controller_identity is not None and reviewer_app_identity is not None and controller_identity.app_id == reviewer_app_identity.app_id:
+            logger.warning(f"Controller and reviewer roles use the same GitHub App for PR #{pr_number}; refusing merge")
+            return False
 
         def _authorize_new_merge_effect() -> None:
             guard = _pr_automation_decision(client, repo_name, pr_number)
@@ -13837,6 +13844,7 @@ def _merge_pr(
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
+            retained_operation = store.get(identity)
             operation = store.get_or_create(
                 identity,
                 expected_head_sha=target_head_sha,
@@ -13845,6 +13853,12 @@ def _merge_pr(
                 reviewer_identity=reviewer_identity,
                 needs_approval=needs_approval,
             )
+            if approval_applicability is None and retained_operation is not None and retained_operation.effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED and retained_operation.effect(EffectName.MERGE).state is not EffectState.CONFIRMED_COMPLETE:
+                return AdapterResult(
+                    AdapterOutcomeKind.INDETERMINATE,
+                    operation,
+                    reason="approval applicability is unavailable for retained legacy NOT_NEEDED state",
+                )
             if needs_approval:
                 approval_effect = operation.effect(EffectName.APPROVAL)
                 if approval_effect.state is EffectState.NOT_NEEDED:
