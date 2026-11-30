@@ -104,12 +104,32 @@ def _stub_reviewer_app_identity(monkeypatch):
     specifically exercise identity-resolution failure or authorship checks
     can still override this via a local `patch`/`monkeypatch` call.
     """
-    from src.auto_coder.github_app_reviewer import ReviewerAppIdentity
+    from src.auto_coder.github_app_reviewer import ReviewerAppIdentity, ReviewerMutationCredential
 
-    monkeypatch.setattr(
-        "auto_coder.pr_processor.resolve_reviewer_app_identity",
-        lambda repo_name=None: ReviewerAppIdentity(login="auto-coder-reviewer[bot]", app_id=1),
-    )
+    for module_name in ("auto_coder.pr_processor", "src.auto_coder.pr_processor"):
+        monkeypatch.setattr(
+            f"{module_name}.resolve_reviewer_app_identity",
+            lambda repo_name=None: ReviewerAppIdentity(login="auto-coder-reviewer[bot]", app_id=1),
+        )
+
+    def install_mutation_credential(module_name):
+        def mutation_credential(repo_name):
+            import importlib
+
+            identity = importlib.import_module(module_name).resolve_reviewer_app_identity(repo_name)
+            return ReviewerMutationCredential(
+                token="reviewer-installation-token",
+                api_origin="https://api.github.com",
+                repository=repo_name,
+                app_id=getattr(identity, "app_id", 1),
+                installation_id=2,
+                bot_login=identity.login,
+            )
+
+        monkeypatch.setattr(f"{module_name}.resolve_reviewer_mutation_credential", mutation_credential)
+
+    install_mutation_credential("auto_coder.pr_processor")
+    install_mutation_credential("src.auto_coder.pr_processor")
 
 
 @pytest.fixture(autouse=True)

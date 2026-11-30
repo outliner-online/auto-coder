@@ -13794,7 +13794,7 @@ def _merge_pr(
                     reviewer_credential.installation_id,
                     reviewer_credential.bot_login,
                 )
-            elif getattr(client, "_auth_provider", None) is not None:
+            elif isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
                 controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
                 controller = client.get_authenticated_controller_identity(repo_name)
                 if controller_credential.mode != "app" or controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:

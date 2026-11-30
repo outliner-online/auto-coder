@@ -607,7 +607,7 @@ class TestPRProcessorMerge:
         mock_pr_info = {"number": 123, "user": {"login": "dependabot[bot]"}, "head": {"ref": "dependabot/npm_and_yarn/some-package-1.0.0", "sha": head_sha}}
         mock_api.pulls.get.return_value = mock_pr_info
         mock_api.pulls.list_reviews.return_value = []
-        mock_api.pulls.create_review.return_value = {"id": 1, "state": "APPROVED", "commit_id": head_sha, "user": {"login": "auto-coder-bot"}}
+        mock_api.pulls.create_review.return_value = {"id": 1, "state": "APPROVED", "commit_id": head_sha, "user": {"login": "auto-coder-reviewer[bot]"}}
 
         # Mock successful merge
         mock_api.pulls.merge.return_value = {"merged": True, "sha": "mergedsha"}
@@ -618,7 +618,8 @@ class TestPRProcessorMerge:
             patch("src.auto_coder.pr_processor._close_linked_issues") as mock_close,
             patch("src.auto_coder.pr_processor._archive_jules_session") as mock_archive,
         ):
-            mock_reviewer_identity.return_value.login = "auto-coder-bot"
+            mock_reviewer_identity.return_value.login = "auto-coder-reviewer[bot]"
+            mock_reviewer_identity.return_value.app_id = 1
 
             result = _merge_pr("owner/repo", 123, {}, config)
 
@@ -773,6 +774,13 @@ class TestPRProcessorMerge:
             "user": {"login": "dependabot[bot]"},
             "head": {"ref": "dependabot/pip/requests-2.32.0", "sha": head_sha},
             "mergeable": False,
+        }
+        mock_api.pulls.list_reviews.return_value = []
+        mock_api.pulls.create_review.return_value = {
+            "id": 1,
+            "state": "APPROVED",
+            "commit_id": head_sha,
+            "user": {"login": "auto-coder-reviewer[bot]"},
         }
 
         from src.auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance

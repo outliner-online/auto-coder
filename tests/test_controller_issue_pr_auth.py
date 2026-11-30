@@ -846,7 +846,11 @@ def test_merge_entry_and_rejection_recheck_use_installation_pr_reads(tmp_path):
         assert _merge_pr("owner/repo", 7, {}, AutomationConfig(), github_client=client) is False
 
     assert [call.kwargs["headers"]["Authorization"] for call in transport.request.call_args_list] == ["Bearer installation-one", "Bearer installation-two"]
-    assert provider.requests == [("owner/repo", {"pull_requests": "read"})] * 2
+    assert provider.requests == [
+        ("owner/repo", {"pull_requests": "read"}),
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "read"}),
+    ]
 
 
 def test_mergeability_refresh_uses_injected_installation_pr_read():
