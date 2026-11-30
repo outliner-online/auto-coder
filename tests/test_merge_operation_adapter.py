@@ -676,6 +676,20 @@ def test_late_http_success_is_historical_only_after_head_advance(tmp_path, effec
     assert active.expected_head_sha == "newhead"
     assert active.effect(effect_name).state is EffectState.NOT_ATTEMPTED
     assert len(calls["create_review"] if effect_name is EffectName.APPROVAL else calls["merge"]) == 1
+    clock.advance(2)
+
+    current_handler, _current_calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(
+            200,
+            json=[approval_review(43, REVIEWER, "APPROVED", "newhead")] if effect_name is EffectName.APPROVAL else [],
+            request=request,
+        ),
+        on_merge=lambda request: httpx.Response(200, json={"merged": True, "sha": "new-merge"}, request=request),
+    )
+    with wired(governor, current_handler):
+        current_result = attempt_approval(store, "token", identity) if effect_name is EffectName.APPROVAL else attempt_merge(store, "token", identity)
+    assert current_result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    assert store.get(identity).effect(effect_name).state is EffectState.CONFIRMED_COMPLETE
 
 
 def test_late_reconciliation_observation_is_historical_only(tmp_path):
@@ -716,6 +730,18 @@ def test_late_reconciliation_observation_is_historical_only(tmp_path):
     active = store.get(identity)
     assert active.expected_head_sha == "newhead"
     assert active.effect(EffectName.APPROVAL).state is EffectState.NOT_ATTEMPTED
+
+    current_handler, _current_calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(
+            200,
+            json=[approval_review(44, REVIEWER, "APPROVED", "newhead")],
+            request=request,
+        )
+    )
+    with wired(governor, current_handler):
+        current_result = attempt_approval(store, "token", identity)
+    assert current_result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    assert store.get(identity).effect(EffectName.APPROVAL).state is EffectState.CONFIRMED_COMPLETE
 
 
 def test_review_list_page_size_constant_matches_default(tmp_path):
