@@ -27,6 +27,7 @@ from auto_coder.merge_operation_state import (
     ConfirmationSource,
     EffectName,
     EffectReceipt,
+    EffectSenderBinding,
     EffectState,
     MergeOperationIdentity,
     MergeOperationStore,
@@ -103,6 +104,34 @@ def create_operation(store: MergeOperationStore, identity: MergeOperationIdentit
         reviewer_identity=reviewer_identity,
         needs_approval=needs_approval,
     )
+
+
+def reviewer_binding(identity: MergeOperationIdentity) -> EffectSenderBinding:
+    return EffectSenderBinding("reviewer", identity.api_origin, identity.repository, 101, 202, "auto-coder[bot]")
+
+
+@pytest.mark.parametrize("login", ["", "another-app[bot]"])
+def test_app_bound_approval_requires_exact_response_author(tmp_path, login):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+    response = approval_review(10, login, "APPROVED", "deadbeef")
+    handler, calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(200, json=[], request=request),
+        on_create_review=lambda request: httpx.Response(200, json=response, request=request),
+    )
+
+    with wired(governor, handler):
+        result = attempt_approval(store, "reviewer-token", identity, sender_binding=reviewer_binding(identity))
+
+    assert result.kind is AdapterOutcomeKind.INDETERMINATE
+    effect = store.get(identity).effect(EffectName.APPROVAL)
+    assert effect.state is EffectState.DELIVERY_UNKNOWN
+    assert effect.receipt is None
+    assert effect.sender_binding == reviewer_binding(identity).canonical()
+    assert len(calls["create_review"]) == 1
 
 
 def routing_handler(*, on_list_reviews=None, on_create_review=None, on_merge=None, on_get_pr=None):

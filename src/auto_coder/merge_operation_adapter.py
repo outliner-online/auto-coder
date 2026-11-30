@@ -29,6 +29,7 @@ from .merge_operation_state import (
     ConfirmationSource,
     EffectName,
     EffectReceipt,
+    EffectSenderBinding,
     EffectState,
     MergeOperation,
     MergeOperationIdentity,
@@ -257,10 +258,17 @@ def _authorize_new_effect(store: MergeOperationStore, identity: MergeOperationId
         raise
 
 
-def attempt_approval(store: MergeOperationStore, token: str, identity: MergeOperationIdentity, *, new_effect_authorizer: Optional[Callable[[], None]] = None) -> AdapterResult:
+def attempt_approval(
+    store: MergeOperationStore,
+    token: str,
+    identity: MergeOperationIdentity,
+    *,
+    sender_binding: EffectSenderBinding | None = None,
+    new_effect_authorizer: Optional[Callable[[], None]] = None,
+) -> AdapterResult:
     """Perform one approval attempt: reserve, check-then-post, record (REQ-002/003/004/005)."""
     operation = _require_operation(store, identity)
-    reservation = store.reserve_attempt(identity, EffectName.APPROVAL)
+    reservation = store.reserve_app_attempt(identity, EffectName.APPROVAL, sender_binding) if sender_binding is not None else store.reserve_attempt(identity, EffectName.APPROVAL)
     if not reservation.granted:
         return AdapterResult(AdapterOutcomeKind.ALREADY_SATISFIED, reservation.operation)
 
@@ -294,10 +302,14 @@ def attempt_approval(store: MergeOperationStore, token: str, identity: MergeOper
     commit_id = response.get("commit_id") if isinstance(response, dict) else None
     login = (response.get("user") or {}).get("login") if isinstance(response, dict) else None
 
-    if review_id and state == "APPROVED" and commit_id == operation.expected_head_sha:
+    expected_reviewer = sender_binding.bot_login if sender_binding is not None else operation.reviewer_identity
+    via_app = response.get("performed_via_github_app") if isinstance(response, dict) else None
+    via_app_id = via_app.get("id") if isinstance(via_app, dict) else None
+    app_matches = sender_binding is None or via_app is None or via_app_id == sender_binding.app_id
+    if review_id and state == "APPROVED" and commit_id == operation.expected_head_sha and login == expected_reviewer and app_matches:
         # REQ-005: normal approval success requires a response for the
         # target head with a valid review id/state.
-        receipt = EffectReceipt(ConfirmationSource.OWN_RESPONSE, review_id=str(review_id), reviewer_identity=login or operation.reviewer_identity, target_head_sha=operation.expected_head_sha)
+        receipt = EffectReceipt(ConfirmationSource.OWN_RESPONSE, review_id=str(review_id), reviewer_identity=login, target_head_sha=operation.expected_head_sha)
         store.record_confirmed_complete(identity, EffectName.APPROVAL, attempt_id, generation, receipt)
         return AdapterResult(AdapterOutcomeKind.CONFIRMED_COMPLETE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="own_response")
 
@@ -309,10 +321,17 @@ def attempt_approval(store: MergeOperationStore, token: str, identity: MergeOper
     return AdapterResult(AdapterOutcomeKind.INDETERMINATE, _resolve(store, identity, operation), http_status=200, delivery="http_response_received", reason="incomplete_or_mismatched_review_response")
 
 
-def attempt_merge(store: MergeOperationStore, token: str, identity: MergeOperationIdentity, *, new_effect_authorizer: Optional[Callable[[], None]] = None) -> AdapterResult:
+def attempt_merge(
+    store: MergeOperationStore,
+    token: str,
+    identity: MergeOperationIdentity,
+    *,
+    sender_binding: EffectSenderBinding | None = None,
+    new_effect_authorizer: Optional[Callable[[], None]] = None,
+) -> AdapterResult:
     """Perform one merge attempt: reserve, send, record (REQ-002/005/006/007)."""
     operation = _require_operation(store, identity)
-    reservation = store.reserve_attempt(identity, EffectName.MERGE)
+    reservation = store.reserve_app_attempt(identity, EffectName.MERGE, sender_binding) if sender_binding is not None else store.reserve_attempt(identity, EffectName.MERGE)
     if not reservation.granted:
         return AdapterResult(AdapterOutcomeKind.ALREADY_SATISFIED, reservation.operation)
 

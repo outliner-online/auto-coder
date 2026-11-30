@@ -12,7 +12,7 @@ from .automation_engine import AutomationEngine
 from .cli_ui import Spinner
 from .git_utils import get_current_repo_name, is_git_repository, migrate_pr_branches, parse_github_repo_from_url
 from .logger_config import setup_logger
-from .util.gh_cache import GitHubClient
+from .util.gh_cache import create_controller_client
 from .util.github_action import get_github_actions_logs_from_url
 
 
@@ -76,10 +76,11 @@ def get_actions_logs(actions_url: str, github_token: Optional[str]) -> None:
     """Fetch error logs from a GitHub Actions job URL for debugging."""
     # Route log output to stderr to avoid polluting stdout which is piped to file
     setup_logger(stream=sys.stderr)
-    github_token_final = get_github_token_or_fail(github_token)
-    # Initialize GitHubClient singleton with the token
-    GitHubClient.get_instance(github_token_final)
-    logs = get_github_actions_logs_from_url(actions_url)
+    repo_name = parse_github_repo_from_url(actions_url)
+    if not repo_name:
+        raise click.ClickException("Invalid GitHub Actions URL")
+    client = create_controller_client(repo_name, provided_token=github_token)
+    logs = get_github_actions_logs_from_url(actions_url, github_client=client)
     click.echo(logs)
 
 

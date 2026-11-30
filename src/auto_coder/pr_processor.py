@@ -117,7 +117,7 @@ from .fix_to_pass_tests_runner import run_local_tests
 from .git_branch import branch_context, git_checkout_branch, git_commit_with_retry
 from .git_commit import commit_and_push_changes, git_push, save_commit_failure_history
 from .git_info import get_commit_log
-from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity
+from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity, resolve_reviewer_mutation_credential
 from .github_pending_work import WorkIdentity, get_pending_work_store
 from .github_request_governor import GitHubRequestDeferred
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -13623,7 +13623,7 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
 def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> None:
     """Settle already-sent receipts without authorizing another mutation."""
     from .merge_operation_adapter import reconcile_approval, reconcile_merge
-    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
 
     store = get_merge_operation_store()
     identity = MergeOperationIdentity("https://api.github.com", repo_name, pr_number)
@@ -13663,7 +13663,7 @@ def _merge_pr(
     etc.). Historical provider sessions remain unchanged.
     """
     from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, reconcile_approval, reconcile_merge
-    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
 
     try:
         from auto_coder.util.gh_cache import GitHubClient as SharedGitHubClient
@@ -13766,7 +13766,7 @@ def _merge_pr(
                 reviewer_identity = resolve_reviewer_app_identity(repo_name).login
             except Exception as e:
                 logger.warning(f"Could not resolve reviewer identity for auto-approval of PR #{pr_number}: {e}")
-            needs_approval = bool(reviewer_identity)
+                return False
 
         def _authorize_new_merge_effect() -> None:
             guard = _pr_automation_decision(client, repo_name, pr_number)
@@ -13779,7 +13779,42 @@ def _merge_pr(
             if effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
                 return reconcile_fn(store, token, identity)
             _authorize_new_merge_effect()
-            return attempt_fn(store, token, identity, new_effect_authorizer=_authorize_new_merge_effect)
+            mutation_token = token
+            sender_binding = None
+            if effect_name is EffectName.APPROVAL:
+                reviewer_credential = resolve_reviewer_mutation_credential(repo_name)
+                if controller_identity is not None and controller_identity.app_id == reviewer_credential.app_id:
+                    raise RuntimeError("Controller and reviewer roles must use distinct GitHub Apps")
+                mutation_token = reviewer_credential.token
+                sender_binding = EffectSenderBinding(
+                    "reviewer",
+                    reviewer_credential.api_origin,
+                    reviewer_credential.repository,
+                    reviewer_credential.app_id,
+                    reviewer_credential.installation_id,
+                    reviewer_credential.bot_login,
+                )
+            elif getattr(client, "_auth_provider", None) is not None:
+                controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
+                controller = client.get_authenticated_controller_identity(repo_name)
+                if controller_credential.mode != "app" or controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:
+                    raise RuntimeError("Controller App mutation identity is unavailable")
+                mutation_token = controller_credential.token
+                sender_binding = EffectSenderBinding(
+                    "controller",
+                    controller_credential.api_origin,
+                    repo_name,
+                    controller_credential.app_id,
+                    controller_credential.installation_id,
+                    controller.login,
+                )
+            return attempt_fn(
+                store,
+                mutation_token,
+                identity,
+                sender_binding=sender_binding,
+                new_effect_authorizer=_authorize_new_merge_effect,
+            )
 
         def _try_merge(method: str, target_head_sha: str) -> AdapterResult:
             guard = _pr_automation_decision(client, repo_name, pr_number)
