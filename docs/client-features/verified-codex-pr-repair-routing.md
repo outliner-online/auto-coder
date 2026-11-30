@@ -14,6 +14,11 @@ continue to apply. Recipient-scoped delivery identities keep confirmed and
 indeterminate receipts attached to the actual task, independently of PR-body URL
 annotation.
 
-The existing repair trace events retain their schemas. They are emitted only after
-the verified recipient accepts delivery, so an attribution deferral or successful
-body annotation is never presented as provider delivery.
+Repair delivery traces are emitted only after the verified recipient accepts
+delivery, so an attribution deferral or successful body annotation is never
+presented as provider delivery. Codex CI requests additionally emit
+`pr.ci-repair-request` with the exact head, canonical CI request identity and
+admitted failure identities. Its `ACCEPTED_HANDOFF` outcome and explicit unknown
+`attempt_started` mean a current or historical delivery receipt is confirmed;
+they do not assert a new execution or green CI. The existing generic dashboard
+projection exposes these facts without a renderer or schema change.

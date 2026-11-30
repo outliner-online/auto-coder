@@ -29,6 +29,7 @@ from auto_coder.ci_observation import (
     WorkflowExecutionIdentity,
     WorkflowObservation,
 )
+from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.cloud_manager import CloudTaskBinding
 from auto_coder.durable_repair_allowance import RepairAllowanceLedger
 from auto_coder.execution_trace import Outcome, TraceCollector, get_trace_collector
@@ -1309,7 +1310,12 @@ def test_controller_reentry_carries_cloud_repair_to_new_head_and_final_merge(tmp
         stack.enter_context(patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}))
         stack.enter_context(patch("auto_coder.pr_processor.get_detailed_checks_from_history", return_value=SimpleNamespace(failed_checks=[{"name": "PR Tests"}])))
         stack.enter_context(patch("auto_coder.pr_processor._resolve_cloud_task_origin", return_value=CloudTaskOriginResolution(CloudTaskOrigin("codex-cloud", "task_joined_lifecycle", cloud_client))))
-        stack.enter_context(patch("auto_coder.pr_processor.current_ci_failure_authority", return_value=nullcontext(SimpleNamespace(allowed=True, reason="", failure_identities=("PR Tests",)))))
+        stack.enter_context(
+            patch(
+                "auto_coder.pr_processor.current_ci_failure_authority",
+                return_value=nullcontext(CIRepairAuthority(True, "current exact-head CI failure", H1, _snapshot(ObservationAvailability.KNOWN, CIConclusion.FAILURE))),
+            )
+        )
         stack.enter_context(patch("auto_coder.pr_processor._revalidate_cloud_origin", return_value=None))
         stack.enter_context(patch("auto_coder.pr_processor.new_work_allowed", return_value=True))
         stack.enter_context(patch("auto_coder.pr_processor._add_unique_pr_comment", return_value=True))

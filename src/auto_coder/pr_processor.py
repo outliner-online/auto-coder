@@ -66,6 +66,7 @@ from .branch_manager import BranchManager
 from .canonical_pr_blocker_ledger import BlockerDisposition, BlockerLedgerSnapshot, CanonicalPRBlockerLedger
 from .checkout_lock import checkout_lock, serialize_checkout, worktree_registry_lock
 from .ci_repair_authority import current_ci_failure_authority
+from .ci_repair_feedback import build_ci_repair_feedback
 from .ci_repair_verification import FocusedVerification, dedupe_targets, follow_up_budget_exhausted, verify_targets
 from .claude_followup_waits import ClaudeFollowupHoldActive, get_claude_followup_wait_store, wait_from_error
 from .codex_cloud_task import canonical_codex_cloud_task_url, extract_codex_cloud_task_id, is_valid_codex_cloud_task_id
@@ -12948,10 +12949,6 @@ def _send_codex_cloud_error_feedback(
         if not new_work_allowed():
             actions.append(f"Deferred Codex Cloud continuation for PR #{pr_number}: graceful shutdown is draining")
             return CodexCloudFeedbackResult(retryable=True, actions=tuple(actions), deferred=True)
-        prompt = None
-        if target:
-            details = get_prompt_template("codex_cloud.ci_review_repair_details")
-            prompt = build_existing_pr_repair_prompt(target, details)
         expected_head = str(pr_data.get("head", {}).get("sha") or "")
         with current_ci_failure_authority(github_client, repo_name, pr_number, expected_head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())) as authority:
             if not authority.allowed:
@@ -12962,12 +12959,15 @@ def _send_codex_cloud_error_feedback(
             if attribution_error:
                 actions.append(f"Deferred Codex Cloud continuation for PR #{pr_number}: {attribution_error}")
                 return CodexCloudFeedbackResult(retryable=True, actions=tuple(actions), deferred=True)
-            kwargs: dict[str, Any] = {}
+            # The caller's failed_checks can predate final admission. Only the
+            # current immutable observation supplies request identity and evidence.
+            feedback = build_ci_repair_feedback(authority)
+            details = render_prompt("codex_cloud.ci_review_repair_details", include_header=target is None, current_ci_evidence=feedback.evidence_json)
+            prompt = build_existing_pr_repair_prompt(target, details) if target else details
+            kwargs: dict[str, Any] = {"prompt": prompt, "logical_identities": (feedback.logical_identity,)}
             if callable(getattr(type(client), "send_existing_pr_followup", None)):
                 kwargs["new_effect_authorizer"] = lambda: _pr_automation_decision(github_client, repo_name, pr_number).allowed
-            if prompt is not None:
-                kwargs["prompt"] = prompt
-                if callable(getattr(type(client), "send_existing_pr_followup", None)):
+                if target is not None:
                     kwargs["repair_target"] = target
             if force:
                 kwargs["force"] = True
@@ -12979,14 +12979,24 @@ def _send_codex_cloud_error_feedback(
                 resumed = client.continue_if_paused(task_id, **kwargs)
 
         if resumed:
+            delivery_facts = {
+                "task_id": task_id,
+                "head_sha": expected_head,
+                "ci_request_identity": feedback.logical_identity,
+                "ci_failure_identities": sorted(set(authority.failure_identities)),
+                "delivery_confirmed": True,
+                "attempt_started": None,
+                "ci_success": False,
+            }
+            _record_pr_stage(pr_number, "pr.ci-repair-request", f"pr#{pr_number} CI repair delivery", Outcome.ACCEPTED_HANDOFF, delivery_facts)
             get_trace_logger().log(
                 "Codex Cloud Feedback",
-                f"Resumed Codex Cloud task '{task_id}' for PR #{pr_number}",
+                f"Confirmed continuation delivery to Codex Cloud task '{task_id}' for PR #{pr_number}",
                 item_type="pr",
                 item_number=pr_number,
-                details={"task_id": task_id},
+                details=delivery_facts,
             )
-            actions.append(f"Sent continuation request to Codex Cloud task '{task_id}' for PR #{pr_number}")
+            actions.append(f"Confirmed continuation delivery to Codex Cloud task '{task_id}' for PR #{pr_number} (new or previously accepted)")
 
             # Post a comment on the PR if github_client is available
             if github_client:
