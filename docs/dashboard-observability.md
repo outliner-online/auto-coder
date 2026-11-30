@@ -3732,6 +3732,29 @@ unclassified. Both cases prove no receipt-file creation, no reconciliation of
 excluded IDs, no send and no GitHub mutation. The public fact allowlist and
 renderer remain unchanged.
 
+## Cloud review feedback during failed CI
+
+Failed-CI Codex intake emits the existing `pr.repair-delegation` stage with
+internal facts `effect=review-thread-repair`, `ci_failure=true`, `thread_count`,
+`route_disposition` and `local_phase`. The public allowlist retains
+`phase=failed-ci-review-intake`, `head_sha` and `reason`, allowing the existing
+detail renderer to identify this route without exposing those internal fields.
+Newly confirmed delivery is `ACCEPTED_HANDOFF`; prior receipts remain `DEFERRED`,
+and unavailable or failed preparation/delivery retains its existing outcome.
+The same phase identifies unavailable thread-read diagnostics. No new public
+schema, provider identity, comment prose or receipt content is introduced.
+
+Run `bash scripts/test.sh tests/test_codex_cloud_pr_review_flow.py`.
+`test_failed_ci_delivers_new_guidance_once_before_continuation` drives the actual
+PR entry, delegate, receipts, TraceCollector and public event projection through
+new guidance and repeated polls. It checks one-time delivery, receipt fallback,
+checkpoint suppression and unchanged validation/merge boundaries.
+`test_failed_ci_review_intake_preserves_delivery_boundaries` covers pending and
+rejected delivery, read errors, absent/provenance-only threads and a disabled
+gate. These controlled regressions do not establish live implementation progress.
+See [provider-aware review repair](client-features/provider-aware-unresolved-review-repair.md#ordinary-feedback-while-codex-ci-is-failing)
+for the routing contract; CI classification remains unchanged.
+
 ## Authenticated accepted-source release workflow dispatch
 
 `management/source_release_dispatch.py` uses the independent management journal

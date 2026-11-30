@@ -675,6 +675,165 @@ def test_shared_account_guidance_reaches_production_gate_once(tmp_path, root_aut
     client.reply_to_review_thread.assert_not_called()
 
 
+def test_failed_ci_delivers_new_guidance_once_before_continuation(tmp_path, monkeypatch):
+    """Unchanged failed CI must not hide a new native review comment."""
+    from auto_coder.execution_trace import TraceCollector, get_trace_collector
+    from auto_coder.pr_processor import _record_review_feedback_state
+    from auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
+    from auto_coder.public_api import project_event
+    from auto_coder.review_feedback_marker import REVIEW_ADDRESSED_MARKER, REVIEW_GUIDANCE_MARKER
+
+    original = ReviewThread(
+        id="PRRT_ci_guidance",
+        comments=[
+            ReviewThreadComment(database_id=801, body="Cover the original failure boundary", author_login="reviewer"),
+            ReviewThreadComment(database_id=802, body="Added the original coverage\n" + REVIEW_ADDRESSED_MARKER, author_login="maintainer"),
+            ReviewThreadComment(database_id=803, body="The remaining verifier correction is not yet implemented", author_login="maintainer"),
+        ],
+    )
+    guidance = ReviewThread(
+        id=original.id,
+        comments=original.comments + [ReviewThreadComment(database_id=804, body="Correct the verifier's current-attempt evidence\n" + REVIEW_GUIDANCE_MARKER, author_login="MAINTAINER")],
+    )
+    edited = ReviewThread(
+        id=original.id,
+        comments=original.comments + [ReviewThreadComment(database_id=804, body="Clarified the same verifier correction\n" + REVIEW_GUIDANCE_MARKER, author_login="MAINTAINER")],
+    )
+    provenance = ReviewThread(
+        id="PRRT_ci_provenance",
+        comments=[ReviewThreadComment(database_id=805, body="<!-- auto-coder-change-provenance-clarification:v1 -->\nIdentify the introducing commit", author_login="reviewer")],
+    )
+    prefix = "owner/repo#5262:codex-cloud:task_e_review5262:"
+    root_identity = _review_feedback_identity(prefix, original, 0)
+    guidance_identity = _review_feedback_identity(prefix, guidance, 3)
+    state_path = tmp_path / "review-repairs.json"
+    _record_review_feedback_state(state_path, {root_identity}, set())
+    client = _github_client()
+    config = AutomationConfig()
+    config.AUTO_MERGE = True
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    collector = get_trace_collector()
+    statuses = []
+    ci_counts = []
+    with (
+        patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=state_path),
+        patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
+        patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True),
+        patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=False, ids=[1])),
+        patch("auto_coder.pr_processor._get_claimed_review_thread_state") as observe_threads,
+        patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=True) as send,
+        patch("auto_coder.pr_processor._checkpoint_cloud_review_repair") as checkpoint,
+        patch(
+            "auto_coder.pr_processor._dispatch_codex_ci_failure_repair",
+            return_value=PRRepairResult(RepairDisposition.DEFERRED, ("Existing CI repair remains pending",), reason="Existing CI repair remains pending"),
+        ) as ci_repair,
+        patch("auto_coder.pr_processor.run_adversarial_validation") as validate,
+        patch("auto_coder.pr_processor._merge_pr") as merge,
+    ):
+        for thread in (original, guidance, guidance, edited):
+            observe_threads.return_value = ClaimedReviewThreadGateState(unresolved=(thread, provenance), blocking_unresolved=(thread, provenance), has_blocking_unresolved=True)
+            status = ProcessedPRResult(pr_data=_pr_data())
+            with collector.start_execution("owner/repo", "pr", 5262, origin="worker"):
+                actions = _take_pr_actions(client, "owner/repo", _pr_data(), config, status)
+            assert any("GitHub Actions checks failed" in action for action in actions)
+            statuses.append(status)
+            ci_counts.append(ci_repair.call_count)
+
+    assert ci_counts == [1, 1, 2, 3]
+    send.assert_called_once()
+    task_id, prompt, identities = send.call_args.args
+    assert task_id == "task_e_review5262"
+    assert identities == (guidance_identity,)
+    assert "Correct the verifier's current-attempt evidence" in prompt
+    assert "Cover the original failure boundary" not in prompt
+    assert "remaining verifier correction is not yet implemented" not in prompt
+    assert "Identify the introducing commit" not in prompt
+    assert "Clarified the same verifier correction" not in prompt
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert set(persisted["delivered_feedback"]) == {root_identity, guidance_identity}
+    assert persisted["pending_feedback"] == []
+    events = [event for event in collector.get_snapshot().events if event.stage_id == "pr.repair-delegation" and event.facts.get("effect") == "review-thread-repair"]
+    assert [event.outcome for event in events] == ["deferred", "accepted_handoff", "deferred", "deferred"]
+    assert [event.facts["reason"] for event in events] == ["unclassified_same_author_reply", "", "unclassified_same_author_reply", "unclassified_same_author_reply"]
+    for event in events:
+        assert event.facts["ci_failure"] is True
+        assert event.facts["head_sha"] == "head-1"
+        public = project_event(event, "owner/repo")
+        assert public is not None
+        assert public.outcome == event.outcome
+        assert public.facts["head_sha"] == "head-1"
+        assert public.facts["phase"] == "failed-ci-review-intake"
+        assert public.facts["reason"] == event.facts["reason"]
+        assert "verifier" not in json.dumps(public.facts)
+    assert all(status.outcome is PRProcessingOutcome.DEFERRED and status.error is None for status in statuses)
+    checkpoint.assert_not_called()
+    validate.assert_not_called()
+    merge.assert_not_called()
+    client.resolve_review_thread.assert_not_called()
+    client.reply_to_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("scenario", ["delivered", "pending", "rejected", "lookup-error", "no-threads", "provenance-only", "gate-disabled"])
+def test_failed_ci_review_intake_preserves_delivery_boundaries(tmp_path, scenario):
+    """Uncertain review work cannot become a generic CI continuation."""
+    from auto_coder.pr_processor import _record_review_feedback_state
+    from auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
+    from auto_coder.review_feedback_marker import REVIEW_GUIDANCE_MARKER
+
+    thread = _thread("Correct the retained CI verifier\n" + REVIEW_GUIDANCE_MARKER)
+    prefix = "owner/repo#5262:codex-cloud:task_e_review5262:"
+    root_identity = _review_feedback_identity(prefix, thread, 0)
+    guidance_identity = _review_feedback_identity(prefix, thread, 1)
+    state_path = tmp_path / "review-repairs.json"
+    delivered = {root_identity, guidance_identity} if scenario == "delivered" else {root_identity}
+    _record_review_feedback_state(state_path, delivered, {guidance_identity} if scenario == "pending" else set())
+    before = state_path.read_bytes()
+    state = ClaimedReviewThreadGateState(unresolved=(thread,), blocking_unresolved=(thread,), has_blocking_unresolved=True)
+    if scenario == "lookup-error":
+        state = ClaimedReviewThreadGateState(lookup_error="Current review discussion is unavailable")
+    elif scenario == "no-threads":
+        state = ClaimedReviewThreadGateState()
+    elif scenario == "provenance-only":
+        thread.comments[0].body = "<!-- auto-coder-change-provenance-clarification:v1 -->\nIdentify the introducing commit"
+    client = _github_client()
+    config = AutomationConfig()
+    config.AUTO_MERGE = True
+    status = ProcessedPRResult(pr_data=_pr_data())
+    with (
+        patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=state_path),
+        patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
+        patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True),
+        patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=False, ids=[1])),
+        patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=scenario != "gate-disabled"),
+        patch("auto_coder.pr_processor._get_claimed_review_thread_state", return_value=state) as observe_threads,
+        patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=False) as send,
+        patch("auto_coder.pr_processor._checkpoint_cloud_review_repair") as checkpoint,
+        patch(
+            "auto_coder.pr_processor._dispatch_codex_ci_failure_repair",
+            return_value=PRRepairResult(RepairDisposition.DEFERRED, ("Existing CI repair remains pending",), reason="Existing CI repair remains pending"),
+        ) as ci_repair,
+        patch("auto_coder.pr_processor.run_adversarial_validation") as validate,
+        patch("auto_coder.pr_processor._merge_pr") as merge,
+    ):
+        _take_pr_actions(client, "owner/repo", _pr_data(), config, status)
+
+    assert ci_repair.call_count == (1 if scenario in {"delivered", "no-threads", "provenance-only", "gate-disabled"} else 0)
+    assert send.call_count == (1 if scenario == "rejected" else 0)
+    assert observe_threads.call_count == (0 if scenario == "gate-disabled" else 1)
+    assert status.outcome is (PRProcessingOutcome.FAILED if scenario in {"pending", "rejected"} else PRProcessingOutcome.DEFERRED)
+    if scenario in {"pending", "rejected"}:
+        assert status.error
+    else:
+        assert status.error is None
+    if scenario != "rejected":
+        assert state_path.read_bytes() == before
+    checkpoint.assert_not_called()
+    validate.assert_not_called()
+    merge.assert_not_called()
+    client.resolve_review_thread.assert_not_called()
+    client.reply_to_review_thread.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "reply_kind, receipt, expected_reason, expected_outcome, sends",
     [
