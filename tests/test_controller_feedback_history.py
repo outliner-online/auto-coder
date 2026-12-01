@@ -118,3 +118,19 @@ def test_prior_controller_receipt_on_later_native_page_suppresses_resend(feedbac
     f.invoke(mode)
     assert f.reads == [1, 2]
     assert f.provider_sends == []
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "adversarial"])
+def test_unreadable_later_conversation_page_never_dispatches_provider(feedback_fixture: FeedbackFixture, mode: str):
+    f = feedback_fixture
+    f.pages = {
+        1: [{"id": 1, "body": "Discussion", "user": {"id": 40, "login": "reader"}}],
+        2: OSError("native conversation unavailable"),
+    }
+
+    result = f.invoke(mode)
+
+    assert f.reads == [1, 2]
+    assert f.provider_sends == []
+    assert f.publications == []
+    assert any("unavailable" in action for action in result)
