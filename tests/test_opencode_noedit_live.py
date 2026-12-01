@@ -121,6 +121,16 @@ class ScriptedProvider:
                 self.end_headers()
 
             def _write(self, kind: str, payload: Any) -> None:
+                if kind == "error":
+                    # The failure oracle requires a terminal rejection, not a
+                    # stream error that the real CLI may keep retrying.
+                    error_body = json.dumps(payload).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(error_body)))
+                    self.end_headers()
+                    self.wfile.write(error_body)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -133,10 +143,6 @@ class ScriptedProvider:
                         "tool_calls": [{"index": i, "id": f"call_{i}", "type": "function", "function": {"name": call["name"], "arguments": json.dumps(call.get("arguments", {}))}} for i, call in enumerate(payload)],
                     }
                     finish = "tool_calls"
-                elif kind == "error":
-                    self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    return
                 else:  # pragma: no cover - programming error in a test
                     raise ValueError(f"unknown scripted turn kind {kind!r}")
                 chunk = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0, "model": "fake", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
@@ -391,15 +397,16 @@ def test_ac001_invocation_failure_preserves_workspace(tmp_path: Path, monkeypatc
     home.mkdir()
 
     def _error_turn(_request: Dict[str, Any]) -> Tuple[str, Any]:
-        return "error", {"error": {"message": "synthetic provider failure", "type": "server_error"}}
+        return "error", {"error": {"message": "synthetic provider failure", "type": "invalid_request_error"}}
 
     provider = scripted_provider([_error_turn])
     _write_home_config(home, provider_name="fakeprov", model_name="fake-model", base_url=provider.base_url)
 
     before = _snapshot_tree(repo)
     client = _client(repo, home, opencode_cli, monkeypatch)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="synthetic provider failure"):
         client._run_llm_cli("what does unstaged.txt say?", is_noedit=True)
+    assert provider.requests
     after = _snapshot_tree(repo)
     assert before == after
 
