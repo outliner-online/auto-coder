@@ -152,9 +152,8 @@ class ClaudeRoutineClient(CloudTaskClientBase):
 
         # Composition happens before any network call: a configuration error
         # here (REQ-002) must fail closed with zero HTTP sends. This is also
-        # where `is_jules=True` template leakage (Claude sharing the Jules
-        # render_prompt template) is avoided: the component is chosen by this
-        # boundary's own `recipient`, never by that template flag.
+        # Provider-specific instruction leakage is avoided here: the component
+        # is chosen by this boundary's own `recipient`.
         prepared = prepare_cloud_task(prompt, recipient="claude-routine", operation=CloudTaskOperation.NEW_TASK, no_edit=is_noedit)
 
         payload: Dict[str, Any] = {"text": prepared.prepared_task}

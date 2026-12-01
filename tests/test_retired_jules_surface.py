@@ -1,6 +1,7 @@
 """Production smoke coverage for the retired Jules provider surface."""
 
 import importlib.util
+import inspect
 
 import pytest
 
@@ -31,21 +32,13 @@ def test_jules_cannot_resolve_a_transport_or_configuration():
 def test_jules_has_no_prompt_or_provider_instruction_surface():
     prompts = load_prompts()
     assert "jules" not in prompts
+    assert "jules_header" not in prompts
+    assert "jules_merge_conflict_resolution" not in prompts["pr"]
     assert "jules" not in prompts["cloud_provider_instructions"]
     prepared = prepare_cloud_task("task", recipient="jules", operation="new_task", no_edit=False)
     assert prepared.prepared_task == "task"
     assert prepared.instruction_text is None
 
 
-def test_deprecated_jules_render_hint_cannot_change_claude_prompt():
-    values = dict(
-        repo_name="owner/repo",
-        issue_number=1,
-        issue_title="title",
-        issue_body="body",
-        issue_labels="",
-        issue_state="open",
-        issue_author="author",
-        commit_log="none",
-    )
-    assert render_prompt("issue.action", **values, is_jules=True) == render_prompt("issue.action", **values)
+def test_jules_render_hint_is_not_an_available_prompt_surface():
+    assert "is_jules" not in inspect.signature(render_prompt).parameters

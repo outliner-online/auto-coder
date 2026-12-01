@@ -336,7 +336,6 @@ def _process_issue_claude_routine_mode(
             issue_state=issue_data.get("state", "open"),
             issue_author=issue_data.get("user", {}).get("login", "unknown"),
             commit_log=get_commit_log(base_branch=config.MAIN_BRANCH) or "(No commit history)",
-            is_jules=True,
         )
 
         if not new_work_allowed():

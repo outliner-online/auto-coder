@@ -46,14 +46,12 @@ def test_production_label_dispatch_composes_short_objective_policy(label: str, t
     assert "sole merge-blocking implementation contract" in prompt
 
 
-def test_default_and_jules_issue_production_routes_receive_policy() -> None:
-    default = render_prompt("issue.action", **ISSUE_RENDER_DATA)
-    jules = render_prompt("issue.action", **ISSUE_RENDER_DATA, is_jules=True)
+def test_default_issue_production_route_receives_policy() -> None:
+    prompt = render_prompt("issue.action", **ISSUE_RENDER_DATA)
 
-    for prompt in (default, jules):
-        assert "ISSUE AUTHORING AND REVIEW-RESPONSE POLICY" in prompt
-        assert "Legacy Issues without an Objective continue normally" in prompt
-        assert "Preserve supplied original/current Objective anchor evidence verbatim" in prompt
+    assert "ISSUE AUTHORING AND REVIEW-RESPONSE POLICY" in prompt
+    assert "Legacy Issues without an Objective continue normally" in prompt
+    assert "Preserve supplied original/current Objective anchor evidence verbatim" in prompt
 
 
 @pytest.mark.parametrize(

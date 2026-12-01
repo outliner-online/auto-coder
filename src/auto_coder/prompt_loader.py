@@ -384,7 +384,6 @@ def render_prompt(
     label_prompt_mappings: Optional[Dict[str, str]] = None,
     label_priorities: Optional[List[str]] = None,
     parent_issue_body: Optional[str] = None,
-    is_jules: bool = False,
     include_header: bool = True,
     _policy_key: Optional[str] = None,
     **kwargs: Any,
@@ -399,7 +398,6 @@ def render_prompt(
         label_prompt_mappings: Optional dict mapping labels to prompt template keys
         label_priorities: Optional list of labels in priority order (highest priority first)
         parent_issue_body: Optional parent issue body text for template substitution
-        is_jules: Deprecated compatibility argument; it never changes template selection.
         include_header: Include the global header for a complete prompt; disable
             it for fragments embedded inside an already-rendered prompt.
         **kwargs: Additional keyword arguments for template substitution

@@ -46,9 +46,8 @@ def test_production_label_dispatch_composes_parent_child_boundary_policy(label: 
     assert "explicit single-line `REQ-NNN:` Requirements" in prompt
 
 
-def test_default_and_jules_issue_production_routes_receive_parent_child_policy() -> None:
+def test_default_and_cloud_issue_production_routes_receive_parent_child_policy() -> None:
     default = render_prompt("issue.action", **ISSUE_RENDER_DATA)
-    jules = render_prompt("issue.action", **ISSUE_RENDER_DATA, is_jules=True)
     cloud = render_prompt(
         "codex_cloud.initial_issue_implementation",
         repo_name="owner/repo",
@@ -66,7 +65,7 @@ def test_default_and_jules_issue_production_routes_receive_parent_child_policy()
         commit_log="(none)",
     )
 
-    for prompt in (default, jules, cloud):
+    for prompt in (default, cloud):
         assert "PARENT/CHILD ISSUE CONTRACT BOUNDARY POLICY" in prompt
         assert "never grandfathered or silently stripped" in prompt
         assert "distinct from hard runtime structural enforcement" in prompt

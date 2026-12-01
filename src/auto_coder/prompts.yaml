@@ -1,9 +1,6 @@
 header: |
   Read AGENTS.md before proceeding if you haven't read it yet.
 
-jules_header: |
-  Read AGENTS.md before proceeding if you haven't read it yet.
-
 policies:
   short_objective_authoring: |-
     ISSUE AUTHORING AND REVIEW-RESPONSE POLICY:
@@ -195,9 +192,6 @@ pr:
     Commit History Since Branch Creation:
     $commit_log
     $linked_issues_context
-
-  jules_merge_conflict_resolution: |-
-    Merge conflicts detected. Please pull in the main branch and resolve the conflicts.
 
   existing_pr_repair: |-
     You are repairing the existing pull request #$pr_number in $repo_name.

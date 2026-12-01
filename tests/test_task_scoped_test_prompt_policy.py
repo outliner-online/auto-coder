@@ -30,7 +30,6 @@ def _issue_values() -> dict[str, object]:
     [
         "issue.action",
         "issue.local_implementation",
-        "jules.issue.action",
         "pr.action",
         "pr.github_actions_fix",
         "pr.local_test_fix",
