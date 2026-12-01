@@ -206,7 +206,6 @@ def production_command(args: argparse.Namespace, result_file: Path) -> list[str]
         "--only",
         str(args.pr),
         "--disable-webhook",
-        "--no-jules-mode",
         "--result-file",
         str(result_file),
     ]

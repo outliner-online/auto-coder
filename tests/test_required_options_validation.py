@@ -19,7 +19,7 @@ class TestRequiredOptionsValidation:
         assert "antigravity" in REQUIRED_OPTIONS_BY_BACKEND
         assert "auggie" in REQUIRED_OPTIONS_BY_BACKEND
         assert "qwen" in REQUIRED_OPTIONS_BY_BACKEND
-        assert "jules" in REQUIRED_OPTIONS_BY_BACKEND
+        assert "codex-mcp" in REQUIRED_OPTIONS_BY_BACKEND
         assert "codex-mcp" in REQUIRED_OPTIONS_BY_BACKEND
 
     def test_default_codex_config_does_not_inject_dangerous_bypass_option(self):
@@ -85,14 +85,7 @@ class TestRequiredOptionsValidation:
         assert errors == []
 
     def test_backend_config_validate_backend_with_no_required_options(self):
-        """Test validation for backends with no required options (jules, codex-mcp)."""
-        # Test jules (no required options)
-        config = BackendConfig(name="jules")
-        config.options = []
-        errors = config.validate_required_options()
-        assert errors == []
-
-        # Test codex-mcp (no required options)
+        """Test validation for a backend with no required options."""
         config = BackendConfig(name="codex-mcp")
         config.options = []
         errors = config.validate_required_options()
@@ -246,13 +239,8 @@ class TestConfigValidateCommand:
 
         config_file = tmp_path / "llm_config.toml"
         data = {
-            "backend": {"default": "jules", "order": ["jules", "codex-mcp"]},
+            "backend": {"default": "codex-mcp", "order": ["codex-mcp"]},
             "backends": {
-                "jules": {
-                    "enabled": True,
-                    "model": "jules",
-                    "options": [],
-                },
                 "codex-mcp": {
                     "enabled": True,
                     "model": "codex-mcp",

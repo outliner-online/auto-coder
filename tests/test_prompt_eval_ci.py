@@ -706,7 +706,6 @@ def test_registered_corpora_count_every_executable_case(prompt_eval_runner: Modu
         "decomposition-objective-scope": 5,
         "short-objective-contract": 5,
         "parent-child-contract-boundary": 5,
-        "jules-autonomy-checkpoint-recovery": 7,
         "test-oracle-gap-completion": 4,
         "incremental-pr-rereview": 4,
     }
