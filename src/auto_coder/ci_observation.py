@@ -125,6 +125,9 @@ class CheckObservation:
     display_name: str = ""
     # Set only from exact native job evidence, never from a check display name.
     repair_trigger: bool | None = None
+    # A GitHub deadline annotation joined to the current native job/attempt.
+    job_timeout_seconds: int | None = None
+    timeout_job_id: int | None = None
 
 
 CIObservationFact: TypeAlias = WorkflowObservation | CheckObservation
