@@ -6307,7 +6307,15 @@ def _publish_effective_review(repo_name: str, pr_number: int, head_sha: str, res
         if authority is not None and result.allows_auto_merge:
             # Keep accepted-state transitions ordered with the final APPROVE check.
             ordering.enter_context(authority.transition_fence())
-        publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
+        if authority is None:
+            if publisher is None:
+                publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=new_effect_authorizer)
+            else:
+                publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
+        elif publisher is None:
+            publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, new_effect_authorizer=new_effect_authorizer)
+        else:
+            publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
         if fresh_binding and publication.success is False and publication.definitely_not_sent is True:
             assert pinned is not None
             store.release_untransmitted_publisher(pinned)
