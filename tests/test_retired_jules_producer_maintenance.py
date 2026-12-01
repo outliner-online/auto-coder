@@ -12,10 +12,6 @@ from auto_coder.cloud_manager import CloudManager
 def _forbid_jules_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make every retired provider operation fail loudly if it is reached."""
     forbidden = AssertionError("retired Jules maintenance was invoked")
-    monkeypatch.setattr("auto_coder.jules_client.JulesClient", MagicMock(side_effect=forbidden))
-    monkeypatch.setattr("auto_coder.jules_client.invalidate_jules_sessions_cache", MagicMock(side_effect=forbidden))
-    monkeypatch.setattr("auto_coder.jules_engine.check_and_resume_or_archive_sessions", MagicMock(side_effect=forbidden))
-    monkeypatch.setattr("auto_coder.jules_engine.check_and_start_recurrent_jules_tasks", MagicMock(side_effect=forbidden))
     monkeypatch.setattr("auto_coder.issue_processor.handle_stale_jules_issue_sessions", MagicMock(side_effect=forbidden))
     monkeypatch.setattr("auto_coder.speculative_jules_lifecycle.consume_due_speculative_work", MagicMock(side_effect=forbidden))
 

@@ -422,13 +422,10 @@ def test_historical_jules_base_conflict_does_not_send_or_fallback(tmp_path, monk
     github = github_for_remote(work, {pr_data["number"]: pr_data})
     client = MagicMock()
     with (
-        patch("auto_coder.jules_client.JulesClient", return_value=client) as jules,
         patch("auto_coder.pr_processor._dispatch_cloud_conflict_repair") as cloud,
         patch("auto_coder.pr_processor._dispatch_local_conflict_repair") as local,
     ):
         result = _update_with_base_branch("owner/repo", pr_data, AutomationConfig(), github_client=github)
-    jules.assert_not_called()
-    client.send_message.assert_not_called()
     cloud.assert_not_called()
     local.assert_not_called()
     assert result.repair_result.disposition is RepairDisposition.REFUSED

@@ -245,11 +245,6 @@ class TestMergePRWithIssueClosing:
         with (
             patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
             patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
-            patch("src.auto_coder.jules_client.JulesClient", side_effect=AssertionError("historical Jules session accessed")),
-            patch(
-                "src.auto_coder.jules_engine.check_and_restart_recurrent_jules_task_for_pr",
-                side_effect=AssertionError("recurrent Jules task restarted"),
-            ),
         ):
             result = _merge_pr("test/repo", 123, {}, config)
 

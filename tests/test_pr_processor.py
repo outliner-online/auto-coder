@@ -854,7 +854,6 @@ class TestPRProcessorMerge:
         with (
             self._patch_merge_operation_store(tmp_path),
             patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
-            patch("src.auto_coder.jules_client.JulesClient", side_effect=AssertionError("historical Jules session accessed")),
             patch("src.auto_coder.pr_processor._extract_session_id_from_pr_body", side_effect=AssertionError("historical session binding read")),
         ):
             assert _merge_pr("owner/repo", 127, {}, AutomationConfig()) is False

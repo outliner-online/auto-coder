@@ -22,7 +22,6 @@ from auto_coder.issue_processor import (
     _process_issue_claude_routine_mode,
     _process_issue_cloud_backend,
     _process_issue_codex_cloud_mode,
-    _process_issue_jules_mode,
 )
 from auto_coder.llm_backend_config import (
     BackendConfig,
@@ -178,24 +177,13 @@ backend_type = "codex"
             LLMBackendConfiguration.load_from_file(str(base_path), repo_name="owner/repo")
 
     def test_priority_groups_translate_backend_alias_and_round_trip(self, tmp_path):
-        config = LLMBackendConfiguration.load_from_dict({"backend": {"priority_groups": [["gemini", "jules"]]}})
-        assert config.backend_priority_groups == [["antigravity", "jules"]]
+        config = LLMBackendConfiguration.load_from_dict({"backend": {"priority_groups": [["gemini", "codex"]]}})
+        assert config.backend_priority_groups == [["antigravity", "codex"]]
 
         config_path = tmp_path / "llm_config.toml"
         config.save_to_file(str(config_path))
         restored = LLMBackendConfiguration.load_from_file(str(config_path))
-        assert restored.backend_priority_groups == [["antigravity", "jules"]]
-
-    def test_is_jules_mode_enabled_with_backend_cloud(self):
-        """Test is_jules_mode_enabled returns True when backend_cloud_order is configured."""
-        mock_llm_config = MagicMock(spec=LLMBackendConfiguration)
-        mock_llm_config.backend_cloud_order = ["codex-cloud-luna"]
-        mock_llm_config.backend_cloud_priority_groups = []
-        mock_llm_config.backend_cloud = None
-
-        with patch("auto_coder.llm_backend_config.get_llm_config", return_value=mock_llm_config):
-            assert is_jules_mode_enabled() is True
-            assert is_cloud_mode_enabled() is True
+        assert restored.backend_priority_groups == [["antigravity", "codex"]]
 
 
 class TestNonDifficultCloudIssueRouting:
@@ -213,12 +201,10 @@ class TestNonDifficultCloudIssueRouting:
 
         with (
             patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
-            patch("auto_coder.jules_client.get_llm_config", return_value=llm_config),
             patch("auto_coder.claude_routine_client.get_llm_config", return_value=llm_config),
             patch("auto_coder.issue_processor.get_current_attempt", return_value=0),
             patch("auto_coder.issue_processor.get_commit_log", return_value=""),
             patch("auto_coder.issue_processor.CloudManager.add_session", return_value=False) as publish_binding,
-            patch("auto_coder.issue_processor.JulesClient.start_session", return_value=provider_reference) as start_jules,
             patch(
                 "auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine",
                 return_value=(provider_reference, None),
@@ -242,7 +228,6 @@ class TestNonDifficultCloudIssueRouting:
         assert replay.result.provider_reference == first.result.provider_reference
         assert replay.result.claim_incarnation == first.result.claim_incarnation
         assert replay.result.tracking_complete is False
-        assert start_jules.call_count == (1 if backend_type == "jules" else 0)
         assert start_claude.call_count == (1 if backend_type == "claude-routine" else 0)
         publish_binding.assert_called_once()
         fallback.assert_not_called()
@@ -258,36 +243,6 @@ class TestNonDifficultCloudIssueRouting:
         assert retained.provider_reference == replay.result.provider_reference
         assert retained.claim_incarnation == replay.result.claim_incarnation
         assert retained.tracking_complete is replay.result.tracking_complete is False
-
-    def test_local_runtime_error_is_not_reported_completed(self, tmp_path, monkeypatch):
-        """A local side effect followed by an execution error remains indeterminate."""
-        monkeypatch.setenv("HOME", str(tmp_path))
-        llm_config = LLMBackendConfiguration.load_from_dict({"backends": {"local-team": {"backend_type": "codex", "model": "test"}, "remote-next": {"backend_type": "jules"}}})
-        side_effect = tmp_path / "edited.txt"
-
-        def fail_after_edit(*_args, **_kwargs):
-            side_effect.write_text("preserved", encoding="utf-8")
-            raise RuntimeError("local invocation failed after edit")
-
-        with (
-            patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
-            patch("auto_coder.issue_processor.get_current_attempt", return_value=0),
-            patch("auto_coder.cli_helpers.build_backend_manager", return_value=MagicMock()),
-            patch("auto_coder.issue_processor._apply_issue_actions_directly", side_effect=fail_after_edit),
-            patch("auto_coder.issue_processor._process_issue_jules_mode") as remote,
-        ):
-            execution = _dispatch_issue_candidates(
-                "owner/repo",
-                {"number": 2079, "title": "Local", "labels": []},
-                AutomationConfig(),
-                MagicMock(),
-                ["local-team", "remote-next"],
-            )
-
-        assert side_effect.read_text(encoding="utf-8") == "preserved"
-        assert execution.result.outcome is DispatchOutcome.INDETERMINATE
-        assert "local invocation failed after edit" in execution.result.diagnostic
-        remote.assert_not_called()
 
     @pytest.mark.parametrize("mapped_label", [False, True])
     def test_local_candidate_is_durably_accepted_without_entering_backend(self, tmp_path, monkeypatch, mapped_label):

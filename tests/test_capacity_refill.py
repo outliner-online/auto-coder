@@ -63,7 +63,6 @@ def _run_engine_reclamation(engine, slots, jules_constructor):
         patch("auto_coder.cloud_manager.CloudManager", return_value=cloud_manager),
         patch("auto_coder.cloud_run.CloudRunRepository", return_value=cloud_runs),
         patch("auto_coder.codex_wham_client.CodexWhamClient", return_value=MagicMock()),
-        patch("auto_coder.jules_client.JulesClient", jules_constructor),
     ):
         return asyncio.run(engine._run_due_reclamation_checks("owner/repo", slots))
 
@@ -141,14 +140,9 @@ def test_engine_reclamation_preserves_retry_only_jules_ownership(monkeypatch, tm
     obligations = ReclamationObligationStore.for_slots(slots)
     assert schedule_reevaluation(legacy, slots, obligations, due_at=0)
     assert schedule_reevaluation(local, slots, obligations, due_at=0)
-    forbidden_jules = MagicMock(side_effect=AssertionError("reclamation constructed JulesClient"))
-    with (
-        patch("auto_coder.codex_wham_client.CodexWhamClient", return_value=MagicMock()),
-        patch("auto_coder.jules_client.JulesClient", forbidden_jules),
-    ):
+    with (patch("auto_coder.codex_wham_client.CodexWhamClient", return_value=MagicMock()),):
         freed = asyncio.run(engine._run_due_reclamation_checks("owner/repo", slots))
 
-    forbidden_jules.assert_not_called()
     assert retries.get(authority.request_id) == receipt
     assert slots.owner_incarnation(local) is None
     assert local_incarnation in slots._read_retired()
@@ -704,9 +698,7 @@ def test_engine_reclamation_does_not_revive_retired_retry_work(monkeypatch, tmp_
         slots.finish_execution(owner, successor.ownership_reference)
     obligations = ReclamationObligationStore.for_slots(slots)
     assert schedule_reevaluation(owner, slots, obligations, due_at=0)
-    forbidden_jules = MagicMock(side_effect=AssertionError("reclamation constructed JulesClient"))
-    assert _run_engine_reclamation(engine, slots, forbidden_jules) == 1
-    forbidden_jules.assert_not_called()
+    assert _run_engine_reclamation(engine, slots, MagicMock()) == 1
     assert slots.owner_incarnation(owner) is None
     assert {old_incarnation, new_incarnation}.issubset(slots._read_retired())
     assert obligations.all() == ()

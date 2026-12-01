@@ -88,8 +88,7 @@ class TestDispatchRouteRecorded:
 
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
-    @patch("auto_coder.issue_processor._process_issue_jules_mode")
-    def test_difficult_label_routes_to_high_score_cloud(self, mock_jules_mode, mock_high_score_cloud, mock_label_manager):
+    def test_difficult_label_routes_to_high_score_cloud(self, mock_high_score_cloud, mock_label_manager):
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
         mock_ctx.__bool__.return_value = True
@@ -111,7 +110,6 @@ class TestDispatchRouteRecorded:
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=True)
 
         assert result.success is True
-        mock_jules_mode.assert_not_called()
 
         snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=601)
         route_events = [e for e in snapshot.events if e.stage_id == "issue.dispatch-route"]
@@ -369,37 +367,6 @@ class TestNoFabricatedPrPublication:
 class TestDispatchOutcomesAreHonest:
     """AS-003: cloud submissions distinguish accepted handoff from failure."""
 
-    @patch("auto_coder.issue_processor.get_commit_log")
-    @patch("auto_coder.issue_processor.JulesClient")
-    @patch("auto_coder.issue_processor.CloudManager")
-    @patch("auto_coder.issue_processor.render_prompt")
-    def test_jules_dispatch_records_accepted_handoff(self, mock_render, mock_cloud_manager_class, mock_jules_client_class, mock_get_commit_log):
-        from auto_coder.issue_processor import _process_issue_jules_mode
-
-        mock_jules_client = Mock()
-        mock_jules_client.start_session.return_value = "session_123"
-        mock_jules_client_class.return_value = mock_jules_client
-        mock_cloud_manager = Mock()
-        mock_cloud_manager.add_session.return_value = True
-        mock_cloud_manager_class.return_value = mock_cloud_manager
-        mock_get_commit_log.return_value = "No commits"
-
-        mock_github_client = Mock()
-        mock_config = Mock()
-        mock_config.MAIN_BRANCH = "main"
-        mock_config.JULES_SPECULATIVE_PARALLELISM = 1
-        issue_data = {"number": 1101, "title": "T", "body": "B"}
-
-        with get_trace_collector().start_execution("owner/repo", "issue", 1101, origin="worker"):
-            _process_issue_jules_mode(repo_name="owner/repo", issue_data=issue_data, config=mock_config, github_client=mock_github_client)
-
-        snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=1101)
-        dispatch_events = [e for e in snapshot.events if e.stage_id == "issue.dispatch.jules"]
-        assert len(dispatch_events) == 1
-        assert dispatch_events[0].outcome == Outcome.ACCEPTED_HANDOFF.value
-        assert dispatch_events[0].facts["backend"] == "jules"
-        assert dispatch_events[0].facts["session_id"] == "session_123"
-
 
 class TestRecorderFailureIsNonInterfering:
     """AS-006: an injected diagnostic-recorder failure never changes the business outcome."""
@@ -421,35 +388,3 @@ class TestRecorderFailureIsNonInterfering:
         result = engine._process_single_candidate_unified("owner/repo", candidate, config)
 
         assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
-
-    def test_dispatch_recording_failure_does_not_block_business_dispatch(self, monkeypatch):
-        from auto_coder.issue_processor import _process_issue_jules_mode
-
-        class _ExplodingCollector:
-            def record_event(self, *args, **kwargs):
-                raise RuntimeError("injected recorder failure")
-
-        monkeypatch.setattr("auto_coder.issue_processor.get_trace_collector", lambda: _ExplodingCollector())
-
-        with (
-            patch("auto_coder.issue_processor.get_commit_log", return_value="No commits"),
-            patch("auto_coder.issue_processor.JulesClient") as mock_jules_client_class,
-            patch("auto_coder.issue_processor.CloudManager") as mock_cloud_manager_class,
-            patch("auto_coder.issue_processor.render_prompt"),
-        ):
-            mock_jules_client = Mock()
-            mock_jules_client.start_session.return_value = "session_456"
-            mock_jules_client_class.return_value = mock_jules_client
-            mock_cloud_manager = Mock()
-            mock_cloud_manager.add_session.return_value = True
-            mock_cloud_manager_class.return_value = mock_cloud_manager
-
-            mock_github_client = Mock()
-            mock_config = Mock()
-            mock_config.MAIN_BRANCH = "main"
-            mock_config.JULES_SPECULATIVE_PARALLELISM = 1
-            issue_data = {"number": 1202, "title": "T", "body": "B"}
-
-            actions = _process_issue_jules_mode(repo_name="owner/repo", issue_data=issue_data, config=mock_config, github_client=mock_github_client)
-
-        assert any("Started Jules session" in action for action in actions)

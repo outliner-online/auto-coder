@@ -88,7 +88,6 @@ def test_recent_legacy_wait_and_quoted_url_do_not_block_ordinary_ingress():
         patch("auto_coder.pr_processor.LabelManager") as labels,
         patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=False, ids=[771])),
         patch("auto_coder.pr_processor._handle_pr_merge", return_value=[]) as ordinary,
-        patch("auto_coder.jules_client.JulesClient", side_effect=AssertionError("retired API accessed")),
     ):
         labels.return_value.__enter__.return_value = True
         process_pull_request(github, AutomationConfig(), "owner/repo", pr)
@@ -135,7 +134,6 @@ def test_aged_failed_ci_reaches_repair_gate_without_jules_send(tmp_path, monkeyp
         patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
         patch("auto_coder.pr_processor.get_detailed_checks_from_history", return_value=SimpleNamespace(failed_checks=[{"name": "PR Tests"}])),
         patch("auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None),
-        patch("auto_coder.jules_client.JulesClient") as jules_client,
         patch("auto_coder.pr_processor.increment_attempt") as increment,
     ):
         labels.return_value.__enter__.return_value = True
@@ -143,7 +141,6 @@ def test_aged_failed_ci_reaches_repair_gate_without_jules_send(tmp_path, monkeyp
 
     assert "GitHub Actions checks failed for PR #4645: 1 failed" in result.actions_taken
     assert any("skipping fixes" in action for action in result.actions_taken)
-    jules_client.assert_not_called()
     github.close_pr.assert_not_called()
     github.add_comment_to_pr.assert_not_called()
     increment.assert_not_called()
