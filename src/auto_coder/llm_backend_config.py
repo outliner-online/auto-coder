@@ -29,7 +29,6 @@ REQUIRED_OPTIONS_BY_BACKEND = {
     "auggie": ["--print"],
     "muse": [],
     "qwen": ["-y"],
-    "jules": [],  # Session-based, no required flags
     "codex-mcp": [],  # MCP-based, options flexible
     "aider": [],  # Aider-based, options flexible
     "opencode": [],  # Local CLI; the required "provider/model" value is validated by OpenCodeClient
@@ -41,7 +40,7 @@ REQUIRED_OPTIONS_BY_BACKEND = {
 # as the dispatched candidate, but any synchronous manager (general LLM prompts,
 # no-edit/message generation, review) must exclude them from its own candidate
 # pool rather than try to use them as a synchronous client.
-TASK_ONLY_BACKEND_TYPES = {"codex-cloud", "claude-routine", "jules"}
+TASK_ONLY_BACKEND_TYPES = {"codex-cloud", "claude-routine"}
 
 
 def resolve_config_path(config_path: Optional[str] = None) -> str:
@@ -475,7 +474,7 @@ class LLMBackendConfiguration:
         """Initialize default backends if none are configured."""
         if not self.backends:
             # Add default configurations for known backends
-            default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "jules", "codex-mcp", "aider"]
+            default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "codex-mcp", "aider"]
             for backend_name in default_backends:
                 self.backends[backend_name] = BackendConfig(name=backend_name)
 
@@ -799,7 +798,7 @@ class LLMBackendConfiguration:
                     backend_config.options_for_noedit = list(parent_config.options_for_noedit)
 
         # Add default backends if they are not already in the configuration
-        default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "jules", "codex-mcp", "aider"]
+        default_backends = ["codex", "antigravity", "qwen", "auggie", "claude", "codex-mcp", "aider"]
         for backend_name in default_backends:
             if backend_name not in backends:
                 backends[backend_name] = BackendConfig(name=backend_name)
@@ -1508,9 +1507,7 @@ class LLMBackendConfiguration:
                     raise ValueError(f"backend selector references unresolvable backend '{name}'")
                 backend_type = self.resolve_backend_type(name)
                 seen.add(name)
-                # Jules is retained as a resolvable type for historical task
-                # reconciliation, but it is no longer an ordinary Issue producer.
-                if backend.enabled and backend_type != "jules":
+                if backend.enabled:
                     retained.append(name)
             if retained:
                 result.append(retained)
@@ -1747,7 +1744,7 @@ class LLMBackendConfiguration:
             return config.model
 
         # Default models for known backends
-        default_models = {"antigravity": "gemini-2.5-pro", "qwen": "qwen3-coder-plus", "auggie": "GPT-5", "claude": "sonnet", "codex": "codex", "jules": "jules", "codex-mcp": "codex-mcp", "aider": "aider"}
+        default_models = {"antigravity": "gemini-2.5-pro", "qwen": "qwen3-coder-plus", "auggie": "GPT-5", "claude": "sonnet", "codex": "codex", "codex-mcp": "codex-mcp", "aider": "aider"}
         return default_models.get(backend_name)
 
     def apply_env_overrides(self) -> None:
@@ -2073,24 +2070,9 @@ def get_auto_update_enabled_from_config(config_path: Optional[str] = None) -> bo
 
 
 def is_jules_mode_enabled(repo_name: Optional[str] = None) -> bool:
-    """Check if Jules mode or Cloud mode is enabled.
-
-    Cloud/Jules mode is enabled if:
-    1. A cloud backend is configured via [backend_cloud] in llm_config.toml, OR
-    2. The 'jules' backend is enabled in llm_config.toml and [jules].enabled is true in config.toml
-    """
-    llm_config = get_llm_config(repo_name=repo_name)
-    if llm_config.backend_cloud_order or llm_config.backend_cloud_priority_groups or llm_config.backend_cloud:
-        return True
-
-    # Check [backends.jules] in llm_config.toml
-    jules_config = llm_config.get_backend_config("jules")
-    jules_backend_enabled = jules_config.enabled if jules_config else False
-
-    # Check [jules].enabled in config.toml
-    jules_config_enabled = get_jules_enabled_from_config(repo_name=repo_name)
-
-    return jules_backend_enabled and jules_config_enabled
+    """Return false for the retired provider compatibility query."""
+    del repo_name
+    return False
 
 
 def is_cloud_mode_enabled(repo_name: Optional[str] = None) -> bool:

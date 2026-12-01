@@ -26,7 +26,6 @@ _ISSUE_POLICY_PROMPTS = frozenset(
         "issue.bug",
         "issue.enhancement",
         "issue.documentation",
-        "jules.issue.action",
         "codex_cloud.initial_issue_implementation",
     }
 )
@@ -38,7 +37,6 @@ _PR_CONTRACT_POLICY_PROMPTS = frozenset(
         "pr.bug",
         "pr.enhancement",
         "pr.documentation",
-        "jules.pr.action",
         "pr.github_actions_fix",
         "pr.github_actions_fix_direct",
         "pr.local_test_fix",
@@ -401,7 +399,7 @@ def render_prompt(
         label_prompt_mappings: Optional dict mapping labels to prompt template keys
         label_priorities: Optional list of labels in priority order (highest priority first)
         parent_issue_body: Optional parent issue body text for template substitution
-        is_jules: Optional boolean to indicate if this is for Jules mode
+        is_jules: Deprecated compatibility argument; it never changes template selection.
         include_header: Include the global header for a complete prompt; disable
             it for fragments embedded inside an already-rendered prompt.
         **kwargs: Additional keyword arguments for template substitution
@@ -415,19 +413,6 @@ def render_prompt(
         If the label-specific template fails to render or doesn't exist,
         it will fall back to the default key.
     """
-    # If is_jules, try to use jules-specific template first
-    if is_jules and not key.startswith("jules."):
-        jules_key = f"jules.{key}"
-        # Use load_prompts and _traverse to check if key exists without SystemExit
-        prompts = load_prompts(path)
-        try:
-            _traverse(prompts, jules_key)
-            key = jules_key
-            logger.debug(f"Jules mode: Redirected prompt key to '{key}'")
-        except KeyError:
-            # Fall back to default key if jules-specific one doesn't exist
-            pass
-
     # If labels and mappings are provided, attempt label-based prompt selection
     if labels and label_prompt_mappings and label_priorities:
         label_specific_key = _get_prompt_for_labels(labels, label_prompt_mappings, label_priorities)
@@ -445,7 +430,6 @@ def render_prompt(
                     label_prompt_mappings=None,
                     label_priorities=None,
                     parent_issue_body=parent_issue_body,
-                    is_jules=is_jules,
                     include_header=include_header,
                     _policy_key=_policy_key or key,
                     **kwargs,
@@ -480,11 +464,7 @@ def render_prompt(
         rendered_prompt = template.safe_substitute(safe_params)
 
         # Load prompts to get header
-        header_key = "jules_header" if is_jules else "header"
-        header = prompts.get(header_key)
-        # Fallback to default header if jules_header is missing
-        if header is None and is_jules:
-            header = prompts.get("header", "")
+        header = prompts.get("header")
 
         if header is None:
             header = ""

@@ -45,7 +45,6 @@ def default_semantic_specification_result(monkeypatch, tmp_path):
 
 
 from src.auto_coder.gemini_client import GeminiClient
-from src.auto_coder.jules_client import invalidate_jules_sessions_cache
 from src.auto_coder.llm_backend_config import reset_llm_config
 from src.auto_coder.util.gh_cache import GitHubClient
 
@@ -131,9 +130,7 @@ def _reset_llm_config_singleton():
 @pytest.fixture(autouse=True)
 def _reset_jules_sessions_cache():
     """Reset the cached Jules session listing between tests to ensure isolation."""
-    invalidate_jules_sessions_cache()
     yield
-    invalidate_jules_sessions_cache()
 
 
 @pytest.fixture(autouse=True)

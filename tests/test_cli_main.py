@@ -33,19 +33,19 @@ class TestCLIMain:
         # Click help may split flag across lines; check presence of at least one alias
         assert "--skip-main-update" in result.output
 
-    def test_process_issues_help_includes_jules_mode_flag(self):
+    def test_process_issues_help_excludes_retired_jules_mode_flag(self):
         runner = CliRunner()
         result = runner.invoke(process_issues, ["--help"])
         assert result.exit_code == 0
-        assert "--jules-mode" in result.output
-        assert "--no-jules-mode" in result.output
+        assert "--jules-mode" not in result.output
+        assert "--no-jules-mode" not in result.output
 
-    def test_serve_help_includes_jules_mode_flag(self):
+    def test_serve_help_excludes_retired_jules_mode_flag(self):
         runner = CliRunner()
         result = runner.invoke(serve, ["--help"])
         assert result.exit_code == 0
-        assert "--jules-mode" in result.output
-        assert "--no-jules-mode" in result.output
+        assert "--jules-mode" not in result.output
+        assert "--no-jules-mode" not in result.output
 
     def test_process_issues_help_includes_only_flag(self):
         runner = CliRunner()

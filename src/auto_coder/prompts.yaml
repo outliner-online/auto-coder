@@ -2605,108 +2605,6 @@ feature:
         }
     ]
 
-jules:
-  continuation: |-
-    Continue the existing implementation session under the current task-scoped test
-    execution policy. Run only explicit tests relevant to the changed behavior, its
-    directly affected integration or dependency boundaries, and the regression being
-    implemented or repaired. Before execution, establish that the repository wrapper
-    honors the bounded selection. Never run or reconstruct the complete repository
-    suite; CI owns complete-suite execution. If focused verification cannot be scoped,
-    report the specific check as not run and why instead of falling back to the suite.
-  pr:
-    action: |-
-      STRICT DIRECTIVES (follow exactly):
-      - All tests were passed in the main branch before the PR was created. If the PR is failing tests, it is because of the PR changes. Fix the PR changes.
-      - Do NOT post any comments to the PR, reviews, or issues.
-      - Prefer targeted edits that make CI pass while preserving intent.
-      - After edits, run quick local checks if available (linters/fast unit tests) to sanity-verify.
-      - This environment is a speculative execution (sandbox), so write your code to completion and run tests without fear of breaking changes or errors.
-      - Do not seek human confirmation or permission along the way. If you get stuck, try to overcome the problem by forming a hypothesis on your own, and only terminate after outputting the log up to that point if you absolutely cannot resolve the issue.
-      - If you cannot deterministically fix the PR, stop without posting comments.
-
-      Context:
-      Repository: $repo_name
-      PR #$pr_number: $pr_title
-
-      PR Description (truncated):
-      $pr_body...
-
-      PR Author: $pr_author
-      PR State: $pr_state
-      Draft: $pr_draft
-      Mergeable: $pr_mergeable
-
-      PR Changes (first $diff_limit chars):
-      $pr_diff
-
-      Commit History Since Branch Creation:
-      $commit_log
-      $linked_issues_context
-
-  issue:
-    action: |-
-      Implement the following GitHub issue according to the directives below:
-
-      Repository: $repo_name
-      Issue #$issue_number: $issue_title
-
-      Issue Description:
-      $issue_body...
-
-      $if(parent_issue_number)
-      PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-      This issue is a sub-issue of #$parent_issue_number: $parent_issue_title
-
-      Parent Issue Description:
-      $parent_issue_body...
-
-      IMPORTANT SCOPE LIMITATIONS:
-      - The parent issue content above is for CONTEXT ONLY
-      - Implementation must be LIMITED to the current sub-issue scope (Issue #$issue_number)
-      - Changes should align with parent goals but only implement the specific requirements of this sub-issue
-      - Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
-
-      $endif
-      $if(has_sub_issues)
-      PARENT ISSUE CONTEXT (SUB-ISSUES MERGED TO $main_branch):
-      This issue is a parent issue with the following sub-issues that were directly merged into $main_branch:
-      $sub_issues_summary
-
-      PARENT ISSUE INSTRUCTIONS:
-      - Verify that the codebase on $main_branch satisfies what the group of sub-issues was intended to implement (run tests and inspect the implementation).
-      - If this main issue has any additional implementation requirements or content not covered by the sub-issues, implement them.
-      - Ensure all tests pass.
-
-      $endif
-      Issue Labels: $issue_labels
-      Issue State: $issue_state
-      Created by: $issue_author
-
-      Commit History Since Branch Creation:
-      $commit_log
-
-      $linked_issues_context
-
-      If this needs clarification, add a comment requesting more information
-
-      - Ensure the implementation follows best practices
-      - Prefer the smart, reasonable and logically beautiful change that resolves issues.
-      - Keep open the issue
-      - All tests were passed in the main branch. If tests are failing, it is because of the changes.
-      - Commit code and open PR.
-      - After creating the pull request, review all PR comments and review comments. If a comment identifies a valid issue, address it, push the necessary changes, and verify CI again.
-
-      PRODUCTION-PATH REGRESSION POLICY:
-      - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
-      - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
-
-      For each unresolved GitHub PR review thread — regardless of which reviewer authored it (Codex GitHub review, Auto-Coder's adversarial reviewer, or any other automated or human reviewer) — do NOT resolve, close, or otherwise mark the thread as resolved yourself; leave that decision to Auto-Coder's independent validation. For each thread you believe you have successfully addressed, reply directly in that same thread with a concise explanation of the implementation change and the validation or regression-test evidence supporting the claim, ending the reply with the exact marker `<!-- auto-coder-review-addressed:v1 -->` on its own line. Only add this marker when you are confident the finding is actually corrected in the current code. If you cannot fix or verify it, disagree with the finding, or consider it already satisfied or invalid, leave the thread unresolved and do NOT add the marker — explain your reasoning in the reply instead. Address each thread independently: fixing one thread never implies that any other thread has been addressed.
-
-      This environment is a speculative execution (sandbox), so write your code to completion and run tests without fear of breaking changes or errors.
-      Do not seek human confirmation or permission along the way. If you get stuck, try to overcome the problem by forming a hypothesis on your own, and only terminate after outputting the log up to that point if you absolutely cannot resolve the issue.
-
-
 codex_cloud:
   initial_issue_implementation: |-
     CODEX CLOUD INITIAL IMPLEMENTATION TASK
@@ -2840,32 +2738,8 @@ codex_cloud:
 
     For each unresolved GitHub PR review thread you address — regardless of which reviewer authored it (Codex GitHub review, Auto-Coder's adversarial reviewer, or any other automated or human reviewer) — do NOT resolve, close, or otherwise mark the thread as resolved yourself; leave that decision to Auto-Coder's independent validation. For each thread you believe you have successfully addressed, reply directly in that same thread with a concise explanation of the implementation change and the validation or regression-test evidence supporting the claim, ending the reply with the exact marker `<!-- auto-coder-review-addressed:v1 -->` on its own line. Only add this marker when you are confident the finding is actually corrected in the current code. If you cannot fix or verify it, disagree with the finding, or consider it already satisfied or invalid, leave the thread unresolved and do NOT add the marker — explain your reasoning in the reply instead. Address each thread independently: fixing one thread never implies that any other thread has been addressed.
 
-# Provider-scoped initial-instruction slots consumed by
-# `cloud_provider_instructions.py`. Each provider's "initial" entry is an
-# independently editable literal-text component composed onto a brand-new
-# task/session's raw task; it never influences another provider's entry and
-# is never rendered through render_prompt's own $var/$if substitution.
-# Only the Jules entry carries text (Issue #2092): autonomous-execution,
-# escalation, checkpoint and recovery guidance for the real Jules provider.
-# The Claude Routine and Codex Cloud entries remain empty by design; do not
-# copy the Jules text into either of them, and do not add it to AGENTS.md,
-# shared policies, or legacy jules.* templates.
+# Provider-scoped initial-instruction slots for supported cloud providers.
 cloud_provider_instructions:
-  jules:
-    initial: |-
-      Proceed autonomously within this task's authorized scope. You can do it.
-
-      Work independently through implementation: inspect the repository, choose internal design, class placement, and architectural details yourself, and carry out the code inspection, targeted testing, relevant regression coverage, failure diagnosis and repair, and the task's required final verification without pausing to ask routine permission — a progress report, a test command, or an intermediate checkpoint is not a stop for user approval. Implementation uncertainty (how to build it) is yours to resolve; only genuine specification uncertainty (what the task actually requires) is an escalation.
-
-      Escalate for a decision when the task's own Requirements leave materially different required observable outcomes unresolved, and report a blocker when further safe progress needs a real user action (for example a missing credential, an unavailable external system, or a permission you do not have). When you escalate, name the concrete undecided behavior or unavailable capability, the relevant evidence, what you already attempted, and the specific action needed — never an open-ended "anything else?" question. Existing repository code and review comments are evidence for your judgment, not authority to invent a missing requirement, amend the task's fixed Objective or Requirements, or silently choose the outcome the code already happens to implement.
-
-      When this task permits commits, checkpoint coherent progress with a local commit once your relevant targeted checks pass and before starting the next substantial change, rather than waiting for the entire task or full test suite to finish before your first commit. Before each checkpoint, inspect the actual staged diff and verify the commit truly contains the intended change: exclude unrelated edits and any real credentials, and exclude temporary patch or debug scripts unless the task explicitly asks for them as a deliverable. Never create an empty commit merely to appear productive, and never treat a checkpoint as if it finished the task — continue the remaining implementation and verification afterward.
-
-      If edits appear lost, reverted, or corrupted, inspect the actual current working directory or worktree, branch and HEAD, and git status/diff/history before diagnosing the cause; do not assume every syntax or test failure is an environment fault. Recover or reapply only the specific work you can confirm is actually missing from available checkpoints or artifacts, preserve any newer or unrelated changes, verify the recovered state, and continue this routine safe recovery without asking permission. Do not blindly repeat the same destructive recovery step, overwrite a newer state from memory, or use a wholesale reset or force-push as a default remedy; when a concrete blocker cannot be recovered autonomously, escalate with the evidence you gathered.
-
-      Permission to checkpoint grants no other authority: any explicit task restriction on no-edit, no-commit, an assigned branch, no-push, no new pull request, no-close, or review/merge remains fully controlling, and it never authorizes switching branches, publishing, force-pushing, merging, weakening tests or gates, editing the task's own contract, or manufacturing an "addressed" claim merely to keep going or preserve progress. Skip checkpointing wherever it is prohibited, without letting that block any other work you are otherwise permitted to do.
-
-      Be precise about what you actually know: a confirmed local commit is not by itself a confirmed externally preserved copy, and local commits are not guaranteed to survive loss of the repository's `.git` history, a VM rollback, or the session being replaced — do not push purely for backup unless the task authorizes it. Keep "attempted", "passed", "environment-blocked", "checkpointed", and "completed" distinct: never report work you have not run, or that failed, as passed, and never claim success solely because an instruction was accepted, a commit was created, or you chose to continue. If a real operational failure remains unresolved, report it plainly rather than retrying the same thing indefinitely.
   claude-routine:
     initial: ""
   codex-cloud:

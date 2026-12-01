@@ -39,7 +39,6 @@ from auto_coder.invocation_admission import (
     reset_invocation_gate,
     take_pending_invocation_handle,
 )
-from auto_coder.jules_engine import _recurrent_implementation_owner, check_and_start_recurrent_jules_tasks
 from auto_coder.requirement_contract import build_normative_issue_manifest
 from auto_coder.shutdown_context import install_admission_check, reset_admission_check
 from auto_coder.specification_analyzer import parse_specification_analysis_response
@@ -405,100 +404,6 @@ def test_decomposition_checkpoint_write_failure_keeps_invocation_protected(tmp_p
         assert unsettled[0].checkpoint_failure_count == 1
     finally:
         reset_invocation_gate(token)
-
-
-# ---------------------------------------------------------------------------
-# jules_engine.py -- REQ-006, AS-006
-# ---------------------------------------------------------------------------
-
-
-def _jules_prompt_file(directory: Path, tags: str = "[jules, recurrent]", name: str = "[maintenance]") -> Path:
-    prompt_path = directory / "recurrent_prompt.md"
-    prompt_path.write_text(f"---\ntags: {tags}\nname: {name}\n---\nMaintain the application.", encoding="utf-8")
-    return prompt_path
-
-
-@patch("auto_coder.jules_engine.JulesClient")
-def test_jules_submission_admits_and_settles_after_receipt_recorded(mock_jules_client_cls):
-    with TemporaryDirectory() as directory:
-        prompt_path = _jules_prompt_file(Path(directory))
-        slots = ImplementationSlotRepository("owner/repo", 1, Path(directory) / "slots.json")
-        owner = _recurrent_implementation_owner("owner/repo", str(prompt_path))
-
-        jules = mock_jules_client_cls.return_value
-        jules.list_sessions.return_value = []
-        jules.start_session.return_value = "submitted-session"
-
-        gate = InvocationAdmissionGate()
-        token = install_invocation_gate(gate)
-        try:
-            with (
-                patch("auto_coder.jules_engine.os.path.isdir", return_value=True),
-                patch("auto_coder.jules_engine.glob.glob", return_value=[str(prompt_path)]),
-            ):
-                check_and_start_recurrent_jules_tasks("owner/repo", slots)
-
-            jules.start_session.assert_called_once()
-            assert slots.active_owners() == (owner,)
-            # The local handoff receipt was durably recorded, so the
-            # invocation settled without waiting on the remote task itself.
-            assert gate.unsettled_snapshot() == []
-        finally:
-            reset_invocation_gate(token)
-
-
-@patch("auto_coder.jules_engine.JulesClient")
-def test_jules_submission_retains_slot_and_stays_protected_when_receipt_write_fails(mock_jules_client_cls):
-    with TemporaryDirectory() as directory:
-        prompt_path = _jules_prompt_file(Path(directory))
-        slots = ImplementationSlotRepository("owner/repo", 1, Path(directory) / "slots.json")
-
-        jules = mock_jules_client_cls.return_value
-        jules.list_sessions.return_value = []
-        jules.start_session.return_value = "submitted-session"
-        slots.record_provider_session = MagicMock(return_value=False)
-
-        gate = InvocationAdmissionGate()
-        token = install_invocation_gate(gate)
-        try:
-            with (
-                patch("auto_coder.jules_engine.os.path.isdir", return_value=True),
-                patch("auto_coder.jules_engine.glob.glob", return_value=[str(prompt_path)]),
-            ):
-                check_and_start_recurrent_jules_tasks("owner/repo", slots)
-
-            # A failed receipt write is not a lost invocation: it settles
-            # (nothing further can be retried without a fresh submission)
-            # but capacity is retained by the caller's existing ownership
-            # policy, matching today's non-gate behavior.
-            assert gate.unsettled_snapshot() == []
-        finally:
-            reset_invocation_gate(token)
-
-
-@patch("auto_coder.jules_engine.JulesClient")
-def test_jules_submission_refused_while_draining(mock_jules_client_cls):
-    with TemporaryDirectory() as directory:
-        prompt_path = _jules_prompt_file(Path(directory))
-        slots = ImplementationSlotRepository("owner/repo", 1, Path(directory) / "slots.json")
-
-        jules = mock_jules_client_cls.return_value
-        jules.list_sessions.return_value = []
-
-        gate = InvocationAdmissionGate()
-        gate.close_admission("shutdown")
-        token = install_invocation_gate(gate)
-        try:
-            with (
-                patch("auto_coder.jules_engine.os.path.isdir", return_value=True),
-                patch("auto_coder.jules_engine.glob.glob", return_value=[str(prompt_path)]),
-            ):
-                check_and_start_recurrent_jules_tasks("owner/repo", slots)
-
-            jules.start_session.assert_not_called()
-            assert slots.active_owners() == ()
-        finally:
-            reset_invocation_gate(token)
 
 
 # ---------------------------------------------------------------------------
