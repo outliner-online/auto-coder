@@ -118,5 +118,3 @@ def test_prior_controller_receipt_on_later_native_page_suppresses_resend(feedbac
     f.invoke(mode)
     assert f.reads == [1, 2]
     assert f.provider_sends == []
-
-
