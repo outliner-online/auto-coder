@@ -33,6 +33,7 @@ from .canonical_pr_blocker_ledger import (
     PublicationContentionError,
     StaleLedgerRevisionError,
 )
+from .github_quota_identity import register_app_quota_identity
 from .llm_backend_config import deep_merge_config_dict, get_active_repo_name, resolve_repo_override_path
 from .logger_config import get_logger
 from .pr_finding_reconciliation import (
@@ -179,6 +180,7 @@ class ReviewerAppIdentity:
 class _CachedToken:
     value: str = ""
     expires_at: float = 0.0
+    installation_id: int | None = None
 
 
 def load_reviewer_app_config(
@@ -269,6 +271,7 @@ class GitHubAppReviewer:
             private_key = self._config.private_key_path.read_text(encoding="utf-8")
             now = int(self._clock())
             encoded = jwt.encode({"iat": now - 60, "exp": now + 540, "iss": self._config.app_id}, private_key, algorithm="RS256")
+            register_app_quota_identity(str(encoded), self._config.app_id, "reviewer", self._api_url)
             return str(encoded)
         except Exception as exc:
             raise RuntimeError("Could not create reviewer GitHub App authentication") from exc
@@ -288,6 +291,8 @@ class GitHubAppReviewer:
             cache_key = (repo_name, permissions)
             cached = self._tokens.get(cache_key)
             if cached and cached.expires_at - self._clock() > 60:
+                if cached.installation_id is not None:
+                    register_app_quota_identity(cached.value, self._config.app_id, "reviewer", self._api_url, cached.installation_id)
                 return cached.value
 
             app_jwt = self._jwt()
@@ -308,7 +313,8 @@ class GitHubAppReviewer:
             if not isinstance(token, str) or not token or not isinstance(expires_at, str):
                 raise RuntimeError("GitHub did not return a reviewer installation token")
             expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
-            self._tokens[cache_key] = _CachedToken(token, expiry)
+            register_app_quota_identity(token, self._config.app_id, "reviewer", self._api_url, installation_id)
+            self._tokens[cache_key] = _CachedToken(token, expiry, installation_id)
             return token
 
     def publish_exact_pr_review(

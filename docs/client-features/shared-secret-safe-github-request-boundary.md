@@ -6,9 +6,12 @@ status, evidence-based authentication/throttling classification, provenance,
 request and attempt identities, safe rate-limit metadata, and delivery
 certainty. Optional admission and observation hooks operate at the transport
 boundary, including cache revalidation, so a mutation can be refused before it
-is sent. Diagnostics are emitted through the existing colored console and
-bounded rotating-file loguru sinks without request payloads, credentials,
-signed queries, GraphQL documents or arbitrary successful response bodies.
+is sent. Diagnostics retain the existing colored console presentation. Dedicated
+short-lived Loguru API access files record raw transport attempts and quota
+attribution, while the ordinary application file excludes duplicate request
+diagnostics; see `github-api-quota-access-logs.md`. Neither stream includes
+request payloads, credentials, signed queries, GraphQL documents or arbitrary
+successful response bodies.
 Controller-owned strict reads, startup and pagination reads, authentication
 verification, reviewer GitHub App operations, and Actions artifact API requests use the same process-wide admission/observation
 seam while retaining separate credentials and uncached authority semantics.
