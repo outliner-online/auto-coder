@@ -4398,7 +4398,12 @@ legacy schema migration, repository-scoped enablement and missing-event refusal.
 `tests/test_ci_cancellation_repair_authority.py` proves independent test failure
 admission while interruption-only aggregates stay red for merge and do not
 trigger repair. The core suite covers current native identity, pagination,
-competing claims and restart reconciliation. Run the explicit commands in
+competing claims and restart reconciliation. Native job pagination uses bounded
+10-record requests while retaining complete-inventory checks. A failed native
+read keeps its existing safe reason (for example, `github_remote_error`) in the
+repair deferral, rather than inventing a disappeared-workflow diagnosis. This
+changes neither trace schema nor renderer: the same recorded reason reaches the
+detail projection, and unavailable evidence remains deferred. Run the explicit commands in
 [the feature fragment](client-features/cancelled-pr-ci-recovery.md). The
 [non-production GitHub fixture](ci-cancellation-fixture-evidence.md) is separate
 external selectivity evidence and is not represented as infrastructure diagnosis.

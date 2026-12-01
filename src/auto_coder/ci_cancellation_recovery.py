@@ -27,6 +27,8 @@ from .util.github_request_outcome import DeliveryCertainty, GitHubRequestError, 
 
 logger = get_logger(__name__)
 _PAGE_SIZE = 100
+# Full job records include steps; maximum-sized pages can exceed GitHub's deadline.
+_JOB_PAGE_SIZE = 10
 
 
 @dataclass(frozen=True)
@@ -120,15 +122,20 @@ def _mapping(value: object) -> dict:
     return value
 
 
-def _pages(api: Any, path: str, key: str, **query: object) -> list[dict]:
+def _pages(api: Any, path: str, key: str, *, page_size: int = _PAGE_SIZE, **query: object) -> list[dict]:
     items: list[dict] = []
     seen: set[int] = set()
+    expected_total: int | None = None
     for page in range(1, 1001):
-        payload = _mapping(api(path, verb="GET", query={**query, "per_page": _PAGE_SIZE, "page": page}))
+        payload = _mapping(api(path, verb="GET", query={**query, "per_page": page_size, "page": page}))
         entries = payload.get(key)
         total = payload.get("total_count")
         if not isinstance(entries, list) or (total is not None and (type(total) is not int or total < 0)):
             raise ValueError("incomplete_native_inventory")
+        if page == 1:
+            expected_total = total
+        elif total != expected_total:
+            raise ValueError("changing_native_inventory")
         for entry in entries:
             item = _mapping(entry)
             identity = _positive(item.get("id"))
@@ -143,7 +150,7 @@ def _pages(api: Any, path: str, key: str, **query: object) -> list[dict]:
                 return items
             if not entries:
                 raise ValueError("incomplete_native_inventory")
-        elif len(entries) < _PAGE_SIZE:
+        elif len(entries) < page_size:
             return items
     raise ValueError("native_inventory_limit")
 
@@ -178,7 +185,7 @@ def _validate_run(item: dict, metadata: dict, repository: str, pr_number: int, e
 
 
 def _native_jobs(api: Any, repository: str, run_id: int, attempt: int, expected_head: str) -> tuple[NativeCIJob, ...]:
-    entries = _pages(api, f"/repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+    entries = _pages(api, f"/repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs", page_size=_JOB_PAGE_SIZE)
     jobs: list[NativeCIJob] = []
     names: set[str] = set()
     for item in entries:

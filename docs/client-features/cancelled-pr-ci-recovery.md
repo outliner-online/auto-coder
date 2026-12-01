@@ -83,6 +83,14 @@ terminal attempt. It reads every job page and repeats current-identity validatio
 at the effect boundary. Obsolete heads, superseded attempts, active execution,
 missing identity and ambiguous selectivity defer recovery.
 
+Native job inventories use 10 records per page because full job records include
+steps and larger pages can exceed the server's response deadline. Every page is still required: the total must stay consistent,
+IDs must be unique, and every job must match the admitted run, attempt and head.
+Workflow-run listings keep their existing 100-record pages. A partial inventory
+or read failure remains unavailable; it never becomes an empty successful result.
+Final repair admission preserves the safe native-read failure reason instead of
+misreporting an unavailable inventory as a disappeared configured workflow.
+
 `CancellationRecoveryStore` retains a SQLite atomic claim before the selective
 `POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun`. It serializes possible
 effects for the same run across controller processes, and keeps a logical job's
