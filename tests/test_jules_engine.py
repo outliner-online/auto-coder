@@ -1394,6 +1394,7 @@ Maintain the repository.
             patch("auto_coder.jules_engine.os.path.isdir", return_value=True),
             patch("auto_coder.jules_engine.glob.glob", return_value=[str(tmp_path / "prompt.md")]),
             patch("auto_coder.jules_engine.new_work_allowed", return_value=True),
+            patch("auto_coder.managed_prompts.recover_original_task", side_effect=lambda task, _repo, _session: task),
             patch("builtins.open", return_value=file_context),
         ):
             check_and_start_recurrent_jules_tasks("caller/other-repo")
