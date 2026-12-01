@@ -4469,3 +4469,16 @@ schemas. The independent historical artifact fence remains observable through
 `pr.speculative-jules-merge-authority` immediately before merge. Focused
 coverage is in `tests/test_retired_jules_pr_noninterference.py` and the final
 boundary coverage in `tests/test_speculative_jules_lifecycle.py`.
+
+## Cancelled jobs with a proven GitHub deadline
+
+Repair admission retains the native `cancelled` result but accepts an exact
+GitHub maximum-execution-time annotation joined to the current job/run/attempt.
+The existing `pr.ci-repair-request` event records the admitted native check in
+`ci_failure_identities`, while `delivery_confirmed=true` still reports only
+provider delivery and `ci_success=false` remains explicit. The bounded provider
+feedback includes the deadline reason, run, attempt and job; native merge status
+is unchanged. The generic dashboard detail renderer and stage schema therefore
+need no new success state. Run `bash scripts/test.sh --ci-tests-only
+tests/test_ci_cancelled_timeout_evidence.py tests/test_ci_repair_feedback.py`
+for exact evidence, refusal races and native continuation/durable-journal proof.

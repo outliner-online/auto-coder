@@ -21,11 +21,18 @@ from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDelive
 from auto_coder.codex_work_accounting import CodexWorkAccounting
 from auto_coder.execution_trace import Outcome, TraceCollector, get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from tests.test_ci_cancelled_timeout_evidence import TimeoutRepairAPI
 from tests.test_dashboard_observability import _mounted_detail
 from tests.test_legacy_review_source_evidence import ordinary  # noqa: F401
 from tests.test_scoped_review_followup import HEAD, PR, REPO
 
 pytestmark = pytest.mark.pr_repair_contract
+
+
+@pytest.fixture(autouse=True)
+def isolated_ci_feedback_runtime(tmp_path, monkeypatch):
+    """Keep controller runtime overrides from sharing durable test ownership."""
+    monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(tmp_path / "runtime"))
 
 
 @dataclass
@@ -95,10 +102,7 @@ def native_ci_repair(ordinary, monkeypatch) -> NativeCIRepairHarness:
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
     github.token = "controlled-github-token"
     api = NativeCITransport()
-    monkeypatch.setattr(
-        "auto_coder.ci_repair_authority.get_ghapi_client",
-        lambda _token, **_transport_options: api,
-    )
+    monkeypatch.setattr("auto_coder.ci_repair_authority.get_ghapi_client", lambda _token, **_kwargs: api)
     clients: list[CodexCloudClient] = []
     initialize = CodexCloudClient.__init__
 
@@ -184,6 +188,65 @@ def test_cancelled_ci_alone_cannot_create_a_native_repair_request(native_ci_repa
     assert not harness.journal.exists()
     assert harness.operations() == operations
     harness.github.add_comment_to_pr.assert_not_called()
+
+
+def test_cancelled_job_timeout_reaches_native_followup_and_mounted_detail(native_ci_repair, monkeypatch):
+    class FeedbackTimeoutAPI(TimeoutRepairAPI):
+        def __init__(self):
+            super().__init__()
+            self.pr["number"] = PR
+            self.run["pull_requests"][0]["number"] = PR
+
+        def __call__(self, path, *, verb, query=None):
+            if path == f"/repos/{REPO}/pulls/{PR}":
+                assert verb == "GET"
+                self.requests.append(path)
+                return deepcopy(self.pr)
+            return super().__call__(path, verb=verb, query=query)
+
+    harness = native_ci_repair
+    api = FeedbackTimeoutAPI()
+    monkeypatch.setattr("auto_coder.ci_repair_authority.get_ghapi_client", lambda _token, **_kwargs: api)
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", PR, origin="durable-invalidation-worker"):
+        result = harness.submit()
+    assert result.delivered, result.actions
+    harness.wham.send_follow_up.assert_called_once()
+    records = _load_pending_followups(harness.journal)
+    assert len(records) == 1
+    record = next(iter(records.values()))
+    assert (record.status, record.repair_pr_number, record.repair_head_sha) == (FollowUpDeliveryOutcome.DELIVERED.value, PR, HEAD)
+    assert re.fullmatch(r"ci-repair:[0-9a-f]{64}", record.logical_identity)
+    assert f"/repos/{REPO}/check-runs/101/annotations" in api.requests
+    assert f"/repos/{REPO}/actions/runs/300/attempts/1/jobs" in api.requests
+    prompt = harness.wham.send_follow_up.call_args.kwargs["prompt"]
+    assert '"repair_reason": "GitHub job exceeded maximum execution time (1800 seconds)"' in prompt
+    assert '"run_id": "300"' in prompt
+    assert '"attempt": 1' in prompt
+    assert '"job_id": 1' in prompt
+    assert '"conclusion": "cancelled"' in prompt
+    assert '"repair_trigger": true' in prompt
+    assert "check:15368:101" in prompt
+    assert "Stale caller-only failure" not in prompt
+    assert HEAD in prompt
+
+    snapshot = collector.get_snapshot(repository=REPO, item_type="pr", item_number=PR)
+    events = [event for event in snapshot.events if (event.facts or {}).get("ci_request_identity") == record.logical_identity]
+    assert len(events) == 1
+    event = events[0]
+    assert event.outcome == Outcome.ACCEPTED_HANDOFF.value
+    assert event.facts["head_sha"] == HEAD
+    assert event.facts["ci_failure_identities"] == ["check:15368:101"]
+    assert event.facts["ci_success"] is False
+    with patch("auto_coder.dashboard.ui") as ui:
+        diagram = _mounted_detail(ui, "pr", PR)
+    assert "CI repair delivery" in diagram
+    rendered = "\n".join(str(call.kwargs.get("rows", [])) for call in ui.table.call_args_list)
+    assert record.logical_identity in rendered
+    assert "check:15368:101" in rendered
+    assert HEAD in rendered
+    harness.github.merge_pull_request.assert_not_called()
 
 
 def test_new_ci_failure_identity_cannot_bypass_unknown_native_work(native_ci_repair):

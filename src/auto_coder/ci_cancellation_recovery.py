@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from .github_ci_observer import ci_effect_authority, end_ci_read_phase
+from .github_controller_auth import ControllerAuthError
 from .github_request_governor import GitHubRequestGovernor
 from .logger_config import get_logger
 from .util.gh_cache import get_ghapi_client
@@ -357,12 +358,21 @@ def _final_identity_current(api: Any, repository: str, pr_number: int, expected_
         return False
 
 
-def _selective_write_client(token: str, read_api: Any) -> Any:
-    """Use the existing governor without waiting after final identity reads."""
+def _selective_write_client(github_client: Any, repository: str, read_api: Any) -> Any:
+    """Keep renewable repository auth and nonblocking final-write admission."""
     admission, observation = boundary_hooks()
     governor = getattr(admission, "__self__", None)
+    if callable(getattr(type(github_client), "api_for", None)):
+        return github_client.api_for(
+            repository,
+            required_permissions={"actions": "write"},
+            subsystem="github-ci-cancellation-recovery",
+            extra_headers={"Cache-Control": "no-cache"},
+            admission_hook=governor.admit if isinstance(governor, GitHubRequestGovernor) else None,
+            observation_hook=observation,
+        )
     if isinstance(governor, GitHubRequestGovernor):
-        return get_ghapi_client(token, admission_hook=governor.admit, observation_hook=observation, extra_headers={"Cache-Control": "no-cache"})
+        return get_ghapi_client(github_client.token, admission_hook=governor.admit, observation_hook=observation, extra_headers={"Cache-Control": "no-cache"})
     return read_api
 
 
@@ -371,7 +381,10 @@ def recover_cancelled_jobs(github_client: Any, repository: str, pr_number: int, 
     if not policies:
         return _result("disabled", "no_enabled_workflow")
     try:
-        api = get_ghapi_client(github_client.token, extra_headers={"Cache-Control": "no-cache"})
+        if callable(getattr(type(github_client), "api_for", None)):
+            api = github_client.api_for(repository, required_permissions={"actions": "read", "pull_requests": "read"}, subsystem="github-ci-cancellation-recovery", extra_headers={"Cache-Control": "no-cache"})
+        else:
+            api = get_ghapi_client(github_client.token, extra_headers={"Cache-Control": "no-cache"})
     except Exception:
         return _result("deferred", "repository_client_unavailable")
     claims = store or CancellationRecoveryStore()
@@ -408,8 +421,13 @@ def recover_cancelled_jobs(github_client: Any, repository: str, pr_number: int, 
                 try:
                     # GhApi's cached client routes this POST through the same
                     # repository credential and shared request governor.
-                    write_api = _selective_write_client(github_client.token, api)
+                    write_api = _selective_write_client(github_client, repository, api)
                     write_api(f"/repos/{repository}/actions/jobs/{job.job_id}/rerun", verb="POST", data={"enable_debug_logging": False})
+                except ControllerAuthError:
+                    # Credential selection precedes the selective request; no
+                    # rerun effect can exist when that selection fails.
+                    claims.finish(claim.claim_id, "not_sent")
+                    return _result("deferred", "repository_credential_unavailable", run, job, claim.claim_id)
                 except GitHubRequestError as exc:
                     if exc.outcome.delivery is DeliveryCertainty.DEFINITELY_NOT_SENT:
                         claims.finish(claim.claim_id, "not_sent")
