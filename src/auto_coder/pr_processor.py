@@ -6250,7 +6250,7 @@ def _dispatch_confirmed_effective_correction(
     return result, facts
 
 
-def _pin_retained_review_publisher(repo_name: str, pr_number: int, head_sha: str, result: Optional[AdversarialValidationResult] = None) -> Optional[ReviewerAppIdentity]:
+def _pin_retained_review_publisher(repo_name: str, pr_number: int, head_sha: str, result: Optional[AdversarialValidationResult] = None, *, bind: bool = True) -> Optional[ReviewerAppIdentity]:
     """Keep an ordinary pending review bound to its producing App."""
     store = EffectiveDecisionStore(repo_name)
     retained = store.load(pr_number)
@@ -6271,7 +6271,10 @@ def _pin_retained_review_publisher(repo_name: str, pr_number: int, head_sha: str
         raise DecisionRetentionError("Retained ordinary publisher identity is unavailable") from exc
     if type(identity.app_id) is not int or identity.app_id <= 0 or not isinstance(identity.login, str) or not identity.login.strip():
         raise DecisionRetentionError("Retained ordinary publisher identity is unavailable")
-    store.pin_publication_publisher(retained, identity.app_id)
+    if bind:
+        store.pin_publication_publisher(retained, identity.app_id)
+    elif type(retained.publication_publisher_app_id) is not int or retained.publication_publisher_app_id not in (0, identity.app_id):
+        raise DecisionRetentionError("Retained ordinary publisher identity changed")
     return identity
 
 
@@ -6281,26 +6284,35 @@ def _pr_automation_new_effect_refusal(github_client: Any, repo_name: str, pr_num
 
 
 def _publish_effective_review(repo_name: str, pr_number: int, head_sha: str, result: AdversarialValidationResult, authority: Optional[ApprovalAuthority], *, github_client: Any = None) -> Any:
-    """Publish the effective review; an approval carries its last pre-send authority check."""
+    """Publish the review and retain uncertainty only after a possible send."""
+    store = EffectiveDecisionStore(repo_name)
+    before = store.load(pr_number)
     publisher = _pin_retained_review_publisher(repo_name, pr_number, head_sha, result)
+    pinned = store.load(pr_number) if publisher is not None else None
+    fresh_binding = (
+        before is not None
+        and pinned is not None
+        and before.publication_producer == pinned.publication_producer
+        and type(before.publication_identity_version) is int
+        and before.publication_identity_version == 1
+        and type(before.publication_publisher_app_id) is int
+        and before.publication_publisher_app_id == 0
+    )
     client = github_client or _controller_feedback_client.get() or GitHubClient.get_instance()
 
     def new_effect_authorizer() -> str:
         return _pr_automation_new_effect_refusal(client, repo_name, pr_number)
 
-    if authority is None:
-        if publisher is None:
-            return publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=new_effect_authorizer)
-        return publish_adversarial_review(repo_name, pr_number, head_sha, result, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
     with contextlib.ExitStack() as ordering:
-        if result.allows_auto_merge:
-            # An APPROVE can be sent: hold the accepted-state lifecycle's transition fence from the
-            # authority check through transmission, so a newly accepted finding either precedes
-            # (and refuses) the approval or follows it.
+        if authority is not None and result.allows_auto_merge:
+            # Keep accepted-state transitions ordered with the final APPROVE check.
             ordering.enter_context(authority.transition_fence())
-        if publisher is None:
-            return publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, new_effect_authorizer=new_effect_authorizer)
-        return publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
+        publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
+        if fresh_binding and publication.success is False and publication.definitely_not_sent is True:
+            assert pinned is not None
+            store.release_untransmitted_publisher(pinned)
+            logger.bind(repository=repo_name, target=str(pr_number), attempt_id=result.attempt_id, head_sha=head_sha).info("Released a fresh ordinary publisher binding after a confirmed pre-send failure")
+        return publication
 
 
 def _authentic_root_threads(repo_name: str, state: ClaimedReviewThreadGateState) -> Sequence[ClaimedReviewThread]:
@@ -7896,7 +7908,7 @@ def _coordinate_pr_review(
                         # lost; record it as pending until reconciliation (below)
                         # observes the actual durable outcome, rather than
                         # asserting a confirmed publication that may not exist.
-                        record_effect(review_target, active_review_id, "pending", {"phase": "publication", "reason": publication.reason})
+                        record_effect(review_target, active_review_id, "pending", {"phase": "publication", "reason": publication.reason, "definitely_not_sent": publication.definitely_not_sent is True})
                         publication_confirmed, reconciliation_error = _reconcile_failed_adversarial_publication(
                             github_client,
                             repo_name,
@@ -7929,14 +7941,20 @@ def _coordinate_pr_review(
                             reconciliation_suffix = f"; reconciliation failed: {reconciliation_error}" if reconciliation_error else ""
                             actions.append(f"Adversarial review publication blocked PR #{pr_number}: {publication.reason}{reconciliation_suffix}")
                             logger.warning(f"Adversarial review publication blocked PR #{pr_number}: {publication.reason}{reconciliation_suffix}")
-                            _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.FAILED, {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "reason": publication.reason, "phase": "publication"})
+                            _record_pr_stage(
+                                pr_number,
+                                "pr.adversarial-validation",
+                                f"pr#{pr_number} adversarial validation",
+                                Outcome.FAILED,
+                                {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "reason": publication.reason, "phase": "publication", "definitely_not_sent": publication.definitely_not_sent is True},
+                            )
                             # An ordinary publication failure must not erase the
                             # already-retained semantic review report (REQ-006).
                             record_effect(
                                 review_target,
                                 active_review_id,
                                 "unknown" if reconciliation_error else "failed",
-                                {"phase": "reconciliation", "reason": publication.reason, "reconciliation_error": reconciliation_error},
+                                {"phase": "reconciliation", "reason": publication.reason, "reconciliation_error": reconciliation_error, "definitely_not_sent": publication.definitely_not_sent is True},
                             )
                             return actions
                     else:

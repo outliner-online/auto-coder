@@ -167,8 +167,10 @@ same publisher before it can send. A matching App can resume ordinary recovery;
 a changed, unavailable, malformed or legacy-unknown publisher leaves the saved
 decision PENDING without a new review, repair handoff, reviewer invocation or
 merge. Missing canonical publication intents do not waive this check. A changed head
-also cannot discard an unknown or attempted pending publication; only a new
-version-1 decision that has not reached its pre-send binding is known unsent.
+also cannot discard an unknown or attempted pending publication. A version-1
+decision is known unsent while it has no publisher binding. Admission checks
+validate existing publisher continuity without creating a new binding; only the
+publication call binds the producer.
 
 Existing records without this binding remain version 0; a configuration change
 cannot retroactively assign them to a new App. They require independently
@@ -183,3 +185,32 @@ Discussion changes also cannot discard an uncertain ordinary publication. The
 pre-invalidation check holds it before ledger changes, and the locked store
 refuses a stale clear after another writer binds the publisher. Confirmed and
 provably-unsent ordinary decisions remain eligible for discussion revalidation.
+
+### Publication failures before transmission
+
+The reviewer adapter reports `definitely_not_sent=true` only when that invocation
+has entered neither a native-review POST nor a standalone clarification-comment
+POST. Payload construction errors, including an actionable finding outside the
+PR diff, therefore remain failed reviews without creating uncertain delivery.
+Once either mutation boundary has been entered, a later exception or policy
+refusal cannot claim that nothing was sent.
+
+The controller releases a publisher binding only when this invocation observed
+the exact producer unbound, established the binding, and then received this typed
+no-send result. The locked compare-and-swap preserves the retained verdict,
+ordinary payload, target, attempt and pending handoff. It neither confirms a
+publication nor authorizes correction or merge. Same-head retries can attempt
+publication again; a new head can acquire its own review without inheriting a
+false publication wait.
+
+A later pre-send failure never releases a binding that already existed when the
+invocation began. Ambiguous transmission, legacy state and concurrent changes
+remain held for their existing recovery path. Missing reviews or canonical
+intents alone are not evidence that an old invocation never sent anything.
+Historical installations without typed delivery evidence require independent,
+producer-specific evidence before an operator can recover their retained state.
+
+The existing failed publication trace and review-history effect include the
+`definitely_not_sent` fact; the failure remains distinct from successful
+publication. Regression coverage is in `tests/test_ordinary_publisher_identity.py`
+and `tests/test_github_app_reviewer.py`.

@@ -428,6 +428,38 @@ class EffectiveDecisionStore:
         except (OSError, ValueError, TypeError) as exc:
             raise DecisionRetentionError("Retained ordinary publisher identity could not be persisted") from exc
 
+    def release_untransmitted_publisher(self, expected: RetainedDecision) -> RetainedDecision:
+        """Release only an exact fresh binding after its invocation proved no send.
+
+        Automatic callers must have observed this producer unbound before entering
+        the publisher. Historical operator recovery needs independent proof about
+        the original invocation; a later pre-send failure cannot settle an older
+        uncertain send. The compare-and-swap preserves concurrent bookkeeping.
+        """
+        if (
+            expected.ordinary_correction is None
+            or expected.publication != PUBLICATION_PENDING
+            or type(expected.publication_identity_version) is not int
+            or expected.publication_identity_version != 1
+            or type(expected.publication_publisher_app_id) is not int
+            or expected.publication_publisher_app_id <= 0
+        ):
+            raise DecisionRetentionError("Retained ordinary publisher release has no bound pending producer")
+        try:
+            with self._locked():
+                state = self._read()
+                raw = state.get(str(expected.pr_number))
+                if raw is None or self._decode(raw) != expected:
+                    raise DecisionRetentionError("Retained ordinary publisher changed before unsent release")
+                released = replace(expected, publication_publisher_app_id=0, updated_at=time.time())
+                state[str(expected.pr_number)] = asdict(released)
+                self._write(state)
+                return released
+        except DecisionRetentionError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise DecisionRetentionError("Retained ordinary publisher unsent release could not be persisted") from exc
+
     def update(self, pr_number: int, **changes: object) -> RetainedDecision:
         previous = self.load(pr_number)
         if previous is None:

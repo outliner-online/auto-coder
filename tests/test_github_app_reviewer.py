@@ -1351,3 +1351,53 @@ def test_publication_diagnostic_does_not_expose_exception_or_cause_text(tmp_path
     assert diagnostic["endpoint"] == "unavailable"
     assert "secret" not in str(diagnostic) + records[-1]["message"] + result.reason
     assert reviewer._client.calls == []
+
+
+def test_invalid_finding_anchor_is_definitively_untransmitted(tmp_path, monkeypatch):
+    replies = auth_responses()[:3] + [response(200, [{"filename": "src/changed.py", "patch": "@@ -1 +1 @@\n-old\n+new"}])]
+    client = RecordingClient(replies)
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+    result = AdversarialValidationResult(result="NEEDS_FIX", findings=[AdversarialValidationFinding(requirement_id="REQ-001", anchor_path="src/not_changed.py")])
+
+    publication = reviewer.publish("owner/repo", 42, "sha-a", result)
+
+    assert publication.success is False
+    assert publication.definitely_not_sent is True
+    assert not any(method == "POST" and "/pulls/42/" in url for method, url, _kwargs in client.calls)
+    assert client.responses == []
+
+
+def test_review_request_entry_never_claims_definitely_unsent(tmp_path, monkeypatch):
+    class UncertainReviewClient(RecordingClient):
+        def request(self, method, url, **kwargs):
+            if method == "POST" and url.endswith("/reviews"):
+                self.calls.append((method, url, kwargs))
+                raise httpx.ReadTimeout("Response unavailable", request=httpx.Request(method, url))
+            return super().request(method, url, **kwargs)
+
+    client = UncertainReviewClient(auth_responses()[:3])
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+
+    publication = reviewer.publish("owner/repo", 42, "sha-a", AdversarialValidationResult(result="PASS"))
+
+    assert publication.success is False
+    assert publication.definitely_not_sent is False
+    assert len([call for call in client.calls if call[0] == "POST" and call[1].endswith("/reviews")]) == 1
+
+
+def test_later_refusal_does_not_erase_an_entered_file_comment(tmp_path, monkeypatch):
+    replies = auth_responses()[:3] + [response(200, [{"filename": "assets/generated.bin", "patch": None}]), response(201, {"id": 81})]
+    client = RecordingClient(replies)
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+    result = AdversarialValidationResult(result="INCONCLUSIVE", unexplained_changes=[ChangeProvenanceItem(paths=["assets/generated.bin"], why_unexplained="No generator input is evident")])
+
+    def refuse_after_comment():
+        return "Target changed after clarification" if any(method == "POST" and url.endswith("/pulls/42/comments") for method, url, _kwargs in client.calls) else ""
+
+    publication = reviewer.publish("owner/repo", 42, "sha-a", result, new_effect_authorizer=refuse_after_comment)
+
+    assert publication.success is False and publication.policy_refusal is True
+    assert publication.definitely_not_sent is False
+    assert len([call for call in client.calls if call[0] == "POST" and call[1].endswith("/pulls/42/comments")]) == 1
+    assert not any(method == "POST" and url.endswith("/reviews") for method, url, _kwargs in client.calls)
+    assert client.responses == []
