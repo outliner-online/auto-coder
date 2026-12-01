@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from auto_coder.adversarial_validator import AdversarialValidationResult
+from auto_coder.adversarial_validator import AdversarialValidationResult, adversarial_validation_comment_marker
 from auto_coder.automation_config import AutomationConfig, CandidateProcessingResult, PRProcessingOutcome
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.dashboard_detail import evidence_rows
@@ -323,10 +323,19 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
     github.get_authenticated_controller_identity.return_value = ControllerIdentity("auto-coder", account_id=1)
     github.get_pr_comments_strict.return_value = []
     github.get_pr_review_threads_strict.return_value = []
+    github.get_pr_reviews_strict.return_value = [
+        {
+            "id": 1,
+            "state": "APPROVED",
+            "body": f"{adversarial_validation_comment_marker(old_head)}\n## PR adversarial validation: PASS\nFormer-head passing review.",
+            "user": {"login": "auto-coder-reviewer[bot]"},
+        }
+    ]
     install_pr_history(github, lambda *_: current_head[0])
 
     merge_handoffs = []
     ci_heads = []
+    review_publications = []
 
     def ci_status(_repo, pr_data, *_args, **_kwargs):
         head = pr_data["head"]["sha"]
@@ -343,6 +352,11 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
         summary="controlled current-head review",
         findings=[],
     )
+
+    def publish_review(_repo, _number, reviewed_head, result, **_kwargs):
+        event = "APPROVE" if result.result == "PASS" else "COMMENT"
+        review_publications.append((reviewed_head, result.result, event))
+        return ReviewPublicationResult(True, event, "")
 
     async def scenario():
         await engine.invalidate_entity(REPO, "pr", PR.number)
@@ -361,7 +375,7 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
             current_head[0] = new_head
             slots.release(occupying)
             for _ in range(400):
-                review_blocked = not current_review_passes and publish.called
+                review_blocked = not current_review_passes and bool(review_publications)
                 if new_head in ci_heads and (merge_handoffs or review_blocked or engine.invalidations.pending_count(REPO) == 0):
                     break
                 await asyncio.sleep(0.005)
@@ -383,21 +397,27 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
             "auto_coder.pr_processor._get_adversarial_validation_eligibility",
             return_value=SimpleNamespace(is_applicable=True, lookup_error="", issue_numbers=(99,)),
         ),
+        patch(
+            "auto_coder.pr_processor.resolve_reviewer_app_identity",
+            return_value=SimpleNamespace(matches_login=lambda login: login == "auto-coder-reviewer[bot]"),
+        ),
         patch("auto_coder.pr_processor.isolated_pr_head_worktree", return_value=_simulated_pr_review_worktree(tmp_path / "review", new_head)),
-        patch("auto_coder.pr_processor.run_adversarial_validation", return_value=review_result),
-        patch("auto_coder.pr_processor.publish_adversarial_review", return_value=ReviewPublicationResult(True, "APPROVE", "")) as publish,
+        patch("auto_coder.pr_processor.run_adversarial_validation", return_value=review_result) as run_review,
+        patch("auto_coder.pr_processor.publish_adversarial_review", side_effect=publish_review),
         patch("auto_coder.pr_processor._merge_pr", side_effect=merge_stage),
     ):
         asyncio.run(scenario())
 
     assert new_head in ci_heads
     assert old_head not in ci_heads
+    if current_ci_passes:
+        run_review.assert_called_once()
+        assert review_publications == [(new_head, "PASS" if current_review_passes else "NEEDS_FIX", "APPROVE" if current_review_passes else "COMMENT")]
+    else:
+        run_review.assert_not_called()
+        assert review_publications == []
     if current_ci_passes and current_review_passes:
         assert merge_handoffs == [(PR.number, new_head)], "ordinary downstream merge stage receives the new SHA exactly once"
     else:
         assert merge_handoffs == []
-        if not current_ci_passes:
-            publish.assert_not_called()
-        else:
-            assert publish.call_count >= 1
-            assert all(call.args[2] == new_head for call in publish.call_args_list)
+        assert not any(event == "APPROVE" for _head, _result, event in review_publications)
