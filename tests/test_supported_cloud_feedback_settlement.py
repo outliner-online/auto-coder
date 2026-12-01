@@ -22,7 +22,8 @@ FINDING = "### Auto-Coder adversarial finding\n\nPreserve accepted correction ev
 
 @pytest.mark.parametrize("provider_name", ["codex-cloud", "claude-routine"])
 @pytest.mark.parametrize("boundary", ["record-acceptance", "after-serialization"])
-def test_supported_correction_settles_after_authority_change_without_resend(tmp_path, monkeypatch, provider_name, boundary):
+@pytest.mark.parametrize("entrypoint", ["ordinary", "adversarial"])
+def test_supported_correction_settles_after_authority_change_without_resend(tmp_path, monkeypatch, provider_name, boundary, entrypoint):
     """A provider acceptance survives stale authority and settles on reentry."""
     from auto_coder.pr_no_commit_recovery import NoCommitRecovery
 
@@ -145,7 +146,24 @@ def test_supported_correction_settles_after_authority_change_without_resend(tmp_
         "user": {"login": "implementer"},
     }
 
-    first = processor._delegate_cloud_review_thread_repair(REPOSITORY, pr_data, github_client=github, unresolved_threads=(thread,))
+    def invoke():
+        if entrypoint == "ordinary":
+            return processor._delegate_cloud_review_thread_repair(
+                REPOSITORY,
+                pr_data,
+                github_client=github,
+                unresolved_threads=(thread,),
+            )
+        return processor._send_adversarial_validation_feedback_to_cloud_task(
+            REPOSITORY,
+            pr_data,
+            HEAD,
+            "NEEDS_FIX\n" + FINDING,
+            github,
+            (FINDING,),
+        )
+
+    first = invoke()
     state = json.loads(state_path.read_text())
     assert sends == ["post" if provider_name == "codex-cloud" else "cli"]
     assert changed
@@ -156,7 +174,7 @@ def test_supported_correction_settles_after_authority_change_without_resend(tmp_
     assert not getattr(first, "delivered", False)
     assert publications == []
 
-    processor._delegate_cloud_review_thread_repair(REPOSITORY, pr_data, github_client=github, unresolved_threads=(thread,))
+    invoke()
     settled = json.loads(state_path.read_text())
     identity = processor._review_feedback_identity(f"{REPOSITORY}#{PR_NUMBER}:{provider_name}:{task_id}:", thread, 0)
     assert sends == ["post" if provider_name == "codex-cloud" else "cli"]
