@@ -1392,6 +1392,7 @@ Maintain the repository.
             patch("auto_coder.util.gh_cache.get_caching_client", return_value=httpx.Client(transport=httpx.MockTransport(github_handler))),
             patch("auto_coder.jules_engine.os.path.isdir", return_value=True),
             patch("auto_coder.jules_engine.glob.glob", return_value=[str(tmp_path / "prompt.md")]),
+            patch("auto_coder.jules_engine.new_work_allowed", return_value=True),
             patch("builtins.open", return_value=file_context),
         ):
             check_and_start_recurrent_jules_tasks("caller/other-repo")
