@@ -113,8 +113,10 @@ a distinct fingerprint. Both accepted operations can therefore settle against
 their own exact native request/response pair after execution.
 
 Recovery requires the original receipt to match the current repository, Issue
-owner incarnation, task, PR, exact head and head/base branches. Complete native
-turn history must connect the receipt's pre-send assistant baseline and actual
+owner incarnation, task, PR, exact head and head/base branches. The owner's
+registered implementation PR and verified publication attribution establish PR
+ownership; the cloud run's accumulated PR-discovery list may still be empty.
+Complete native turn history must connect the receipt's pre-send assistant baseline and actual
 message fingerprint to the current failed user/assistant pair. The current task
 must corroborate that failure and have no active work. Successful completion,
 cancellation, a failure belonging to another request, missing history and

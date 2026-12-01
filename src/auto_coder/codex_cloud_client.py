@@ -852,7 +852,10 @@ class CodexCloudClient(CloudTaskClientBase):
                 ):
                     return False
                 runs = [run for run in CloudRunRepository(repair_target.repo_name).list_all() if run.provider == "codex-cloud" and run.task_id == task_id]
-                if len(runs) != 1 or runs[0].issue_number != original.repair_issue_number or runs[0].repo_name != repair_target.repo_name or repair_target.pr_number not in runs[0].pull_request_numbers:
+                # The initial launch record can predate PR discovery. Current
+                # slot membership, incarnation and final verified origin own the
+                # repair binding; its cached PR list is not another authority.
+                if len(runs) != 1 or runs[0].issue_number != original.repair_issue_number or runs[0].repo_name != repair_target.repo_name:
                     return False
                 slots = ImplementationSlotRepository(repair_target.repo_name, 1).snapshot()
                 owner = ImplementationOwner("issue", original.repair_issue_number)

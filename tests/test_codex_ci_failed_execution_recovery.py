@@ -341,3 +341,25 @@ def test_rejected_recovery_retains_its_single_wire_attempt(failed_ci_request):
     assert any("duplicate/overlap guard retained the prior attempt" in action for action in second.actions)
     assert case.harness.wham.send_follow_up.call_count == 2
     assert case.harness.journal.read_bytes() == before
+
+
+def test_recovery_uses_current_slot_when_launch_record_predates_pr_discovery(failed_ci_request):
+    from auto_coder.cloud_run import CloudRunRepository
+
+    case = failed_ci_request
+    runs = CloudRunRepository(REPO)
+    run = runs.list_for_issue(9)[0]
+    runs.save(replace(run, pull_request_numbers=[]))
+
+    result = case.harness.submit()
+
+    assert result.delivered
+    assert any("Accepted bounded CI execution-recovery request" in action for action in result.actions)
+    assert case.harness.wham.send_follow_up.call_count == 2
+    records = json.loads(case.harness.journal.read_text())
+    assert len(records) == 2
+    assert records[case.original_key] == case.original_record
+    recovered = next(record for record in records.values() if record["logical_identity"] == case.recovery)
+    assert recovered["repair_pr_number"] == PR
+    assert recovered["repair_owner_incarnation"] == case.harness.incarnation
+    assert runs.list_for_issue(9)[0].pull_request_numbers == []
