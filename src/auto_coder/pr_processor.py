@@ -76,7 +76,7 @@ from .controller_git_identity import resolve_controller_git_identity
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
 from .deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStateError, DeferredPRValidationStore, deferred_validation_policy_identity
 from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
-from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, publish_review_changes, resume_pending_review_publication
+from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, publish_review_changes, published_review_correction_for_head, resume_pending_review_publication
 from .effective_decision_application import (
     HANDOFF_DISPATCHED,
     HANDOFF_PENDING,
@@ -2636,12 +2636,14 @@ class CloudReviewRepairResult(list[str]):
         acknowledged_no_actionable_feedback: bool = False,
         completed_no_actionable_feedback: bool = False,
         settled_no_actionable_feedback: bool = False,
+        no_pending_feedback: bool = False,
     ) -> None:
         super().__init__(values)
         self.diagnostic_reason = diagnostic_reason
         self.acknowledged_no_actionable_feedback = acknowledged_no_actionable_feedback
         self.completed_no_actionable_feedback = completed_no_actionable_feedback
         self.settled_no_actionable_feedback = settled_no_actionable_feedback
+        self.no_pending_feedback = no_pending_feedback
         self.wait_reason = wait_reason
         self.delivered = delivered
         self.deferred = deferred
@@ -6565,6 +6567,27 @@ def _reconcile_deferred_validation_publication(
     return False
 
 
+def _published_reviewer_correction_applies(github_client: Any, repo_name: str, pr_data: dict) -> bool:
+    """Bind a confirmed correction to this live candidate for review admission only."""
+    pr_number = int(pr_data["number"])
+    expected_head = pr_data.get("head") or {}
+    expected_base = pr_data.get("base") or {}
+    # Ordinary receipt waits without our own publication need no additional
+    # GitHub observation and must preserve their existing routing diagnostics.
+    record = published_review_correction_for_head(
+        repository=repo_name,
+        pr_number=pr_number,
+        head_ref=expected_head.get("ref", ""),
+        head_sha=expected_head.get("sha", ""),
+        root=lambda: _pr_validation_repository_cwd(repo_name),
+    )
+    if record is None:
+        return False
+    current = _strict_pull_request_target(github_client, repo_name, pr_number)
+    head = current["head"]
+    return current.get("number") == pr_number and (head.get("repo") or {}).get("full_name") == repo_name and (head.get("sha"), head.get("ref"), current["base"].get("sha")) == (expected_head.get("sha"), expected_head.get("ref"), expected_base.get("sha"))
+
+
 def _coordinate_pr_review(
     github_client: Any,
     repo_name: str,
@@ -6681,6 +6704,7 @@ def _coordinate_pr_review(
     acknowledged_repair_threads: Tuple[ReviewThread, ...] = ()
     completed_repair_threads: Tuple[ReviewThread, ...] = ()
     settled_repair_threads: Tuple[ReviewThread, ...] = ()
+    published_reviewer_repair_threads: Tuple[ReviewThread, ...] = ()
     current_head_unreviewed = False
     reviewer_login = ""
     claimed_review_threads: Sequence[Any] = ()
@@ -6841,6 +6865,23 @@ def _coordinate_pr_review(
                         # Current native task settlement permits examination of this
                         # head without claiming discarded historical work completed.
                         settled_repair_threads = repair_threads
+                    if (
+                        current_head_unreviewed
+                        and not force_admission_eligible
+                        and not pending_provenance
+                        and not (acknowledged_repair_threads or completed_repair_threads or settled_repair_threads)
+                        and repair_result.deferred
+                        and not repair_result.delivered
+                        and not repair_result.wait_reason
+                        and repair_result.no_pending_feedback
+                        and all(not thread.is_resolved and not thread.comments_truncated and thread.comments for thread in repair_threads)
+                    ):
+                        try:
+                            if _published_reviewer_correction_applies(github_client, repo_name, pr_data):
+                                published_reviewer_repair_threads = repair_threads
+                        except Exception as exc:
+                            _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, f"published reviewer correction evidence is unavailable: {exc}")
+                            return actions
                     if repair_result.deferred and processing_status is not None:
                         processing_status.error = None
                         processing_status.outcome = PRProcessingOutcome.DEFERRED
@@ -6857,7 +6898,7 @@ def _coordinate_pr_review(
                     if repair_result.local_phase in {"completed_no_change", "awaiting_validation"} and adv_enabled:
                         _verify_pending_local_correction(github_client, repo_name, pr_data, config, actions, processing_status, retry_failed=force_adversarial_validation)
                         return actions
-            if not force_admission_eligible and not acknowledged_repair_threads and not completed_repair_threads and not settled_repair_threads:
+            if not force_admission_eligible and not acknowledged_repair_threads and not completed_repair_threads and not settled_repair_threads and not published_reviewer_repair_threads:
                 return actions
             if completed_repair_threads:
                 actions.append(f"Continuing to first current-head adversarial validation for PR #{pr_number} after completed cloud review repairs; ordinary unresolved threads remain merge blockers")
@@ -6883,6 +6924,19 @@ def _coordinate_pr_review(
                         "effect": "settled-cloud-task-reassessment",
                         "examined_head": head_sha_for_gate,
                         "blocking_thread_ids": [thread.id for thread in settled_repair_threads],
+                    },
+                )
+            elif published_reviewer_repair_threads:
+                actions.append(f"Continuing to independent current-head validation for PR #{pr_number} after a published reviewer correction; ordinary unresolved threads remain merge blockers")
+                _record_pr_stage(
+                    pr_number,
+                    "pr.review-thread-gate",
+                    f"pr#{pr_number} review-thread gate",
+                    Outcome.DEFERRED,
+                    {
+                        "effect": "published-reviewer-correction-reassessment",
+                        "examined_head": head_sha_for_gate,
+                        "blocking_thread_ids": [thread.id for thread in published_reviewer_repair_threads],
                     },
                 )
             elif acknowledged_repair_threads:
@@ -7104,6 +7158,8 @@ def _coordinate_pr_review(
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged completed repairs; ordinary unresolved threads remain merge blockers")
                     elif settled_repair_threads and post_codex_thread_state.blocking_unresolved == settled_repair_threads:
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged retained historical feedback; ordinary unresolved threads remain merge blockers")
+                    elif published_reviewer_repair_threads and post_codex_thread_state.blocking_unresolved == published_reviewer_repair_threads:
+                        actions.append(f"Continuing to independent current-head validation for PR #{pr_number} after Codex review confirmed unchanged discussion of a published reviewer correction; ordinary unresolved threads remain merge blockers")
                     elif acknowledged_repair_threads and post_codex_thread_state.blocking_unresolved == acknowledged_repair_threads:
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged acknowledged repairs; ordinary unresolved threads remain merge blockers")
                     else:
@@ -11201,6 +11257,7 @@ def _deliver_cloud_review_thread_feedback(
             acknowledged_no_actionable_feedback=acknowledged_no_actionable_feedback,
             completed_no_actionable_feedback=completed_no_actionable_feedback,
             settled_no_actionable_feedback=settled_no_actionable_feedback,
+            no_pending_feedback=bool(unresolved_threads) and all(not thread.is_resolved and not thread.comments_truncated and thread.comments for thread in unresolved_threads) and not any(identity.startswith(prefix) for identity in indeterminate),
         )
 
     blocked = [(thread, comment, identity) for thread, comment, identity in pending if identity in indeterminate]

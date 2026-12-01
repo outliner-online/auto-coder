@@ -119,6 +119,17 @@ without declaring the missing correction complete. Ordinary thread closure and
 merge restrictions remain unchanged. Its deferred trace uses
 `effect=settled-cloud-task-reassessment`.
 
+## Current-head review after controller-published reviewer corrections
+
+A successfully published reviewer correction has its own independent-review
+obligation even when an ordinary discussion has no newly actionable feedback.
+The [editable reviewer publication contract](editable-pr-reviewers.md#independent-review-after-publication-with-ordinary-threads-still-open)
+uses the retained publication and exact candidate lineage for admission only.
+It preserves ambiguous same-author replies, delivery receipts, post-Codex
+snapshot checks and the final unresolved-thread merge restriction. This route
+emits `effect=published-reviewer-correction-reassessment` separately from cloud
+completion or acknowledged-repair admission.
+
 ## Reusable closure status reply
 
 Each independent `ADDRESSED` decision carries a deterministic binding to the

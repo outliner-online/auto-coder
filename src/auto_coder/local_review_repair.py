@@ -668,6 +668,21 @@ class LocalReviewRepairStore:
                     return record
         return None
 
+    def get_awaiting_review_validation(self, request: LocalReviewRepairRequest) -> Optional[LocalReviewRepairRecord]:
+        """Read a confirmed reviewer correction for this PR branch without consuming it."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT attempt_id, feedback_json FROM local_review_repair_attempts " "WHERE repository=? AND pr_number=? AND head_ref=? AND phase='awaiting_validation' " "ORDER BY updated_at DESC",
+                (request.repository, request.pr_number, request.head_ref),
+            ).fetchall()
+        for attempt_id, feedback_json in rows:
+            identities = json.loads(feedback_json)
+            if identities and all(isinstance(value, str) and value.startswith("review-output:") for value in identities):
+                record = self.get(request, str(attempt_id))
+                if record is not None and record.phase == "awaiting_validation" and record.head_ref == request.head_ref:
+                    return record
+        return None
+
     def get_publication_pending(self, request: LocalReviewRepairRequest) -> Optional[LocalReviewRepairRecord]:
         """Return retained publication work for this PR without admitting a new claim."""
         with self._connect() as connection:
