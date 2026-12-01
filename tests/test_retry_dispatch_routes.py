@@ -61,6 +61,42 @@ def test_local_retry_claims_before_real_invocation_and_completed_replay_does_not
     )
 
 
+def test_claude_retry_alias_claims_once_and_replay_repairs_same_receipt(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    github = MagicMock()
+    authority = owned_authority()
+    client = MagicMock()
+    client.fire_routine.return_value = ("session-routes", "https://example.test/session-routes")
+    with patch("auto_coder.claude_routine_client.ClaudeRoutineClient", return_value=client), patch("auto_coder.issue_processor.get_commit_log", return_value=""):
+        first = _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=authority)
+        replay = _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=authority)
+
+    assert "session-routes" in first[-1]
+    assert "already accepted" in replay[0]
+    client.fire_routine.assert_called_once()
+    assert CloudManager("owner/repo").get_binding(41).task_id == "session-routes"
+
+
+def test_claude_stale_retry_replay_preserves_newer_accepted_pointer(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    github = MagicMock()
+    client = MagicMock()
+    client.fire_routine.side_effect = [("session-1", "url-1"), ("session-2", "url-2")]
+    first_authority = owned_authority(request_id="request-1", attempt_id="attempt-1")
+    with patch("auto_coder.claude_routine_client.ClaudeRoutineClient", return_value=client), patch("auto_coder.issue_processor.get_commit_log", return_value=""):
+        _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)
+        second_authority = owned_authority(request_id="request-2", attempt_id="attempt-2")
+        _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=second_authority)
+        replay = _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)
+
+    assert CloudManager("owner/repo").get_binding(41).task_id == "session-2"
+    assert "historical" in replay[0]
+    assert "newer accepted retry remains current" in replay[0]
+    assert RetryDispatchRepository("owner/repo").get("request-1").external_id == "session-1"
+    assert RetryDispatchRepository("owner/repo").get("request-2").external_id == "session-2"
+    assert client.fire_routine.call_count == 2
+
+
 @pytest.mark.parametrize("selector", [_process_issue_cloud_backend, _process_issue_high_score_cloud])
 @pytest.mark.parametrize(
     ("backend_type", "adapter"),
