@@ -80,6 +80,7 @@ class NativeCIRepairHarness:
     github: MagicMock
     wham: MagicMock
     api: NativeCITransport
+    factory_calls: list[tuple[str, str, dict[str, str]]]
     clients: list[CodexCloudClient]
     incarnation: str
 
@@ -102,7 +103,13 @@ def native_ci_repair(ordinary, monkeypatch) -> NativeCIRepairHarness:
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
     github.token = "controlled-github-token"
     api = NativeCITransport()
-    monkeypatch.setattr("auto_coder.ci_repair_authority.get_ghapi_client", lambda _token, **_kwargs: api)
+    factory_calls: list[tuple[str, str, dict[str, str]]] = []
+
+    def get_native_ci_client(token: str, *, subsystem: str, extra_headers: dict[str, str]) -> NativeCITransport:
+        factory_calls.append((token, subsystem, extra_headers))
+        return api
+
+    monkeypatch.setattr("auto_coder.ci_repair_authority.get_ghapi_client", get_native_ci_client)
     clients: list[CodexCloudClient] = []
     initialize = CodexCloudClient.__init__
 
@@ -111,7 +118,7 @@ def native_ci_repair(ordinary, monkeypatch) -> NativeCIRepairHarness:
         clients.append(client)
 
     monkeypatch.setattr(CodexCloudClient, "__init__", capture_client)
-    return NativeCIRepairHarness(github, wham, api, clients, incarnation)
+    return NativeCIRepairHarness(github, wham, api, factory_calls, clients, incarnation)
 
 
 @pytest.mark.parametrize("change", ["attempt", "check"])
@@ -138,6 +145,10 @@ def test_changed_current_ci_failure_delivers_new_native_request_on_same_head(nat
     assert len(harness.clients) == 2 and harness.clients[0] is not harness.clients[1]
     assert first in records.values()
     assert harness.api.reads == ["workflows", "checks"] * 2
+    assert harness.factory_calls == [
+        ("controlled-github-token", "github-ci-observer", {"Cache-Control": "no-cache"}),
+        ("controlled-github-token", "github-ci-observer", {"Cache-Control": "no-cache"}),
+    ]
 
 
 def test_equivalent_ci_evidence_after_client_restart_reuses_native_receipt(native_ci_repair):
