@@ -2,7 +2,7 @@
 
 Actionable unresolved review threads keep merge blocked and are routed through the
 provider-aware durable `cloud.csv` association to the existing originating cloud
-session. Jules and Codex Cloud therefore receive repair feedback through the same
+session. Claude Routine and Codex Cloud receive repair feedback through the
 `CloudTaskClientBase.send_followup` contract, targeting the existing PR and its
 current head branch, fetched from a cache-bypassing authoritative GitHub lookup
 immediately before transport. Per-finding local and PR-side receipts prevent

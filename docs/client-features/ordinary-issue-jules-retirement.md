@@ -15,8 +15,7 @@ Routine candidates.
 
 Cloud startup is derived from the supported remote providers in the effective
 ordinary selector, not from Jules configuration. The legacy
-`--jules-mode`/`--no-jules-mode` CLI selector is retained only to produce an
-explicit retirement error; it cannot alter the supported cloud policy.
+`--jules-mode`/`--no-jules-mode` CLI selector is no longer available.
 
 This change is observability-neutral for supported dispatches: existing selection
 and provider handoff events retain their stages and fields. Unsupported Jules

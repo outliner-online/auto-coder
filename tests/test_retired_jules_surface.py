@@ -2,6 +2,7 @@
 
 import importlib.util
 import inspect
+from pathlib import Path
 
 import pytest
 
@@ -42,3 +43,8 @@ def test_jules_has_no_prompt_or_provider_instruction_surface():
 
 def test_jules_render_hint_is_not_an_available_prompt_surface():
     assert "is_jules" not in inspect.signature(render_prompt).parameters
+
+
+def test_linked_backend_example_does_not_advertise_jules():
+    example = Path(__file__).resolve().parents[1] / "docs/llm_backend_config.example.toml"
+    assert "jules" not in example.read_text(encoding="utf-8").lower()
