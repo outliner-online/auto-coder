@@ -15,7 +15,7 @@ from auto_coder.automation_engine import AutomationEngine
 from auto_coder.dashboard_detail import evidence_rows
 from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
 from auto_coder.execution_trace import TraceCollector, get_trace_collector
-from auto_coder.github_app_reviewer import ReviewPublicationResult
+from auto_coder.github_app_reviewer import ReviewerAppIdentity
 from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.util.gh_cache import GitHubClient
@@ -336,6 +336,7 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
     merge_handoffs = []
     ci_heads = []
     review_publications = []
+    reviewer_identity = ReviewerAppIdentity("auto-coder-reviewer[bot]", 1)
 
     def ci_status(_repo, pr_data, *_args, **_kwargs):
         head = pr_data["head"]["sha"]
@@ -353,10 +354,15 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
         findings=[],
     )
 
-    def publish_review(_repo, _number, reviewed_head, result, **_kwargs):
-        event = "APPROVE" if result.result == "PASS" else "COMMENT"
-        review_publications.append((reviewed_head, result.result, event))
-        return ReviewPublicationResult(True, event, "")
+    def reviewer_request(_reviewer, method, path, _token, json=None):
+        if method == "GET" and path == f"/repos/{REPO}/pulls/{PR.number}":
+            return SimpleNamespace(json=lambda: metadata())
+        if method == "GET" and path.startswith(f"/repos/{REPO}/pulls/{PR.number}/comments?"):
+            return SimpleNamespace(json=lambda: [])
+        if method == "POST" and path == f"/repos/{REPO}/pulls/{PR.number}/reviews":
+            review_publications.append((json["commit_id"], json["event"]))
+            return SimpleNamespace(json=lambda: {"id": len(review_publications)})
+        raise AssertionError(f"unexpected reviewer request: {method} {path}")
 
     async def scenario():
         await engine.invalidate_entity(REPO, "pr", PR.number)
@@ -399,11 +405,14 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
         ),
         patch(
             "auto_coder.pr_processor.resolve_reviewer_app_identity",
-            return_value=SimpleNamespace(matches_login=lambda login: login == "auto-coder-reviewer[bot]"),
+            return_value=reviewer_identity,
         ),
+        patch("auto_coder.github_app_reviewer.load_reviewer_app_config", return_value=SimpleNamespace()),
+        patch("auto_coder.github_app_reviewer.GitHubAppReviewer.get_identity", return_value=reviewer_identity),
+        patch("auto_coder.github_app_reviewer.GitHubAppReviewer._installation_token", return_value="reviewer-token"),
+        patch("auto_coder.github_app_reviewer.GitHubAppReviewer._request", side_effect=reviewer_request, autospec=True),
         patch("auto_coder.pr_processor.isolated_pr_head_worktree", return_value=_simulated_pr_review_worktree(tmp_path / "review", new_head)),
         patch("auto_coder.pr_processor.run_adversarial_validation", return_value=review_result) as run_review,
-        patch("auto_coder.pr_processor.publish_adversarial_review", side_effect=publish_review),
         patch("auto_coder.pr_processor._merge_pr", side_effect=merge_stage),
     ):
         asyncio.run(scenario())
@@ -412,7 +421,7 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
     assert old_head not in ci_heads
     if current_ci_passes:
         run_review.assert_called_once()
-        assert review_publications == [(new_head, "PASS" if current_review_passes else "NEEDS_FIX", "APPROVE" if current_review_passes else "COMMENT")]
+        assert review_publications == [(new_head, "APPROVE" if current_review_passes else "COMMENT")]
     else:
         run_review.assert_not_called()
         assert review_publications == []
@@ -420,4 +429,4 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
         assert merge_handoffs == [(PR.number, new_head)], "ordinary downstream merge stage receives the new SHA exactly once"
     else:
         assert merge_handoffs == []
-        assert not any(event == "APPROVE" for _head, _result, event in review_publications)
+        assert not any(event == "APPROVE" for _head, event in review_publications)
