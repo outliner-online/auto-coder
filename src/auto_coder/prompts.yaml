@@ -2826,6 +2826,12 @@ codex_cloud:
 
     For each unresolved GitHub PR review thread you address — regardless of which reviewer authored it (Codex GitHub review, Auto-Coder's adversarial reviewer, or any other automated or human reviewer) — do NOT resolve, close, or otherwise mark the thread as resolved yourself; leave that decision to Auto-Coder's independent validation. For each thread you believe you have successfully addressed, reply directly in that same thread with a concise explanation of the implementation change and the validation or regression-test evidence supporting the claim, ending the reply with the exact marker `<!-- auto-coder-review-addressed:v1 -->` on its own line. Only add this marker when you are confident the finding is actually corrected in the current code. If you cannot fix or verify it, disagree with the finding, or consider it already satisfied or invalid, leave the thread unresolved and do NOT add the marker — explain your reasoning in the reply instead. Address each thread independently: fixing one thread never implies that any other thread has been addressed.
 
+  ci_failed_execution_recovery_provenance: |-
+    Execution recovery for the existing CI correction request: $canonical_request_identity
+    This one bounded retry follows failed assistant turn $failed_turn_id.
+    Recovery request identity: $recovery_identity
+    Preserve the existing PR, correction scope, and verification instructions above.
+
   ci_review_repair_details: |-
     Investigate the current CI evidence for this existing pull request and continue its implementation. The controller admitted this request using the exact head and native failure identities below; display names are diagnostic, and cancelled facts are context rather than independent code-repair triggers.
 

@@ -12214,8 +12214,27 @@ def _send_codex_cloud_error_feedback(
             if not guard.allowed:
                 actions.append(guard.reason)
                 return CodexCloudFeedbackResult(retryable=not guard.stopped, actions=tuple(actions), deferred=True)
+            continuation = None
             with _new_pr_correction_request(repo_name, pr_number, github_client):
-                resumed = client.continue_if_paused(task_id, **kwargs)
+                if callable(getattr(type(client), "continue_ci_repair", None)):
+
+                    def authorize_ci_recovery() -> bool:
+                        decision = _pr_automation_decision(github_client, repo_name, pr_number)
+                        if not decision.allowed or decision.head_sha != expected_head or target is None or github_client is None:
+                            return False
+                        current_pr = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+                        if not isinstance(current_pr, dict) or current_pr.get("state") != "open" or current_pr.get("merged") is True or current_pr.get("merged_at") is not None:
+                            return False
+                        if resolve_existing_pr_repair_target(repo_name, current_pr) != target:
+                            return False
+                        return not _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
+
+                    continuation = client.continue_ci_repair(task_id, recovery_effect_authorizer=authorize_ci_recovery, **kwargs)
+                    resumed = continuation.delivered
+                else:
+                    resumed = client.continue_if_paused(task_id, **kwargs)
+            if continuation is not None and continuation.reason:
+                actions.append(continuation.reason)
 
         if resumed:
             delivery_facts = {
@@ -12227,7 +12246,18 @@ def _send_codex_cloud_error_feedback(
                 "attempt_started": None,
                 "ci_success": False,
             }
-            _record_pr_stage(pr_number, "pr.ci-repair-request", f"pr#{pr_number} CI repair delivery", Outcome.ACCEPTED_HANDOFF, delivery_facts)
+            label = "CI repair delivery"
+            if continuation is not None:
+                delivery_facts.update(
+                    native_request_identity=continuation.logical_identity,
+                    new_request_sent=continuation.new_request_sent,
+                    recovery_of=continuation.recovery_of,
+                    failed_turn_id=continuation.failed_turn_id,
+                )
+                if continuation.recovery_of:
+                    delivery_facts["effect"] = "failed-execution-recovery"
+                    label = "CI failed-execution recovery"
+            _record_pr_stage(pr_number, "pr.ci-repair-request", f"pr#{pr_number} {label}", Outcome.ACCEPTED_HANDOFF, delivery_facts)
             get_trace_logger().log(
                 "Codex Cloud Feedback",
                 f"Confirmed continuation delivery to Codex Cloud task '{task_id}' for PR #{pr_number}",

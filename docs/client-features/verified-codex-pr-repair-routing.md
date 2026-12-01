@@ -22,3 +22,12 @@ admitted failure identities. Its `ACCEPTED_HANDOFF` outcome and explicit unknown
 `attempt_started` mean a current or historical delivery receipt is confirmed;
 they do not assert a new execution or green CI. The existing generic dashboard
 projection exposes these facts without a renderer or schema change.
+
+A failed CI execution may admit one separate recovery request for the same
+canonical CI request. Its retained receipt must match the current owner and
+repair target, and complete native evidence must identify that request as the
+current failed execution. The final provider boundary repeats the routing and
+native failure checks. The same trace adds `effect=failed-execution-recovery`,
+`native_request_identity`, `recovery_of`, `failed_turn_id` and `new_request_sent`
+while retaining the original CI identity and delivery-only outcome. A consumed
+recovery is reused across restart and cannot start an automatic recovery chain.

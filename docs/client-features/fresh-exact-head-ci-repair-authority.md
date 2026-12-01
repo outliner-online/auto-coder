@@ -99,3 +99,53 @@ current-identity races and webhook invalidation. The native Codex continuation
 regression in `tests/test_ci_repair_feedback.py` verifies that this evidence
 reaches the provider and durable request journal without changing the native
 merge conclusion.
+
+## Recovery after a failed Codex execution
+
+A delivered CI request can fail during provider execution before it produces a
+correction. Reusing that accepted delivery forever cannot resume implementation.
+For each canonical CI request, Auto-Coder can admit one separately identified
+failed-execution recovery request. The original delivery record remains unchanged;
+recovery does not reinterpret acceptance as successful execution or resend the
+original logical request. The recovery prompt retains the original repair
+instructions and adds stable recovery provenance, giving its native user message
+a distinct fingerprint. Both accepted operations can therefore settle against
+their own exact native request/response pair after execution.
+
+Recovery requires the original receipt to match the current repository, Issue
+owner incarnation, task, PR, exact head and head/base branches. Complete native
+turn history must connect the receipt's pre-send assistant baseline and actual
+message fingerprint to the current failed user/assistant pair. The current task
+must corroborate that failure and have no active work. Successful completion,
+cancellation, a failure belonging to another request, missing history and
+contradictory native evidence do not authorize this recovery.
+
+The recovery identity is stable for the canonical CI request rather than changing
+with each failed descendant. Reconstructed clients and repeated observations reuse
+its journal/accounting result. The budget permits one automatic wire attempt for that recovery identity;
+a failed execution, rejected send or ambiguous outcome cannot reset it and create
+another attempt for the same CI request. Ambiguous delivery retains the existing
+overlap fence; no receipt or accounting operation is erased to make another send
+possible. New current CI failure
+identities continue to use the ordinary new-request path.
+
+At the final provider boundary, Auto-Coder rechecks the exact failed execution
+and current repair target alongside the existing fresh CI authority, verified PR
+attribution, stop/shutdown admission, quota and repair allowance. Observing a
+failure alone is insufficient authority for a new provider effect. Delivery of the
+recovery remains separate from proof that a new turn executed, that a correction
+was published, or that CI and independent review permit merging.
+
+The existing `pr.ci-repair-request` trace distinguishes
+`effect=failed-execution-recovery` from ordinary CI delivery. It retains the
+canonical `ci_request_identity`, exposes the selected `native_request_identity`,
+`recovery_of` and `failed_turn_id`, and reports `new_request_sent` separately from
+`delivery_confirmed`. Even a newly accepted recovery keeps `attempt_started`
+unknown and `ci_success=false`; the dashboard does not infer implementation
+progress from a delivery receipt.
+
+`tests/test_codex_ci_failed_execution_recovery.py` exercises the production
+sender, native history, durable receipt/accounting, restart deduplication and
+mounted dashboard projection. Run `bash scripts/test.sh --ci-tests-only
+ tests/test_codex_ci_failed_execution_recovery.py tests/test_ci_repair_feedback.py
+ tests/test_codex_cloud_pr_ci_flow.py`.
