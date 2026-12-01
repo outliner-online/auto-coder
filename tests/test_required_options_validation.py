@@ -20,7 +20,6 @@ class TestRequiredOptionsValidation:
         assert "auggie" in REQUIRED_OPTIONS_BY_BACKEND
         assert "qwen" in REQUIRED_OPTIONS_BY_BACKEND
         assert "codex-mcp" in REQUIRED_OPTIONS_BY_BACKEND
-        assert "codex-mcp" in REQUIRED_OPTIONS_BY_BACKEND
 
     def test_default_codex_config_does_not_inject_dangerous_bypass_option(self):
         """Codex's editable policy must not become a dangerous configuration default."""
