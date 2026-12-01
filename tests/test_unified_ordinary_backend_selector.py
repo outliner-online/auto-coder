@@ -10,6 +10,21 @@ from tests.ordinary_issue_test_support import ordinary_issue_github as _ordinary
 from tests.ordinary_issue_test_support import write_config as _write_config
 
 
+def test_cli_rejects_retired_jules_alias_without_selecting_a_fallback(tmp_path, monkeypatch):
+    _write_config(
+        tmp_path,
+        '[backend]\norder = ["retired"]\n\n[backends.retired]\nbackend_type = "jules"\nenabled = true\n',
+        monkeypatch,
+    )
+    with (
+        patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
+        patch("auto_coder.cli_commands_main.GitHubClient.get_instance") as github,
+    ):
+        with pytest.raises(ValueError, match="resolvable|cyclic"):
+            _invoke_only("owner/repo", 2893)
+    github.assert_not_called()
+
+
 def _mixed_config(selector: dict) -> LLMBackendConfiguration:
     return LLMBackendConfiguration.load_from_dict(
         {
