@@ -39,6 +39,20 @@ worker redistributes that independent work while continuing to share the exact
 prepared image. It does not introduce another family job, duplicate setup, alter
 retry behavior, or omit any marker-selected case.
 
+The changed pull-request run `46648926403`, job `142647515163`, queued for 3
+seconds and completed the one-job family successfully in 607 seconds, from the
+first family job start through completion of the existing named check. The
+live-test command took 523 seconds and image preparation took 63 seconds. This
+is a 209-second reduction in both family elapsed time and summed runner time
+from the qualifying run's 816-second job; test-command time likewise fell by
+209 seconds from 732 seconds. Both attempts used one `ubuntu-latest` runner, one
+prepared image, Python 3.12, pinned uv 0.7.22, pinned OpenCode 1.18.31, and unit-
+sized load-scheduling chunks. The worker count (three versus four), checkout,
+queue delay, runner environment, and selected test outcomes are material run-to-
+run differences. With only one family job there is no job overlap, and summed
+runner time equals family job elapsed time; these representative measurements
+do not guarantee a universal duration.
+
 Issue #2911's qualifying run `45330611896`, job `138230761660`, used one runner
 and two workers: workflow 717 seconds, queue 2 seconds, job 696 seconds, image preparation 63 seconds,
 test step 607 seconds, and native pytest 602.92 seconds (18 passed, 9 skipped).
