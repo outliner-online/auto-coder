@@ -6,6 +6,7 @@ import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
@@ -41,6 +42,8 @@ class NativeAPI:
         self.posts = []
         self.calls = []
         self.extra_runs = []
+        self.max_job_page_size = 100
+        self.include_job_total_count = True
         self.after_read = None
         self.post_exception = None
         self.apply_before_exception = False
@@ -94,9 +97,13 @@ class NativeAPI:
             elif path.endswith("/actions/runs/100"):
                 payload = self.run
             elif "/attempts/" in path and path.endswith("/jobs"):
+                if query["per_page"] > self.max_job_page_size:
+                    raise HTTPError("https://api.github.com" + path, 502, "Bad Gateway", None, None)
                 page = query["page"]
                 start = (page - 1) * query["per_page"]
                 payload = {"total_count": len(self.jobs), "jobs": self.jobs[start : start + query["per_page"]]}
+                if not self.include_job_total_count:
+                    del payload["total_count"]
             else:
                 raise AssertionError(f"Unexpected native endpoint: {path}")
             result = copy.deepcopy(payload)
@@ -291,13 +298,49 @@ def test_attempt_changing_during_read_defers(recovery):
     assert api.posts == []
 
 
-def test_complete_exact_attempt_pagination_finds_second_page_root(recovery):
+@pytest.mark.parametrize("include_total_count", [True, False])
+def test_bounded_exact_attempt_pages_recover_root_after_sixty_successful_jobs(recovery, include_total_count):
     api, run, _, _ = recovery
     first = api.jobs[0]
-    api.jobs = [api.job(index + 100, f"Success {index}", "success") for index in range(100)] + [first]
-    assert run().status == "accepted"
-    pages = [call[2]["page"] for call in api.calls if "/attempts/" in call[0]]
-    assert pages == [1, 2, 1, 2]
+    api.jobs = [api.job(index + 100, f"Success {index}", "success") for index in range(68)] + [first]
+    api.max_job_page_size = 10
+    api.include_job_total_count = include_total_count
+    result = run()
+    assert result.status == "accepted"
+    assert result.job_id == first["id"]
+    assert api.posts == [(f"/repos/{REPOSITORY}/actions/jobs/1/rerun", {"enable_debug_logging": False})]
+    pages = [(call[2]["page"], call[2]["per_page"]) for call in api.calls if "/attempts/" in call[0]]
+    assert pages == [(page, 10) for page in range(1, 8)] * 2
+    inventories = [call[2] for call in api.calls if call[0].endswith("/actions/runs")]
+    assert inventories and all(query["per_page"] == 100 for query in inventories)
+
+
+@pytest.mark.parametrize(
+    "corruption, reason",
+    [("duplicate", "ambiguous_native_inventory"), ("empty-final-page", "incomplete_native_inventory"), ("changed-total", "changing_native_inventory")],
+)
+def test_bounded_job_pages_refuse_partial_or_changing_inventory(recovery, monkeypatch, corruption, reason):
+    api, run, _, _ = recovery
+    first = api.jobs[0]
+    api.jobs = [api.job(index + 100, f"Success {index}", "success") for index in range(68)] + [first]
+    api.max_job_page_size = 10
+
+    def corrupt_response(path, *, verb="GET", query=None, data=None):
+        payload = api(path, verb=verb, query=query, data=data)
+        if "/attempts/" in path and path.endswith("/jobs"):
+            if corruption == "duplicate" and query["page"] == 2:
+                payload["jobs"][0] = copy.deepcopy(api.jobs[0])
+            elif corruption == "empty-final-page" and query["page"] == 7:
+                payload["jobs"] = []
+            elif corruption == "changed-total" and query["page"] == 2:
+                payload["total_count"] += 1
+        return payload
+
+    monkeypatch.setattr("auto_coder.ci_cancellation_recovery.get_ghapi_client", lambda *args, **kwargs: corrupt_response)
+    result = run()
+    assert result.status == "deferred"
+    assert result.reason == reason
+    assert api.posts == []
 
 
 def test_multi_root_live_gate_is_closed_without_fixture_verification(recovery):

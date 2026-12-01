@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -47,6 +48,9 @@ class NativeRepairAPI:
         self.detail_attempt = 1
         self.fence_on_job_read = False
         self.requests: list[str] = []
+        self.job_pages: list[tuple[int, int]] = []
+        self.max_job_page_size = 100
+        self.job_error: Exception | None = None
 
     def list_runs(self, owner: str, repo: str, **query: object) -> dict:
         assert (owner, repo) == ("owner", "repo")
@@ -69,9 +73,17 @@ class NativeRepairAPI:
         if path == f"/repos/{_REPOSITORY}/actions/runs/300":
             return {**deepcopy(self.run), "run_attempt": self.detail_attempt}
         if path == f"/repos/{_REPOSITORY}/actions/runs/300/attempts/1/jobs":
+            assert query is not None
+            page, page_size = query["page"], query["per_page"]
+            self.job_pages.append((page, page_size))
+            if self.job_error is not None:
+                raise self.job_error
+            if page_size > self.max_job_page_size:
+                raise HTTPError("https://api.github.com" + path, 502, "Bad Gateway", None, None)
             if self.fence_on_job_read:
                 fence_active_ci_observations("controlled-native-job-read-invalidation")
-            return {"total_count": len(self.jobs), "jobs": deepcopy(self.jobs)}
+            start = (page - 1) * page_size
+            return {"total_count": len(self.jobs), "jobs": deepcopy(self.jobs[start : start + page_size])}
         raise AssertionError(f"Unexpected endpoint: {path}")
 
     def client(self) -> SimpleNamespace:
@@ -115,6 +127,42 @@ def test_production_repair_boundary_admits_independent_failure_beside_two_cancel
             workflow = next(fact for fact in authority.snapshot.facts if isinstance(fact, WorkflowObservation))
             assert workflow.conclusion.value == conclusion
     assert len(provider_effects) == 1
+
+
+def test_bounded_native_job_pages_admit_independent_failure_on_last_page() -> None:
+    api = NativeRepairAPI(independent_failure=True)
+    independent_failure = api.jobs.pop(3)
+    api.jobs.extend({"id": index, "run_id": 300, "run_attempt": 1, "head_sha": _HEAD, "name": f"success-{index}", "status": "completed", "conclusion": "success", "check_run_url": f"https://api.github.com/repos/{_REPOSITORY}/check-runs/{100 + index}"} for index in range(1000, 1064))
+    api.jobs.append(independent_failure)
+    api.max_job_page_size = 10
+    provider_effects: list[tuple[str, ...]] = []
+    with patch("auto_coder.ci_repair_authority.get_ghapi_client", return_value=api):
+        with current_ci_failure_authority(api.client(), _REPOSITORY, 7, _HEAD, recovery_policies=(_POLICY,)) as authority:
+            assert authority.allowed is True
+            assert "check:15368:104" in authority.failure_identities
+            assert "check:15368:105" not in authority.failure_identities
+            assert "check:15368:101" not in authority.failure_identities
+            assert "check:15368:102" not in authority.failure_identities
+            provider_effects.append(authority.failure_identities)
+    assert len(api.jobs) == 69
+    assert api.job_pages == [(page, 10) for page in range(1, 8)]
+    assert len(provider_effects) == 1
+
+
+def test_unavailable_native_job_inventory_preserves_remote_error_reason() -> None:
+    from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance
+
+    api = NativeRepairAPI(independent_failure=True)
+    context = GitHubRequestContext("native-jobs", "request", "ghapi", "https://api.github.com", "GET", "read", "/repos/owner/repo/actions/runs/{id}/attempts/{attempt}/jobs")
+    api.job_error = GitHubRequestError(GitHubRequestOutcome(context, 502, GitHubApiOutcome.REMOTE_ERROR, RequestProvenance.NETWORK, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, GitHubResponseMetadata(), 0.0))
+    provider_effects: list[str] = []
+    with patch("auto_coder.ci_repair_authority.get_ghapi_client", return_value=api):
+        with current_ci_failure_authority(api.client(), _REPOSITORY, 7, _HEAD, recovery_policies=(_POLICY,)) as authority:
+            if authority.allowed:
+                provider_effects.append("repair")
+            assert authority.allowed is False
+            assert authority.reason == "CI observation is unavailable: github_remote_error"
+    assert provider_effects == []
 
 
 @pytest.mark.parametrize("ambiguity", ["missing-check-id", "changed-attempt", "changed-head", "ambiguous-pr"])

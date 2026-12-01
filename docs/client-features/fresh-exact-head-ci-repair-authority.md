@@ -41,6 +41,9 @@ It resolves configured aggregate gates to exact native check IDs and excludes
 interruption-derived aggregate failures. An independently failed or timed-out
 non-aggregate job still admits normal repair alongside cancelled roots. Unknown
 job/check identity, active execution, or changed attempt evidence defers repair.
+Native job reads use complete 10-record pages to avoid maximum-page response
+timeouts. Unavailable inventory retains its safe failure reason; only a successful
+complete read can establish that a configured workflow disappeared.
 The repair annotation preserves every native conclusion, so an interrupted or
 failed aggregate remains red for merge eligibility. The original observation's
 invalidation barrier still fences the joined evidence at the first effect.
