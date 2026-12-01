@@ -21,6 +21,55 @@ FINDING = "### Auto-Coder adversarial finding\n\nPreserve accepted correction ev
 
 
 @pytest.mark.parametrize("provider_name", ["codex-cloud", "claude-routine"])
+def test_provider_rechecks_controller_after_credential_preparation(tmp_path, monkeypatch, provider_name):
+    """A changed controller history cannot authorize a native provider send."""
+    from auto_coder.controller_identity_history import ControllerIdentityHistoryError, controller_authority_scope
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    history = tmp_path / ".auto-coder" / "owner" / "repo" / "config.toml"
+    history.parent.mkdir(parents=True)
+    history.write_text('[github-controller-identity-history]\nprior_logins = ["previous"]\n')
+    github = GitHubClient("token")
+
+    class Accounts:
+        def __init__(self, token):
+            pass
+
+        def __call__(self, path, **kwargs):
+            if path == "/user":
+                return {"login": "current", "id": 20}
+            return {"login": "previous", "id": 10}
+
+    monkeypatch.setattr("auto_coder.util.gh_cache.get_ghapi_client", Accounts)
+    sends = []
+
+    def change_authority():
+        history.write_text("[github-controller-identity-history]\nprior_logins = []\n")
+        return "provider-token"
+
+    if provider_name == "codex-cloud":
+        from auto_coder.codex_wham_client import CodexWhamClient
+
+        provider = CodexWhamClient()
+        monkeypatch.setattr(provider, "_get_headers", lambda: {"Authorization": change_authority()})
+        monkeypatch.setattr("auto_coder.codex_wham_client.httpx.post", lambda *_args, **_kwargs: sends.append("post"))
+        dispatch = lambda: provider.send_follow_up("task_e_fixture", "turn-fixture", "Repair")
+    else:
+        from auto_coder.claude_routine_client import ClaudeRoutineClient
+
+        provider = ClaudeRoutineClient()
+        monkeypatch.setattr("auto_coder.claude_routine_client.resolve_claude_oauth_token_non_inference", lambda *_: change_authority())
+        monkeypatch.setattr("auto_coder.claude_routine_client.observe_claude_usage_strict", lambda *_args, **_kwargs: SimpleNamespace(available=True, insufficient=False))
+        monkeypatch.setattr("auto_coder.claude_routine_client.CommandExecutor.run_command", lambda *_args, **_kwargs: sends.append("cli"))
+        dispatch = lambda: provider.send_followup("session-fixture", "Repair")
+
+    with pytest.raises(ControllerIdentityHistoryError):
+        with controller_authority_scope(github, REPOSITORY):
+            dispatch()
+    assert sends == []
+
+
+@pytest.mark.parametrize("provider_name", ["codex-cloud", "claude-routine"])
 @pytest.mark.parametrize("boundary", ["record-acceptance", "after-serialization"])
 @pytest.mark.parametrize("entrypoint", ["ordinary", "adversarial"])
 def test_supported_correction_settles_after_authority_change_without_resend(tmp_path, monkeypatch, provider_name, boundary, entrypoint):
