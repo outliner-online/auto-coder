@@ -7,8 +7,11 @@ from auto_coder import merge_operation_adapter
 from auto_coder.automation_config import AutomationConfig, PRProcessingOutcome
 from auto_coder.pr_processor import process_pull_request
 from auto_coder.speculative_jules_lifecycle import (
-    RefreshingSpeculativeClassifier, SpeculativeCleanupStore, SpeculativeJulesLifecycle,
-    configure_speculative_jules_lifecycle, consume_due_speculative_work,
+    RefreshingSpeculativeClassifier,
+    SpeculativeCleanupStore,
+    SpeculativeJulesLifecycle,
+    configure_speculative_jules_lifecycle,
+    consume_due_speculative_work,
 )
 from tests.pr_automation_fakes import install_pr_history
 
@@ -16,6 +19,7 @@ from tests.pr_automation_fakes import install_pr_history
 def test_restarted_persisted_generation_fences_ingress_and_final_merge_transport(tmp_path: Path) -> None:
     """REQ-006: exercise both production boundaries from durable retired state."""
     from auto_coder.jules_candidate_observation import (
+        ArtifactClassification,
         CandidateObservation,
         CandidateObservationStore,
         EvidenceStatus,
@@ -306,5 +310,3 @@ def test_restarted_persisted_generation_fences_ingress_and_final_merge_transport
 
     github.close_pr.assert_not_called()
     retired_reader.get_session.assert_not_called()
-
-
