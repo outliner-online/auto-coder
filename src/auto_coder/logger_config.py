@@ -63,6 +63,7 @@ except ImportError:
     pass  # Record will be used as a forward reference
 
 from .config import settings
+from .github_api_log import setup_github_api_logging, shutdown_github_api_logging
 from .security_utils import redact_string
 
 # Determine the base directory that should be removed from log paths.  When the
@@ -149,7 +150,8 @@ def setup_logger(
     Raises:
         ValueError: If an invalid log level is provided
     """
-    # Remove existing handlers and reset any previous patchers
+    # Remove existing handlers and reset any previous patchers.
+    shutdown_github_api_logging()
     logger.remove()
     logger.configure(patcher=None)
 
@@ -205,6 +207,7 @@ def setup_logger(
         logger.add(
             progress_footer.sink_wrapper,
             format=format_string,
+            filter=lambda record: "github_api_access" not in record["extra"],
             level=level,
             colorize=True,
             enqueue=use_enqueue,
@@ -215,6 +218,7 @@ def setup_logger(
         logger.add(
             selected_stream,
             format=format_string,
+            filter=lambda record: "github_api_access" not in record["extra"],
             level=level,
             colorize=True,
             enqueue=use_enqueue,
@@ -269,6 +273,7 @@ def setup_logger(
         logger.add(
             log_file,
             format=file_format,
+            filter=lambda record: "github_request" not in record["extra"] and "github_api_access" not in record["extra"],
             level=file_level,
             rotation="10 MB",
             retention="14 days",
@@ -276,6 +281,8 @@ def setup_logger(
             enqueue=use_enqueue,
             diagnose=False,
         )
+
+    setup_github_api_logging(stream=stream)
 
 
 def get_logger(name: str) -> Any:

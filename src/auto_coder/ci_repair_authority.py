@@ -185,6 +185,8 @@ def current_ci_failure_authority(
             from .ci_cancellation_recovery import inspect_cancellation_evidence
 
             evidence = inspect_cancellation_evidence(api, repository, pr_number, expected_head, recovery_policies)
+            if not evidence.available:
+                raise ValueError(evidence.reason)
             configured_paths = {policy.workflow_path for policy in recovery_policies}
             observed_paths = {fact.workflow_path for fact in snapshot.facts if isinstance(fact, WorkflowObservation) and fact.workflow_path in configured_paths}
             if observed_paths - {run.workflow_path for run in evidence.runs}:

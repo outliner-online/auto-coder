@@ -88,6 +88,8 @@ def _clear_sensitive_env(monkeypatch, request):
     # Clear influential environment variables
     for key in ("GITHUB_TOKEN", "GEMINI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
+    # Runtime stores must follow the isolated test home, never a live controller.
+    monkeypatch.delenv("AUTO_CODER_RUNTIME_ROOT", raising=False)
     # Disable auto-update to avoid noisy stderr output that can break JSON parsing in CLI tests
     monkeypatch.setenv("AUTO_CODER_DISABLE_AUTO_UPDATE", "1")
     # Switch home directory to temporary directory, blocking effects of real files like ~/.config/gh/hosts.yml

@@ -2307,6 +2307,19 @@ own `maybe_run_auto_update`/`check_for_updates_and_restart` regression suite
 run_command` call it now makes. Run
 `bash scripts/test.sh tests/test_graceful_shutdown.py tests/test_invocation_admission_wiring.py tests/test_invocation_admission.py tests/test_update_manager.py tests/test_utils.py`
 for this boundary.
+
+The scheduler-loop shutdown regression retains these same lifecycle states,
+structured fields, and production diagnostics. Lifecycle checks after owned
+callbacks prevent capacity polling, worker queue waits, and producer error
+backoffs from surviving the drain; the existing `engine_stop` / `gracefully
+drained` event can consequently be emitted once checkpoint ownership settles.
+No dashboard schema or projection change is needed.
+`tests/test_graceful_shutdown_wait_loops.py` exercises the real refill and drain
+paths, including actual process exit on SIGTERM, and
+`tests/test_graceful_shutdown_loop_boundaries.py` checks early worker completion
+and producer failure/startup boundaries. Run both files through
+`bash scripts/test.sh` together with the existing graceful-shutdown suite.
+
 Issue #2102 adds the production merge-authorization projection for that lifecycle.
 Its trace-facing diagnostics expose the selected phase/backend, audited and current
 heads, waiting reason, outstanding stable finding IDs, and the direct-strong-pass or
@@ -4385,7 +4398,12 @@ legacy schema migration, repository-scoped enablement and missing-event refusal.
 `tests/test_ci_cancellation_repair_authority.py` proves independent test failure
 admission while interruption-only aggregates stay red for merge and do not
 trigger repair. The core suite covers current native identity, pagination,
-competing claims and restart reconciliation. Run the explicit commands in
+competing claims and restart reconciliation. Native job pagination uses bounded
+10-record requests while retaining complete-inventory checks. A failed native
+read keeps its existing safe reason (for example, `github_remote_error`) in the
+repair deferral, rather than inventing a disappeared-workflow diagnosis. This
+changes neither trace schema nor renderer: the same recorded reason reaches the
+detail projection, and unavailable evidence remains deferred. Run the explicit commands in
 [the feature fragment](client-features/cancelled-pr-ci-recovery.md). The
 [non-production GitHub fixture](ci-cancellation-fixture-evidence.md) is separate
 external selectivity evidence and is not represented as infrastructure diagnosis.
