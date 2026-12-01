@@ -9331,7 +9331,7 @@ def _extract_session_id_candidates(pr_body: str) -> List[Tuple[str, str]]:
         return []
 
     # Retired URLs must not yield generic session or task tokens either.
-    pr_body = re.sub(r"https?://jules\.google\.com/(?:session|task)/[^\s)\]>]+", "", pr_body, flags=re.IGNORECASE)
+    pr_body = re.sub(r"(?:https?://)?jules\.google\.com/(?:session|task)/[^\s)\]>]+", "", pr_body, flags=re.IGNORECASE)
     candidates: List[Tuple[str, str]] = []
     seen: set = set()
 
