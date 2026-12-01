@@ -296,3 +296,272 @@ def test_production_discussion_change_keeps_uncertain_publisher_hold(flow_env: E
         assert after.ordinary_correction == before.ordinary_correction
         assert after.publication == PUBLICATION_PENDING
         assert (after.publication_identity_version, after.publication_publisher_app_id) == (version, saved_app)
+
+
+def test_preflight_failure_releases_only_the_new_binding(env: Env, monkeypatch):
+    store, raw = retained_ordinary(env, app_id=0)
+    original = store.load(8101)
+    identity = ReviewerAppIdentity("reviewer[bot]", 4765828)
+    monkeypatch.setattr(pr_processor, "resolve_reviewer_app_identity", lambda _repo: identity)
+
+    def fail_before_transmission(*_args, **_kwargs):
+        assert store.load(8101).publication_publisher_app_id == identity.app_id
+        return ReviewPublicationResult(False, "REQUEST_CHANGES", "Payload rejected before transmission", definitely_not_sent=True)
+
+    send = MagicMock(side_effect=fail_before_transmission)
+    monkeypatch.setattr(pr_processor, "publish_adversarial_review", send)
+    result = pr_processor._publish_effective_review(REPO, 8101, env.head, raw, None, github_client=MagicMock())
+    retained = store.load(8101)
+
+    assert result.success is False and result.definitely_not_sent is True
+    send.assert_called_once()
+    assert retained.publication == PUBLICATION_PENDING
+    assert retained.publication_publisher_app_id == 0
+    assert retained.ordinary_correction == original.ordinary_correction
+    assert retained.publication_producer == original.publication_producer
+
+
+def test_preflight_failure_never_releases_an_earlier_binding(env: Env, monkeypatch):
+    store, raw = retained_ordinary(env, app_id=4765828)
+    original = store.storage_path.read_bytes()
+    identity = ReviewerAppIdentity("reviewer[bot]", 4765828)
+    monkeypatch.setattr(pr_processor, "resolve_reviewer_app_identity", lambda _repo: identity)
+    send = MagicMock(return_value=ReviewPublicationResult(False, "REQUEST_CHANGES", "Current call never transmitted", definitely_not_sent=True))
+    monkeypatch.setattr(pr_processor, "publish_adversarial_review", send)
+
+    result = pr_processor._publish_effective_review(REPO, 8101, env.head, raw, None, github_client=MagicMock())
+
+    assert result.definitely_not_sent is True
+    send.assert_called_once()
+    assert store.storage_path.read_bytes() == original
+    assert store.load(8101).publication_publisher_app_id == identity.app_id
+
+
+@pytest.mark.parametrize("certainty", [False, 1, "true"])
+def test_unproven_publication_keeps_the_new_binding(env: Env, monkeypatch, certainty):
+    store, raw = retained_ordinary(env, app_id=0)
+    identity = ReviewerAppIdentity("reviewer[bot]", 4765828)
+    monkeypatch.setattr(pr_processor, "resolve_reviewer_app_identity", lambda _repo: identity)
+    monkeypatch.setattr(pr_processor, "publish_adversarial_review", lambda *_args, **_kwargs: ReviewPublicationResult(False, "REQUEST_CHANGES", "Uncertain publication", definitely_not_sent=certainty))
+
+    pr_processor._publish_effective_review(REPO, 8101, env.head, raw, None, github_client=MagicMock())
+
+    assert store.load(8101).publication_publisher_app_id == identity.app_id
+    assert store.load(8101).publication == PUBLICATION_PENDING
+
+
+def test_releasing_untransmitted_binding_preserves_the_complete_review(env: Env):
+    store, _ = retained_ordinary(env)
+    before = store.load(8101)
+
+    store.release_untransmitted_publisher(before)
+
+    after = store.load(8101)
+    assert after.publication_publisher_app_id == 0
+    assert replace(after, publication_publisher_app_id=before.publication_publisher_app_id, updated_at=before.updated_at) == before
+
+
+@pytest.mark.parametrize("race", ["producer", "bookkeeping"])
+def test_untransmitted_release_refuses_a_changed_snapshot(env: Env, race):
+    store, _ = retained_ordinary(env)
+    original = store.load(8101)
+    if race == "producer":
+        store.save(replace(original, attempt_sequence=original.attempt_sequence + 1))
+    else:
+        store.update(8101, wait_reason="Peer bookkeeping already advanced")
+    before = store.storage_path.read_bytes()
+
+    with pytest.raises(DecisionRetentionError):
+        store.release_untransmitted_publisher(original)
+
+    assert store.storage_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("version,app_id", [(0, 4765828), (True, 4765828), (1, 0), (1, True)])
+def test_untransmitted_release_refuses_unproven_original_binding(env: Env, version, app_id):
+    store, _ = retained_ordinary(env, version=version, app_id=app_id)
+    before = store.storage_path.read_bytes()
+
+    with pytest.raises(DecisionRetentionError):
+        store.release_untransmitted_publisher(store.load(8101))
+
+    assert store.storage_path.read_bytes() == before
+
+
+def test_repeated_payload_failure_does_not_strand_a_new_head(flow_env: Env, monkeypatch):
+    import httpx
+
+    from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
+    from auto_coder.execution_trace import get_trace_collector
+    from tests.test_dashboard_observability import _mounted_detail
+    from tests.test_deferred_pr_validation import _flow
+    from tests.test_effective_decision_application import RouterClient
+
+    flow, _ = _flow(flow_env, monkeypatch, 9421, "NEEDS_FIX")
+    flow.auto_status = True
+    valid_response = flow.model_responses[0]
+
+    class MissingDiffRouter(RouterClient):
+        diff_available = False
+
+        def request(self, method, url, **kwargs):
+            if method == "GET" and url.split("?", 1)[0].endswith("/files") and not self.diff_available:
+                self.calls.append((method, url, kwargs.get("json")))
+                return httpx.Response(200, json=[{"filename": "src/state.py", "patch": None}], request=httpx.Request(method, url))
+            return super().request(method, url, **kwargs)
+
+    flow.router = MissingDiffRouter(flow.head)
+
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", flow.pr, "untransmitted-publication-regression"):
+        first = flow.run()
+    original = flow.retained()
+    assert original is not None and original.ordinary_correction is not None, first
+    assert original.publication == PUBLICATION_PENDING
+    assert original.publication_publisher_app_id == 0
+    assert flow.model_calls == 1 and flow.reviews == [] and flow.handoffs == 0
+    assert flow.env.ledger.get_pending_publication_intents("https://api.github.com", REPO, flow.pr) == ()
+    flow.merge.assert_not_called()
+    events = collector.get_snapshot(repository=REPO, item_type="pr", item_number=flow.pr).events
+    failures = [event for event in events if event.stage_id == "pr.adversarial-validation" and (event.facts or {}).get("phase") == "publication"]
+    assert len(failures) == 1
+    assert failures[0].outcome == "failed"
+    assert failures[0].facts["definitely_not_sent"] is True
+    assert failures[0].facts["attempt_id"] == original.attempt_id
+    with patch("auto_coder.dashboard.ui") as ui:
+        _mounted_detail(ui, "pr", flow.pr)
+    rows = [row for call in ui.table.call_args_list for row in call.kwargs.get("rows", []) if "facts" in row]
+    rendered = [row for row in rows if "definitely_not_sent" in row["facts"]]
+    assert rendered
+    assert any(row["outcome"] == "failed" and original.attempt_id in row["facts"] for row in rendered)
+
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    second = flow.run()
+    retried = flow.retained()
+    assert retried.publication_publisher_app_id == 0, second
+    assert retried.ordinary_correction == original.ordinary_correction
+    assert flow.model_calls == 1 and flow.reviews == [] and flow.handoffs == 0, second
+    flow.merge.assert_not_called()
+
+    flow.env = flow.env.reconstructed()
+    flow.head = "b" * 40
+    flow.router.head_sha = flow.head
+    flow.router.diff_available = True
+    flow.model_responses = [valid_response]
+    third = flow.run()
+
+    assert flow.model_calls == 2, third
+    assert len(flow.reviews) == 1, third
+    assert flow.reviews[0]["commit_id"] == flow.head
+    assert flow.reviews[0]["event"] == "REQUEST_CHANGES"
+    assert flow.handoffs == 1, third
+    assert flow.retained().head_sha == flow.head
+    assert flow.retained().publication == "CONFIRMED"
+    assert AdversarialValidationAttemptRepository(REPO).latest_published_sequence(flow.pr, original.head_sha) == 0
+    flow.merge.assert_not_called()
+
+
+def test_ambiguous_review_transport_keeps_old_head_publication_held(flow_env: Env, monkeypatch):
+    from tests.test_deferred_pr_validation import _flow
+
+    flow, _ = _flow(flow_env, monkeypatch, 9422, "NEEDS_FIX")
+    flow.auto_status = True
+    assert flow.router is not None
+    flow.router.review_failure = ConnectionError("The review response is unavailable")
+
+    first = flow.run()
+    original = flow.retained()
+    assert original is not None and original.ordinary_correction is not None, first
+    assert original.publication == PUBLICATION_PENDING
+    assert original.publication_publisher_app_id == 4765828
+    assert len(flow.reviews) == 1 and flow.router.review_records == []
+    assert flow.model_calls == 1 and flow.handoffs == 0
+    assert len(flow.env.ledger.get_pending_publication_intents("https://api.github.com", REPO, flow.pr)) == 1
+    flow.merge.assert_not_called()
+
+    flow.env = flow.env.reconstructed()
+    flow.head = "b" * 40
+    flow.router.head_sha = flow.head
+    flow.router.review_failure = None
+    flow.model_responses = []
+    second = flow.run()
+
+    assert flow.status.outcome in {PRProcessingOutcome.DEFERRED, PRProcessingOutcome.FAILED}, second
+    assert any("publication" in action.lower() for action in second), second
+    assert flow.retained() == original
+    assert len(flow.reviews) == 1 and flow.router.review_records == []
+    assert flow.model_calls == 1 and flow.handoffs == 0
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("lose_response", [False, True])
+def test_unchanged_file_finding_publishes_all_roots_and_resumes_without_duplicates(flow_env: Env, monkeypatch, lose_response):
+    import httpx
+
+    from tests.test_deferred_pr_validation import _flow
+    from tests.test_effective_decision_application import RouterClient
+
+    class ReviewResponseRouter(RouterClient):
+        lose_next_response = False
+
+        def request(self, method, url, **kwargs):
+            response = super().request(method, url, **kwargs)
+            if method == "POST" and url.endswith("/reviews") and self.lose_next_response:
+                self.lose_next_response = False
+                raise httpx.ReadTimeout("The accepted review response was lost", request=response.request)
+            return response
+
+    flow, _ = _flow(flow_env, monkeypatch, 9423, "NEEDS_FIX")
+    flow.auto_status = True
+    payload = json.loads(flow.model_responses[0])
+    outside = dict(payload["findings"][0])
+    outside.update(
+        finding_identity="unchanged-runtime-dispatch",
+        correction_identity="repair-runtime-dispatch",
+        violated_requirement="Preserve state through the existing dispatcher",
+        reachability="src/auto_coder/jules_engine.py:156",
+        required_behavior="The existing dispatcher must preserve the current state",
+        actual_behavior="The unchanged dispatcher discards the selected state",
+        evidence="src/state.py calls the existing dispatcher and loses the second value",
+        counterexample="Calling the unchanged dispatcher loses the selected value",
+        anchor_path="src/auto_coder/jules_engine.py",
+        anchor_line=156,
+        anchor_side="RIGHT",
+    )
+    payload["findings"].append(outside)
+    flow.model_responses = [json.dumps(payload)]
+    flow.router = ReviewResponseRouter(flow.head)
+    flow.router.lose_next_response = lose_response
+    flow.client.get_pr_reviews_strict.side_effect = lambda *_args, **_kwargs: list(flow.router.review_records)
+
+    first = flow.run()
+
+    assert flow.model_calls == 1 and len(flow.reviews) == 1 and flow.handoffs == 1, first
+    assert len(flow.router.review_records) == 1
+    assert flow.reviews[0]["event"] == "REQUEST_CHANGES"
+    assert flow.reviews[0]["commit_id"] == flow.head
+    assert len(flow.reviews[0]["comments"]) == 2
+    roots = next(iter(flow.router.review_roots.values()))
+    assert len(roots) == 2 and all(root["path"] == "src/state.py" for root in roots)
+    outside_root = next(root for root in roots if "unchanged dispatcher discards" in root["body"])
+    assert "src/auto_coder/jules_engine.py:156" in outside_root["body"]
+    assert "attachment" in outside_root["body"].lower()
+    snapshot = flow.env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    outside_blocker = next(blocker for blocker in snapshot.get_open_blockers() if "jules_engine.py" in blocker.authoritative_boundary)
+    assert outside_blocker.authoritative_boundary == outside["anchor_path"]
+    assert outside_root["id"] in outside_blocker.get_root_comment_ids()
+    assert f"Blocker identity: `{outside_blocker.blocker_id}`" in outside_root["body"]
+    assert flow.retained().publication == "CONFIRMED"
+    original_ids = sorted(root["id"] for root in roots)
+    flow.merge.assert_not_called()
+
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    second = flow.run()
+
+    assert flow.model_calls == 1 and len(flow.reviews) == 1 and flow.handoffs == 1, second
+    assert len(flow.router.review_records) == 1
+    assert sorted(root["id"] for entries in flow.router.review_roots.values() for root in entries) == original_ids
+    assert flow.env.ledger.get_pending_publication_intents("https://api.github.com", REPO, flow.pr) == ()
+    flow.merge.assert_not_called()

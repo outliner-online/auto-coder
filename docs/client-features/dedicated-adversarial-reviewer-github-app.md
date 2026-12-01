@@ -34,13 +34,28 @@ Exact publication reconciliation verifies the complete expected thread set as
 well as the author, reviewed head, and summary body before confirming delivery.
 
 For a `NEEDS_FIX` verdict, every actionable finding is submitted atomically as
-its own independently resolvable review thread. Findings name a changed-file
-anchor and include their complete requirement, counterexample, evidence, test
-gap, and regression scenario. Valid diff line or range anchors are preserved;
-missing or invalid line coordinates safely become file-level comments rather
-than fabricated line locations. An invalid changed-file anchor or any review API
-failure leaves publication unsuccessful. GitHub's existing review-thread
-resolution state remains the only acknowledgement state used by merge gating.
+its own independently resolvable review thread and includes its complete
+requirement, counterexample, evidence, test gap, and regression scenario. Valid
+changed-file line or range anchors are preserved; missing or invalid coordinates
+use an actual represented diff line rather than a fabricated location.
+
+A finding can identify a required correction in an unchanged file. Its original
+`anchor_path` remains the semantic and canonical correction boundary. For native
+review delivery only, the publisher selects a represented changed-file line,
+preferring paths mentioned in the finding body and otherwise choosing a stable
+sorted path. A controller-marked attachment note states the original authoritative
+boundary and reported line/side, and explicitly distinguishes that source from
+the delivery attachment. The canonical blocker identity remains at the end.
+Historical parsing recovers the original boundary; exact feedback matching may
+remove only this complete marked note and the canonical identity suffix. Exact
+publication receipts still compare the complete submitted body and actual
+transport coordinates, and every finding keeps its own root.
+
+An empty original source path, absence of a represented delivery line, or any
+review API failure leaves publication unsuccessful. This attachment fallback does
+not change test-oracle-gap anchor validation, findings, accepted correction scope,
+review verdicts, or merge requirements. GitHub's existing review-thread resolution
+state remains the only acknowledgement state used by merge gating.
 
 Malformed canonical correction bindings are rejected before publication as
 `ERROR` diagnostics. Their model-reported findings and closure claims are not
@@ -167,8 +182,10 @@ same publisher before it can send. A matching App can resume ordinary recovery;
 a changed, unavailable, malformed or legacy-unknown publisher leaves the saved
 decision PENDING without a new review, repair handoff, reviewer invocation or
 merge. Missing canonical publication intents do not waive this check. A changed head
-also cannot discard an unknown or attempted pending publication; only a new
-version-1 decision that has not reached its pre-send binding is known unsent.
+also cannot discard an unknown or attempted pending publication. A version-1
+decision is known unsent while it has no publisher binding. Admission checks
+validate existing publisher continuity without creating a new binding; only the
+publication call binds the producer.
 
 Existing records without this binding remain version 0; a configuration change
 cannot retroactively assign them to a new App. They require independently
@@ -183,3 +200,32 @@ Discussion changes also cannot discard an uncertain ordinary publication. The
 pre-invalidation check holds it before ledger changes, and the locked store
 refuses a stale clear after another writer binds the publisher. Confirmed and
 provably-unsent ordinary decisions remain eligible for discussion revalidation.
+
+### Publication failures before transmission
+
+The reviewer adapter reports `definitely_not_sent=true` only when that invocation
+has entered neither a native-review POST nor a standalone clarification-comment
+POST. Payload construction errors, including a missing source anchor or absent
+represented diff line, remain failed reviews without creating uncertain delivery.
+Once either mutation boundary has been entered, a later exception or policy
+refusal cannot claim that nothing was sent.
+
+The controller releases a publisher binding only when this invocation observed
+the exact producer unbound, established the binding, and then received this typed
+no-send result. The locked compare-and-swap preserves the retained verdict,
+ordinary payload, target, attempt and pending handoff. It neither confirms a
+publication nor authorizes correction or merge. Same-head retries can attempt
+publication again; a new head can acquire its own review without inheriting a
+false publication wait.
+
+A later pre-send failure never releases a binding that already existed when the
+invocation began. Ambiguous transmission, legacy state and concurrent changes
+remain held for their existing recovery path. Missing reviews or canonical
+intents alone are not evidence that an old invocation never sent anything.
+Historical installations without typed delivery evidence require independent,
+producer-specific evidence before an operator can recover their retained state.
+
+The existing failed publication trace and review-history effect include the
+`definitely_not_sent` fact; the failure remains distinct from successful
+publication. Regression coverage is in `tests/test_ordinary_publisher_identity.py`
+and `tests/test_github_app_reviewer.py`.

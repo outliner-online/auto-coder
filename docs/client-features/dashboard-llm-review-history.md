@@ -348,3 +348,14 @@ readback is unchanged or unavailable; its deferred reason explains why no resend
 is authorized. Later exact-candidate readback confirms the existing publication
 without adding a reviewer interaction or another push. The production regression is
 `tests/test_editable_pr_review_flow.py::test_controller_identity_failure_resumes_without_review_and_waits_for_fresh_ci`.
+
+### Failed review publication with no transmission
+
+The existing failed native-review publication and reconciliation entries retain
+`definitely_not_sent` alongside the original attempt, head, phase and failure
+reason. This is transport-boundary evidence for that invocation, independent of
+the semantic verdict. True permits release of a publisher reservation created by
+that invocation only; it does not confirm publication, complete a correction or
+authorize merge. An earlier uncertain publication remains pending even if a
+later invocation fails before sending. Decision Log facts preserve the same
+certainty in the existing failed `pr.adversarial-validation` publication stage.

@@ -1,5 +1,31 @@
 # Dashboard observability verification
 
+Ordinary native-review publication failures preserve the existing
+`pr.adversarial-validation` / `FAILED`, `phase=publication`, exact `attempt_id`,
+`examined_head` and `reason`, and add `definitely_not_sent` to the trace facts and
+publication/reconciliation audit-effect details. True means this invocation
+entered no review or clarification-comment mutation. It does not mean an earlier
+attempt is unsent or that the review was accepted. A fresh publisher reservation
+can be released only with that invocation's typed no-send proof; pre-existing or
+ambiguous reservations remain retained. The generic evidence renderer continues
+to display these facts without a new stage or dashboard-owned decision.
+
+Run `bash scripts/test.sh tests/test_ordinary_publisher_identity.py
+tests/test_github_app_reviewer.py` for actual publisher payload failure,
+repeated same-head retry, restart with a replacement head, uncertain transport,
+pre-existing publisher preservation and compare-and-swap refusal. These tests
+must distinguish no emitted review from unconfirmed delivery and must not infer
+approval, handoff or merge from reservation release.
+
+An ordinary finding reported outside the current diff now uses a visibly marked
+transport-only changed-line attachment. The existing native-publication and
+corrective-handoff events remain authoritative; a successful attachment is not
+semantic approval. Regression coverage also verifies the original canonical
+boundary, authenticated root readback, lost-response recovery and downstream
+handoff without duplicate reviews or dropped findings. The transport note is
+included in the exact publication receipt; it changes no event schema, processing
+origin or dashboard decision authority.
+
 Editable PR reviewers report source changes through the existing
 `pr.adversarial-validation` stage with `Outcome.DEFERRED`,
 `effect=reviewer-source-changes`, the original `examined_head`, `local_phase`,
