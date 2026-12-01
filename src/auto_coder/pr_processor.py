@@ -12897,6 +12897,20 @@ def _merge_pr(
                 reviewer_identity=reviewer_identity,
                 needs_approval=needs_approval,
             )
+
+            def _confirms_invocation_effect(result: AdapterResult, effect_name: EffectName) -> bool:
+                """Accept completion only when it belongs to this invocation generation."""
+                if result.kind not in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED):
+                    return False
+                resolved = result.operation
+                if resolved.generation != operation.generation or resolved.expected_head_sha != operation.expected_head_sha:
+                    return False
+                effect = resolved.effect(effect_name)
+                if effect_name is EffectName.APPROVAL and effect.state is EffectState.NOT_NEEDED:
+                    return result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE and result.reason == "current_approval_observed"
+                receipt = effect.receipt
+                return effect.state is EffectState.CONFIRMED_COMPLETE and effect.generation == operation.generation and receipt is not None and receipt.target_head_sha == operation.expected_head_sha
+
             if approval_applicability is None and retained_operation is not None and retained_operation.effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED and retained_operation.effect(EffectName.MERGE).state is not EffectState.CONFIRMED_COMPLETE:
                 return AdapterResult(
                     AdapterOutcomeKind.INDETERMINATE,
@@ -12915,14 +12929,20 @@ def _merge_pr(
                     )
                 else:
                     approval_result = _advance(EffectName.APPROVAL, attempt_approval, reconcile_approval)
-                approval_state = approval_result.operation.effect(EffectName.APPROVAL).state
-                if approval_result.kind is not AdapterOutcomeKind.CONFIRMED_COMPLETE and approval_state is not EffectState.CONFIRMED_COMPLETE:
+                if not _confirms_invocation_effect(approval_result, EffectName.APPROVAL):
                     return approval_result
-            return _advance(EffectName.MERGE, attempt_merge, reconcile_merge)
+            merge_result = _advance(EffectName.MERGE, attempt_merge, reconcile_merge)
+            if merge_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and not _confirms_invocation_effect(merge_result, EffectName.MERGE):
+                return AdapterResult(
+                    AdapterOutcomeKind.SUPERSEDED,
+                    merge_result.operation,
+                    reason="uncorrelated_merge_completion",
+                )
+            return merge_result
 
         result = _try_merge(config.MERGE_METHOD.replace("--", ""), head_sha)
 
-        if result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
+        if result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
             return _finalize_merge_success(repo_name, pr_number, config.MERGE_METHOD, client)
 
         approval_effect = result.operation.effect(EffectName.APPROVAL)
@@ -13029,7 +13049,7 @@ def _handle_definitive_merge_rejection(
             for alt in [m for m in ["--squash", "--merge", "--rebase"] if m != selected and m in allowed]:
                 store.manual_reset_effect(identity, EffectName.MERGE)
                 alt_result = try_merge(alt.replace("--", ""), head_sha)
-                if alt_result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
+                if alt_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and alt_result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
                     return _finalize_merge_success(repo_name, pr_number, alt, client)
             log_action(f"Failed to merge PR #{pr_number} with any currently allowed merge method", False, "Merge API failed")
             _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.FAILED, {"examined_head": head_sha, "reason": "no allowed alternate merge method succeeded"})

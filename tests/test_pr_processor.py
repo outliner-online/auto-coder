@@ -732,7 +732,7 @@ class TestPRProcessorMerge:
         tmp_path,
     ):
         from src.auto_coder.automation_config import AutomationConfig
-        from src.auto_coder.merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
+        from src.auto_coder.merge_operation_state import ConfirmationSource, EffectName, EffectReceipt, EffectState, MergeOperationIdentity, MergeOperationStore
         from src.auto_coder.pr_processor import _merge_pr
         from tests.test_merge_operation_adapter import routing_handler
 
@@ -752,7 +752,7 @@ class TestPRProcessorMerge:
             effect_name = EffectName.APPROVAL if late_effect == "approval" else EffectName.MERGE
             reserved = store.get(identity).effect(effect_name)
             stale_correlation.update(attempt_id=reserved.attempt_id, generation=reserved.generation)
-            store.get_or_create(
+            current = store.get_or_create(
                 identity,
                 expected_head_sha=new_head,
                 merge_method="squash",
@@ -760,6 +760,31 @@ class TestPRProcessorMerge:
                 reviewer_identity="auto-coder-reviewer[bot]" if late_effect == "approval" else "",
                 needs_approval=late_effect == "approval",
             )
+            current_attempt = store.reserve_attempt(identity, effect_name)
+            assert current_attempt.granted
+            current_receipt = (
+                EffectReceipt(
+                    ConfirmationSource.STATE_OBSERVATION,
+                    review_id="new-review",
+                    reviewer_identity="auto-coder-reviewer[bot]",
+                    target_head_sha=new_head,
+                )
+                if late_effect == "approval"
+                else EffectReceipt(
+                    ConfirmationSource.STATE_OBSERVATION,
+                    target_head_sha=new_head,
+                    merge_commit_sha="new-merge",
+                )
+            )
+            assert store.record_confirmed_complete(
+                identity,
+                effect_name,
+                current_attempt.attempt_id,
+                current_attempt.generation,
+                current_receipt,
+            )
+            stale_correlation["current_receipt"] = current_receipt
+            assert current.expected_head_sha == new_head
             if late_effect == "approval":
                 return httpx.Response(
                     200,
@@ -797,7 +822,8 @@ class TestPRProcessorMerge:
             effect_name = EffectName.APPROVAL if late_effect == "approval" else EffectName.MERGE
             active = store.get(identity)
             assert active.expected_head_sha == new_head
-            assert active.effect(effect_name).state is EffectState.NOT_ATTEMPTED
+            assert active.effect(effect_name).state is EffectState.CONFIRMED_COMPLETE
+            assert active.effect(effect_name).receipt == stale_correlation["current_receipt"]
             with store._connect() as connection:
                 historical = connection.execute(
                     "SELECT outcome FROM merge_operation_attempt_history " "WHERE op_key=? AND effect_name=? AND generation=? AND attempt_id=? " "ORDER BY history_id DESC LIMIT 1",
@@ -833,12 +859,12 @@ class TestPRProcessorMerge:
                 current_completed = _merge_pr("owner/repo", 123, {}, config)
             if late_effect == "approval":
                 assert current_completed is True
-                assert len(current_calls["create_review"]) == 1
+                assert len(current_calls["create_review"]) == 0
                 assert len(current_calls["merge"]) == 1
             else:
                 assert current_completed is True
             close_linked.assert_called_once()
-            assert len(current_calls["merge"]) == 1
+            assert len(current_calls["merge"]) == (1 if late_effect == "approval" else 0)
 
     def test_ordinary_controller_merge_rejects_same_reviewer_app(self, tmp_path):
         from src.auto_coder.automation_config import AutomationConfig
