@@ -48,3 +48,11 @@ def test_jules_render_hint_is_not_an_available_prompt_surface():
 def test_linked_backend_example_does_not_advertise_jules():
     example = Path(__file__).resolve().parents[1] / "docs/llm_backend_config.example.toml"
     assert "jules" not in example.read_text(encoding="utf-8").lower()
+
+
+def test_active_root_operating_guide_does_not_advertise_retired_cli_switches():
+    guide = Path(__file__).resolve().parents[1] / "AGENTS.md"
+    instructions = guide.read_text(encoding="utf-8")
+    assert "--jules-mode" not in instructions
+    assert "--no-jules-mode" not in instructions
+    assert "Jules Mode" not in instructions

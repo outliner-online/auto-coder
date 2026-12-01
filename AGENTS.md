@@ -231,8 +231,7 @@ It retrieves issues and error-related PRs from GitHub to build and fix the appli
 ## Main Features
 
 * Retrieve issues and PRs via the GitHub API (sorted by oldest first).
-* **Jules Mode (optional):** adds the `jules` label to issues; PRs are handled by the usual AI backend (default: `codex`).
-* **Normal Mode (default):** single-run automation using `codex` or the backend specified via `--backend` (`Gemini` or `Qwen`); analysis-only calls are prohibited.
+* **Issue and PR automation:** single-run automation uses `codex` or the supported backend selected via `--backend`; analysis-only calls are prohibited.
 * **Automatic Model Switching:** automatically switches to `gemini-2.5-flash` for fast conflict resolution during PR merges.
 * **Special Handling for Package-Lock Conflicts:** automatically deletes and regenerates lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`) to resolve conflicts.
 * **Automatic Resolution of Dependency-Only `package.json` Conflicts:** if only dependency sections differ, automatically merges preferring newer or larger dependency sets.
@@ -241,7 +240,6 @@ It retrieves issues and error-related PRs from GitHub to build and fix the appli
 * Automated code fixes and builds.
 * PR prioritization (merge if GitHub Actions pass and PR is mergeable; otherwise, fix).
 * Introduce LLM skip flag: when automatic conflict resolution or push completes (e.g., `package-lock.json` merge), skip subsequent LLM analysis explicitly.
-* Jules Mode is ON by default: toggle via `--jules-mode` / `--no-jules-mode` (default ON).
 * **Codex-MCP Mode:**
   During single PR processing or local error fixing, maintain a persistent `codex mcp` session.
   Minimal JSON-RPC (`initialize` / `echo` tool calls) implemented; advanced operations handled via `codex exec`.
