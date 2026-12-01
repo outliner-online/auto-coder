@@ -66,7 +66,13 @@ is no additional open-PR scanner or per-PR polling loop. A failed workflow can
 contain cancelled jobs, so recovery examines the complete exact-attempt native
 job inventory rather than guessing from the overall workflow conclusion. All
 reads and the selective POST use the existing repository credential and shared
-GitHub request governor. Cooldown/admission refusal defers an unsent operation
+GitHub request governor. Managed controller clients acquire renewable,
+repository-bound Actions/PR read authority for observations and Actions write
+authority for the selective POST. They never reconstruct a personal-token client
+from the managed client's empty legacy token. Final POST admission remains
+nonblocking: a governor refusal or a typed pre-send controller credential failure
+releases the unsent claim for a fresh later evaluation; an ambiguous transport
+effect remains suppressing. Cooldown/admission refusal defers an unsent operation
 without switching credentials.
 
 ## Claims and current identity
@@ -102,7 +108,12 @@ A rerun request or acceptance is not CI success. The ordinary native required,
 aggregate, review, deployment and merge gates remain responsible for eventual
 success. Failed, active and unknown results remain non-success.
 
-Cancellation itself no longer authorizes code repair. For configured workflows,
+Cancellation itself does not authorize code repair. A positive GitHub
+maximum-execution-time annotation joined to the current native job is handled
+by the [exact-head repair authority](fresh-exact-head-ci-repair-authority.md):
+GitHub can report this job deadline as native `cancelled`. The configured
+one-time selective retry still runs first, and a repeated proven deadline can
+then reach repair; the native cancelled result remains non-success for merging. For configured workflows,
 fresh native evidence separates interrupted roots and their pure aggregate gates
 from independently failed tests. An independent failure still reaches the normal
 exact-head repair authority, including durable local-job restart, Jules and Codex
@@ -122,6 +133,8 @@ dashboard detail renderer displays the stage and evidence.
 ```sh
 CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only \
   tests/test_ci_cancellation_recovery.py \
+  tests/test_ci_cancellation_credentials.py \
+  tests/test_ci_cancelled_timeout_evidence.py \
   tests/test_ci_cancellation_repair_authority.py \
   tests/test_ci_cancellation_integration.py \
   tests/test_ci_repair_authority.py \

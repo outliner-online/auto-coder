@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 
-from .ci_observation import CIConclusion, WorkflowObservation
+from .ci_observation import CheckObservation, CIConclusion, WorkflowObservation
 from .ci_repair_authority import CIRepairAuthority, ci_fact_identity
 
 _MAX_DIAGNOSTIC_FACTS = 64
@@ -26,6 +26,10 @@ class _DiagnosticFact:
     repair_trigger: bool
     display_name: str
     workflow_path: str
+    repair_reason: str
+    run_id: str | None
+    attempt: int | None
+    job_id: int | None
 
 
 def build_ci_repair_feedback(authority: CIRepairAuthority) -> CIRepairFeedback:
@@ -54,6 +58,10 @@ def build_ci_repair_feedback(authority: CIRepairAuthority) -> CIRepairFeedback:
                 repair_trigger=ci_fact_identity(fact) in failures,
                 display_name=fact.display_name[:_MAX_DISPLAY_LENGTH],
                 workflow_path=fact.workflow_path[:_MAX_DISPLAY_LENGTH] if isinstance(fact, WorkflowObservation) else "",
+                repair_reason=f"GitHub job exceeded maximum execution time ({fact.job_timeout_seconds} seconds)" if isinstance(fact, CheckObservation) and fact.job_timeout_seconds is not None else "",
+                run_id=fact.execution.run_id,
+                attempt=fact.execution.attempt,
+                job_id=fact.timeout_job_id if isinstance(fact, CheckObservation) else None,
             )
             for fact in authority.current_facts
             if fact.conclusion in {CIConclusion.FAILURE, CIConclusion.TIMED_OUT, CIConclusion.CANCELLED}
