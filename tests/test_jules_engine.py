@@ -1354,6 +1354,7 @@ def test_resume_background_uses_target_installation_not_wrong_singleton(tmp_path
 
 def test_recurrent_background_uses_session_repository_installation(tmp_path, monkeypatch):
     monkeypatch.setattr("auto_coder.jules_engine.STATE_FILE", str(tmp_path / "jules_session_state.json"))
+    monkeypatch.setattr("auto_coder.managed_prompts.Path.home", lambda: tmp_path)
     auth_requests = []
     provider = _controller_provider(tmp_path, auth_requests)
     wire_requests = []
