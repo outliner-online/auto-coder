@@ -19,7 +19,6 @@ from auto_coder.github_app_reviewer import ReviewerAppIdentity
 from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.util.gh_cache import GitHubClient
-from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_pr_lifecycle_contract import _simulated_pr_review_worktree
 
@@ -338,11 +337,15 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
     review_publications = []
     reviewer_identity = ReviewerAppIdentity("auto-coder-reviewer[bot]", 1)
 
-    def ci_status(_repo, pr_data, *_args, **_kwargs):
-        head = pr_data["head"]["sha"]
-        ci_heads.append(head)
-        passes = head == old_head or current_ci_passes
-        return authoritative_ci_status(success=passes, ids=[1] if passes else [2])(_repo, pr_data)
+    def list_checks(_owner, _repo, *, ref, **_kwargs):
+        ci_heads.append(ref)
+        passes = ref == old_head or current_ci_passes
+        return {"check_runs": [{"id": 1 if passes else 2, "name": "PR Tests", "status": "completed", "conclusion": "success" if passes else "failure", "head_sha": ref, "app": {"id": 1}}]}
+
+    ci_api = SimpleNamespace(
+        checks=SimpleNamespace(list_for_ref=list_checks),
+        actions=SimpleNamespace(list_workflow_runs_for_repo=lambda *_args, **_kwargs: {"workflow_runs": []}),
+    )
 
     def merge_stage(_repo, number, _analysis, *_args, **kwargs):
         merge_handoffs.append((number, kwargs["expected_head_sha"]))
@@ -396,7 +399,8 @@ def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_
         patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=SimpleNamespace(allow_ordinary_processing=True)),
         patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
         patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
-        patch("auto_coder.pr_processor._check_github_actions_status", side_effect=ci_status),
+        patch("auto_coder.util.github_action._ci_api_for", return_value=ci_api),
+        patch("auto_coder.util.github_action._ci_authority_key", return_value="controlled-token"),
         patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True),
         patch("auto_coder.pr_processor.has_unresolved_review_threads", return_value=False),
         patch(
