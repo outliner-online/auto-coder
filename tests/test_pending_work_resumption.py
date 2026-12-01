@@ -299,6 +299,15 @@ def test_pr_processing_resumes_automatically_without_new_webhook(tmp_path):
                 if store.get(identity) is None:
                     break
                 await asyncio.sleep(0.01)
+            # Deleting the final durable effect happens inside the worker
+            # thread just before the scheduler task finishes its in-memory
+            # claim bookkeeping.  Do not turn that successful completion
+            # tail into a shutdown cancellation: wait until the claimed task
+            # has actually settled before stopping the scheduler.
+            for _ in range(300):
+                if not engine.pending_work_scheduler._tasks:
+                    break
+                await asyncio.sleep(0.01)
         finally:
             shutdown.set()
             await asyncio.wait_for(task, timeout=2)
