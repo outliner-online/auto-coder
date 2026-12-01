@@ -17,6 +17,15 @@ pre-existing publisher preservation and compare-and-swap refusal. These tests
 must distinguish no emitted review from unconfirmed delivery and must not infer
 approval, handoff or merge from reservation release.
 
+An ordinary finding reported outside the current diff now uses a visibly marked
+transport-only changed-line attachment. The existing native-publication and
+corrective-handoff events remain authoritative; a successful attachment is not
+semantic approval. Regression coverage also verifies the original canonical
+boundary, authenticated root readback, lost-response recovery and downstream
+handoff without duplicate reviews or dropped findings. The transport note is
+included in the exact publication receipt; it changes no event schema, processing
+origin or dashboard decision authority.
+
 Editable PR reviewers report source changes through the existing
 `pr.adversarial-validation` stage with `Outcome.DEFERRED`,
 `effect=reviewer-source-changes`, the original `examined_head`, `local_phase`,

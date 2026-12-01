@@ -34,13 +34,28 @@ Exact publication reconciliation verifies the complete expected thread set as
 well as the author, reviewed head, and summary body before confirming delivery.
 
 For a `NEEDS_FIX` verdict, every actionable finding is submitted atomically as
-its own independently resolvable review thread. Findings name a changed-file
-anchor and include their complete requirement, counterexample, evidence, test
-gap, and regression scenario. Valid diff line or range anchors are preserved;
-missing or invalid line coordinates safely become file-level comments rather
-than fabricated line locations. An invalid changed-file anchor or any review API
-failure leaves publication unsuccessful. GitHub's existing review-thread
-resolution state remains the only acknowledgement state used by merge gating.
+its own independently resolvable review thread and includes its complete
+requirement, counterexample, evidence, test gap, and regression scenario. Valid
+changed-file line or range anchors are preserved; missing or invalid coordinates
+use an actual represented diff line rather than a fabricated location.
+
+A finding can identify a required correction in an unchanged file. Its original
+`anchor_path` remains the semantic and canonical correction boundary. For native
+review delivery only, the publisher selects a represented changed-file line,
+preferring paths mentioned in the finding body and otherwise choosing a stable
+sorted path. A controller-marked attachment note states the original authoritative
+boundary and reported line/side, and explicitly distinguishes that source from
+the delivery attachment. The canonical blocker identity remains at the end.
+Historical parsing recovers the original boundary; exact feedback matching may
+remove only this complete marked note and the canonical identity suffix. Exact
+publication receipts still compare the complete submitted body and actual
+transport coordinates, and every finding keeps its own root.
+
+An empty original source path, absence of a represented delivery line, or any
+review API failure leaves publication unsuccessful. This attachment fallback does
+not change test-oracle-gap anchor validation, findings, accepted correction scope,
+review verdicts, or merge requirements. GitHub's existing review-thread resolution
+state remains the only acknowledgement state used by merge gating.
 
 Malformed canonical correction bindings are rejected before publication as
 `ERROR` diagnostics. Their model-reported findings and closure claims are not
@@ -190,8 +205,8 @@ provably-unsent ordinary decisions remain eligible for discussion revalidation.
 
 The reviewer adapter reports `definitely_not_sent=true` only when that invocation
 has entered neither a native-review POST nor a standalone clarification-comment
-POST. Payload construction errors, including an actionable finding outside the
-PR diff, therefore remain failed reviews without creating uncertain delivery.
+POST. Payload construction errors, including a missing source anchor or absent
+represented diff line, remain failed reviews without creating uncertain delivery.
 Once either mutation boundary has been entered, a later exception or policy
 refusal cannot claim that nothing was sent.
 

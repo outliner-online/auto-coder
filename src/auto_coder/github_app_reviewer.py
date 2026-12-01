@@ -53,6 +53,16 @@ from .utils import is_same_github_login
 
 logger = get_logger(__name__)
 
+_REVIEW_ATTACHMENT_NOTE_START = "\n\n<!-- auto-coder-review-attachment:v1 -->\n"
+_REVIEW_ATTACHMENT_NOTE_END = "\n<!-- /auto-coder-review-attachment:v1 -->"
+
+
+def strip_review_attachment_note(body: str) -> str:
+    """Remove only the complete controller-generated attachment suffix."""
+    if body.endswith(_REVIEW_ATTACHMENT_NOTE_END) and body.count(_REVIEW_ATTACHMENT_NOTE_START) == 1:
+        return body.split(_REVIEW_ATTACHMENT_NOTE_START, 1)[0]
+    return body
+
 
 @dataclass(frozen=True)
 class ExactReviewComment:
@@ -1118,18 +1128,35 @@ class GitHubAppReviewer:
         changed_files: dict[str, object],
         blocker_id: Optional[str] = None,
     ) -> dict[str, object]:
-        """Build one review comment anchored to a line accepted by nested reviews."""
+        """Keep the finding's source boundary separate from its transport anchor."""
         body = format_adversarial_finding_comment(finding)
+        path, line, side, start_line = finding.anchor_path, finding.anchor_line, finding.anchor_side, finding.anchor_start_line
+        if path and path not in changed_files:
+            candidates = sorted(changed_files, key=lambda candidate: (candidate not in body, candidate))
+            attachment = next(((candidate, anchor) for candidate in candidates if (anchor := _first_diff_anchor(changed_files[candidate])) is not None), None)
+            if attachment is None:
+                raise ValueError("No represented diff line is available for the finding's review thread")
+            path, (line, side) = attachment
+            start_line = None
+            reported_location = finding.anchor_path
+            if finding.anchor_line is not None:
+                reported_location += f":{finding.anchor_line}"
+            if finding.anchor_side:
+                reported_location += f" ({finding.anchor_side})"
+            body += (
+                _REVIEW_ATTACHMENT_NOTE_START
+                + "**Authoritative boundary**\n\n"
+                + finding.anchor_path
+                + "\n\n**Reported source location (outside this PR diff)**\n\n"
+                + f"`{reported_location}`"
+                + "\n\n**Review-thread attachment**\n\n"
+                + f"GitHub requires a represented changed-file line for this review thread, so it is attached to `{path}`. "
+                + "This attachment is for delivery only; the finding concerns the original source location above."
+                + _REVIEW_ATTACHMENT_NOTE_END
+            )
         if blocker_id and f"Blocker identity: `{blocker_id}`" not in body:
             body += f"\n\nBlocker identity: `{blocker_id}`"
-        return GitHubAppReviewer._anchored_comment(
-            finding.anchor_path,
-            finding.anchor_line,
-            finding.anchor_side,
-            finding.anchor_start_line,
-            body,
-            changed_files,
-        )
+        return GitHubAppReviewer._anchored_comment(path, line, side, start_line, body, changed_files)
 
     @staticmethod
     def _test_oracle_gap_comment(

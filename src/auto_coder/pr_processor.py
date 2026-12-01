@@ -117,7 +117,7 @@ from .fix_to_pass_tests_runner import run_local_tests
 from .git_branch import branch_context, git_checkout_branch, git_commit_with_retry
 from .git_commit import commit_and_push_changes, git_push, save_commit_failure_history
 from .git_info import get_commit_log
-from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity
+from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity, strip_review_attachment_note
 from .github_pending_work import WorkIdentity, get_pending_work_store
 from .github_request_governor import GitHubRequestDeferred
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -10274,7 +10274,7 @@ def _adversarial_feedback_belongs_to_report(body: str, validation_report: str, t
 def _adversarial_feedback_matches_request(body: str, requested_bodies: Set[str]) -> bool:
     """Match exact feedback before or after the reviewer appends its canonical identity."""
     original_body = re.sub(r"\n\nBlocker identity: `blk_[a-zA-Z0-9_-]+`$", "", body)
-    return body in requested_bodies or original_body in requested_bodies
+    return body in requested_bodies or original_body in requested_bodies or strip_review_attachment_note(original_body) in requested_bodies
 
 
 def _load_delivered_review_feedback(state_path: Path) -> set[str]:
