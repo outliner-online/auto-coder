@@ -4,8 +4,10 @@ This module contains tests to verify that backend switching occurs correctly
 during PR processing, specifically in the _fix_pr_issues_with_testing function.
 """
 
+from contextlib import contextmanager
 from unittest.mock import ANY, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 from src.auto_coder.automation_config import AutomationConfig
@@ -724,38 +726,34 @@ class TestPRProcessorMerge:
         assert store.get(identity).effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED
 
     @pytest.mark.parametrize("late_effect", ["approval", "merge"])
-    @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
-    @patch("auto_coder.util.gh_cache.get_ghapi_client")
     @patch("src.auto_coder.pr_processor.GitHubClient")
     def test_production_merge_coordinator_rejects_late_old_head_completion(
         self,
         mock_github_client_class,
-        mock_get_ghapi_client,
-        mock_get_ghapi_client_adapter,
         late_effect,
         tmp_path,
     ):
         from src.auto_coder.automation_config import AutomationConfig
-        from src.auto_coder.merge_operation_state import MergeOperationIdentity, MergeOperationStore
+        from src.auto_coder.merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
         from src.auto_coder.pr_processor import _merge_pr
+        from tests.test_merge_operation_adapter import routing_handler
 
         config = AutomationConfig()
         config.MERGE_METHOD = "--squash"
         client = MagicMock(token="personal-token")
         mock_github_client_class.get_instance.return_value = client
-        api = MagicMock()
-        mock_get_ghapi_client.return_value = api
-        mock_get_ghapi_client_adapter.return_value = api
         old_head, new_head = "a" * 40, "b" * 40
         author = "dependabot[bot]" if late_effect == "approval" else "human"
         pr = {"number": 123, "user": {"login": author}, "head": {"ref": "topic", "sha": old_head}}
-        api.pulls.get.side_effect = lambda *_args, **_kwargs: pr
-        api.pulls.list_reviews.return_value = []
         install_pr_history(client, old_head)
         store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
         identity = MergeOperationIdentity("https://api.github.com", "owner/repo", 123)
+        stale_correlation = {}
 
-        def advance_head(*_args, **_kwargs):
+        def advance_head(request):
+            effect_name = EffectName.APPROVAL if late_effect == "approval" else EffectName.MERGE
+            reserved = store.get(identity).effect(effect_name)
+            stale_correlation.update(attempt_id=reserved.attempt_id, generation=reserved.generation)
             store.get_or_create(
                 identity,
                 expected_head_sha=new_head,
@@ -765,14 +763,28 @@ class TestPRProcessorMerge:
                 needs_approval=late_effect == "approval",
             )
             if late_effect == "approval":
-                return {"id": 9, "state": "APPROVED", "commit_id": old_head, "user": {"login": "auto-coder-reviewer[bot]"}}
-            return {"merged": True, "sha": "old-merge"}
+                return httpx.Response(
+                    200,
+                    json={"id": 9, "state": "APPROVED", "commit_id": old_head, "user": {"login": "auto-coder-reviewer[bot]"}},
+                    request=request,
+                )
+            return httpx.Response(200, json={"merged": True, "sha": "old-merge"}, request=request)
 
-        if late_effect == "approval":
-            api.pulls.create_review.side_effect = advance_head
-            api.pulls.merge.return_value = {"merged": True, "sha": "new-merge"}
-        else:
-            api.pulls.merge.side_effect = advance_head
+        @contextmanager
+        def production_wire(handler):
+            client_transport = httpx.Client(transport=httpx.MockTransport(handler))
+            with (
+                patch("auto_coder.util.gh_cache.get_caching_client", return_value=client_transport),
+                patch("src.auto_coder.util.gh_cache.get_caching_client", return_value=client_transport),
+            ):
+                yield
+
+        old_handler, old_calls = routing_handler(
+            on_list_reviews=lambda request, _page: httpx.Response(200, json=[], request=request),
+            on_create_review=advance_head,
+            on_merge=advance_head,
+            on_get_pr=lambda request: httpx.Response(200, json=pr, request=request),
+        )
 
         with (
             patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
@@ -780,25 +792,55 @@ class TestPRProcessorMerge:
             patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
             patch("src.auto_coder.pr_processor._close_linked_issues") as close_linked,
         ):
-            assert _merge_pr("owner/repo", 123, {}, config) is False
+            with production_wire(old_handler):
+                assert _merge_pr("owner/repo", 123, {}, config) is False
             close_linked.assert_not_called()
-            assert api.pulls.merge.call_count == (1 if late_effect == "merge" else 0)
+            assert len(old_calls["merge"]) == (1 if late_effect == "merge" else 0)
+            effect_name = EffectName.APPROVAL if late_effect == "approval" else EffectName.MERGE
+            active = store.get(identity)
+            assert active.expected_head_sha == new_head
+            assert active.effect(effect_name).state is EffectState.NOT_ATTEMPTED
+            with store._connect() as connection:
+                historical = connection.execute(
+                    "SELECT outcome FROM merge_operation_attempt_history " "WHERE op_key=? AND effect_name=? AND generation=? AND attempt_id=? " "ORDER BY history_id DESC LIMIT 1",
+                    (
+                        identity.key(),
+                        effect_name.value,
+                        stale_correlation["generation"],
+                        stale_correlation["attempt_id"],
+                    ),
+                ).fetchone()
+            assert historical is not None
+            assert historical[0] == "stale_confirmed_complete"
 
             pr["head"]["sha"] = new_head
             install_pr_history(client, new_head)
             if late_effect == "approval":
-                api.pulls.create_review.side_effect = None
-                api.pulls.create_review.return_value = {
-                    "id": 10,
-                    "state": "APPROVED",
-                    "commit_id": new_head,
-                    "user": {"login": "auto-coder-reviewer[bot]"},
-                }
+                current_handler, current_calls = routing_handler(
+                    on_list_reviews=lambda request, _page: httpx.Response(200, json=[], request=request),
+                    on_create_review=lambda request: httpx.Response(
+                        200,
+                        json={"id": 10, "state": "APPROVED", "commit_id": new_head, "user": {"login": "auto-coder-reviewer[bot]"}},
+                        request=request,
+                    ),
+                    on_merge=lambda request: httpx.Response(200, json={"merged": True, "sha": "new-merge"}, request=request),
+                    on_get_pr=lambda request: httpx.Response(200, json=pr, request=request),
+                )
             else:
-                api.pulls.merge.side_effect = None
-                api.pulls.merge.return_value = {"merged": True, "sha": "new-merge"}
-            assert _merge_pr("owner/repo", 123, {}, config) is True
+                current_handler, current_calls = routing_handler(
+                    on_merge=lambda request: httpx.Response(200, json={"merged": True, "sha": "new-merge"}, request=request),
+                    on_get_pr=lambda request: httpx.Response(200, json=pr, request=request),
+                )
+            with production_wire(current_handler):
+                current_completed = _merge_pr("owner/repo", 123, {}, config)
+            if late_effect == "approval":
+                assert current_completed is True
+                assert len(current_calls["create_review"]) == 1
+                assert len(current_calls["merge"]) == 1
+            else:
+                assert current_completed is True
             close_linked.assert_called_once()
+            assert len(current_calls["merge"]) == 1
 
     def test_ordinary_controller_merge_rejects_same_reviewer_app(self, tmp_path):
         from src.auto_coder.automation_config import AutomationConfig

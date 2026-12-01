@@ -18,7 +18,7 @@ from .jules_client import JulesClient, JulesSessionRejectedError
 from .llm_backend_config import get_jules_session_expiration_days_from_config
 from .logger_config import get_logger
 from .shutdown_context import new_work_allowed
-from .util.gh_cache import GitHubClient
+from .util.gh_cache import create_controller_client
 
 if TYPE_CHECKING:
     from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -151,19 +151,10 @@ def check_and_resume_or_archive_sessions(
         retry_state = _load_state()
         state_changed = False
 
-        # Get GitHub client instance (should be initialized by AutomationEngine)
-        try:
-            github_client = GitHubClient.get_instance()
-        except ValueError:
-            # If not initialized (e.g. running in isolation), try to initialize with env token
-            from .auth_utils import get_github_token
-
-            token = get_github_token()
-            if token:
-                github_client = GitHubClient.get_instance(token=token)
-            else:
-                logger.warning("GitHubClient not initialized and no token found, skipping PR status checks")
-                github_client = None
+        # Authentication selection is repository-scoped.  In particular, a
+        # cold maintenance process must not probe a personal token before the
+        # configured controller App for this repository.
+        github_client = create_controller_client(repo_name) if repo_name else None
 
         # The regular startup/hourly Jules maintenance cycle is also the due
         # consumer for restart-recovered loser cleanup; it does not require a
@@ -294,7 +285,6 @@ def check_and_resume_or_archive_sessions(
                     logger.info(f"Session {session_id} encountered an error: {error_msg}. Processing as a failed session requiring restart.")
 
                     try:
-                        github_client = GitHubClient.get_instance()
                         from .cloud_manager import CloudManager
 
                         error_cloud_manager = CloudManager(repo_name) if repo_name else None
@@ -480,7 +470,7 @@ def check_and_resume_or_archive_sessions(
                                 logger.error(f"Failed to send force PR message to session {session_id}: {e}")
 
                 # Case 3: Completed session with PR -> Check PR status and Archive if closed/merged
-                elif state == "COMPLETED" and pull_request and github_client:
+                elif state == "COMPLETED" and pull_request:
                     # Clear retry state if exists (success case)
                     if session_id in retry_state:
                         del retry_state[session_id]
@@ -528,6 +518,7 @@ def check_and_resume_or_archive_sessions(
 
                         if repo_name_pr and pr_number:
                             # Check PR status
+                            github_client = create_controller_client(repo_name_pr)
                             pr = github_client.get_pull_request(repo_name_pr, pr_number)
 
                             if pr and pr.get("state") == "closed":
@@ -761,60 +752,49 @@ def check_and_start_recurrent_jules_tasks(
                         discovered_prs.add(pr_number)
                         implementation_slots.record_implementation_pr(owner, pr_number)
                     if state == "COMPLETED" and pull_request:
-                        try:
-                            github_client = GitHubClient.get_instance()
-                        except ValueError:
-                            from .auth_utils import get_github_token
+                        repo_name_pr = None
+                        pr_number = None
 
-                            token = get_github_token()
-                            if token:
-                                github_client = GitHubClient.get_instance(token=token)
-                            else:
-                                github_client = None
+                        if isinstance(pull_request, dict):
+                            pr_number = pull_request.get("number")
+                            if "repository" in pull_request:
+                                repo_name_pr = pull_request["repository"].get("name")
+                                if not repo_name_pr and "full_name" in pull_request["repository"]:
+                                    repo_name_pr = pull_request["repository"]["full_name"]
+                            if not repo_name_pr and "url" in pull_request:
+                                url = pull_request["url"]
+                                if isinstance(url, str) and "github.com" in url:
+                                    parts = url.split("/")
+                                    if "pull" in parts:
+                                        pull_idx = parts.index("pull")
+                                        if pull_idx > 2 and pull_idx + 1 < len(parts):
+                                            repo_name_pr = f"{parts[pull_idx-2]}/{parts[pull_idx-1]}"
+                                            if not pr_number:
+                                                try:
+                                                    pr_number = int(parts[pull_idx + 1])
+                                                except ValueError:
+                                                    pass
+                        elif isinstance(pull_request, str) and "github.com" in pull_request:
+                            parts = pull_request.split("/")
+                            if "pull" in parts:
+                                pull_idx = parts.index("pull")
+                                if pull_idx > 2 and pull_idx + 1 < len(parts):
+                                    repo_name_pr = f"{parts[pull_idx-2]}/{parts[pull_idx-1]}"
+                                    try:
+                                        pr_number = int(parts[pull_idx + 1])
+                                    except ValueError:
+                                        pass
 
-                        if github_client:
-                            repo_name_pr = None
-                            pr_number = None
-
-                            if isinstance(pull_request, dict):
-                                pr_number = pull_request.get("number")
-                                if "repository" in pull_request:
-                                    repo_name_pr = pull_request["repository"].get("name")
-                                    if not repo_name_pr and "full_name" in pull_request["repository"]:
-                                        repo_name_pr = pull_request["repository"]["full_name"]
-                                if not repo_name_pr and "url" in pull_request:
-                                    url = pull_request["url"]
-                                    if isinstance(url, str) and "github.com" in url:
-                                        parts = url.split("/")
-                                        if "pull" in parts:
-                                            pull_idx = parts.index("pull")
-                                            if pull_idx > 2 and pull_idx + 1 < len(parts):
-                                                repo_name_pr = f"{parts[pull_idx-2]}/{parts[pull_idx-1]}"
-                                                if not pr_number:
-                                                    try:
-                                                        pr_number = int(parts[pull_idx + 1])
-                                                    except ValueError:
-                                                        pass
-                            elif isinstance(pull_request, str) and "github.com" in pull_request:
-                                parts = pull_request.split("/")
-                                if "pull" in parts:
-                                    pull_idx = parts.index("pull")
-                                    if pull_idx > 2 and pull_idx + 1 < len(parts):
-                                        repo_name_pr = f"{parts[pull_idx-2]}/{parts[pull_idx-1]}"
-                                        try:
-                                            pr_number = int(parts[pull_idx + 1])
-                                        except ValueError:
-                                            pass
-
-                            if repo_name_pr and pr_number:
-                                try:
-                                    pr = github_client.get_pull_request(repo_name_pr, pr_number)
-                                    if pr and pr.get("state") == "closed":
-                                        logger.info(f"Session {session_id} has a closed/merged PR #{pr_number}. Not considering it as running.")
-                                        terminal_owner = True
-                                        continue
-                                except Exception as e:
-                                    logger.warning(f"Failed to check PR status for session {session_id}: {e}")
+                        if repo_name_pr and pr_number:
+                            try:
+                                github_client = create_controller_client(repo_name_pr)
+                                pr = github_client.get_pull_request(repo_name_pr, pr_number)
+                                if pr and pr.get("state") == "closed":
+                                    logger.info(f"Session {session_id} has a closed/merged PR #{pr_number}. Not considering it as running.")
+                                    terminal_owner = True
+                                    continue
+                            except Exception as e:
+                                logger.warning(f"Failed to check PR status for session {session_id}: {e}")
 
                     logger.info(f"Found active Jules session '{session_id}' matching name: {names}")
                     is_running = True

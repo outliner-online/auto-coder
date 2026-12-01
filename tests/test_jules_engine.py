@@ -22,7 +22,7 @@ from auto_coder.jules_engine import (
 
 class TestJulesEngine(unittest.TestCase):
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_resume_failed_session(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -39,7 +39,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_called_once_with({})  # s1 removed
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_resume_completed_session_no_pr_first_attempt(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -56,7 +56,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_called_once_with({"s2": 1})
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_resume_completed_session_no_pr_second_attempt(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -73,7 +73,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_called_once_with({"s2": 2})
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_resume_completed_session_no_pr_force_pr(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -90,7 +90,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_called_once_with({"s2": 0})
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_archive_completed_session_pr_closed(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -99,7 +99,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.list_sessions.return_value = [{"name": "projects/p/locations/l/sessions/s3", "state": "COMPLETED", "outputs": {"pullRequest": {"number": 123, "repository": {"name": "owner/repo"}}}}]
         mock_load_state.return_value = {"s3": 2}  # Should be cleared
 
-        mock_github_client = mock_github_client_cls.get_instance.return_value
+        mock_github_client = mock_github_client_cls.return_value
         # mock_repo = MagicMock()
         # mock_pr = MagicMock()
         # mock_pr.state = "closed"
@@ -121,7 +121,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_called_once_with({})  # s3 removed
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_archive_completed_session_pr_merged(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -130,7 +130,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.list_sessions.return_value = [{"name": "projects/p/locations/l/sessions/s4", "state": "COMPLETED", "outputs": {"pullRequest": "https://github.com/owner/repo/pull/456"}}]
         mock_load_state.return_value = {}
 
-        mock_github_client = mock_github_client_cls.get_instance.return_value
+        mock_github_client = mock_github_client_cls.return_value
         mock_github_client.get_pull_request.return_value = {"state": "closed", "merged": True}
 
         # Execute
@@ -140,7 +140,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.archive_session.assert_called_once_with("s4")
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_do_nothing_completed_session_pr_open(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -149,7 +149,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.list_sessions.return_value = [{"name": "projects/p/locations/l/sessions/s5", "state": "COMPLETED", "outputs": {"pullRequest": {"number": 789, "repository": {"full_name": "owner/repo"}}}}]
         mock_load_state.return_value = {}
 
-        mock_github_client = mock_github_client_cls.get_instance.return_value
+        mock_github_client = mock_github_client_cls.return_value
         mock_github_client.get_pull_request.return_value = {"state": "open"}
 
         # Execute
@@ -163,7 +163,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.send_message.assert_not_called()
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_github_client_not_initialized(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -172,7 +172,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.list_sessions.return_value = [{"name": "projects/p/locations/l/sessions/s6", "state": "COMPLETED", "outputs": {"pullRequest": "https://github.com/owner/repo/pull/101"}}]
         mock_load_state.return_value = {}
 
-        mock_github_client_cls.get_instance.side_effect = ValueError("Not initialized")
+        mock_github_client_cls.side_effect = ValueError("Not initialized")
 
         # Execute
         check_and_resume_or_archive_sessions()
@@ -182,7 +182,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.send_message.assert_not_called()
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     @patch("auto_coder.jules_engine.datetime")
@@ -206,7 +206,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_jules_client.send_message.assert_called_once_with("s7", "ok")
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_do_not_resume_non_auto_create_pr_session(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -229,7 +229,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_not_called()
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_resume_awaiting_comments_session(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -251,7 +251,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_called_once_with({"s_comment": 1, "s_comments": 1})
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_resume_custom_awaiting_states(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -273,7 +273,7 @@ class TestJulesEngine(unittest.TestCase):
         mock_save_state.assert_called_once_with({"s_custom_input": 1, "s_custom_feedback": 1})
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_resume_session_missing_automation_mode(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -407,7 +407,7 @@ Maintain the application.""",
             mock_jules_client.start_session.assert_called_once()
             self.assertEqual(slots.active_owners()[0].kind, "recurrent")
 
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine.JulesClient")
     def test_terminal_recurrent_session_releases_and_reuses_owner(self, mock_jules_client_cls, mock_github_client_cls):
         with TemporaryDirectory() as directory:
@@ -433,7 +433,7 @@ Maintain the application."""
                 }
             ]
             jules.start_session.return_value = "new-session"
-            mock_github_client_cls.get_instance.return_value.get_pull_request.return_value = {
+            mock_github_client_cls.return_value.get_pull_request.return_value = {
                 "number": 123,
                 "state": "closed",
                 "merged": True,
@@ -647,7 +647,7 @@ This is a recurrent task prompt.""",
     @patch("auto_coder.jules_engine.glob.glob")
     @patch("builtins.open", new_callable=MagicMock)
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     def test_check_and_start_recurrent_jules_tasks_completed_and_merged(self, mock_github_client_cls, mock_jules_client_cls, mock_open, mock_glob, mock_isdir):
         # Setup
         mock_isdir.return_value = True
@@ -673,7 +673,7 @@ This is a recurrent task prompt."""
             }
         ]
 
-        mock_github_client = mock_github_client_cls.get_instance.return_value
+        mock_github_client = mock_github_client_cls.return_value
         mock_github_client.get_pull_request.return_value = {"state": "closed", "merged": True}
 
         # Execute
@@ -687,7 +687,7 @@ This is a recurrent task prompt."""
     @patch("auto_coder.jules_engine.glob.glob")
     @patch("builtins.open", new_callable=MagicMock)
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     def test_check_and_start_recurrent_jules_tasks_completed_but_not_merged(self, mock_github_client_cls, mock_jules_client_cls, mock_open, mock_glob, mock_isdir):
         # Setup
         mock_isdir.return_value = True
@@ -713,7 +713,7 @@ This is a recurrent task prompt."""
             }
         ]
 
-        mock_github_client = mock_github_client_cls.get_instance.return_value
+        mock_github_client = mock_github_client_cls.return_value
         mock_github_client.get_pull_request.return_value = {"state": "open", "merged": False}
 
         # Execute
@@ -761,7 +761,7 @@ This is a recurrent task prompt.""",
         self.assertEqual(kwargs["title"], "auto improvement with demo site")
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_session_error_resilience(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -785,7 +785,7 @@ This is a recurrent task prompt.""",
         mock_jules_client.send_message.assert_any_call("s2", "ok")
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_session_404_error_handling(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -874,7 +874,7 @@ This is a recurrent task prompt."""
     @patch("auto_coder.jules_engine.glob.glob")
     @patch("builtins.open", new_callable=MagicMock)
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     def test_check_and_start_recurrent_jules_tasks_completed_and_merged_snake_case_pr(self, mock_github_client_cls, mock_jules_client_cls, mock_open, mock_glob, mock_isdir):
         # Setup
         mock_isdir.return_value = True
@@ -899,7 +899,7 @@ This is a recurrent task prompt."""
             }
         ]
 
-        mock_github_client = mock_github_client_cls.get_instance.return_value
+        mock_github_client = mock_github_client_cls.return_value
         mock_github_client.get_pull_request.return_value = {"state": "closed", "merged": True}
 
         # Execute
@@ -913,9 +913,9 @@ This is a recurrent task prompt."""
     @patch("auto_coder.jules_engine.glob.glob")
     @patch("builtins.open", new_callable=MagicMock)
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.auth_utils.get_github_token")
-    def test_check_and_start_recurrent_jules_tasks_completed_and_merged_token_fallback(self, mock_get_token, mock_github_client_cls, mock_jules_client_cls, mock_open, mock_glob, mock_isdir):
+    def test_check_and_start_recurrent_jules_tasks_completed_uses_repository_client_without_personal_token(self, mock_get_token, mock_github_client_cls, mock_jules_client_cls, mock_open, mock_glob, mock_isdir):
         # Setup
         mock_isdir.return_value = True
         mock_glob.return_value = ["/path/to/prompts/recurrent_prompt.md"]
@@ -938,23 +938,17 @@ This is a recurrent task prompt."""
             }
         ]
 
-        mock_get_token.return_value = "dummy_token"
+        mock_get_token.side_effect = AssertionError("personal token discovery is forbidden")
         mock_github_client = MagicMock()
         mock_github_client.get_pull_request.return_value = {"state": "closed", "merged": True}
-
-        # Make get_instance raise ValueError when called with no token, but return client with token
-        def get_instance_side_effect(token=None, **kwargs):
-            if token is None:
-                raise ValueError("GitHub token is required on first call")
-            return mock_github_client
-
-        mock_github_client_cls.get_instance.side_effect = get_instance_side_effect
+        mock_github_client_cls.return_value = mock_github_client
 
         # Execute
         check_and_start_recurrent_jules_tasks("owner/repo")
 
         # Verify
-        mock_get_token.assert_called_once()
+        mock_get_token.assert_not_called()
+        mock_github_client_cls.assert_called_once_with("owner/repo")
         mock_github_client.get_pull_request.assert_called_once_with("owner/repo", 123)
         mock_jules_client.start_session.assert_called_once()
 
@@ -962,7 +956,7 @@ This is a recurrent task prompt."""
     @patch("auto_coder.jules_engine.glob.glob")
     @patch("builtins.open", new_callable=MagicMock)
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     def test_check_and_start_recurrent_jules_tasks_completed_and_merged_pr_dict_url_only(self, mock_github_client_cls, mock_jules_client_cls, mock_open, mock_glob, mock_isdir):
         # Setup
         mock_isdir.return_value = True
@@ -987,7 +981,7 @@ This is a recurrent task prompt."""
             }
         ]
 
-        mock_github_client = mock_github_client_cls.get_instance.return_value
+        mock_github_client = mock_github_client_cls.return_value
         mock_github_client.get_pull_request.return_value = {"state": "closed", "merged": True}
 
         # Execute
@@ -1002,7 +996,7 @@ class TestJulesStoppedSessions(unittest.TestCase):
     """Tests for sessions stopped after failing to create a PR in time."""
 
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_stopped_session_is_not_resumed(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -1100,7 +1094,7 @@ class TestCheckAndResumeRetirementGuard(unittest.TestCase):
 
     @patch("auto_coder.cloud_manager.CloudManager")
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_retired_session_blocks_resume_through_real_maintenance_entrypoint(
@@ -1134,7 +1128,7 @@ class TestCheckAndResumeRetirementGuard(unittest.TestCase):
 
     @patch("auto_coder.cloud_manager.CloudManager")
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_active_owner_resume_still_proceeds_when_not_retired(
@@ -1165,7 +1159,7 @@ class TestCheckAndResumeRetirementGuard(unittest.TestCase):
 
     @patch("auto_coder.cloud_manager.CloudManager")
     @patch("auto_coder.jules_engine.JulesClient")
-    @patch("auto_coder.jules_engine.GitHubClient")
+    @patch("auto_coder.jules_engine.create_controller_client")
     @patch("auto_coder.jules_engine._load_state")
     @patch("auto_coder.jules_engine._save_state")
     def test_admission_wins_stale_retirement_attempt_is_rejected(
