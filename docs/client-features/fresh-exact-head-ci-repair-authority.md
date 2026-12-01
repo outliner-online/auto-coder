@@ -109,15 +109,27 @@ failed-execution recovery request. The original delivery record remains unchange
 recovery does not reinterpret acceptance as successful execution or resend the
 original logical request. The recovery prompt retains the original repair
 instructions and adds stable recovery provenance, giving its native user message
-a distinct fingerprint. Both accepted operations can therefore settle against
-their own exact native request/response pair after execution.
+a distinct fingerprint. The recovery's transport baseline is the previous usable
+assistant turn, which must match the original receipt's baseline. The failed
+assistant turn remains separate evidence; it is never misreported as the actual
+transport baseline.
+
+Codex may remove the failed branch from its active history when it resumes from
+that usable baseline. Before sending, Auto-Coder therefore preserves the exact
+observed failed user/assistant pair and its canonical receipt, task, owner and PR
+target bindings in the new recovery record under the owner fence. The original
+receipt remains unchanged. Retirement can use this narrowly bound evidence for
+the original failed execution after history replacement. The recovery still
+requires fresh native request/response completion, and all ordinary handoff,
+tracking and current PR checks remain required. No missing or ambiguous history
+is treated as successful execution, and generic causal checks remain strict.
 
 Recovery requires the original receipt to match the current repository, Issue
 owner incarnation, task, PR, exact head and head/base branches. The owner's
 registered implementation PR and verified publication attribution establish PR
 ownership; the cloud run's accumulated PR-discovery list may still be empty.
-Complete native turn history must connect the receipt's pre-send assistant baseline and actual
-message fingerprint to the current failed user/assistant pair. The current task
+Complete native turn history must connect the receipt's pre-send assistant
+baseline and actual message fingerprint to the current failed user/assistant pair. The current task
 must corroborate that failure and have no active work. Successful completion,
 cancellation, a failure belonging to another request, missing history and
 contradictory native evidence do not authorize this recovery.
@@ -147,7 +159,8 @@ unknown and `ci_success=false`; the dashboard does not infer implementation
 progress from a delivery receipt.
 
 `tests/test_codex_ci_failed_execution_recovery.py` exercises the production
-sender, native history, durable receipt/accounting, restart deduplication and
-mounted dashboard projection. Run `bash scripts/test.sh --ci-tests-only
+sender and usable-turn resolver, native history replacement, durable
+receipt/accounting, restart deduplication, both operations' retirement and mounted
+dashboard projection. Run `bash scripts/test.sh --ci-tests-only
  tests/test_codex_ci_failed_execution_recovery.py tests/test_ci_repair_feedback.py
  tests/test_codex_cloud_pr_ci_flow.py`.

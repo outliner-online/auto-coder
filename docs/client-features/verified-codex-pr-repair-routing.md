@@ -27,7 +27,11 @@ A failed CI execution may admit one separate recovery request for the same
 canonical CI request. Its retained receipt must match the current owner and
 repair target, and complete native evidence must identify that request as the
 current failed execution. The final provider boundary repeats the routing and
-native failure checks. The same trace adds `effect=failed-execution-recovery`,
+native failure checks. The actual transport baseline is the prior usable assistant
+turn, not the failed turn. A narrowly bound failure witness is retained on the
+new recovery record before sending so replacement of the failed native branch
+cannot strand the original operation's retirement. The recovery needs its own
+fresh native completion evidence. The same trace adds `effect=failed-execution-recovery`,
 `native_request_identity`, `recovery_of`, `failed_turn_id` and `new_request_sent`
 while retaining the original CI identity and delivery-only outcome. A consumed
 recovery is reused across restart and cannot start an automatic recovery chain.

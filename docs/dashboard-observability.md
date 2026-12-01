@@ -2731,8 +2731,11 @@ Run `bash scripts/test.sh --ci-tests-only tests/test_codex_ci_failed_execution_r
 regressions drive fresh CI observation, actual continuation/journal/accounting,
 and the mounted detail view. They distinguish new same-head failures from stable
 evidence replay and one bounded recovery after a verified execution failure,
-including restart deduplication and final-boundary refusal. Indeterminate
-ownership and cancellation-only evidence cannot start work.
+including the usable-turn transport resolver, failed-branch history replacement,
+restart deduplication and final-boundary refusal. The new recovery journal retains
+the original failure witness for retirement; the failed execution ID remains
+distinct from the actual transport baseline, and neither proves recovery success.
+Indeterminate ownership and cancellation-only evidence cannot start work.
 
 Normal and startup reclamation now consume that same reconstructed accounting,
 fresh Codex/PR observations, and guarded settlement certificates before removing

@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from auto_coder.codex_cloud_client import _load_pending_followups
-from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDeliveryResult, WhamTask
+from auto_coder.codex_wham_client import CodexWhamClient, FollowUpDeliveryOutcome, FollowUpDeliveryResult, WhamTask
 from auto_coder.codex_work_fence import CodexWorkFence
 from auto_coder.execution_trace import Outcome, TraceCollector, get_trace_collector
 from tests.test_ci_repair_feedback import NativeCIRepairHarness, native_ci_repair  # noqa: F401
@@ -38,7 +38,7 @@ class FailedCIRequest:
 
 
 @pytest.fixture
-def failed_ci_request(native_ci_repair):
+def failed_ci_request(native_ci_repair, monkeypatch):
     harness = native_ci_repair
     assert harness.submit().delivered
     records = json.loads(harness.journal.read_text())
@@ -55,7 +55,14 @@ def failed_ci_request(native_ci_repair):
     current = WhamTask(id=TASK, status="failed", latest_turn_status="failed", current_user_turn=turns[-2], current_assistant_turn=turns[-1])
     harness.wham.get_task.return_value = current
     harness.wham.get_task_turns.return_value = turns
-    harness.wham.resolve_latest_assistant_turn.return_value = failed
+    # Exercise the real provider adapter: failed turns are not usable transport
+    # anchors. Only its external task/turn reads and transport are controlled.
+    wham = CodexWhamClient()
+    for name in ("get_task", "get_task_turns", "send_follow_up", "reconcile_follow_up"):
+        monkeypatch.setattr(wham, name, getattr(harness.wham, name))
+    monkeypatch.setattr("auto_coder.codex_cloud_client.CodexWhamClient", lambda: wham)
+    harness.wham = wham
+    assert wham.resolve_latest_assistant_turn(TASK) == baseline
     return FailedCIRequest(harness, record["logical_identity"], key, record, failed, current, prompt)
 
 
@@ -63,13 +70,22 @@ def test_failed_accepted_ci_request_gets_one_recovery_after_restart(failed_ci_re
     case = failed_ci_request
     assert case.harness.submit().delivered
     assert case.harness.wham.send_follow_up.call_count == 2
-    assert case.harness.wham.send_follow_up.call_args.kwargs["turn_id"] == case.failed_turn
+    assert case.harness.wham.send_follow_up.call_args.kwargs["turn_id"] == case.original_record["pre_send_turn_id"]
     records = json.loads(case.harness.journal.read_text())
     assert len(records) == 2
     assert records[case.original_key] == case.original_record
     recovery = next(record for record in records.values() if record["logical_identity"] == case.recovery)
     assert recovery["status"] == "delivered"
-    assert recovery["pre_send_turn_id"] == case.failed_turn
+    assert recovery["pre_send_turn_id"] == case.original_record["pre_send_turn_id"]
+    assert "failed_ci_execution" not in case.original_record
+    assert recovery["failed_ci_execution"] == {
+        "source_identity": case.canonical,
+        "source_baseline": case.original_record["pre_send_turn_id"],
+        "source_fingerprint": case.original_record["message_fingerprint"],
+        "user_turn_id": case.current.current_user_turn.id,
+        "failed_turn_id": case.failed_turn,
+        "failed_status": "failed",
+    }
     assert recovery["repair_head_sha"] == HEAD
     assert recovery["repair_owner_incarnation"] == case.harness.incarnation
     operations = case.harness.operations()
@@ -155,7 +171,18 @@ def test_recovery_revalidates_before_native_reservation(failed_ci_request, monke
     before = case.harness.journal.read_bytes()
     operations = case.harness.operations()
     if race == "sender-baseline-changed":
-        case.harness.wham.resolve_latest_assistant_turn.return_value = TASK + "~assttrn_other"
+        original_turns = case.harness.wham.get_task_turns.return_value
+        resolver_reads = 0
+
+        def changing_turns(_task, *, require_complete=False):
+            nonlocal resolver_reads
+            if not require_complete:
+                resolver_reads += 1
+                if resolver_reads > 1:
+                    return original_turns + [_turn(TASK + "~assttrn_other", "assistant", None, [], 50)]
+            return original_turns
+
+        case.harness.wham.get_task_turns.side_effect = changing_turns
     else:
 
         def changing_execute(fence, *args, **kwargs):
@@ -278,23 +305,24 @@ def test_recovery_rechecks_exact_open_pr_at_final_effect(failed_ci_request, monk
     assert case.harness.operations() == operations
 
 
-def test_recovery_keeps_both_execution_certificates_and_releases_capacity(failed_ci_request):
+def _prepare_completed_pruned_recovery(case):
     from auto_coder.cloud_run import CloudRunRepository
     from auto_coder.codex_pr_recovery import CodexPRRecoveryStore, RecoveryOutcome
-    from auto_coder.implementation_reclamation_scheduler import ReclamationObligationStore, run_due_reclamation_checks, schedule_reevaluation
     from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 
-    case = failed_ci_request
     assert case.harness.submit().delivered
     recovery_prompt = case.harness.wham.send_follow_up.call_args.kwargs["prompt"]
     assert recovery_prompt.startswith(case.original_prompt)
     assert case.recovery in recovery_prompt and case.failed_turn in recovery_prompt
     records = json.loads(case.harness.journal.read_text())
     assert len({record["message_fingerprint"] for record in records.values()}) == 2
-    turns = deepcopy(case.harness.wham.get_task_turns.return_value)
+    # The native backend replaces the failed branch when a follow-up continues
+    # the usable completed ancestor. Original failed user/assistant turns vanish.
+    turns = deepcopy(case.harness.wham.get_task_turns.return_value[:2])
     user, assistant = TASK + "~usertrn_recovery", TASK + "~assttrn_recovery"
+    baseline = case.original_record["pre_send_turn_id"]
     turns[-1].raw_data["children"] = [user]
-    turns.extend([_turn(user, "user", case.failed_turn, [assistant], 50, recovery_prompt), _turn(assistant, "assistant", user, [], 60)])
+    turns.extend([_turn(user, "user", baseline, [assistant], 50, recovery_prompt), _turn(assistant, "assistant", user, [], 60)])
     case.harness.wham.get_task_turns.return_value = turns
     case.harness.wham.get_task.return_value = WhamTask(id=TASK, status="completed", latest_turn_status="completed", current_user_turn=turns[-2], current_assistant_turn=turns[-1])
     slots = ImplementationSlotRepository(REPO, 1)
@@ -307,8 +335,17 @@ def test_recovery_keeps_both_execution_certificates_and_releases_capacity(failed
     assert recovery.mark_handoff(run)
     data = case.harness.github.get_pull_request_metadata_strict.return_value
     data.update(state="closed", merged=True)
+    data["head"]["sha"] = "c" * 40
     case.harness.github.get_connected_prs.return_value = [PR]
     case.harness.github.get_open_pull_requests_strict.return_value = []
+    return slots, owner, runs, user, assistant
+
+
+def test_recovery_keeps_both_execution_certificates_and_releases_capacity(failed_ci_request):
+    from auto_coder.implementation_reclamation_scheduler import ReclamationObligationStore, run_due_reclamation_checks, schedule_reevaluation
+
+    case = failed_ci_request
+    slots, owner, runs, user, assistant = _prepare_completed_pruned_recovery(case)
     store = ReclamationObligationStore.for_slots(slots)
     assert schedule_reevaluation(owner, slots, store, due_at=100)
 
@@ -326,6 +363,65 @@ def test_recovery_keeps_both_execution_certificates_and_releases_capacity(failed
     }
     assert json.loads(case.harness.journal.read_text())[case.original_key] == case.original_record
     assert case.harness.wham.send_follow_up.call_count == 2
+
+
+@pytest.mark.parametrize("damage", ["missing-proof", "fingerprint", "incarnation", "retained-original", "ambiguous-recovery", "active-recovery", "incomplete-history"])
+def test_retained_failure_requires_exact_proof_and_fresh_unambiguous_recovery(failed_ci_request, damage):
+    from auto_coder.implementation_reclamation_scheduler import ReclamationObligationStore, run_due_reclamation_checks, schedule_reevaluation
+
+    case = failed_ci_request
+    original_turns = deepcopy(case.harness.wham.get_task_turns.return_value)
+    slots, owner, runs, _user, _assistant = _prepare_completed_pruned_recovery(case)
+    records = json.loads(case.harness.journal.read_text())
+    recovery = next(record for record in records.values() if record["logical_identity"] == case.recovery)
+    turns = case.harness.wham.get_task_turns.return_value
+    if damage == "missing-proof":
+        recovery.pop("failed_ci_execution")
+    elif damage == "fingerprint":
+        recovery["failed_ci_execution"]["source_fingerprint"] = "0" * 64
+    elif damage == "incarnation":
+        recovery["repair_owner_incarnation"] = "different-incarnation"
+    elif damage == "retained-original":
+        turns[1].raw_data["children"].append(original_turns[-2].id)
+        turns.extend(original_turns[-2:])
+    elif damage == "ambiguous-recovery":
+        extra = TASK + "~usertrn_duplicate"
+        turns[1].raw_data["children"].append(extra)
+        turns.append(_turn(extra, "user", turns[1].id, [], 70, "Different unowned request"))
+    elif damage == "active-recovery":
+        turns[-1] = replace(turns[-1], status="in_progress")
+        case.harness.wham.get_task.return_value = replace(case.harness.wham.get_task.return_value, status="in_progress", latest_turn_status="in_progress", current_assistant_turn=turns[-1])
+    else:
+        case.harness.wham.get_task_turns.side_effect = ValueError("Controlled incomplete native history")
+    case.harness.journal.write_text(json.dumps(records))
+    store = ReclamationObligationStore.for_slots(slots)
+    assert schedule_reevaluation(owner, slots, store, due_at=100)
+
+    assert run_due_reclamation_checks(slots, store, github_client=case.harness.github, cloud_run_store=runs, codex_wham_client=case.harness.wham, now=100) == 0
+
+    assert slots.owner_incarnation(owner) == case.harness.incarnation
+    assert json.loads(case.harness.journal.read_text())[case.original_key] == case.original_record
+    assert case.harness.wham.send_follow_up.call_count == 2
+
+
+@pytest.mark.parametrize("damage", ["publication", "tracking", "provenance"])
+def test_retained_failure_cannot_complete_unverified_original_handoff(failed_ci_request, damage):
+    from auto_coder.codex_retirement_observer import _settlement
+    from auto_coder.codex_work_reconstruction import reconstruct_active_codex_work
+
+    case = failed_ci_request
+    slots, owner, _runs, _user, _assistant = _prepare_completed_pruned_recovery(case)
+    reconstruct_active_codex_work(REPO, slots)
+    operation = next(item for item in case.harness.operations() if item.source_request_id == case.canonical)
+    assert operation.publication_complete and operation.tracking_complete and operation.send_provenance is not None
+    if damage == "publication":
+        operation = replace(operation, publication_complete=False)
+    elif damage == "tracking":
+        operation = replace(operation, tracking_complete=False)
+    else:
+        operation = replace(operation, send_provenance=replace(operation.send_provenance, head_sha="d" * 40))
+
+    assert _settlement(operation, case.harness.wham.get_task.return_value, case.harness.wham.get_task_turns.return_value, repository=REPO, owner=owner, incarnation=case.harness.incarnation) is None
 
 
 def test_rejected_recovery_retains_its_single_wire_attempt(failed_ci_request):
