@@ -48,6 +48,7 @@ from src.auto_coder.gemini_client import GeminiClient
 from src.auto_coder.jules_client import invalidate_jules_sessions_cache
 from src.auto_coder.llm_backend_config import reset_llm_config
 from src.auto_coder.util.gh_cache import GitHubClient
+from src.auto_coder.util.github_request_outcome import configure_github_request_boundary
 
 
 # Test stabilization: eliminate external environment variables and user HOME influence (to ensure consistent CLI behavior)
@@ -140,6 +141,14 @@ def _reset_github_client_singleton():
     GitHubClient.reset_singleton()
     yield
     GitHubClient.reset_singleton()
+
+
+@pytest.fixture(autouse=True)
+def _reset_github_request_boundary():
+    """Prevent an engine-created process boundary from leaking between tests."""
+    configure_github_request_boundary()
+    yield
+    configure_github_request_boundary()
 
 
 @pytest.fixture(autouse=True)
