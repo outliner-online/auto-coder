@@ -9478,6 +9478,9 @@ def _find_issue_by_session_id_in_comments_detailed(repo_name: str, session_id: s
     def matches_session(text: Optional[str]) -> bool:
         if not text:
             return False
+        # A token appearing only inside a retired provider URL is not
+        # evidence that the Issue owns a supported Claude session.
+        text = re.sub(r"(?:https?://)?jules\.google\.com/(?:session|task)/[^\s)\]>]+", "", text, flags=re.IGNORECASE)
         return any(pattern.search(text) for pattern in token_patterns)
 
     # Step 1: discover candidate issue numbers, each spelling bounded to its
