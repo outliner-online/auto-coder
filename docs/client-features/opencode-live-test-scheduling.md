@@ -1,8 +1,8 @@
 # OpenCode live test scheduling
 
 The dedicated `OpenCode Live Tests` check runs the complete `opencode_live`
-marker selection through `bash scripts/test.sh --ci-tests-only`. Its existing
-three pytest workers share one production image prepared from the exact checkout.
+marker selection through `bash scripts/test.sh --ci-tests-only`. Its four pytest workers share one production image prepared from the exact
+checkout.
 The load scheduler uses `--maxschedchunk 1` to reduce reserved work behind long
 tests. Xdist still retains its required current/next item lookahead; the option
 does not guarantee that only one item is assigned to a worker.
@@ -10,7 +10,7 @@ does not guarantee that only one item is assigned to a worker.
 Marker discovery, parameterized profiles, the fail-closed container-scenario
 validator, native pytest exit codes, existing host retry/skip policy, pinned
 Python/uv/Node/OpenCode/Codex prerequisites, and job/step timeouts are preserved.
-There are no additional jobs or image builds, so the third worker does not
+There are no additional jobs or image builds, so the fourth worker does not
 duplicate dependency installation or runtime-image preparation. The explicit test-only script mode
 matches the previous workflow's direct pytest invocation, which also did not run
 the script's quality provisioning stage. Ordinary local script calls retain their
@@ -27,6 +27,17 @@ an actual assertion failure outside the mandatory container scenarios returns 1
 even when completeness validation succeeds.
 
 ## Evidence and remaining measurement
+
+Issue #2959 re-observed the same one-job architecture after the three-worker
+change. Its qualifying run `46232971668`, job `141252685703`, queued for 17
+seconds and then ran for 816 seconds: runtime-image preparation took 63 seconds
+and the live-test command took 732 seconds. The pinned CLI installation took 6
+seconds. The longest individual pytest call was 277.30 seconds, while the other
+selected live cases provided independent work well beyond that indivisible call.
+Because test-command time still dominates setup and queue time, a fourth in-job
+worker redistributes that independent work while continuing to share the exact
+prepared image. It does not introduce another family job, duplicate setup, alter
+retry behavior, or omit any marker-selected case.
 
 Issue #2911's qualifying run `45330611896`, job `138230761660`, used one runner
 and two workers: workflow 717 seconds, queue 2 seconds, job 696 seconds, image preparation 63 seconds,
