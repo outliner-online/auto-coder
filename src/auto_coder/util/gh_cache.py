@@ -1010,13 +1010,24 @@ class GitHubClient:
             return auth_provider.credential_for(repo_name, required_permissions)
         return ControllerCredential(self.token, "personal", repository=repo_name, permissions=tuple(sorted(required_permissions.items())), snapshot_id="legacy")
 
-    def api_for(self, repo_name: str, *, required_permissions: Mapping[str, str] | None = None, subsystem: str = "ghapi", extra_headers: Mapping[str, str] | None = None) -> GhApi:
-        """Return a GhApi adapter that refreshes repository auth for every send."""
+    def api_for(
+        self,
+        repo_name: str,
+        *,
+        required_permissions: Mapping[str, str] | None = None,
+        subsystem: str = "ghapi",
+        extra_headers: Mapping[str, str] | None = None,
+        admission_hook: AdmissionHook | None = None,
+        observation_hook: ObservationHook | None = None,
+    ) -> GhApi:
+        """Return renewable repository auth with optional operation-local hooks."""
         permissions = dict(required_permissions or {})
         return get_ghapi_client(
             self.token,
             subsystem=subsystem,
             extra_headers=extra_headers,
+            admission_hook=admission_hook,
+            observation_hook=observation_hook,
             credential_source=lambda: self._credential_for(repo_name, permissions),
         )
 

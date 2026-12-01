@@ -4455,3 +4455,16 @@ evaluation without a repair or failure-backoff timer. The existing generic detai
 renderer displays these facts. `tests/test_pr_automation_guard.py::test_worker_acknowledges_stop_without_retry_and_dashboard_shows_intervention`
 drives the actual worker/history guard through the log projection. Related
 behavior is documented in [PR automation intervention stops](client-features/pr-automation-intervention-stop.md).
+
+## Cancelled jobs with a proven GitHub deadline
+
+Repair admission retains the native `cancelled` result but accepts an exact
+GitHub maximum-execution-time annotation joined to the current job/run/attempt.
+The existing `pr.ci-repair-request` event records the admitted native check in
+`ci_failure_identities`, while `delivery_confirmed=true` still reports only
+provider delivery and `ci_success=false` remains explicit. The bounded provider
+feedback includes the deadline reason, run, attempt and job; native merge status
+is unchanged. The generic dashboard detail renderer and stage schema therefore
+need no new success state. Run `bash scripts/test.sh --ci-tests-only
+tests/test_ci_cancelled_timeout_evidence.py tests/test_ci_repair_feedback.py`
+for exact evidence, refusal races and native continuation/durable-journal proof.

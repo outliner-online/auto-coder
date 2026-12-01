@@ -25,7 +25,8 @@ _SETTLED = _FAILURES | frozenset({CIConclusion.SUCCESS, CIConclusion.SKIPPED, CI
 
 
 def _is_repair_failure(fact: CIObservationFact) -> bool:
-    return fact.conclusion in _FAILURES and fact.repair_trigger is not False
+    proven_timeout = isinstance(fact, CheckObservation) and fact.conclusion is CIConclusion.CANCELLED and fact.job_timeout_seconds is not None and fact.job_timeout_seconds > 0 and fact.timeout_job_id is not None
+    return (fact.conclusion in _FAILURES or proven_timeout) and fact.repair_trigger is not False
 
 
 @dataclass(frozen=True)
@@ -129,7 +130,7 @@ def _annotate_cancellation_repair(snapshot: CIObservationSnapshot, evidence: Can
             trigger, native_conclusion = classified
             if fact.conclusion.value != native_conclusion:
                 raise ValueError("native job and check conclusions changed during the CI read")
-            annotated.append(replace(fact, repair_trigger=trigger))
+            annotated.append(replace(fact, repair_trigger=trigger or _is_repair_failure(fact) and fact.conclusion is CIConclusion.CANCELLED))
     return replace(snapshot, facts=tuple(annotated))
 
 
@@ -176,6 +177,9 @@ def current_ci_failure_authority(
         stack.enter_context(ci_read_phase("ci-repair-final-admission"))
         snapshot = observe_ci(api, authority_key, repository, pr_number, expected_head)
         original_snapshot = snapshot
+        from .ci_cancelled_timeout_evidence import annotate_cancelled_timeouts
+
+        snapshot = annotate_cancelled_timeouts(api, snapshot)
         allowed, reason = evaluate_ci_repair_snapshot(snapshot)
         if allowed and recovery_policies:
             from .ci_cancellation_recovery import inspect_cancellation_evidence
