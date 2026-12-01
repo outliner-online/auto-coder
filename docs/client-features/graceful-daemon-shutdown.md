@@ -26,3 +26,12 @@ force-stops the drain and is logged separately as forced, not graceful.
 Repository Compose services allow a 30-minute stop grace period, and the
 image's exec-form entrypoint delivers Docker's SIGTERM directly to
 Auto-Coder.
+
+An owned callback can consume its scheduler task's cancellation while finishing
+its durable checkpoint. After it returns, capacity refill, worker, and producer
+loops check the daemon lifecycle before starting another iteration or wait.
+Capacity refill does not observe another candidate or begin its next polling
+interval, a worker's early `continue` still finalizes its current claim without
+waiting for another queue item, and a failed producer operation does not enter
+its error backoff during draining. Shutdown therefore reaches the existing
+STOPPED transition without a second interrupt or the normal polling deadline.
