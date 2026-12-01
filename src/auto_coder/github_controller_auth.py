@@ -17,6 +17,7 @@ import httpx
 import jwt
 
 from .auth_utils import get_github_token
+from .github_quota_identity import observe_user_identity, register_app_quota_identity, register_credential_role
 from .llm_backend_config import deep_merge_config_dict, resolve_repo_override_path
 from .util.github_request_outcome import instrument_github_client
 
@@ -110,6 +111,7 @@ class PersonalControllerAuth:
     def __init__(self, repository: str, token: str, client: httpx.Client, api_origin: str) -> None:
         self.repository, self._token, self._client, self.api_origin = repository, token, client, api_origin
         self._identity: Optional[ControllerIdentity] = None
+        register_credential_role(token, "controller", api_origin)
 
     def _bound(self, repo_name: str) -> None:
         if repo_name != self.repository:
@@ -132,6 +134,7 @@ class PersonalControllerAuth:
                 if not isinstance(login, str) or not login or type(account_id) is not int or account_id <= 0:
                     raise ControllerAuthError("personal_identity")
                 self._identity = ControllerIdentity(login, account_id=account_id)
+                observe_user_identity(f"Bearer {self._token}", self.api_origin, account_id)
             except ControllerAuthError:
                 raise
             except Exception:
@@ -172,6 +175,7 @@ class GitHubAppControllerAuth:
             key = ""
         if failed:
             raise ControllerAuthError("private_key", "unavailable_or_invalid")
+        register_app_quota_identity(encoded, self.config.app_id, "controller", self.api_origin)
         return encoded
 
     def _request(self, method: str, path: str, token: str, json_body: Optional[dict[str, object]] = None) -> dict:
@@ -232,6 +236,7 @@ class GitHubAppControllerAuth:
         try:
             with self._lock:
                 if self._credential and self._credential.permissions == scope and self._credential.expires_at and self._credential.expires_at.timestamp() - self._clock() > 60:
+                    register_app_quota_identity(self._credential.token, self.config.app_id, "controller", self.api_origin, self._credential.installation_id)
                     return self._credential
                 app_jwt = self._jwt()
                 self._identity = self._verify_identity(app_jwt)
@@ -250,6 +255,7 @@ class GitHubAppControllerAuth:
                 expires = expires.astimezone(timezone.utc)
                 if not isinstance(token, str) or not token or expires.timestamp() - self._clock() <= 60 or not self._permissions_sufficient(minted.get("permissions"), scope):
                     raise ControllerAuthError("token", "invalid_or_insufficient")
+                register_app_quota_identity(token, self.config.app_id, "controller", self.api_origin, installation_id)
                 selection = minted.get("repository_selection")
                 if selection is not None and selection != "selected":
                     raise ControllerAuthError("repository_grant", "contradictory")
