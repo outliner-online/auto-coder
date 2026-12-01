@@ -5,6 +5,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
+import httpx
+
+from auto_coder.github_controller_auth import select_controller_auth
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.jules_client import JulesClient, JulesSessionRejectedError
 from auto_coder.jules_engine import (
@@ -18,6 +21,41 @@ from auto_coder.jules_engine import (
     mark_session_stopped,
     normalize_session_outputs,
 )
+from auto_coder.util.gh_cache import GitHubClient
+from tests.test_github_controller_auth import key
+
+
+def _controller_provider(tmp_path, requests):
+    key_path = tmp_path / "controller.pem"
+    key(key_path)
+    config = tmp_path / "config.toml"
+    config.write_text(f'[github-app-auto-coder-controller]\napp_id = 123\nprivate_key_path = "{key_path}"\n')
+
+    def auth_handler(request):
+        requests.append((request.url.path, request.headers.get("Authorization", "")))
+        if request.url.path == "/app":
+            return httpx.Response(200, json={"id": 123, "slug": "controller"})
+        if request.url.path == "/repos/owner/repo/installation":
+            return httpx.Response(200, json={"id": 456})
+        if request.url.path.endswith("/access_tokens"):
+            return httpx.Response(
+                200,
+                json={
+                    "token": "target-installation-token",
+                    "expires_at": "2099-01-01T00:00:00+00:00",
+                    "permissions": {"pull_requests": "read"},
+                    "repository_selection": "selected",
+                    "repositories": [{"full_name": "owner/repo"}],
+                },
+            )
+        raise AssertionError(request.url)
+
+    return select_controller_auth(
+        "owner/repo",
+        config_path=config,
+        home=tmp_path,
+        client=httpx.Client(transport=httpx.MockTransport(auth_handler)),
+    )
 
 
 class TestJulesEngine(unittest.TestCase):
@@ -1272,3 +1310,92 @@ class TestCheckAndResumeRetirementGuard(unittest.TestCase):
         mock_jules_client.send_message.assert_called_once_with(session_id, "ok")
         self.assertEqual(self.slots.owner_incarnation(self.owner), stale_incarnation)
         self.assertTrue(self.slots.has_provider_sessions(self.owner))
+
+
+def test_resume_background_uses_target_installation_not_wrong_singleton(tmp_path):
+    auth_requests = []
+    provider = _controller_provider(tmp_path, auth_requests)
+    wire_requests = []
+
+    def github_handler(request):
+        wire_requests.append((request.url.path, request.headers.get("Authorization")))
+        return httpx.Response(200, json={"state": "closed", "merged": True}, request=request)
+
+    jules = MagicMock()
+    jules.list_sessions.return_value = [
+        {
+            "name": "projects/p/locations/l/sessions/session-1",
+            "state": "COMPLETED",
+            "outputs": {"pullRequest": {"number": 7, "repository": {"name": "owner/repo"}}},
+        }
+    ]
+    GitHubClient.reset_singleton()
+    wrong_singleton = GitHubClient.get_instance(token="wrong-personal-token")
+    try:
+        with (
+            patch("auto_coder.jules_engine.JulesClient", return_value=jules),
+            patch("auto_coder.github_controller_auth.select_controller_auth", return_value=provider) as select_auth,
+            patch("auto_coder.auth_utils.get_github_token", side_effect=AssertionError("personal token discovery")),
+            patch("auto_coder.util.gh_cache.get_caching_client", return_value=httpx.Client(transport=httpx.MockTransport(github_handler))),
+            patch("auto_coder.jules_engine._load_state", return_value={}),
+            patch("auto_coder.jules_engine._save_state"),
+            patch("auto_coder.speculative_jules_lifecycle.consume_due_speculative_cleanup"),
+        ):
+            check_and_resume_or_archive_sessions("owner/repo")
+    finally:
+        GitHubClient.reset_singleton()
+
+    assert GitHubClient._instance is not wrong_singleton
+    assert select_auth.call_args_list[0].args == ("owner/repo",)
+    assert [request for request in wire_requests if request[0].endswith("/pulls/7")] == [("/repos/owner/repo/pulls/7", "Bearer target-installation-token")]
+    assert any(path == "/repos/owner/repo/installation" for path, _authorization in auth_requests)
+    jules.archive_session.assert_called_once_with("session-1")
+
+
+def test_recurrent_background_uses_session_repository_installation(tmp_path):
+    auth_requests = []
+    provider = _controller_provider(tmp_path, auth_requests)
+    wire_requests = []
+
+    def github_handler(request):
+        wire_requests.append((request.url.path, request.headers.get("Authorization")))
+        return httpx.Response(200, json={"state": "closed", "merged": True}, request=request)
+
+    prompt = """---
+tags: [jules, recurrent, auto-improvement]
+name: [maintenance]
+---
+Maintain the repository.
+"""
+    jules = MagicMock()
+    jules.list_sessions.return_value = [
+        {
+            "name": "projects/p/locations/l/sessions/session-2",
+            "state": "COMPLETED",
+            "prompt": prompt,
+            "outputs": {"pullRequest": "https://github.com/owner/repo/pull/8"},
+        }
+    ]
+    GitHubClient.reset_singleton()
+    GitHubClient.get_instance(token="wrong-personal-token")
+    opened = MagicMock()
+    opened.read.return_value = prompt
+    file_context = MagicMock()
+    file_context.__enter__.return_value = opened
+    file_context.__exit__.return_value = False
+    try:
+        with (
+            patch("auto_coder.jules_engine.JulesClient", return_value=jules),
+            patch("auto_coder.github_controller_auth.select_controller_auth", return_value=provider),
+            patch("auto_coder.auth_utils.get_github_token", side_effect=AssertionError("personal token discovery")),
+            patch("auto_coder.util.gh_cache.get_caching_client", return_value=httpx.Client(transport=httpx.MockTransport(github_handler))),
+            patch("auto_coder.jules_engine.os.path.isdir", return_value=True),
+            patch("auto_coder.jules_engine.glob.glob", return_value=[str(tmp_path / "prompt.md")]),
+            patch("builtins.open", return_value=file_context),
+        ):
+            check_and_start_recurrent_jules_tasks("caller/other-repo")
+    finally:
+        GitHubClient.reset_singleton()
+
+    assert wire_requests == [("/repos/owner/repo/pulls/8", "Bearer target-installation-token")]
+    assert any(path == "/repos/owner/repo/installation" for path, _authorization in auth_requests)
