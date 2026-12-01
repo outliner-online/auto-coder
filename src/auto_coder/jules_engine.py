@@ -346,7 +346,7 @@ def check_and_resume_or_archive_sessions(
                             if target_num:
                                 if error_cloud_manager:
                                     error_cloud_manager.add_session(target_num, new_session_id, provider="jules")
-                                if repo_name:
+                                if repo_name and github_client is not None:
                                     comments = github_client.get_issue_comments(repo_name, target_num)
                                     comment_updated = False
                                     for comment in comments:

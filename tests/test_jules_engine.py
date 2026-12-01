@@ -1352,7 +1352,8 @@ def test_resume_background_uses_target_installation_not_wrong_singleton(tmp_path
     jules.archive_session.assert_called_once_with("session-1")
 
 
-def test_recurrent_background_uses_session_repository_installation(tmp_path):
+def test_recurrent_background_uses_session_repository_installation(tmp_path, monkeypatch):
+    monkeypatch.setattr("auto_coder.jules_engine.STATE_FILE", str(tmp_path / "jules_session_state.json"))
     auth_requests = []
     provider = _controller_provider(tmp_path, auth_requests)
     wire_requests = []

@@ -197,7 +197,7 @@ def test_jules_maintenance_drives_due_cleanup_without_new_issue_event() -> None:
     cleanup = Mock(return_value=1)
     with (
         patch("auto_coder.jules_engine.JulesClient") as jules_client,
-        patch("auto_coder.jules_engine.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.jules_engine.create_controller_client", return_value=github),
         patch("auto_coder.speculative_jules_lifecycle.consume_due_speculative_cleanup", cleanup),
     ):
         jules_client.return_value.list_sessions.return_value = []
