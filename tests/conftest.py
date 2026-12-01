@@ -44,11 +44,11 @@ def default_semantic_specification_result(monkeypatch, tmp_path):
     )
 
 
+from auto_coder.util.github_request_outcome import configure_github_request_boundary
 from src.auto_coder.gemini_client import GeminiClient
 from src.auto_coder.jules_client import invalidate_jules_sessions_cache
 from src.auto_coder.llm_backend_config import reset_llm_config
 from src.auto_coder.util.gh_cache import GitHubClient
-from auto_coder.util.github_request_outcome import configure_github_request_boundary
 
 
 # Test stabilization: eliminate external environment variables and user HOME influence (to ensure consistent CLI behavior)
