@@ -2281,6 +2281,19 @@ own `maybe_run_auto_update`/`check_for_updates_and_restart` regression suite
 run_command` call it now makes. Run
 `bash scripts/test.sh tests/test_graceful_shutdown.py tests/test_invocation_admission_wiring.py tests/test_invocation_admission.py tests/test_update_manager.py tests/test_utils.py`
 for this boundary.
+
+The scheduler-loop shutdown regression retains these same lifecycle states,
+structured fields, and production diagnostics. Lifecycle checks after owned
+callbacks prevent capacity polling, worker queue waits, and producer error
+backoffs from surviving the drain; the existing `engine_stop` / `gracefully
+drained` event can consequently be emitted once checkpoint ownership settles.
+No dashboard schema or projection change is needed.
+`tests/test_graceful_shutdown_wait_loops.py` exercises the real refill and drain
+paths, including actual process exit on SIGTERM, and
+`tests/test_graceful_shutdown_loop_boundaries.py` checks early worker completion
+and producer failure/startup boundaries. Run both files through
+`bash scripts/test.sh` together with the existing graceful-shutdown suite.
+
 Issue #2102 adds the production merge-authorization projection for that lifecycle.
 Its trace-facing diagnostics expose the selected phase/backend, audited and current
 heads, waiting reason, outstanding stable finding IDs, and the direct-strong-pass or

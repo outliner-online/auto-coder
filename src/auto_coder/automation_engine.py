@@ -3682,7 +3682,7 @@ class AutomationEngine:
             get_health_monitor().record_event("producer_startup", "closed item handled on startup", repo_name)
 
         iteration = 0
-        while True:
+        while not self.is_draining:
             try:
                 iteration += 1
                 if self._claim_local_job_workspace_reclamation():
@@ -3723,6 +3723,8 @@ class AutomationEngine:
             except Exception as e:
                 logger.opt(exception=True).error(f"Error in producer loop: {e}")
                 get_health_monitor().record_event("producer_error", f"{type(e).__name__}: {e}", f"iteration {iteration}")
+                if self.is_draining:
+                    return
                 await asyncio.sleep(60)  # Sleep on error
 
     async def _invalidation_loop(self, repo_name: str) -> None:
@@ -4594,6 +4596,8 @@ class AutomationEngine:
 
             retry_required = reconciliation_retry_required
             for candidate in candidates:
+                if self.is_draining:
+                    return True
                 if self._refill_admission_paused(repo_name, candidate.issue_number, "issue"):
                     continue
                 candidate_capacity = await self._observe_refill_capacity(repo_name, slots, "candidate_capacity_observation")
@@ -4734,13 +4738,14 @@ class AutomationEngine:
             # retry. Keep the service alive but repository-paused until the
             # engine is intentionally stopped.
             self._record_refill_fault(repo_name, None, "service_initialization", exc, "intervention_required")
-            while True:
+            while not self.is_draining:
                 await asyncio.sleep(CAPACITY_STATE_CHECK_INTERVAL_SECONDS)
+            return
         previous_count = 0
         previous_identity: Optional[tuple[int, int]] = None
         refill_pending = False
         capacity_initialized = False
-        while True:
+        while not self.is_draining:
             try:
                 self._refill_wake_requested = False
                 await self._run_due_reclamation_checks(repo_name, slots)
@@ -4766,6 +4771,10 @@ class AutomationEngine:
                 capacity_initialized = True
                 if refill_pending and available_count > 0 and not self._refill_admission_paused(repo_name, None):
                     refill_pending = not await self._refill_normal_implementation_slots(repo_name)
+                    # Owned callbacks consume cancellation while their checkpoint
+                    # returns; do not start another observation or idle wait.
+                    if self.is_draining:
+                        return
                     current = await self._observe_refill_capacity(repo_name, slots, "post_dispatch_capacity_observation")
                     if current is None:
                         refill_pending = True
@@ -4781,6 +4790,8 @@ class AutomationEngine:
             except Exception as exc:
                 self._record_refill_fault(repo_name, None, "service_control", exc, "intervention_required")
                 delay = CAPACITY_STATE_CHECK_INTERVAL_SECONDS
+            if self.is_draining:
+                return
             await asyncio.sleep(delay)
 
     async def _wake_pr_capacity_waiters(self, repo_name: str) -> int:
@@ -4815,7 +4826,9 @@ class AutomationEngine:
             logger.info(f"Worker {worker_id} started")
             get_trace_logger().log("System", f"Worker {worker_id} started")
 
-            while True:
+            # Early continues still run the claim finalizer, then must stop
+            # before another queue wait if owned work consumed cancellation.
+            while not self.is_draining:
                 heartbeat(f"worker-{worker_id}:idle", f"queue={self.queue.qsize()}")
                 candidate = await self.queue.get_for_type(item_type)
                 if self.is_draining:
