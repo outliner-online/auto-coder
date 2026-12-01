@@ -1,170 +1,210 @@
-from unittest.mock import ANY, MagicMock, patch
+"""Supported provider PR-to-Issue linking after Jules PR retirement."""
 
-import pytest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-from auto_coder.pr_processor import _find_issue_by_session_id_in_comments, _link_jules_pr_to_issue, _update_jules_pr_body
+from auto_coder.automation_config import AutomationConfig
+from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
+from auto_coder.pr_processor import _link_supported_provider_pr_to_issue, process_pull_request
+from auto_coder.speculative_jules_lifecycle import LifecycleDecision
+from tests.pr_automation_fakes import install_pr_history
 
 
-class TestJulesPRProcessor:
+def test_claude_binding_adds_issue_reference():
+    github = MagicMock()
+    github.get_repository.return_value.get_pull.return_value = MagicMock()
+    pr = {"number": 17, "body": "https://claude.ai/code/session_supported", "user": {"login": "claude[bot]"}}
+    with patch("auto_coder.pr_processor.CloudManager") as manager:
+        manager.return_value.get_issues_by_session.return_value = [2898]
+        manager.return_value.get_binding.return_value = CloudTaskBinding(provider="claude-routine", task_id="session_supported")
+        assert _link_supported_provider_pr_to_issue("owner/repo", pr, github)
+    assert "close #2898" in pr["body"]
 
-    @patch("auto_coder.util.gh_cache.get_ghapi_client")
-    @patch("auto_coder.util.gh_cache.GitHubClient")
-    def test_update_jules_pr_body(self, mock_gh_client_cls, mock_get_ghapi_client):
-        # Setup
-        repo_name = "owner/repo"
-        pr_number = 123
-        pr_body = "Original PR body"
-        issue_number = 456
 
-        # Mock GitHubClient instance
-        mock_client_instance = MagicMock()
-        mock_client_instance.token = "fake_token"
+def test_retired_url_does_not_enter_supported_linker():
+    github = MagicMock()
+    original = "Quoted: https://jules.google.com/session/legacy"
+    pr = {"number": 18, "body": original, "user": {"login": "human"}}
+    assert _link_supported_provider_pr_to_issue("owner/repo", pr, github)
+    assert pr["body"] == original
+    github.get_repository.assert_not_called()
 
-        # Mock GhApi client
-        mock_api = MagicMock()
-        mock_get_ghapi_client.return_value = mock_api
 
-        # Execute
-        result = _update_jules_pr_body(repo_name, pr_number, pr_body, issue_number, mock_client_instance)
+def test_ordinary_ingress_does_not_attribute_schemeless_retired_url(tmp_path):
+    repo_name = "owner/repo"
+    manager = CloudManager(repo_name, cloud_file_path=tmp_path / "cloud.csv")
+    manager.add_session(42, "session_legacy", provider="claude-routine")
+    body = "> jules.google.com/session/session_legacy"
+    pr = {
+        "number": 142,
+        "body": body,
+        "user": {"login": "claude[bot]"},
+        "head": {"ref": "claude/feature", "sha": "head"},
+        "base": {"ref": "main", "sha": "base"},
+        "state": "open",
+        "labels": [],
+        "changed_files": 1,
+    }
+    github = MagicMock()
+    install_pr_history(github, "head")
+    with (
+        patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
+        patch("auto_coder.pr_processor._reject_unsafe_codex_cloud_pr", return_value=SimpleNamespace(closed=False, metadata_error=None, actions=(), authoritative_pr_data=pr)),
+        patch("auto_coder.pr_processor._record_non_jules_pr_attribution"),
+        patch("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None),
+        patch("auto_coder.pr_processor.CloudManager", return_value=manager),
+        patch("auto_coder.pr_processor._close_empty_pr", return_value=SimpleNamespace(closed=True, actions=(), issue_numbers=())),
+    ):
+        process_pull_request(github, AutomationConfig(), repo_name, pr)
+    assert pr["body"] == body
+    assert "_provider_task_id" not in pr
+    github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
 
-        # Verify
-        assert result is True
 
-        # Check if api.pulls.update was called correctly
-        expected_body = f"{pr_body}\n\nclose #{issue_number}\n\nRelated issue: https://github.com/{repo_name}/issues/{issue_number}"
-        mock_api.pulls.update.assert_called_once_with("owner", "repo", pr_number, body=expected_body)
+def test_ordinary_ingress_keeps_codex_prose_out_of_claude_recovery():
+    """Codex context is not reassigned to Claude, while a Claude URL recovers."""
 
-    @patch("auto_coder.pr_processor.get_ghapi_client")
-    def test_update_jules_pr_body_already_exists(self, mock_get_ghapi_client):
-        # Setup
-        repo_name = "owner/repo"
-        pr_number = 123
-        pr_body = "Original PR body\n\nclose #456"
-        issue_number = 456
-        mock_client = MagicMock()
-
-        # Execute
-        result = _update_jules_pr_body(repo_name, pr_number, pr_body, issue_number, mock_client)
-
-        # Verify
-        assert result is True
-        mock_get_ghapi_client.assert_not_called()
-
-    def test_find_issue_by_session_id_in_comments(self):
-        # Setup
-        repo_name = "owner/repo"
-        session_id = "session_abc123"
-        mock_client = MagicMock()
-
-        # Mock search_issues_strict return value, keyed by the searched spelling
-        # (both "session_abc123" and its "cse_abc123" alias are searched).
-        # Case 1: Session ID in issue body
-        issue1 = {"number": 101, "body": f"This is related to {session_id}"}
-        issue2 = {"number": 102, "body": "Nothing here"}
-
-        def search_side_effect(query, *args, **kwargs):
-            if session_id in query:
-                return [issue1, issue2]
-            return []
-
-        mock_client.search_issues_strict.side_effect = search_side_effect
-        mock_client.get_issue_strict.side_effect = lambda repo, number: {101: issue1, 102: issue2}[number]
-        mock_client.get_issue_comments_strict.return_value = []
-
-        # Execute
-        result = _find_issue_by_session_id_in_comments(repo_name, session_id, mock_client)
-
-        # Verify
-        assert result == 101
-
-    def test_find_issue_by_session_id_in_comments_via_comment(self):
-        # Setup
-        repo_name = "owner/repo"
-        session_id = "session_xyz789"
-        mock_client = MagicMock()
-
-        # Mock search_issues_strict, keyed by the searched spelling
-        issue1 = {"number": 201, "body": "No session id here"}
-
-        def search_side_effect(query, *args, **kwargs):
-            if session_id in query:
-                return [issue1]
-            return []
-
-        mock_client.search_issues_strict.side_effect = search_side_effect
-        mock_client.get_issue_strict.return_value = issue1
-
-        # Mock get_issue_comments_strict (the authoritative comment read)
-        mock_client.get_issue_comments_strict.return_value = [{"body": "Just a comment"}, {"body": f"Here is the session: {session_id}"}]
-
-        # Execute
-        result = _find_issue_by_session_id_in_comments(repo_name, session_id, mock_client)
-
-        # Verify
-        assert result == 201
-        mock_client.get_issue_comments_strict.assert_called_once_with(repo_name, 201)
-
-    @patch("auto_coder.pr_processor._extract_session_id_from_pr_body")
-    @patch("auto_coder.pr_processor._is_jules_pr")
-    def test_process_jules_pr_skips_special_prefixes(self, mock_is_jules, mock_extract_session):
-        # Setup
-        repo_name = "owner/repo"
-        mock_client = MagicMock()
-        mock_is_jules.return_value = True
-
-        # Test cases for prefixes
-        prefixes = ["🛡️ Sentinel: ", "🎨 Palette: ", "⚡ Bolt: "]
-
-        for prefix in prefixes:
-            pr_data = {"number": 123, "title": f"{prefix} Some Title", "body": "Some body", "user": {"login": "google-labs-jules"}}
-
-            # Execute
-            result = _link_jules_pr_to_issue(repo_name, pr_data, mock_client)
-
-            # Verify
-            assert result is True
-            # Should NOT call extract session or proceed
-            mock_extract_session.assert_not_called()
-
-    @patch("auto_coder.pr_processor._extract_session_id_from_pr_body")
-    @patch("auto_coder.pr_processor._is_jules_pr")
-    def test_process_jules_pr_normal_title_ignores_session_history(self, mock_is_jules, mock_extract_session):
-        """Historical Jules ownership is not consulted when no explicit association exists."""
-        # Setup
-        repo_name = "owner/repo"
-        mock_client = MagicMock()
-        mock_is_jules.return_value = True
-        mock_extract_session.return_value = "historical-session"
-
-        pr_data = {"number": 124, "title": "Normal Title", "body": "Some body", "user": {"login": "google-labs-jules"}}
-
-        # Execute
-        result = _link_jules_pr_to_issue(repo_name, pr_data, mock_client)
-
-        # Verify
-        assert result is False
-        mock_extract_session.assert_not_called()
-        mock_client.update_pr_body.assert_not_called()
-
-    @patch("auto_coder.pr_processor._update_jules_pr_body")
-    @patch("auto_coder.pr_processor._resolve_jules_pr_issue_number")
-    def test_process_claude_session_pr(self, mock_resolve_issue, mock_update_body):
-        """Verify Claude Code session PRs are linked to the issue."""
-        repo_name = "owner/repo"
-        mock_client = MagicMock()
-        mock_resolve_issue.return_value = 5032
-        mock_update_body.return_value = True
-
-        pr_data = {
-            "number": 5036,
-            "title": "Add OAuth feature",
-            "body": "Some description\n\n---\n_Generated by [Claude Code](https://claude.ai/code/session_01VU1TffiNXDxsq1Q4tRRbka)_",
-            "user": {"login": "developer"},
+    def process(body, issue_number):
+        github = MagicMock()
+        github._auth_provider = None
+        github.search_issues_strict.return_value = [{"number": issue_number}]
+        github.get_issue_strict.return_value = {"number": issue_number, "body": body}
+        github.get_issue.return_value = {"number": issue_number, "body": body}
+        install_pr_history(github, "head")
+        pr = {
+            "number": issue_number + 100,
+            "title": "Claude implementation with provider context",
+            "body": body,
+            "state": "open",
+            "labels": [],
+            "user": {"login": "claude[bot]"},
+            "head": {"ref": f"claude/issue-{issue_number}", "sha": "head"},
+            "base": {"ref": "main", "sha": "base"},
+            "changed_files": 1,
         }
+        with (
+            patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
+            patch(
+                "auto_coder.pr_processor._reject_unsafe_codex_cloud_pr",
+                return_value=SimpleNamespace(closed=False, metadata_error=None, actions=(), authoritative_pr_data=pr),
+            ),
+            patch("auto_coder.pr_processor._record_non_jules_pr_attribution"),
+            patch("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None),
+            patch("auto_coder.pr_processor.CloudManager") as manager,
+            patch(
+                "auto_coder.pr_processor._close_empty_pr",
+                return_value=SimpleNamespace(closed=True, actions=(), issue_numbers=()),
+            ),
+        ):
+            manager.return_value.get_issues_by_session.return_value = []
+            process_pull_request(github, AutomationConfig(), "owner/repo", pr)
+        return github, pr
 
-        result = _link_jules_pr_to_issue(repo_name, pr_data, mock_client)
+    codex_body = "Older context: https://chatgpt.com/remote/task_e_codex_history"
+    codex_github, codex_pr = process(codex_body, 41)
+    assert codex_pr["body"] == codex_body
+    assert "_provider_task_id" not in codex_pr
+    codex_github.search_issues_strict.assert_not_called()
+    codex_github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
 
-        assert result is True
-        mock_resolve_issue.assert_called_once_with(repo_name, pr_data, mock_client)
-        mock_update_body.assert_called_once()
-        assert "close #5032" in pr_data["body"]
+    codex_field = "Session ID: task_e_codex_history"
+    field_github, field_pr = process(codex_field, 43)
+    assert field_pr["body"] == codex_field
+    assert "_provider_task_id" not in field_pr
+    field_github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
+
+    codex_url_field = "Session ID: https://chatgpt.com/remote/task_e_codex_history"
+    url_github, url_pr = process(codex_url_field, 44)
+    assert url_pr["body"] == codex_url_field
+    assert "_provider_task_id" not in url_pr
+    url_github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
+
+    for issue_number, wrapped_codex_field in (
+        (45, "Session ID: https://chatgpt.com/remote/task_e_codex_history/"),
+        (46, "Session ID: [older Codex task](https://chatgpt.com/remote/task_e_codex_history)"),
+    ):
+        wrapped_github, wrapped_pr = process(wrapped_codex_field, issue_number)
+        assert wrapped_pr["body"] == wrapped_codex_field
+        assert "_provider_task_id" not in wrapped_pr
+        wrapped_github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()
+
+    claude_body = "https://claude.ai/code/session_claude_recovery"
+    claude_github, claude_pr = process(claude_body, 42)
+    assert claude_pr["_provider_task_id"] == "session_claude_recovery"
+    assert "close #42" in claude_pr["body"]
+    claude_github.get_repository.return_value.get_pull.return_value.edit.assert_called_once()
+
+
+def test_ordinary_ingress_ignores_unrelated_retired_binding_ambiguity(tmp_path):
+    """Retired ambiguity cannot veto a separately evidenced Claude session."""
+    repo_name = "owner/repo"
+    issue_number = 5314
+    manager = CloudManager(repo_name, cloud_file_path=tmp_path / "cloud.csv")
+    manager.add_session(7001, "legacy-42", provider="jules")
+    manager.add_session(7002, "legacy-42", provider="jules")
+
+    body = "Session ID: legacy-42\nhttps://claude.ai/code/session_Genuine"
+    pr = {
+        "number": 5414,
+        "title": "Claude implementation after recovery",
+        "body": body,
+        "state": "open",
+        "labels": [],
+        "user": {"login": "claude[bot]"},
+        "head": {"ref": "claude/issue-5314", "sha": "head"},
+        "base": {"ref": "main", "sha": "base"},
+        "changed_files": 1,
+    }
+    github = MagicMock()
+    github._auth_provider = None
+    github.search_issues_strict.side_effect = lambda query, **_kwargs: [{"number": issue_number}] if "session_Genuine" in query else []
+    github.get_issue_strict.return_value = {"number": issue_number, "body": "Recovered Claude work"}
+    github.get_issue_comments_strict.return_value = [{"body": "Claude Routine started\nSession ID: session_Genuine"}]
+    github.get_issue.return_value = {"number": issue_number, "body": "Recovered Claude work"}
+    install_pr_history(github, "head")
+
+    with (
+        patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
+        patch(
+            "auto_coder.pr_processor._reject_unsafe_codex_cloud_pr",
+            return_value=SimpleNamespace(closed=False, metadata_error=None, actions=(), authoritative_pr_data=pr),
+        ),
+        patch("auto_coder.pr_processor._record_non_jules_pr_attribution"),
+        patch("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None),
+        patch("auto_coder.pr_processor.CloudManager", return_value=manager),
+        patch(
+            "auto_coder.pr_processor._close_empty_pr",
+            return_value=SimpleNamespace(closed=True, actions=(), issue_numbers=()),
+        ),
+    ):
+        process_pull_request(github, AutomationConfig(), repo_name, pr)
+
+    assert pr["_provider_task_id"] == "session_Genuine"
+    assert f"close #{issue_number}" in pr["body"]
+    assert "close #7001" not in pr["body"]
+    assert "close #7002" not in pr["body"]
+    github.get_repository.return_value.get_pull.return_value.edit.assert_called_once()
+
+
+def test_ordinary_ingress_does_not_link_issue_from_retired_url_token(tmp_path):
+    manager = CloudManager("owner/repo", cloud_file_path=tmp_path / "cloud.csv")
+    body = "Session ID: legacy-42"
+    pr = {"number": 51, "body": body, "user": {"login": "claude[bot]"}, "head": {"ref": "claude/feature", "sha": "head"}, "base": {"ref": "main", "sha": "base"}, "state": "open", "labels": [], "changed_files": 1}
+    github = MagicMock()
+    github._auth_provider = None
+    github.search_issues_strict.return_value = [{"number": 42}]
+    github.get_issue_strict.return_value = {"number": 42, "body": "https://jules.google.com/session/legacy-42"}
+    github.get_issue_comments_strict.return_value = []
+    install_pr_history(github, "head")
+    with (
+        patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=LifecycleDecision()),
+        patch("auto_coder.pr_processor._reject_unsafe_codex_cloud_pr", return_value=SimpleNamespace(closed=False, metadata_error=None, actions=(), authoritative_pr_data=pr)),
+        patch("auto_coder.pr_processor._record_non_jules_pr_attribution"),
+        patch("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None),
+        patch("auto_coder.pr_processor.CloudManager", return_value=manager),
+        patch("auto_coder.pr_processor._close_empty_pr", return_value=SimpleNamespace(closed=True, actions=(), issue_numbers=())),
+    ):
+        process_pull_request(github, AutomationConfig(), "owner/repo", pr)
+    assert pr["body"] == body
+    assert "_provider_task_id" not in pr
+    github.get_repository.return_value.get_pull.return_value.edit.assert_not_called()

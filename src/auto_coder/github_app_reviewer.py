@@ -53,6 +53,16 @@ from .utils import is_same_github_login
 
 logger = get_logger(__name__)
 
+_REVIEW_ATTACHMENT_NOTE_START = "\n\n<!-- auto-coder-review-attachment:v1 -->\n"
+_REVIEW_ATTACHMENT_NOTE_END = "\n<!-- /auto-coder-review-attachment:v1 -->"
+
+
+def strip_review_attachment_note(body: str) -> str:
+    """Remove only the complete controller-generated attachment suffix."""
+    if body.endswith(_REVIEW_ATTACHMENT_NOTE_END) and body.count(_REVIEW_ATTACHMENT_NOTE_START) == 1:
+        return body.split(_REVIEW_ATTACHMENT_NOTE_START, 1)[0]
+    return body
+
 
 @dataclass(frozen=True)
 class ExactReviewComment:
@@ -83,6 +93,9 @@ class ReviewPublicationResult:
     # A retained transmission may have been accepted, but its exact receipt
     # cannot yet be confirmed. Consumers wait without resubmitting the review.
     pending_receipt: bool = False
+    # This invocation entered no review/comment mutation. Prior attempts can
+    # still be uncertain; consumers must not clear an older publisher binding.
+    definitely_not_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -646,13 +659,14 @@ class GitHubAppReviewer:
         """
         event = "APPROVE" if result.allows_auto_merge else "REQUEST_CHANGES" if result.needs_fix or result.needs_tests else "COMMENT"
         stage = "installation_token"
+        effect_entered = False
         try:
             token = self._installation_token(repo_name, frozenset([("pull_requests", "write")]))
             stage = "head_confirmation"
             current_pr = self._request("GET", f"/repos/{repo_name}/pulls/{pr_number}", token).json()
             current_sha = current_pr.get("head", {}).get("sha") if isinstance(current_pr, dict) else None
             if not validated_head_sha or current_sha != validated_head_sha:
-                return ReviewPublicationResult(False, event, "Pull request head changed after adversarial validation")
+                return ReviewPublicationResult(False, event, "Pull request head changed after adversarial validation", definitely_not_sent=True)
 
             stage = "retained_publication_reconciliation"
             effective_ledger = ledger if ledger is not None else self._ledger
@@ -693,7 +707,7 @@ class GitHubAppReviewer:
                     try:
                         snap = effective_ledger.get_snapshot(self._api_url, repo_name, pr_number, require_retained_state=True)
                         if snap.get_open_blockers():
-                            return ReviewPublicationResult(False, event, f"Previous root comments unavailable; reconciliation pending ({exc})")
+                            return ReviewPublicationResult(False, event, f"Previous root comments unavailable; reconciliation pending ({exc})", definitely_not_sent=True)
                     except Exception:
                         pass
                     raise
@@ -722,7 +736,7 @@ class GitHubAppReviewer:
                     expected_ledger_revision=expected_ledger_revision,
                 )
                 if reconciliation.is_ambiguous:
-                    return ReviewPublicationResult(False, event, f"Unresolved association ambiguity: {reconciliation.ambiguity_reason}")
+                    return ReviewPublicationResult(False, event, f"Unresolved association ambiguity: {reconciliation.ambiguity_reason}", definitely_not_sent=True)
 
                 reconciled_snapshot = reconciliation.snapshot
                 unrooted_findings = list(reconciliation.unrooted_findings)
@@ -788,7 +802,7 @@ class GitHubAppReviewer:
             if new_effect_authorizer is not None:
                 refusal = self._approval_refusal(new_effect_authorizer)
                 if refusal:
-                    return ReviewPublicationResult(False, event, refusal, policy_refusal=True)
+                    return ReviewPublicationResult(False, event, refusal, policy_refusal=True, definitely_not_sent=not effect_entered)
             if effective_ledger is not None and unrooted_blocker_ids and reconciled_snapshot:
                 try:
                     effective_ledger.record_publication_intent(
@@ -808,14 +822,14 @@ class GitHubAppReviewer:
                         submitted_comments_json=comments_json,
                     )
                 except (PublicationContentionError, StaleLedgerRevisionError) as exc:
-                    return ReviewPublicationResult(False, event, f"Publication authority refused: {exc}")
+                    return ReviewPublicationResult(False, event, f"Publication authority refused: {exc}", definitely_not_sent=True)
 
             if event == "APPROVE" and approval_authority is not None:
                 refusal = self._approval_refusal(approval_authority)
                 if refusal:
                     if effective_ledger is not None and unrooted_blocker_ids:
                         effective_ledger.reject_publication_intent(self._api_url, repo_name, pr_number, intent_id, reason=refusal)
-                    return ReviewPublicationResult(False, event, refusal, policy_refusal=True)
+                    return ReviewPublicationResult(False, event, refusal, policy_refusal=True, definitely_not_sent=not effect_entered)
 
             def new_effect_refusal() -> Optional[ReviewPublicationResult]:
                 if new_effect_authorizer is None:
@@ -825,7 +839,7 @@ class GitHubAppReviewer:
                     return None
                 if effective_ledger is not None and unrooted_blocker_ids:
                     effective_ledger.reject_publication_intent(self._api_url, repo_name, pr_number, intent_id, reason=refusal)
-                return ReviewPublicationResult(False, event, refusal, policy_refusal=True)
+                return ReviewPublicationResult(False, event, refusal, policy_refusal=True, definitely_not_sent=not effect_entered)
 
             # A standalone file-level review comment is the only supported REST
             # shape when no changed file exposes a represented diff line. Create
@@ -836,6 +850,7 @@ class GitHubAppReviewer:
                 if refused is not None:
                     return refused
                 stage = "clarification_publication"
+                effect_entered = True
                 response = self._request(
                     "POST",
                     f"/repos/{repo_name}/pulls/{pr_number}/comments",
@@ -846,6 +861,7 @@ class GitHubAppReviewer:
             if refused is not None:
                 return refused
             stage = "review_publication"
+            effect_entered = True
             try:
                 response = self._request(
                     "POST",
@@ -911,7 +927,7 @@ class GitHubAppReviewer:
                 diagnostic.http_status,
                 diagnostic.endpoint,
             )
-            return ReviewPublicationResult(False, event, "Dedicated reviewer GitHub App publication failed")
+            return ReviewPublicationResult(False, event, "Dedicated reviewer GitHub App publication failed", definitely_not_sent=not effect_entered)
 
     @staticmethod
     def _approval_refusal(approval_authority: Callable[[], str]) -> str:
@@ -1137,18 +1153,35 @@ class GitHubAppReviewer:
         changed_files: dict[str, object],
         blocker_id: Optional[str] = None,
     ) -> dict[str, object]:
-        """Build one review comment anchored to a line accepted by nested reviews."""
+        """Keep the finding's source boundary separate from its transport anchor."""
         body = format_adversarial_finding_comment(finding)
+        path, line, side, start_line = finding.anchor_path, finding.anchor_line, finding.anchor_side, finding.anchor_start_line
+        if path and path not in changed_files:
+            candidates = sorted(changed_files, key=lambda candidate: (candidate not in body, candidate))
+            attachment = next(((candidate, anchor) for candidate in candidates if (anchor := _first_diff_anchor(changed_files[candidate])) is not None), None)
+            if attachment is None:
+                raise ValueError("No represented diff line is available for the finding's review thread")
+            path, (line, side) = attachment
+            start_line = None
+            reported_location = finding.anchor_path
+            if finding.anchor_line is not None:
+                reported_location += f":{finding.anchor_line}"
+            if finding.anchor_side:
+                reported_location += f" ({finding.anchor_side})"
+            body += (
+                _REVIEW_ATTACHMENT_NOTE_START
+                + "**Authoritative boundary**\n\n"
+                + finding.anchor_path
+                + "\n\n**Reported source location (outside this PR diff)**\n\n"
+                + f"`{reported_location}`"
+                + "\n\n**Review-thread attachment**\n\n"
+                + f"GitHub requires a represented changed-file line for this review thread, so it is attached to `{path}`. "
+                + "This attachment is for delivery only; the finding concerns the original source location above."
+                + _REVIEW_ATTACHMENT_NOTE_END
+            )
         if blocker_id and f"Blocker identity: `{blocker_id}`" not in body:
             body += f"\n\nBlocker identity: `{blocker_id}`"
-        return GitHubAppReviewer._anchored_comment(
-            finding.anchor_path,
-            finding.anchor_line,
-            finding.anchor_side,
-            finding.anchor_start_line,
-            body,
-            changed_files,
-        )
+        return GitHubAppReviewer._anchored_comment(path, line, side, start_line, body, changed_files)
 
     @staticmethod
     def _test_oracle_gap_comment(
@@ -1279,10 +1312,10 @@ def publish_adversarial_review(
         effective_ledger = ledger if ledger is not None else CanonicalPRBlockerLedger()
         reviewer = GitHubAppReviewer(load_reviewer_app_config(repo_name=repo_name), ledger=effective_ledger)
         if expected_publisher is not None and reviewer.get_identity() != expected_publisher:
-            return ReviewPublicationResult(False, "", "Retained ordinary publisher identity changed before transmission", policy_refusal=True)
+            return ReviewPublicationResult(False, "", "Retained ordinary publisher identity changed before transmission", policy_refusal=True, definitely_not_sent=True)
     except Exception:
         logger.bind(repository=repo_name, phase="configuration", target=str(pr_number)).error("Dedicated reviewer GitHub App configuration could not be loaded")
-        return ReviewPublicationResult(False, "", "Dedicated reviewer GitHub App configuration is unavailable")
+        return ReviewPublicationResult(False, "", "Dedicated reviewer GitHub App configuration is unavailable", definitely_not_sent=True)
     return reviewer.publish(
         repo_name,
         pr_number,

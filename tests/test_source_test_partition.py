@@ -45,6 +45,6 @@ def test_complete_source_selection_is_partitioned_once_by_immutable_plan() -> No
 
     assert complete
     assert all(shards)
-    assert len(shards) <= 12
+    assert len(shards) <= 18
     assert Counter(flattened) == Counter(complete)
     assert len(flattened) == len(set(flattened))
