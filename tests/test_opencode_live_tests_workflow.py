@@ -60,7 +60,7 @@ def test_scheduling_report_includes_measured_workflow_durations():
     assert "queued for 3" in current and "successfully in 607 seconds" in current
     assert "live-test command took 523 seconds" in current
     assert "209-second reduction" in current
-    assert "summed runner time equals family job elapsed time" in current
+    assert "summed\nrunner time equals family job elapsed time" in current
     baseline = report.split("Issue #2911's qualifying run", 1)[1].split("The changed pull-request run", 1)[0]
     changed = report.split("The changed pull-request run", 1)[1].split("Issue #2871's cited run", 1)[0]
     assert "45330611896" in baseline and "workflow 717 seconds" in baseline
