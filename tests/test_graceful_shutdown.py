@@ -1167,6 +1167,44 @@ def test_initial_cloud_launch_rechecks_drain_after_prompt_context(monkeypatch, t
     client.submit_task.assert_called_once()
 
 
+def test_claude_session_launch_rechecks_drain_after_prompt_context(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+    engine = AutomationEngine(MagicMock(), AutomationConfig())
+    entered = threading.Event()
+    release = threading.Event()
+    client = MagicMock()
+    client.fire_routine.return_value = ("claude-session", "https://example.test/session")
+    cloud_manager = MagicMock()
+    cloud_manager.add_session.return_value = True
+    issue = {"number": 1779, "title": "Remote", "body": "", "labels": [], "user": {}}
+
+    def context_lookup(**_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return "context"
+
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", context_lookup)
+    monkeypatch.setattr("auto_coder.issue_processor.CloudManager", lambda *_args: cloud_manager)
+    monkeypatch.setattr("auto_coder.claude_routine_client.ClaudeRoutineClient", lambda **_kwargs: client)
+    operation_args = ("owner/repo", issue, AutomationConfig(), MagicMock(), "claude-routine")
+    expected = ["Deferred Claude Routine session for issue #1779: graceful shutdown is draining"]
+
+    async def scenario():
+        launch = asyncio.create_task(engine._run_local_critical("worker 0 issue #1779 claude-routine", _process_issue_claude_routine_mode, *operation_args))
+        assert await asyncio.to_thread(entered.wait, 2)
+        engine.request_graceful_shutdown("SIGTERM")
+        launch.cancel()
+        release.set()
+        assert await launch == expected
+
+    asyncio.run(scenario())
+    client.fire_routine.assert_not_called()
+    cloud_manager.add_session.assert_not_called()
+    assert _process_issue_claude_routine_mode(*operation_args) != expected
+    cloud_manager.add_session.assert_called_once()
+
+
 def _blocking_update_check_command():
     return [sys.executable, "-c", "import time; time.sleep(5)"]
 
