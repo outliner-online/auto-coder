@@ -20,7 +20,7 @@ from .worktree_utils import LocalWorkspaceBinding
 def uses_direct_process_supervision(backend_type: str, *, editable: bool) -> bool:
     """Select the non-root OpenCode review or existing Codex launch policy."""
     backend = backend_type.lower()
-    return backend == "codex" or (backend == "opencode" and not editable and os.geteuid() != 0)
+    return backend in {"codex", "verification-probe"} or (backend == "opencode" and not editable and os.geteuid() != 0)
 
 
 class LocalBoundaryError(RuntimeError):
