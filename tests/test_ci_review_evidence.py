@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 from auto_coder.adversarial_validator import _collect_adversarial_ci_evidence
@@ -14,7 +15,7 @@ class NativeAPI:
         self.log = log
         self.actions = SimpleNamespace(download_job_logs_for_workflow_run=self.download)
 
-    def __call__(self, path: str, **kwargs: object) -> dict[str, object]:
+    def __call__(self, path: str, verb: str = "GET", query: object = None) -> dict[str, object]:
         if path.endswith(f"/attempts/{self.attempt}"):
             return {
                 "id": 10,
@@ -25,6 +26,7 @@ class NativeAPI:
                 "repository": {"full_name": "owner/repo"},
                 "pull_requests": [{"number": 7, "head": {"sha": self.run_head}}],
             }
+        assert query == {"per_page": 100}
         return {
             "jobs": [
                 {
@@ -124,3 +126,57 @@ def test_unavailable_log_retains_native_job_catalog() -> None:
     assert evidence.runs[0].jobs[0].name == "environment tests"
     assert evidence.runs[0].jobs[0].log_disposition == "unavailable:RuntimeError"
     assert "named-test success" in json.loads(format_ci_review_evidence(evidence))["authority_notice"]
+
+
+def test_invalidation_with_identical_facts_fences_old_logs() -> None:
+    current = snapshot()
+    status = GitHubActionsStatusResult(success=True, ids=[10], observation=current)
+    refreshed = GitHubActionsStatusResult(success=True, ids=[10], observation=replace(current, invalidation_epoch=4))
+    result = json.loads(_collect_adversarial_ci_evidence(status, NativeClient(NativeAPI(run_head=current.subject.head_sha)), lambda: refreshed))
+    assert result["native_job_execution"]["disposition"] == "superseded:observation_changed_during_collection"
+    assert result["native_job_execution"]["runs"] == []
+
+
+def test_failed_downloads_consume_the_download_budget() -> None:
+    current = snapshot()
+    api = NativeAPI(run_head=current.subject.head_sha)
+    original = api.__call__
+
+    class ManyJobs(NativeAPI):
+        def __call__(self, path: str, verb: str = "GET", query: object = None) -> dict[str, object]:
+            result = original(path, verb, query)
+            if path.endswith("/jobs"):
+                job = result["jobs"][0]
+                return {"jobs": [dict(job, id=i) for i in range(20)], "total_count": 20}
+            return result
+
+    provider = ManyJobs(run_head=current.subject.head_sha)
+    attempts = []
+
+    def unavailable(**kwargs: object) -> str:
+        attempts.append(kwargs)
+        raise RuntimeError("unavailable")
+
+    provider.actions.download_job_logs_for_workflow_run = unavailable
+    evidence = collect_ci_review_evidence(current, NativeClient(provider))
+    assert len(attempts) == 12
+    assert evidence.runs[0].jobs[12].log_disposition == "not_downloaded:budget"
+
+
+def test_incomplete_or_rejected_catalog_is_not_reported_complete() -> None:
+    current = snapshot()
+    api = NativeAPI(run_head=current.subject.head_sha)
+    original = api.__call__
+
+    class PartialJobs(NativeAPI):
+        def __call__(self, path: str, verb: str = "GET", query: object = None) -> dict[str, object]:
+            result = original(path, verb, query)
+            if path.endswith("/jobs"):
+                result["total_count"] = 2
+                result["jobs"][0]["run_id"] = 11
+            return result
+
+    evidence = collect_ci_review_evidence(current, NativeClient(PartialJobs(run_head=current.subject.head_sha)))
+    assert evidence.disposition == "partial"
+    assert evidence.runs[0].omitted_jobs == 2
+    assert evidence.runs[0].jobs == ()

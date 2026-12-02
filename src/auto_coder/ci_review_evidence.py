@@ -129,7 +129,7 @@ def collect_ci_review_evidence(snapshot: CIObservationSnapshot | None, github_cl
             if not valid:
                 runs.append(CIReviewRunEvidence(fact.execution.workflow_id, fact.workflow_path, run_id, attempt, str(run.get("head_sha") or ""), str(run.get("event") or ""), "unproven", "rejected:native_run_identity_mismatch"))
                 continue
-            jobs_payload = _object(api(f"/repos/{subject.repository}/actions/runs/{run_id}/attempts/{attempt}/jobs", verb="GET", per_page=100))
+            jobs_payload = _object(api(f"/repos/{subject.repository}/actions/runs/{run_id}/attempts/{attempt}/jobs", verb="GET", query={"per_page": 100}))
             requests += 1
             native_jobs = jobs_payload.get("jobs")
             if not isinstance(native_jobs, list):
@@ -137,23 +137,25 @@ def collect_ci_review_evidence(snapshot: CIObservationSnapshot | None, github_cl
                 continue
             total_count = jobs_payload.get("total_count")
             catalog_count = total_count if isinstance(total_count, int) and total_count >= len(native_jobs) else len(native_jobs)
-            omitted_jobs = max(0, catalog_count - job_slots)
+            omitted_jobs = max(0, catalog_count - min(len(native_jobs), job_slots))
             jobs: list[CIReviewJobEvidence] = []
+            rejected_jobs = 0
             for raw in native_jobs[:job_slots]:
                 item = _object(raw)
                 job_id = item.get("id")
                 job_valid = isinstance(job_id, int) and str(item.get("run_id")) == run_id and item.get("run_attempt") == attempt and item.get("head_sha") == subject.head_sha
                 if not job_valid:
+                    rejected_jobs += 1
                     continue
                 assert isinstance(job_id, int)
                 disposition = "not_downloaded:budget"
                 text = ""
                 omitted = 0
                 if log_slots > 0 and log_chars > 0:
+                    log_slots -= 1
+                    requests += 1
                     try:
                         raw_log = api.actions.download_job_logs_for_workflow_run(owner=subject.repository.split("/", 1)[0], repo=subject.repository.split("/", 1)[1], job_id=job_id)
-                        requests += 1
-                        log_slots -= 1
                         full = redact_string(_log_text(raw_log))
                         allowance = min(MAX_JOB_LOG_CHARS, log_chars)
                         text = full[:allowance]
@@ -164,7 +166,8 @@ def collect_ci_review_evidence(snapshot: CIObservationSnapshot | None, github_cl
                         disposition = f"unavailable:{type(exc).__name__}"
                 jobs.append(CIReviewJobEvidence(run_id, attempt, job_id, str(item.get("name") or ""), str(item.get("status") or ""), str(item.get("conclusion") or ""), subject.head_sha, "unproven:run_head_is_not_checkout_sha", disposition, text, omitted))
             job_slots -= len(jobs)
-            runs.append(CIReviewRunEvidence(fact.execution.workflow_id, fact.workflow_path, run_id, attempt, subject.head_sha, str(run.get("event") or ""), "unproven:run_head_is_not_checkout_sha", "complete" if not omitted_jobs else "truncated:job_catalog", tuple(jobs), omitted_jobs))
+            omitted_jobs += rejected_jobs
+            runs.append(CIReviewRunEvidence(fact.execution.workflow_id, fact.workflow_path, run_id, attempt, subject.head_sha, str(run.get("event") or ""), "unproven:run_head_is_not_checkout_sha", "complete" if not omitted_jobs else "incomplete:omitted_or_rejected_jobs", tuple(jobs), omitted_jobs))
         except Exception as exc:
             runs.append(CIReviewRunEvidence(fact.execution.workflow_id, fact.workflow_path, run_id, attempt, "", "", "unproven", f"unavailable:{type(exc).__name__}"))
     disposition = "complete" if not omitted_runs and all(run.disposition == "complete" for run in runs) else "partial"

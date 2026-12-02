@@ -333,8 +333,9 @@ def _collect_adversarial_ci_evidence(
             native = collect_ci_review_evidence(status.observation, github_client)
             if refresh_ci_status is not None:
                 refreshed = refresh_ci_status()
-                if not _ci_decision_evidence_equivalent(status, refreshed):
+                if not _ci_decision_evidence_equivalent(status, refreshed) or refreshed.observation.invalidation_epoch != status.observation.invalidation_epoch:
                     native = replace(native, disposition="superseded:observation_changed_during_collection", runs=())
+                    observation_text = format_ci_execution_evidence(refreshed)
         except Exception as exc:
             logger.warning("Native CI review evidence collection failed: {}", type(exc).__name__)
             snapshot = status.observation
