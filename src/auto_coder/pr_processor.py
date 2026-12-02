@@ -12838,7 +12838,14 @@ def _merge_pr(
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
 
-        def _advance(effect_name: EffectName, attempt_fn, reconcile_fn) -> AdapterResult:
+        def _advance(
+            effect_name: EffectName,
+            attempt_fn,
+            reconcile_fn,
+            *,
+            expected_operation=None,
+            require_approval_complete: bool = False,
+        ) -> AdapterResult:
             current = store.get(identity)
             effect = current.effect(effect_name) if current is not None else None
             mutation_token = token
@@ -12881,6 +12888,13 @@ def _merge_pr(
                     controller_credential.installation_id,
                     controller.login,
                 )
+            correlation = {}
+            if effect_name is EffectName.MERGE and expected_operation is not None:
+                correlation = {
+                    "expected_generation": expected_operation.generation,
+                    "expected_head_sha": expected_operation.expected_head_sha,
+                    "require_approval_complete": require_approval_complete,
+                }
             return attempt_fn(
                 store,
                 mutation_token,
@@ -12888,6 +12902,7 @@ def _merge_pr(
                 sender_binding=sender_binding,
                 **({"observation_api": api} if effect_name is EffectName.APPROVAL else {}),
                 new_effect_authorizer=_authorize_new_merge_effect,
+                **correlation,
             )
 
         def _try_merge(method: str, target_head_sha: str) -> AdapterResult:
@@ -12944,7 +12959,13 @@ def _merge_pr(
                             reason="uncorrelated_approval_completion",
                         )
                     return approval_result
-            merge_result = _advance(EffectName.MERGE, attempt_merge, reconcile_merge)
+            merge_result = _advance(
+                EffectName.MERGE,
+                attempt_merge,
+                reconcile_merge,
+                expected_operation=operation,
+                require_approval_complete=needs_approval,
+            )
             if merge_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and not _confirms_invocation_effect(merge_result, EffectName.MERGE):
                 return AdapterResult(
                     AdapterOutcomeKind.SUPERSEDED,

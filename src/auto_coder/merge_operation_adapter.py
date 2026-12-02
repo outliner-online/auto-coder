@@ -411,18 +411,51 @@ def attempt_merge(
     *,
     sender_binding: EffectSenderBinding | None = None,
     new_effect_authorizer: Optional[Callable[[], None]] = None,
+    expected_generation: int | None = None,
+    expected_head_sha: str | None = None,
+    require_approval_complete: bool = False,
 ) -> AdapterResult:
     """Perform one merge attempt: reserve, send, record (REQ-002/005/006/007)."""
     operation = _require_operation(store, identity)
-    reservation = store.reserve_app_attempt(identity, EffectName.MERGE, sender_binding) if sender_binding is not None else store.reserve_attempt(identity, EffectName.MERGE)
+    reservation = (
+        store.reserve_app_attempt(
+            identity,
+            EffectName.MERGE,
+            sender_binding,
+            expected_generation=expected_generation,
+            expected_head_sha=expected_head_sha,
+            require_approval_complete=require_approval_complete,
+        )
+        if sender_binding is not None
+        else store.reserve_attempt(
+            identity,
+            EffectName.MERGE,
+            expected_generation=expected_generation,
+            expected_head_sha=expected_head_sha,
+            require_approval_complete=require_approval_complete,
+        )
+    )
     if not reservation.granted:
         return AdapterResult(AdapterOutcomeKind.ALREADY_SATISFIED, reservation.operation)
 
+    operation = reservation.operation
     attempt_id, generation = reservation.attempt_id, reservation.generation
     owner, repo = _owner_repo(identity)
     api = get_ghapi_client(token)
 
-    _authorize_new_effect(store, identity, EffectName.MERGE, attempt_id, generation, new_effect_authorizer)
+    def authorize_correlated_merge() -> None:
+        current = _require_operation(store, identity)
+        current_effect = current.effect(EffectName.MERGE)
+        if current.generation != generation or current.expected_head_sha != operation.expected_head_sha or current_effect.generation != generation or current_effect.attempt_id != attempt_id:
+            raise RuntimeError("Merge reservation no longer belongs to the active target")
+        if require_approval_complete:
+            approval = current.effect(EffectName.APPROVAL)
+            if approval.state is not EffectState.NOT_NEEDED and not (approval.state is EffectState.CONFIRMED_COMPLETE and approval.generation == generation and approval.receipt is not None and approval.receipt.target_head_sha == current.expected_head_sha):
+                raise RuntimeError("Merge approval prerequisite no longer matches the active target")
+        if new_effect_authorizer is not None:
+            new_effect_authorizer()
+
+    _authorize_new_effect(store, identity, EffectName.MERGE, attempt_id, generation, authorize_correlated_merge)
     try:
         response = api.pulls.merge(owner, repo, identity.pr_number, merge_method=operation.merge_method, sha=operation.expected_head_sha)
     except Exception as exc:  # noqa: BLE001 - classified by _dispatch_mutation_failure

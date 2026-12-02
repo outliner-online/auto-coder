@@ -90,6 +90,8 @@ class ReservationRefusal(str, Enum):
     BINDING_REQUIRED = "binding_required"
     INVALID_BINDING = "invalid_binding"
     PRINCIPAL_MISMATCH = "principal_mismatch"
+    CORRELATION_MISMATCH = "correlation_mismatch"
+    PREREQUISITE_NOT_MET = "prerequisite_not_met"
 
 
 @dataclass(frozen=True)
@@ -623,9 +625,21 @@ class MergeOperationStore:
         sender_binding: EffectSenderBinding | None,
         *,
         now: float | None = None,
+        expected_generation: int | None = None,
+        expected_head_sha: str | None = None,
+        require_approval_complete: bool = False,
     ) -> ReservationResult:
         """Reserve an App attempt, atomically persisting its verified sender."""
-        return self.reserve_attempt(identity, effect_name, now=now, sender_binding=sender_binding, require_sender_binding=True)
+        return self.reserve_attempt(
+            identity,
+            effect_name,
+            now=now,
+            sender_binding=sender_binding,
+            require_sender_binding=True,
+            expected_generation=expected_generation,
+            expected_head_sha=expected_head_sha,
+            require_approval_complete=require_approval_complete,
+        )
 
     def reserve_attempt(
         self,
@@ -635,6 +649,9 @@ class MergeOperationStore:
         now: float | None = None,
         sender_binding: EffectSenderBinding | None = None,
         require_sender_binding: bool = False,
+        expected_generation: int | None = None,
+        expected_head_sha: str | None = None,
+        require_approval_complete: bool = False,
     ) -> ReservationResult:
         """Acquire exclusive execution rights for one effect before its mutation call.
 
@@ -652,6 +669,13 @@ class MergeOperationStore:
                 operation = self._load_operation(connection, identity)
                 if operation is None:
                     raise MergeOperationPersistenceError(f"No merge operation exists for {identity.key()}; call get_or_create first")
+                if (expected_generation is not None and operation.generation != expected_generation) or (expected_head_sha is not None and operation.expected_head_sha != expected_head_sha):
+                    return ReservationResult(False, operation, refusal=ReservationRefusal.CORRELATION_MISMATCH)
+                if require_approval_complete:
+                    approval = operation.effect(EffectName.APPROVAL)
+                    approval_complete = approval.state is EffectState.NOT_NEEDED or (approval.state is EffectState.CONFIRMED_COMPLETE and approval.generation == operation.generation and approval.receipt is not None and approval.receipt.target_head_sha == operation.expected_head_sha)
+                    if not approval_complete:
+                        return ReservationResult(False, operation, refusal=ReservationRefusal.PREREQUISITE_NOT_MET)
                 effect = operation.effect(effect_name)
                 if require_sender_binding and sender_binding is None:
                     return ReservationResult(False, operation, refusal=ReservationRefusal.BINDING_REQUIRED)
