@@ -1,5 +1,23 @@
 # Dashboard observability verification
 
+Temporary Python verification programs add a metadata-only
+`AdversarialValidationResult.verification_execution` receipt and use the existing
+ordinary validation verdict/diagnostic handling. Failed final adjudication
+retains observed completion and exit status, while pending saved requests remain
+nonapproving and probe-bearing normal diagnostic previews omit program source.
+This stage adds no processing origin, event kind, dashboard row or automatic
+success inference. Unified execution/adjudication classification and projection
+of the receipt into production trace facts and public review summaries are
+follow-on work in Issue #2983, not claims made by the current UI.
+`tests/test_verification_probes.py` exercises the real runtime and production
+review function, including completed-execution/follow-up failure, historical-gap
+no-replay, saved-result roundtrip and trace-preview omission. Gap-completion
+regressions in `tests/test_adversarial_test_oracle_gaps.py` reject new execution
+requests before merging closure evidence. These tests do not claim a new
+dashboard rendering path. The exact limits, configuration and bounded command
+are documented in
+[temporary adversarial verification](client-features/adversarial-verification-probes.md).
+
 Repository-native adversarial test profiles use the existing validation result
 and generic diagnostic projection. `dynamic_check_configuration_error` and
 `dynamic_check_capability_unavailable` are nonpassing controller diagnostics;

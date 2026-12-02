@@ -46,7 +46,8 @@ version, embedded revision, origin, availability, reason).
 * **responses** (`r1`, `r2`, ...): one per semantic response consumed by the
   parser, with `stage` (`initial`, `target_correction`,
   `target_selection_correction`, `dynamic_check_followup`,
-  `evidence_completion`), the submitted prompt fingerprint recorded *before*
+  `verification_probe_followup`, `evidence_completion`), the submitted prompt
+  fingerprint recorded *before*
   invocation, `manifest_transmitted` and either `supplied_manifest_id` or
   `continues_manifest_id` (or `continues_unavailable_reason`), the review-scoped
   interaction IDs/backend/provider/requested model/reported model, verified only

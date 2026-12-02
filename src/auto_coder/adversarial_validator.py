@@ -45,16 +45,6 @@ from .review_capture import validation_evidence
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
 from .reviewer_session_registry import RecoveredFileEvidence, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
 from .security_utils import redact_string
-from .temporary_verification import (
-    TemporaryProgramBinding,
-    TemporaryProgramRequest,
-    TemporaryRuntimeProfile,
-    TemporaryVerificationError,
-    default_temporary_runtimes,
-    execute_temporary_program,
-    format_temporary_runtime_capabilities,
-    parse_temporary_program_request,
-)
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient, PartialPRChangedFilesError
 from .utils import CommandExecutor, CommandProcessObservation
@@ -62,6 +52,7 @@ from .validation_runners import (
     DynamicCheckExecution,
     ValidationRunnerProfile,
     ValidationTargetError,
+    VerificationExecutionMetadata,
     default_validation_runner_profiles,
     dynamic_check_execution_metadata,
     effective_validation_runner_profiles,
@@ -69,6 +60,15 @@ from .validation_runners import (
     missing_runner_commands,
     native_target_selection_error,
     resolve_validation_target,
+    verification_execution_metadata,
+)
+from .verification_probes import (
+    VerificationProbeProtocolError,
+    VerificationProbeRequest,
+    VerificationProbeSubject,
+    format_verification_probe_capabilities,
+    parse_verification_probe_request,
+    run_verification_probe,
 )
 from .worktree_utils import WorkspaceHandoffError
 
@@ -539,7 +539,8 @@ class AdversarialValidationResult:
     findings: List[AdversarialValidationFinding] = field(default_factory=list)
     raw_response: str = ""
     dynamic_check_requested: Optional[str] = None
-    temporary_program_requested: Optional[TemporaryProgramRequest] = None
+    verification_probe: Optional[VerificationProbeRequest] = field(default=None, repr=False)
+    verification_execution: Optional[VerificationExecutionMetadata] = None
     diagnostic_category: Optional[str] = None
     diagnostic_reason: Optional[str] = None
     requirement_coverage: List[RequirementCoverageEntry] = field(default_factory=list)
@@ -584,7 +585,7 @@ class AdversarialValidationResult:
     @property
     def is_pass(self) -> bool:
         """Return whether all defined requirements passed (gaps are orthogonal)."""
-        return self.result.strip().upper() == "PASS" and len(self.findings) == 0 and not self.open_test_oracle_gaps
+        return self.result.strip().upper() == "PASS" and len(self.findings) == 0 and not self.open_test_oracle_gaps and self.verification_probe is None
 
     @property
     def open_test_oracle_gaps(self) -> List[TestOracleGap]:
@@ -930,6 +931,7 @@ def format_adversarial_review_summary(
         result=result.result,
         summary=result.summary,
         dynamic_check_requested=result.dynamic_check_requested,
+        verification_execution=result.verification_execution,
         diagnostic_category=result.diagnostic_category,
         diagnostic_reason=result.diagnostic_reason,
         requirement_coverage=result.requirement_coverage,
@@ -1606,6 +1608,8 @@ def _optional_positive_int(value: Any) -> Optional[int]:
 
 def _bounded_response_preview(response: str) -> str:
     """Return a redacted, bounded response preview suitable for normal logs."""
+    if "verification_probe" in response:
+        return "[Temporary-program response omitted from retained raw diagnostics]"
     redacted = redact_string(response)
     if len(redacted) <= ADVERSARIAL_RESPONSE_PREVIEW_LIMIT:
         return redacted
@@ -1615,6 +1619,8 @@ def _bounded_response_preview(response: str) -> str:
 
 def _parse_error(response: str, category: str, summary: str, reason: str) -> AdversarialValidationResult:
     """Create and diagnose a fail-closed adversarial parse result."""
+    if "verification_probe" in response:
+        response = "[Temporary-program response omitted from retained raw diagnostics]"
     response_length = len(response)
     state = "empty" if not response.strip() else "non-empty"
     preview = _bounded_response_preview(response) if response else "<empty>"
@@ -1908,6 +1914,10 @@ def parse_adversarial_validation_response(
     effective_response = extracted_message if jsonl_detected and extracted_message is not None else raw_response
     validation_evidence.observe_semantic_payload(raw_response, effective_response)
     cleaned_response = effective_response.strip()
+    # Generated source is transient input, never ordinary retained report data.
+    # Keep malformed probe-bearing responses out of retained raw previews too.
+    if '"verification_probe"' in effective_response:
+        raw_response = "[Temporary-program response omitted from retained raw diagnostics]"
 
     # 1. Try parsing JSON block from markdown codeblock or direct JSON
     json_str = ""
@@ -1927,30 +1937,23 @@ def parse_adversarial_validation_response(
                 raw_result = str(parsed.get("result", "")).strip().upper()
                 validation_evidence.observe_model_verdict(raw_result)
                 summary = str(parsed.get("summary", "")).strip()
+                if isinstance(parsed, _DuplicateAwareDict) and "verification_probe" in parsed and set(parsed.duplicate_keys) & {"verification_probe", "dynamic_check_requested"}:
+                    return _parse_error(raw_response, "verification_probe_protocol_error", "Ambiguous temporary verification request", "verification request fields must not be duplicated")
                 dynamic_check = parsed.get("dynamic_check_requested")
+                probe = None
+                raw_probe = parsed.get("verification_probe")
+                if raw_probe is not None:
+                    retained = dict(parsed)
+                    retained["verification_probe"] = {"source_omitted": True}
+                    raw_response = json.dumps(retained, sort_keys=True)
+                    if dynamic_check not in (None, ""):
+                        return _parse_error(raw_response, "verification_probe_protocol_error", "Simultaneous repository-test and temporary-program requests are invalid", "request exactly one verification mechanism")
+                    try:
+                        probe = parse_verification_probe_request(raw_probe)
+                    except VerificationProbeProtocolError as exc:
+                        return _parse_error(raw_response, "verification_probe_protocol_error", "Temporary verification request was refused", str(exc))
                 if dynamic_check:
                     dynamic_check = str(dynamic_check).strip()
-                raw_temporary_program = parsed.get("verification_probe")
-                temporary_program = None
-                if raw_temporary_program is not None:
-                    if dynamic_check:
-                        return _parse_error(raw_response, "schema_error", "A repository test and temporary program cannot be requested together", "dynamic_check_requested and verification_probe are mutually exclusive")
-                    request_ids = raw_temporary_program.get("requirement_ids", []) if isinstance(raw_temporary_program, dict) else []
-                    requested_runtime = raw_temporary_program.get("runtime") if isinstance(raw_temporary_program, dict) else None
-                    parse_profiles = default_temporary_runtimes()
-                    if isinstance(requested_runtime, str) and all(profile.runtime_id != requested_runtime for profile in parse_profiles):
-                        # The response parser has no repository configuration.
-                        # This placeholder validates shape only; production
-                        # admission below resolves the actual configured ID.
-                        parse_profiles = (*parse_profiles, TemporaryRuntimeProfile(requested_runtime, "configuration-bound"))
-                    try:
-                        temporary_program = parse_temporary_program_request(
-                            raw_temporary_program,
-                            known_requirement_ids=request_ids if isinstance(request_ids, list) else (),
-                            profiles=parse_profiles,
-                        )
-                    except TemporaryVerificationError as exc:
-                        return _parse_error(raw_response, "schema_error", "Malformed temporary verification request", str(exc))
 
                 raw_specification_gaps = parsed.get("specification_gaps", [])
                 if not isinstance(raw_specification_gaps, list):
@@ -2270,6 +2273,11 @@ def parse_adversarial_validation_response(
                         "result must be PASS, NEEDS_FIX, NEEDS_TESTS, INCONCLUSIVE, or BLOCKED",
                     )
 
+                # A transient request must never become an ordinary persisted
+                # PASS when serialization omits its source-bearing field.
+                if probe is not None and result_val == "PASS":
+                    result_val = "INCONCLUSIVE"
+
                 thread_dispositions = _extract_thread_dispositions(parsed.get("thread_dispositions", []))
 
                 result_object = AdversarialValidationResult(
@@ -2279,7 +2287,7 @@ def parse_adversarial_validation_response(
                     raw_response=raw_response,
                     raw_model_result=raw_result,
                     dynamic_check_requested=dynamic_check,
-                    temporary_program_requested=temporary_program,
+                    verification_probe=probe,
                     requirement_coverage=requirement_coverage,
                     evidence_recovery=evidence_recovery,
                     decision_critical_evidence_gaps=decision_gaps,
@@ -2761,7 +2769,7 @@ def _enforce_inconclusive_recovery_contract(
     incomplete_requirement_ids: List[str],
 ) -> AdversarialValidationResult:
     """Reject a final INCONCLUSIVE verdict without scoped recovery evidence."""
-    if result.result.strip().upper() != "INCONCLUSIVE" or result.dynamic_check_requested:
+    if result.result.strip().upper() != "INCONCLUSIVE" or result.dynamic_check_requested or result.verification_probe:
         return result
 
     missing_contract_parts: List[str] = []
@@ -4178,8 +4186,7 @@ def run_adversarial_validation(
 
     runner_root = Path(execution_cwd).resolve() if execution_cwd else Path.cwd().resolve()
     runner_capabilities = format_validation_runner_capabilities(config, runner_root)
-    temporary_runtimes = config.TEMPORARY_PROGRAM_RUNTIMES if config.TEMPORARY_PROGRAM_RUNTIMES is not None else default_temporary_runtimes()
-    temporary_runtime_capabilities = json.dumps({"configuration_error": config.TEMPORARY_PROGRAM_CONFIGURATION_ERROR, "runtimes": []}, sort_keys=True) if config.TEMPORARY_PROGRAM_CONFIGURATION_ERROR else format_temporary_runtime_capabilities(temporary_runtimes)
+    probe_capabilities = format_verification_probe_capabilities(config, runner_root)
     configured_runners = config.VALIDATION_RUNNER_PROFILES
     default_ci_reuse = configured_runners is None and not config.VALIDATION_RUNNER_CONFIGURATION_ERROR
 
@@ -4376,7 +4383,7 @@ def run_adversarial_validation(
         correction_references=json.dumps({"context_fingerprint": context.correction_reference_context.fingerprint, **asdict(context.correction_reference_context)}, indent=2) if context.correction_reference_context is not None else "null",
         ci_execution_evidence=current_ci_review_evidence(),
         runner_capabilities=runner_capabilities,
-        temporary_runtime_capabilities=temporary_runtime_capabilities,
+        probe_capabilities=probe_capabilities,
         adjacent_exploration_budget=ADVERSARIAL_ADJACENT_EXPLORATION_BUDGET,
         evidence_recovery_budget=ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET,
         closure_extension=closure_extension,
@@ -4451,67 +4458,138 @@ def run_adversarial_validation(
 
     initial_thread_dispositions = result.thread_dispositions
 
-    if result.temporary_program_requested is not None and not result.needs_fix and not result.needs_tests:
-        request = result.temporary_program_requested
-        try:
-            request = parse_temporary_program_request(
-                {"runtime": request.runtime, "purpose": request.purpose, "requirement_ids": list(request.requirement_ids), "source": request.source},
-                known_requirement_ids=[requirement.requirement_id for requirement in context.issue_requirements],
-                profiles=temporary_runtimes,
-            )
-        except TemporaryVerificationError as exc:
-            return AdversarialValidationResult(result="INCONCLUSIVE", summary=f"Temporary verification request rejected before execution: {exc}", diagnostic_category="temporary_program_request_invalid", diagnostic_reason=str(exc))
-        if config.TEMPORARY_PROGRAM_CONFIGURATION_ERROR:
-            return AdversarialValidationResult(result="INCONCLUSIVE", summary="Temporary verification runtime configuration is unavailable", diagnostic_category="temporary_program_configuration_error", diagnostic_reason=config.TEMPORARY_PROGRAM_CONFIGURATION_ERROR)
-        verify_execution_target("temporary-program invocation")
-        evidence = execute_temporary_program(
-            request,
-            TemporaryProgramBinding(repo_name, pr_number, head_sha, context.requirement_manifest_identity, context.validation_snapshot),
-            runner_root,
-            profiles=temporary_runtimes,
+    # A temporary program has one execution and one final semantic follow-up.
+    # Its process receipt survives every response replacement and local failure.
+    probe_terminal = False
+    probe_execution: Optional[DynamicCheckExecution] = None
+
+    def probe_failure(category: str, reason: str) -> AdversarialValidationResult:
+        return replace(
+            result,
+            result="ERROR",
+            summary="Temporary verification could not establish a final current-head adjudication",
+            diagnostic_category=category,
+            diagnostic_reason=redact_string(reason),
+            raw_response="",
+            source_response_id="",
+            dynamic_check_requested=None,
+            verification_probe=None,
+            thread_dispositions=[],
+            closure_assessment=None,
+            test_oracle_gaps=[replace(gap) for gap in canonical_recorded_gaps],
+            verification_execution=verification_execution_metadata(probe_execution) if probe_execution is not None else result.verification_execution,
         )
-        verify_execution_target("temporary-program completion")
-        if not evidence.admissible:
-            return AdversarialValidationResult(result="INCONCLUSIVE", summary=f"Temporary verification evidence is inadmissible: {evidence.rejection_reason}", diagnostic_category="temporary_program_evidence_invalid", diagnostic_reason=evidence.rejection_reason)
-        if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
-            return AdversarialValidationResult(result="INCONCLUSIVE", summary="Temporary verification evidence was invalidated by a changed validation snapshot", diagnostic_category="temporary_program_snapshot_mismatch")
-        followup_session_id = getattr(backend_manager, "_last_session_id", None)
-        if not isinstance(followup_session_id, str) or not followup_session_id:
-            return AdversarialValidationResult(result="INCONCLUSIVE", summary="Temporary verification completed but guarded reviewer follow-up has no explicit session", diagnostic_category="temporary_program_followup_unavailable")
-        probe_prompt = (
-            render_prompt(
-                "pr.adversarial_validation_temporary_program_followup",
-                temporary_program_metadata=evidence.metadata(),
-                temporary_program_stdout=evidence.stdout,
-                temporary_program_stderr=evidence.stderr,
-                prior_response=result.raw_response,
-                requirement_manifest=requirement_manifest,
-            )
-            + closure_extension
-        )
+
+    if result.verification_probe is not None and not result.needs_fix and not result.needs_tests:
+        probe_terminal = True
+        probe_request = result.verification_probe
+        result.verification_probe = None
         try:
-            followup_response = _run_dynamic_reviewer_followup(
-                backend_manager,
-                followup_session_id,
-                probe_prompt,
-                original_prompt=prompt,
-                prior_response=result.raw_response,
-                phase="temporary_program_followup",
-                manifest=_manifest_input(context),
-                followup_includes_manifest=True,
-                response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+            if execution_cwd is None:
+                raise VerificationProbeProtocolError("temporary programs require the admitted private execution worktree")
+            if not set(probe_request.requirement_ids).issubset(requirement.requirement_id for requirement in context.issue_requirements):
+                raise VerificationProbeProtocolError("temporary program references unknown authoritative Requirement IDs")
+            if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                raise RuntimeError("repository/PR/head/base/Requirements snapshot is stale before temporary execution")
+            verify_execution_target("temporary-program invocation")
+            subject = VerificationProbeSubject(
+                repo_name,
+                pr_number,
+                head_sha,
+                projection_target.base_sha,
+                context.validation_snapshot,
+                tuple(requirement.requirement_id for requirement in context.issue_requirements),
             )
+            probe_execution = run_verification_probe(probe_request, subject, config, execution_cwd)
+            result.verification_execution = verification_execution_metadata(probe_execution)
+            if probe_execution.target_selection_error:
+                result = probe_failure("verification_probe_protocol_error", probe_execution.target_selection_error)
+            elif probe_execution.capability_error:
+                result = probe_failure("verification_probe_capability_unavailable", probe_execution.capability_error)
+            elif probe_execution.verification_error:
+                result = probe_failure("verification_probe_evidence_rejected", probe_execution.verification_error)
+            elif probe_execution.completed is not True or probe_execution.execution_outcome != "completed":
+                result = probe_failure("verification_probe_execution_incomplete", f"Observed program outcome: {probe_execution.execution_outcome}")
+            else:
+                verify_execution_target("temporary-program follow-up invocation")
+                if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                    raise RuntimeError("repository/PR/head/base/Requirements snapshot changed after temporary execution")
+                followup_prompt = (
+                    render_prompt(
+                        "pr.adversarial_verification_probe_followup",
+                        repo_name=repo_name,
+                        pr_number=pr_number,
+                        head_sha=head_sha,
+                        base_sha=projection_target.base_sha,
+                        validation_snapshot=context.validation_snapshot,
+                        requirement_manifest=requirement_manifest,
+                        probe_purpose=probe_request.purpose,
+                        probe_requirement_ids=json.dumps(probe_request.requirement_ids),
+                        probe_source=probe_request.source,
+                        verification_execution=dynamic_check_execution_metadata(probe_execution),
+                        probe_stdout=probe_execution.output,
+                        probe_stderr=probe_execution.errors,
+                        prior_test_oracle_gaps=json.dumps([gap.__dict__ for gap in result.test_oracle_gaps], sort_keys=True),
+                        claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
+                    )
+                    + closure_extension
+                )
+                followup_session_id = getattr(backend_manager, "_last_session_id", None)
+                if not isinstance(followup_session_id, str) or not followup_session_id:
+                    raise RuntimeError("Reviewer provider did not expose an explicit session for temporary-program adjudication")
+                try:
+                    followup_response = _run_dynamic_reviewer_followup(
+                        backend_manager,
+                        followup_session_id,
+                        followup_prompt,
+                        original_prompt=prompt,
+                        prior_response=result.raw_response,
+                        phase="verification_probe_followup",
+                        manifest=_manifest_input(context),
+                        followup_includes_manifest=True,
+                        response_check=lambda answer: check_reviewer_response(answer, result.test_oracle_gaps),
+                    )
+                    verify_execution_target("temporary-program follow-up completion")
+                    if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                        raise RuntimeError("repository/PR/head/base/Requirements snapshot changed during temporary-program adjudication")
+                    used_backend, used_type, used_model = manager_identity()
+                    reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
+                    followup_result = _parse_reviewer_response("verification_probe_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                    if followup_result.result == "ERROR":
+                        result = probe_failure("verification_probe_adjudication_failed", f"{followup_result.diagnostic_category}: {followup_result.diagnostic_reason}")
+                    elif followup_result.verification_probe is not None or followup_result.dynamic_check_requested:
+                        result = probe_failure("verification_probe_recursive_request", "Final temporary-program adjudication requested another execution; the one-execution budget is exhausted")
+                    else:
+                        result = followup_result
+                        result.verification_execution = verification_execution_metadata(probe_execution)
+                        current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
+                        result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
+                        result = _carry_forward_current_run_recovered_evidence(result, current_run_recovered_evidence)
+                        context.accepted_upheld_gap_ids = accepted_gap_ids & _upheld_test_oracle_gap_ids(result, claimed_review_threads, canonical_recorded_gaps, accepted_projection)
+                        result = _reconcile_test_oracle_gap_lifecycle(
+                            result,
+                            effective_lifecycle_session,
+                            head_sha,
+                            _addressed_test_oracle_gap_evidence(result, claimed_review_threads, canonical_recorded_gaps),
+                            accepted_gap_ids,
+                        )
+                        result = _apply_coverage_and_verdict_precedence(result, context)
+                except ReviewChangesProduced as exc:
+                    exc.dynamic_check_execution = probe_execution
+                    raise
+                except Exception as exc:
+                    result = probe_failure("verification_probe_adjudication_failed", str(exc))
+        except ReviewChangesProduced as exc:
+            if probe_execution is not None:
+                exc.dynamic_check_execution = probe_execution
+            raise
+        except VerificationProbeProtocolError as exc:
+            result = probe_failure("verification_probe_protocol_error", str(exc))
         except Exception as exc:
-            return AdversarialValidationResult(result="INCONCLUSIVE", summary="Temporary verification completed but semantic follow-up failed; the program will not be rerun", diagnostic_category="temporary_program_followup_failed", diagnostic_reason=str(exc))
-        verify_execution_target("temporary-program follow-up completion")
-        if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
-            return AdversarialValidationResult(result="INCONCLUSIVE", summary="Temporary verification adjudication was invalidated by a changed validation snapshot", diagnostic_category="temporary_program_snapshot_mismatch")
-        result = _parse_reviewer_response("temporary_program_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
-        result.temporary_program_requested = None
-        result = _apply_coverage_and_verdict_precedence(result, context)
+            result = probe_failure("verification_probe_evidence_rejected", str(exc))
 
     # 6. Dynamic validation on suspicion (if requested)
-    if result.dynamic_check_requested and result.dynamic_check_requested.strip() and not result.needs_fix and not result.needs_tests:
+    if not probe_terminal and result.dynamic_check_requested and result.dynamic_check_requested.strip() and not result.needs_fix and not result.needs_tests:
         check_target = result.dynamic_check_requested.strip()
         logger.info(f"Adversarial reviewer requested dynamic validation check: {check_target}")
         # The initial reviewer round trip is an external-work boundary.  Never
@@ -4796,6 +4874,11 @@ def run_adversarial_validation(
                     logger.warning(f"Dynamic re-adjudication failed for PR #{pr_number}; discarding {len(initial_thread_dispositions)} initial thread disposition(s)")
                     result.thread_dispositions = []
 
+    if result.verification_probe is not None and not result.needs_fix and not result.needs_tests:
+        # Test corrections/follow-ups cannot open a second verification path.
+        probe_terminal = True
+        result = probe_failure("verification_probe_recursive_request", "A follow-up cannot introduce another temporary-program execution")
+
     # A replacement response can omit a recorded lifecycle entry even though
     # its Requirement coverage is otherwise complete. Give all such ordinary
     # gaps one bounded, known-scope completion opportunity before finalizing.
@@ -4807,7 +4890,7 @@ def run_adversarial_validation(
             accepted_gap_ids,
             head_sha,
         )
-        if result.result not in {"ERROR", "EXHAUSTED"}
+        if not probe_terminal and result.result not in {"ERROR", "EXHAUSTED"}
         else ()
     )
     if completion_gap_ids:
@@ -4856,6 +4939,8 @@ def run_adversarial_validation(
                 reviewer_provenance,
             )
             _log_contextual_parse_diagnostics(completion, completion_response, backend_manager, pr_number, "test_oracle_gap_completion")
+            if completion.verification_probe is not None or completion.dynamic_check_requested:
+                raise VerificationProbeProtocolError("A gap-completion response cannot request another verification execution")
             returned_ids = frozenset(gap.gap_id for gap in completion.test_oracle_gaps)
             omitted = sorted(set(completion_gap_ids) - returned_ids)
             invalid_evidence = sorted(gap.gap_id for gap in completion.test_oracle_gaps if gap.gap_id in completion_gap_ids and not _valid_focused_terminal_gap_evidence(gap))
@@ -4910,11 +4995,21 @@ def run_adversarial_validation(
             return AdversarialValidationResult(
                 result="ERROR",
                 summary="Changed-file evidence adjudication became stale and requires revalidation",
+                verification_execution=result.verification_execution,
                 diagnostic_category="validation_snapshot_stale",
                 diagnostic_reason="PR head, base/change representation, or Issue Requirement manifest changed or could not be reconfirmed",
             )
 
-    _assert_reviewer_workspace(backend_manager)
+    try:
+        _assert_reviewer_workspace(backend_manager)
+    except ReviewChangesProduced as exc:
+        if probe_execution is not None:
+            exc.dynamic_check_execution = probe_execution
+        raise
+    except WorkspaceHandoffError as exc:
+        if probe_execution is not None:
+            raise DynamicCheckWorkspaceError(str(exc), probe_execution) from exc
+        raise
     result = _apply_coverage_and_verdict_precedence(result, context)
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection

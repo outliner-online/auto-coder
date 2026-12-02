@@ -6,7 +6,7 @@ import json
 import os
 import re
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -68,6 +68,54 @@ class DynamicCheckExecution:
     execution_outcome: str = "unknown"
     error_stage: str | None = None
     final_sha: str | None = None
+    execution_kind: str = "test"
+    invocation_id: str | None = None
+    source_digest: str | None = None
+    request_digest: str | None = None
+    repository: str | None = None
+    pr_number: int | None = None
+    base_sha: str | None = None
+    validation_snapshot: str | None = None
+    requirement_ids: tuple[str, ...] = ()
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    stdout_complete: bool | None = None
+    stderr_complete: bool | None = None
+    policy_violation: bool = False
+
+
+@dataclass(frozen=True)
+class VerificationExecutionMetadata:
+    """Controller facts safe to retain without source or subprocess output."""
+
+    profile_name: str | None = None
+    requested_target: str | None = None
+    command: tuple[str, ...] = ()
+    executed_sha: str | None = None
+    final_sha: str | None = None
+    started: bool | None = None
+    completed: bool | None = None
+    returncode: int | None = None
+    execution_outcome: str = "unknown"
+    error_stage: str | None = None
+    execution_kind: str = "test"
+    invocation_id: str | None = None
+    source_digest: str | None = None
+    request_digest: str | None = None
+    repository: str | None = None
+    pr_number: int | None = None
+    base_sha: str | None = None
+    validation_snapshot: str | None = None
+    requirement_ids: tuple[str, ...] = ()
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    stdout_complete: bool | None = None
+    stderr_complete: bool | None = None
+    policy_violation: bool = False
+
+
+def verification_execution_metadata(execution: DynamicCheckExecution) -> VerificationExecutionMetadata:
+    return VerificationExecutionMetadata(**{field.name: getattr(execution, field.name) for field in fields(VerificationExecutionMetadata)})
 
 
 class ValidationTargetError(ValueError):
@@ -198,15 +246,15 @@ def resolve_validation_target(check_target: str, repository_root: Path, profiles
     return ResolvedValidationTarget(profile, check_target, translated, (*profile.argv, translated))
 
 
-def missing_runner_commands(profile: ValidationRunnerProfile, repository_root: Path) -> tuple[str, ...]:
-    missing: list[str] = []
-    # Relative PATH entries are interpreted by the child from the admitted cwd.
+def resolve_runtime_command(command: str, repository_root: Path) -> str | None:
+    """Resolve one operator command from the same cwd/PATH as its child."""
     search_path = os.pathsep.join(entry if Path(entry).is_absolute() else str(repository_root / entry) for entry in os.environ.get("PATH", os.defpath).split(os.pathsep))
-    for command in dict.fromkeys((profile.argv[0], *profile.required_commands)):
-        executable = str(repository_root / command) if "/" in command and not Path(command).is_absolute() else command
-        if shutil.which(executable, path=search_path) is None:
-            missing.append(command)
-    return tuple(missing)
+    executable = str(repository_root / command) if "/" in command and not Path(command).is_absolute() else command
+    return shutil.which(executable, path=search_path)
+
+
+def missing_runner_commands(profile: ValidationRunnerProfile, repository_root: Path) -> tuple[str, ...]:
+    return tuple(command for command in dict.fromkeys((profile.argv[0], *profile.required_commands)) if resolve_runtime_command(command, repository_root) is None)
 
 
 def format_validation_runner_capabilities(config: AutomationConfig, repository_root: Path) -> str:
@@ -239,20 +287,4 @@ def native_target_selection_error(selection_kind: SelectionKind, returncode: int
 
 def dynamic_check_execution_metadata(execution: DynamicCheckExecution) -> str:
     """Expose identified process facts without duplicating raw output in metadata."""
-    return redact_string(
-        json.dumps(
-            {
-                "profile_name": execution.profile_name,
-                "requested_target": execution.requested_target,
-                "command": execution.command,
-                "executed_sha": execution.executed_sha,
-                "final_sha": execution.final_sha,
-                "started": execution.started,
-                "completed": execution.completed,
-                "returncode": execution.returncode,
-                "execution_outcome": execution.execution_outcome,
-                "error_stage": execution.error_stage,
-            },
-            sort_keys=True,
-        )
-    )
+    return redact_string(json.dumps(asdict(verification_execution_metadata(execution)), sort_keys=True))
