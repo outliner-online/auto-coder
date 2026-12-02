@@ -1,35 +1,32 @@
 # Dashboard observability verification
 
-Temporary Python verification programs add a metadata-only
-`AdversarialValidationResult.verification_execution` receipt and use the existing
-ordinary validation verdict/diagnostic handling. Failed final adjudication
-retains observed completion and exit status, while pending saved requests remain
-nonapproving and probe-bearing normal diagnostic previews omit program source.
-This stage adds no processing origin, event kind, dashboard row or automatic
-success inference. Unified execution/adjudication classification and projection
-of the receipt into production trace facts and public review summaries are
-follow-on work in Issue #2983, not claims made by the current UI.
-`tests/test_verification_probes.py` exercises the real runtime and production
-review function, including completed-execution/follow-up failure, historical-gap
-no-replay, saved-result roundtrip and trace-preview omission. Gap-completion
-regressions in `tests/test_adversarial_test_oracle_gaps.py` reject new execution
-requests before merging closure evidence. These tests do not claim a new
-dashboard rendering path. The exact limits, configuration and bounded command
-are documented in
-[temporary adversarial verification](client-features/adversarial-verification-probes.md).
+Adversarial native tests and temporary programs retain one metadata-only
+`verification_execution` receipt. Existing `pr.adversarial-validation` stage
+events now include explicit started/completed facts, actual exit status,
+test/probe identity, execution outcome, final verification phase and semantic
+adjudication status. Unknown observations render as `unknown`; false renders
+as false. A completed process followed by failed adjudication remains a
+nonpassing validation event with completed process facts.
 
-Repository-native adversarial test profiles use the existing validation result
-and generic diagnostic projection. `dynamic_check_configuration_error` and
-`dynamic_check_capability_unavailable` are nonpassing controller diagnostics;
-unsupported/ambiguous targets retain `dynamic_check_target_protocol_error`.
-This stage adds no event kind, processing stage, dashboard row or business-effect
-completion claim. The identified runner/process receipt is internal evidence
-and reviewer-prompt metadata; it is not a new published-report or trace schema.
-`tests/test_validation_runners.py` exercises production configuration/capability
-refusal and proves no process, finding or test-oracle gap is fabricated. Existing
-trace emission and generic result rendering remain unchanged. The native-runner
-contract and bounded test command are documented in
-`docs/client-features/adversarial-native-test-runners.md`.
+CI retrieval facts separately show observation availability, collection/run/job
+dispositions, known omitted-job counts and an explicit unknown-count flag.
+Unavailable job catalogs and unavailable logs are distinct from budget omissions
+and superseded collections. Compact report lines and native audit records retain
+the same metadata graph without raw CI logs or program output.
+
+The production regression starts at `_handle_pr_merge`, executes real bounded
+native/probe subprocesses, uses actual attempt/audit capture and follows
+`_record_pr_stage` → `TraceCollector` → `dashboard_detail.evidence_rows`.
+`tests/test_pr_adversarial_validation_evidence.py` covers completed execution
+followed by transport or malformed adjudication failure, real nonzero execution,
+target refusal, current CI log unavailability, source/HEAD rejection and
+unrelated post-return cleanup errors. `tests/test_verification_reporting.py`
+covers unknown/false rendering, CI catalog-versus-budget distinctions, redaction
+bounds and EXHAUSTED retry-marker preservation. Existing detail rows render
+these facts; no new processing origin, event kind, public API schema or dashboard
+workflow is introduced. See
+[verification outcome mapping](client-features/adversarial-verification-outcomes.md)
+for limits and regression commands.
 
 Ordinary native-review publication failures preserve the existing
 `pr.adversarial-validation` / `FAILED`, `phase=publication`, exact `attempt_id`,

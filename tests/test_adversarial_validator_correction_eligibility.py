@@ -153,7 +153,7 @@ def _edited_response(environment, monkeypatch, response, *, followup="initial"):
                 return edit_and_respond()
 
             prompt = Mock(side_effect=initial_then_edit)
-        monkeypatch.setattr(validator, "run_exact_head_dynamic_check", Mock(return_value=validator.DynamicCheckExecution(success=True, executed_sha=environment.head)))
+        monkeypatch.setattr(validator, "run_exact_head_dynamic_check", Mock(return_value=validator.DynamicCheckExecution(success=True, executed_sha=environment.head, started=True, completed=True, returncode=0, execution_outcome="completed")))
     else:
         prompt = Mock(side_effect=edit_and_respond)
     monkeypatch.setattr(validator, "run_llm_prompt", prompt)

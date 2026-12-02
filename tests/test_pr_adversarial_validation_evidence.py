@@ -804,3 +804,249 @@ def test_pr_source_updated_at_is_retained_or_explicitly_unknown(tmp_path, monkey
     without.run()
     _record, payload = without.evidence()
     assert payload["input"]["pr_source_updated_at"] is None
+
+
+# Verification receipts must survive the complete production-to-view path.
+
+
+def _verification_scenario(tmp_path, monkeypatch, store, *, kind, final=None, failure=False, exit_code=0, source_change=False, target="tests/test_verification.py"):
+    import sys
+    from pathlib import Path
+
+    from auto_coder.adversarial_validator import format_adversarial_review_summary
+    from auto_coder.validation_runners import ValidationRunnerProfile
+    from auto_coder.verification_probes import VerificationProbeConfiguration
+    from tests.test_pr_adversarial_review_audit import _git
+
+    class FailingAdjudicator(RecordingReviewer):
+        def continue_session(self, session_id, prompt, is_noedit=False):
+            self.prompts.append(prompt)
+            self.calls.append("continue")
+            raise RuntimeError("controlled post-execution adjudication failure")
+
+    initial = json.loads(_verified_payload(["#99/REQ-001"]))
+    source = "from sample import greet\nassert greet() == " + repr("wrong" if exit_code else "hello") + "\nprint('temporary-program-output-marker')\n"
+    if kind == "probe":
+        initial["verification_probe"] = {"runtime": "python", "purpose": "Check the admitted greet implementation", "requirement_ids": ["#99/REQ-001"], "source": source}
+    else:
+        initial["dynamic_check_requested"] = target
+    reviewer_type = FailingAdjudicator if failure else RecordingReviewer
+    reviewer = reviewer_type("reviewer", responses=[json.dumps(initial), final or _verified_payload(["#99/REQ-001"])], session_id="verification-session")
+    scenario = Scenario(tmp_path, monkeypatch, store, issue_body=_issue_body(1), responses=[], reviewer=reviewer)
+    scenario.config.VERIFICATION_PROBE_CONFIGURATION = VerificationProbeConfiguration(timeout_seconds=5)
+    scenario.config.VERIFICATION_PROBE_CONFIGURATION_ERROR = None
+    scenario.config.VALIDATION_RUNNER_PROFILES = (ValidationRunnerProfile("python-contract", (sys.executable, "-B"), "tests", (".py",), ".", "none", "none", 10, (), False),)
+    scenario.config.VALIDATION_RUNNER_CONFIGURATION_ERROR = None
+    (scenario.repo / "tests").mkdir()
+    script = "from pathlib import Path\nimport sys\nsys.path.insert(0, str(Path.cwd()))\nPath('.agent-tmp').mkdir(exist_ok=True)\nwith Path('.agent-tmp/native-invocations').open('a') as log: log.write('run\\n')\n" + source
+    if source_change:
+        script += "Path('sample.py').write_text('def greet(): return 999\\n')\n"
+    (scenario.repo / "tests/test_verification.py").write_text(script)
+    _git(["add", "tests"], scenario.repo)
+    _git(["commit", "--amend", "--no-edit", "-q"], scenario.repo)
+    scenario.head_sha = _git(["rev-parse", "HEAD"], scenario.repo)
+    scenario.client = _build_github_client(scenario.head_sha, issue_body=_issue_body(1), repo=scenario.repo)
+    scenario.pr_data = _build_pr_data(scenario.head_sha, repo=scenario.repo)
+    reports = []
+    published = []
+
+    def publish(repository, number, head, result, **kwargs):
+        published.append(result)
+        reports.append(format_adversarial_review_summary(result, head))
+        return ReviewPublicationResult(True, "COMMENT", "")
+
+    monkeypatch.setattr("auto_coder.pr_processor.publish_adversarial_review", publish)
+    scenario.publication_reports = reports
+    scenario.published_results = published
+    return scenario
+
+
+def _verification_trace(scenario, fact_key="verification_started"):
+    from auto_coder.dashboard_detail import evidence_rows
+
+    collector = get_trace_collector()
+    with collector.start_execution(REPO_NAME, "pr", PR_NUMBER, origin="worker") as execution:
+        actions = scenario.run()
+    snapshot = collector.get_snapshot(repository=REPO_NAME, item_type="pr", item_number=PR_NUMBER)
+    events = [event for event in snapshot.events if event.execution_id == execution.scope.execution_id and event.stage_id == "pr.adversarial-validation" and event.facts and fact_key in event.facts]
+    return actions, events, evidence_rows(events)
+
+
+@pytest.mark.parametrize("kind", ["test", "probe"])
+@pytest.mark.parametrize("failure", ["transport", "malformed"])
+def test_completed_verification_failed_adjudication_reaches_audit_report_and_dashboard(tmp_path, monkeypatch, audit_store, kind, failure):
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind=kind, failure=failure == "transport", final="not valid JSON" if failure == "malformed" else None)
+    actions, events, rows = _verification_trace(scenario)
+    record, payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    assert record.native_verdict in {"ERROR", "BLOCKED"}
+    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
+    assert receipt["execution_outcome"] == "completed"
+    assert receipt["verification_phase"] == "adjudication" and receipt["adjudication_status"] == "failed"
+    assert payload["verification_execution"]["completed"] is True and payload["verification_execution"]["returncode"] == 0
+    assert record.native_report["findings"] == [] and record.native_report["test_oracle_gaps"] == []
+    assert scenario.reviewer.calls == ["fresh", "continue"]
+    if kind == "test":
+        assert (scenario.repo / ".agent-tmp/native-invocations").read_text().splitlines() == ["run"]
+    assert scenario.publication_reports and "started=true; completed=true; exit=0" in scenario.publication_reports[-1]
+    assert "adjudication=failed" in scenario.publication_reports[-1]
+    assert events and all(event.outcome in {"failed", "blocked"} for event in events)
+    assert any("verification_completed: true" in row["facts"] and "verification_adjudication_status: failed" in row["facts"] for row in rows)
+    assert "temporary-program-output-marker" not in json.dumps(record.native_report)
+    assert "temporary-program-output-marker" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("kind", ["test", "probe"])
+def test_nonzero_verification_keeps_semantic_decision_separate_in_production_views(tmp_path, monkeypatch, audit_store, kind):
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind=kind, exit_code=1)
+    _actions, events, rows = _verification_trace(scenario)
+    record, payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    assert record.native_verdict == "PASS" and record.native_report["findings"] == []
+    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 1
+    assert receipt["execution_outcome"] == "completed" and receipt["adjudication_status"] == "completed"
+    assert "AssertionError" in scenario.reviewer.prompts[1]
+    assert "exit=1" in scenario.publication_reports[-1]
+    assert any("verification_exit_code: 1" in row["facts"] for row in rows)
+    assert scenario.reviewer.calls == ["fresh", "continue"]
+
+
+def test_refused_native_target_is_visible_without_invented_execution_or_defect(tmp_path, monkeypatch, audit_store):
+    invalid = json.loads(_verified_payload(["#99/REQ-001"]))
+    invalid["dynamic_check_requested"] = "scripts/unconfigured.spec.ts"
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="test", target=invalid["dynamic_check_requested"], final=json.dumps(invalid))
+    _actions, events, rows = _verification_trace(scenario)
+    record, _payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    assert record.native_verdict in {"ERROR", "BLOCKED", "INCONCLUSIVE"}
+    assert receipt["started"] is False and receipt["completed"] is False
+    assert receipt["execution_outcome"] == "not_started" and receipt["returncode"] is None
+    assert record.native_report["findings"] == [] and record.native_report["test_oracle_gaps"] == []
+    assert not (scenario.repo / ".agent-tmp/native-invocations").exists()
+    assert any("verification_started: false" in row["facts"] for row in rows)
+
+
+def test_actual_source_rejection_keeps_completed_receipt_in_processor_and_view(tmp_path, monkeypatch, audit_store):
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="test", source_change=True)
+    _actions, events, rows = _verification_trace(scenario)
+    record = scenario.evaluation()
+    receipt = record.native_report["verification_execution"]
+    assert record.native_verdict == "INCONCLUSIVE"
+    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
+    assert receipt["verification_phase"] == "evidence_verification"
+    assert scenario.reviewer.calls == ["fresh"]
+    assert not scenario.published_results
+    assert any("verification_completed: true" in row["facts"] and "verification_phase: evidence_verification" in row["facts"] for row in rows)
+
+
+def test_post_return_head_fence_retains_result_receipt_without_exception_attachment(tmp_path, monkeypatch, audit_store):
+    from auto_coder.editable_review import assert_review_workspace_unchanged
+    from tests.test_pr_adversarial_review_audit import _git
+
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="test")
+
+    def reject_returned_workspace():
+        _git(["checkout", "--detach", "HEAD^"], scenario.repo)
+        assert_review_workspace_unchanged()
+
+    monkeypatch.setattr("auto_coder.pr_processor.assert_review_workspace_unchanged", reject_returned_workspace)
+    _actions, events, rows = _verification_trace(scenario)
+    record, payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    assert record.native_verdict == "ERROR"
+    assert record.native_report["diagnostic_category"] == "verification_evidence_rejected"
+    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
+    assert receipt["execution_outcome"] == "completed" and receipt["verification_phase"] == "evidence_verification"
+    assert receipt["adjudication_status"] == "completed"
+    assert payload["verification_execution"]["returncode"] == 0
+    assert any(row["outcome"] == "failed" and "verification_completed: true" in row["facts"] for row in rows)
+
+
+@pytest.mark.parametrize("source_rejection", [False, True])
+def test_unavailable_native_ci_logs_reach_metadata_report_and_real_trace_rows(tmp_path, monkeypatch, audit_store, source_rejection):
+    from auto_coder.adversarial_validator import format_adversarial_review_summary
+    from auto_coder.github_ci_observer import ci_read_phase
+    from auto_coder.util.github_action import _check_github_actions_status
+    from tests.test_ci_review_evidence import NativeCI
+
+    response = json.loads(_verified_payload(["#99/REQ-001"]))
+    response["result"] = "INCONCLUSIVE"
+    response["requirement_coverage"][0] = {"requirement_id": "#99/REQ-001", "status": "UNVERIFIED", "evidence": "The current CI job log cannot be retrieved."}
+    response["decision_critical_evidence_gaps"] = [{"requirement_id": "#99/REQ-001", "evidence_needed": "Inspect the current environment verification output", "recovery_attempts": ["Requested the exact current job log; the provider reported it unavailable."]}]
+    if source_rejection:
+        scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="test", source_change=True)
+    else:
+        scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_issue_body(1), responses=[json.dumps(response)], session_id="ci-log-session")
+    api = NativeCI()
+    api.run["head_sha"] = scenario.head_sha
+    api.run["pull_requests"] = [{"number": PR_NUMBER, "head": {"sha": scenario.head_sha}}]
+    api.jobs[0]["head_sha"] = scenario.head_sha
+    api.log_error = True
+    scenario.client.api_for.side_effect = lambda *args, **kwargs: api
+    scenario.client.authority_key_for.return_value = "controlled-native-credential"
+    monkeypatch.setattr("auto_coder.pr_processor._check_github_actions_status", lambda *args, **kwargs: _check_github_actions_status(REPO_NAME, scenario.pr_data, scenario.config, api))
+    reports = []
+
+    def publish(repository, number, head, result, **kwargs):
+        reports.append(format_adversarial_review_summary(result, head))
+        return ReviewPublicationResult(True, "COMMENT", "")
+
+    monkeypatch.setattr("auto_coder.pr_processor.publish_adversarial_review", publish)
+    with ci_read_phase("verification-report-log-gap"):
+        _actions, events, rows = _verification_trace(scenario, "ci_collection_disposition")
+    record, payload = scenario.evidence()
+    history = record.native_report["ci_review_evidence_history"]
+    assert record.native_verdict == "INCONCLUSIVE" and record.native_report["findings"] == []
+    assert record.native_report["test_oracle_gaps"] == []
+    assert history and history[0]["observation_availability"] == "known"
+    assert history[0]["runs"][0]["jobs"][0]["disposition"] == "unavailable"
+    assert api.downloads == [100]
+    assert payload["ci_review_evidence_history"][0]["runs"][0]["jobs"][0]["disposition"] == "unavailable"
+    assert any("ci_job_log_dispositions: unavailable=1" in row["facts"] for row in rows)
+    if source_rejection:
+        assert not reports
+        receipt = record.native_report["verification_execution"]
+        assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
+        assert receipt["verification_phase"] == "evidence_verification"
+        assert scenario.reviewer.calls == ["fresh"]
+    else:
+        assert reports and "job log dispositions: unavailable=1" in reports[-1]
+        assert "observation=known" in reports[-1]
+
+
+def test_post_return_context_failure_does_not_become_source_rejection(tmp_path, monkeypatch, audit_store):
+    from contextlib import contextmanager
+
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="test")
+
+    @contextmanager
+    def failing_cleanup(*args, **kwargs):
+        with _static_worktree(scenario.repo) as worktree:
+            yield worktree
+        raise RuntimeError("controlled worktree cleanup failure")
+
+    monkeypatch.setattr("auto_coder.pr_processor.isolated_pr_head_worktree", failing_cleanup)
+    _actions, events, rows = _verification_trace(scenario)
+    record, payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    assert record.native_verdict == "ERROR"
+    assert record.native_report["diagnostic_category"] == "validation_execution_error"
+    assert receipt["verification_phase"] == "controller"
+    assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
+    assert receipt["adjudication_status"] == "completed"
+    assert any("verification_phase: controller" in row["facts"] for row in rows)
+
+
+def test_ordinary_audit_preview_redacts_secret_before_crossing_its_limit(tmp_path, monkeypatch, audit_store):
+    secret = "configured-verification-private-value-123456789"
+    monkeypatch.setenv("VERIFICATION_AUDIT_TEST_TOKEN", secret)
+    response = "z" * 3990 + secret + " trailing malformed response"
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_issue_body(1), responses=[response])
+    scenario.run()
+    report = scenario.evaluation().native_report
+    assert report["result"] == "ERROR"
+    assert report["raw_response_length"] == len(response)
+    assert report["raw_response_truncated"] is True
+    assert len(report["raw_response_preview"]) <= 4000
+    assert secret not in report["raw_response_preview"] and secret[:10] not in report["raw_response_preview"]
+    assert "[REDACTED]" in report["raw_response_preview"]
