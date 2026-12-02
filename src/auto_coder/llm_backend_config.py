@@ -19,6 +19,7 @@ from .logger_config import get_logger
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
     from .validation_runners import ValidationRunnerProfile
+    from .verification_probes import VerificationProbeConfiguration
 
 # Define implementation-required options for each backend type. Codex execution
 # policies are validated by mode in ``BackendConfig.validate_required_options``
@@ -2246,6 +2247,25 @@ def get_ci_cancellation_recovery_from_config(
     return tuple(policies)
 
 
+def _adversarial_verification_section(config_path: Optional[str], repo_name: Optional[str]) -> dict[str, object]:
+    data = load_app_config_data(config_path=config_path, repo_name=repo_name, strict=True)
+    section = data.get("adversarial_validation", {})
+    if not isinstance(section, dict):
+        raise ValueError("[adversarial_validation] must be a TOML table")
+    if set(section) - {"runner_profiles", "verification_probes", "max_reviews", "max_validations", "max_attempts", "max_count"}:
+        raise ValueError("[adversarial_validation] contains unknown configuration fields")
+    return section
+
+
+def get_verification_probe_configuration_from_config(
+    config_path: Optional[str] = None,
+    repo_name: Optional[str] = None,
+) -> "VerificationProbeConfiguration":
+    from .verification_probes import parse_verification_probe_configuration
+
+    return parse_verification_probe_configuration(_adversarial_verification_section(config_path, repo_name).get("verification_probes"))
+
+
 def get_validation_runner_profiles_from_config(
     config_path: Optional[str] = None,
     repo_name: Optional[str] = None,
@@ -2253,12 +2273,7 @@ def get_validation_runner_profiles_from_config(
     """Read strict native-runner profiles through application config precedence."""
     from .validation_runners import parse_validation_runner_profiles
 
-    data = load_app_config_data(config_path=config_path, repo_name=repo_name, strict=True)
-    section = data.get("adversarial_validation", {})
-    if not isinstance(section, dict):
-        raise ValueError("[adversarial_validation] must be a TOML table")
-    if set(section) - {"runner_profiles", "max_reviews", "max_validations", "max_attempts", "max_count"}:
-        raise ValueError("[adversarial_validation] contains unknown configuration fields")
+    section = _adversarial_verification_section(config_path, repo_name)
     if "runner_profiles" not in section:
         return None
     return parse_validation_runner_profiles(section["runner_profiles"])
