@@ -2231,6 +2231,16 @@ def get_ci_cancellation_recovery_from_config(
     return tuple(policies)
 
 
+def get_validation_runner_profiles_from_config(
+    config_path: Optional[str] = None,
+    repo_name: Optional[str] = None,
+) -> "tuple[ValidationRunnerProfile, ...]":
+    """Load adversarial runner profiles through normal repository precedence."""
+    from .validation_runners import ValidationRunnerProfile, load_validation_runner_profiles
+
+    return load_validation_runner_profiles(load_app_config_data(config_path=config_path, repo_name=repo_name))
+
+
 def get_github_action_log_max_length_from_config(
     config_path: Optional[str] = None,
     repo_name: Optional[str] = None,

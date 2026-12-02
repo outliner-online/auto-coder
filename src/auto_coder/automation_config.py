@@ -14,6 +14,7 @@ from .pr_repair_dispatch import PRRepairResult
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .validation_runners import ValidationRunnerProfile
 
 logger = get_logger(__name__)
 
@@ -84,6 +85,7 @@ class AutomationConfig:
     repo_name: Optional[str] = None
     jules_mode: Optional[bool] = None
     CI_CANCELLATION_RECOVERY: "tuple[RecoveryPolicy, ...]" = ()
+    VALIDATION_RUNNER_PROFILES: "tuple[ValidationRunnerProfile, ...]" = ()
 
     # Label prompt mappings for label-based issue/PR processing
     # Maps labels to prompt template keys
@@ -253,11 +255,13 @@ class AutomationConfig:
             get_pr_allowlist_from_config,
             get_pr_repair_max_failed_corrections,
             get_validation_concurrency_from_config,
+            get_validation_runner_profiles_from_config,
         )
 
         effective_repo = repo_name if repo_name is not None else get_active_repo_name()
         object.__setattr__(self, "repo_name", effective_repo)
         object.__setattr__(self, "CI_CANCELLATION_RECOVERY", get_ci_cancellation_recovery_from_config(repo_name=effective_repo))
+        object.__setattr__(self, "VALIDATION_RUNNER_PROFILES", get_validation_runner_profiles_from_config(repo_name=effective_repo))
 
         object.__setattr__(self, "JULES_WAIT_TIMEOUT_HOURS", get_jules_wait_timeout_hours_from_config(repo_name=effective_repo))
         object.__setattr__(self, "JULES_PR_CI_TIMEOUT_HOURS", get_jules_pr_ci_timeout_hours_from_config(repo_name=effective_repo))

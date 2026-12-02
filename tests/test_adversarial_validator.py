@@ -274,7 +274,14 @@ def test_exact_head_dynamic_check_bypasses_container_and_asserts_sha_before_and_
 
         result = run_exact_head_dynamic_check(AutomationConfig(), "tests/test_feature.py::test_head", sha)
 
-    assert result == DynamicCheckExecution(success=True, output="focused test passed", executed_sha=sha)
+    assert result == DynamicCheckExecution(
+        success=True,
+        output="focused test passed",
+        executed_sha=sha,
+        profile="python",
+        target="tests/test_feature.py::test_head",
+        argv=("bash", "scripts/test.sh", "tests/test_feature.py::test_head"),
+    )
     assert executor.run_command.call_args_list[1].args[0] == [
         "bash",
         AutomationConfig().TEST_SCRIPT_PATH,
