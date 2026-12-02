@@ -52,6 +52,14 @@ secret fragment; character excerpts are selected only after redaction. Prompt ex
 4,000 characters per job and 24,000 log characters per collection. Archive
 members retain provider order; if the byte/member budget prevents reaching their
 end, the excerpt explicitly reports that the source tail is unavailable.
+When retained redacted text has a hint-matching inner line, the character
+excerpt reserves short head/tail sections and one context window around the
+highest-overlap line: up to two preceding and twelve following lines. Later
+occurrences break ties. The same character cap covers the window and explicit
+omission markers, and the excerpt scope identifies hint sampling. This can keep
+a spec execution line and adjacent scenario/summary output when post-job cleanup
+occupies the final lines. It remains best-effort selection from the accepted
+byte regions, without asserting target success or complete log coverage.
 Provider text metadata is capped at 300 characters with an explicit truncation
 marker. These are collection and presentation budgets, not claims about complete
 test coverage or an HTTP transfer-size limit. Available excerpts and their

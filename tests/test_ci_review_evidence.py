@@ -420,3 +420,34 @@ def test_conflicting_native_run_before_log_admission_suppresses_aggregate(tmp_pa
     assert payload["provider_facts"] == []
     assert payload["gate_pass_eligible"] is False
     assert api.downloads == []
+
+
+def test_hint_context_preserves_late_spec_and_adjacent_summary_before_cleanup(tmp_path: Path) -> None:
+    api = NativeCI()
+    test_path = "env-direct-runner-os-acquisition-5921b0ad.spec.ts"
+    api.log = (
+        "SOURCE BEGIN\n"
+        + "runner bootstrap\n" * 25000
+        + f"{test_path} (11 tests | 5 skipped)\n"
+        + "required packages are acquired and an independent browser actually executes\n"
+        + "nonroot Playwright acquisition closes its tee pipeline within the budget\n"
+        + "Test Files 1 passed (1)\nTests 6 passed | 5 skipped (11)\n"
+        + "actions/checkout credential cleanup\n" * 500
+        + "SOURCE END\n"
+    )
+    context = _context()
+    context.changed_tests = [test_path]
+    context.all_changed_files = [test_path]
+    _, prompt, _ = _review(api, tmp_path, context=context)
+    payload = _payload(prompt)
+    job = payload["job_execution_evidence"]["runs"][0]["jobs"][0]
+    assert job["disposition"] == "truncated"
+    assert job["log_excerpt_scope"] == "source_head_tail_and_hint_context"
+    assert job["log"].startswith("SOURCE BEGIN")
+    assert job["log"].endswith("SOURCE END\n")
+    assert test_path in job["log"]
+    assert "nonroot Playwright acquisition closes its tee pipeline" in job["log"]
+    assert "Tests 6 passed | 5 skipped" in job["log"]
+    assert job["log"].count("OUTPUT OMITTED BY EVIDENCE BUDGET") >= 2
+    assert len(job["log"]) <= 4000
+    assert payload["provider_facts"][0]["successful_test_targets"] == []

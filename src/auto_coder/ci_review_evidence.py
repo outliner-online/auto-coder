@@ -179,6 +179,32 @@ def _retrieval_priority(text: str, hints: frozenset[str]) -> int:
     return len(hints.intersection(re.findall(r"[a-z0-9]{4,}", text.lower())))
 
 
+def _context_excerpt(text: str, budget: int, hints: frozenset[str]) -> tuple[str, bool]:
+    """Add one best-effort context window without widening presentation limits."""
+    if len(text) <= budget or not hints or budget < 400:
+        return _text_excerpt(text, budget), False
+    edge = budget // 8
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    ranked: list[tuple[int, int]] = []
+    for index, line in enumerate(lines):
+        # Head/tail already preserve these regions; find a useful inner line.
+        if offset >= edge and offset + len(line) <= len(text) - edge:
+            score = _retrieval_priority(line, hints)
+            if score:
+                ranked.append((score, index))
+        offset += len(line)
+    if not ranked:
+        return _text_excerpt(text, budget), False
+    # Prefer the later occurrence on ties so copied setup commands do not
+    # automatically displace their eventual execution output.
+    _, selected = max(ranked)
+    nearby = "".join(lines[max(0, selected - 2) : selected + 13])
+    available = budget - 2 * edge - 2 * len(_OMISSION)
+    excerpt = text[:edge] + _OMISSION + _text_excerpt(nearby, available) + _OMISSION + text[-edge:]
+    return excerpt, True
+
+
 def collect_ci_review_evidence(
     client: Any,
     observation: CIObservationSnapshot | None,
@@ -283,7 +309,14 @@ def collect_ci_review_evidence(
                     scope = "source_head_and_tail"
                 elif scope == "complete_archive_in_provider_member_order":
                     scope = "archive_head_and_tail_in_provider_member_order"
-            excerpt = _text_excerpt(log, size)
+            excerpt, sampled_context = _context_excerpt(log, size, hints)
+            if sampled_context:
+                if scope.startswith("archive_prefix"):
+                    scope = "archive_prefix_with_hint_context; source tail unavailable"
+                elif scope.startswith("archive") or scope.startswith("complete_archive"):
+                    scope = "archive_head_tail_and_hint_context_in_provider_member_order"
+                else:
+                    scope = "source_head_tail_and_hint_context"
             remaining_characters -= len(excerpt)
             item = replace(item, disposition="truncated" if truncated else "complete", log=excerpt, log_excerpt_scope=scope, diagnostic="Log excerpt omits output beyond the byte/character budget" if truncated else "")
         except Exception as exc:
