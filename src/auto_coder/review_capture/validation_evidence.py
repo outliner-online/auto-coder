@@ -24,7 +24,7 @@ import re
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from loguru import logger
 
@@ -35,6 +35,10 @@ from ..review_audit import (
     redact_sensitive_data,
 )
 from .recorder import get_review_audit_store
+
+if TYPE_CHECKING:
+    from ..ci_review_evidence import CIReviewEvidenceMetadata
+    from ..validation_runners import VerificationExecutionMetadata
 
 DIGEST_ENCODING = "sha256-of-exact-utf8-bytes"
 MANIFEST_IDENTITY_VERSION = "requirement-manifest-v1"
@@ -293,6 +297,9 @@ class AttemptEvidenceRecorder:
         self._responses: List[ResponseObservation] = []
         self._checks: List[CoverageCheckObservation] = []
         self._final: Optional[FinalObservation] = None
+        self._verification_execution: Optional[VerificationExecutionMetadata] = None
+        self._ci_review_evidence: List[CIReviewEvidenceMetadata] = []
+        self._ci_review_evidence_count = 0
         self._interaction_baselines: Dict[str, Optional[set[str]]] = {}
         self._flush_failures = 0
 
@@ -440,6 +447,19 @@ class AttemptEvidenceRecorder:
             observation.verdict_after, observation.diagnostic_category, observation.diagnostic_reason = verdict_after, category, reason
         self.flush()
 
+    def observe_verification_execution(self, receipt: VerificationExecutionMetadata) -> None:
+        """Keep observed process facts even when a later reviewer turn fails."""
+        with self._lock:
+            self._verification_execution = receipt
+        self.flush()
+
+    def observe_ci_review_evidence(self, summary: CIReviewEvidenceMetadata) -> None:
+        """Retain bounded collection diagnostics without retaining any job logs."""
+        with self._lock:
+            self._ci_review_evidence_count += 1
+            self._ci_review_evidence = [*self._ci_review_evidence[-3:], summary]
+        self.flush()
+
     def observe_final(self, final: FinalObservation) -> None:
         with self._lock:
             for phase in self._responses:
@@ -518,6 +538,12 @@ class AttemptEvidenceRecorder:
         payload["manifests"] = [self._render_manifest(m, limits) for m in limits.cap("manifests", self._manifests)]
         payload["responses"] = [self._render_response(r, limits) for r in limits.cap("responses", self._responses)]
         payload["coverage_checks"] = [self._render_check(c, limits) for c in limits.cap("coverage_checks", self._checks)]
+        if self._verification_execution is not None:
+            payload["verification_execution"] = self._render_metadata(asdict(self._verification_execution), limits, "verification_execution")
+        if self._ci_review_evidence:
+            payload["ci_review_evidence_history"] = self._render_metadata([asdict(summary) for summary in self._ci_review_evidence], limits, "ci_review_evidence_history")
+            if self._ci_review_evidence_count > len(self._ci_review_evidence):
+                limits.omissions.append({"section": "ci_review_evidence_history", "source_count": self._ci_review_evidence_count, "retained": len(self._ci_review_evidence), "omitted": self._ci_review_evidence_count - len(self._ci_review_evidence)})
         if self._final is not None:
             final = self._final
             payload["final"] = {
@@ -531,6 +557,16 @@ class AttemptEvidenceRecorder:
             }
         payload["limits"] = {"max_record_bytes": MAX_RECORD_BYTES, "max_entries": MAX_ENTRIES, "max_text_chars": MAX_TEXT_CHARS, "applied_entry_cap": limits.entry_cap, "applied_text_cap": limits.text_cap, "omissions": limits.omissions, "clipped_fields": limits.clipped_fields}
         return payload
+
+    def _render_metadata(self, value: object, limits: _Limits, section: str) -> object:
+        """Apply the existing record budgets to the metadata-only dataclasses."""
+        if isinstance(value, str):
+            return limits.text(section, value)
+        if isinstance(value, dict):
+            return {str(key): self._render_metadata(item, limits, f"{section}.{key}") for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._render_metadata(item, limits, f"{section}.{index}") for index, item in enumerate(limits.cap(section, value))]
+        return value
 
     def _render_build(self, limits: _Limits) -> Dict[str, Any]:
         build = self._build
@@ -622,7 +658,7 @@ class AttemptEvidenceRecorder:
                 if len(_utf8(json.dumps(payload, sort_keys=True, ensure_ascii=False))) <= MAX_RECORD_BYTES:
                     return payload
             minimal = self._render(_Limits(0, 0, credentials))
-            for section in ("input", "manifests", "responses", "coverage_checks"):
+            for section in ("input", "manifests", "responses", "coverage_checks", "verification_execution", "ci_review_evidence_history"):
                 minimal.pop(section, None)
             minimal["limits"]["incomplete_reason"] = "record_exceeds_size_budget"
             return minimal
@@ -764,6 +800,22 @@ def observe_prompt(stage: str, prompt: str, manifest: Optional[ManifestInput], r
         recorder.begin_phase(stage, prompt, manifest, rendered_pr_body)
 
 
+def observe_verification_execution(receipt: VerificationExecutionMetadata) -> None:
+    """Observe a controller receipt without affecting validation or execution."""
+    recorder = active_recorder()
+    if recorder is not None:
+        with _safe("verification execution"):
+            recorder.observe_verification_execution(receipt)
+
+
+def observe_ci_review_evidence(summary: CIReviewEvidenceMetadata) -> None:
+    """Observe CI retrieval metadata; never retain raw job log content."""
+    recorder = active_recorder()
+    if recorder is not None:
+        with _safe("CI evidence"):
+            recorder.observe_ci_review_evidence(summary)
+
+
 @dataclass
 class ParseScope:
     stage: str
@@ -849,6 +901,9 @@ def finish_attempt_capture(review_id: str, result: Optional[Any]) -> None:
     if recorder is None:
         return
     with _safe("final"):
+        receipt = getattr(result, "verification_execution", None)
+        if receipt is not None:
+            recorder.observe_verification_execution(receipt)
         source = str(getattr(result, "source_response_id", "") or "") or None
         category = getattr(result, "diagnostic_category", None)
         if result is None or category == "validation_execution_error":

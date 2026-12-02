@@ -82,7 +82,7 @@ def _workflow(run_id: str, conclusion: CIConclusion, path: str) -> WorkflowObser
 def test_invalid_then_unselectable_target_consumes_only_one_correction(mock_check, mock_prompt, _mock_context) -> None:
     head_sha = "b" * 40
     mock_prompt.return_value = '{"result":"INCONCLUSIVE","summary":"select","dynamic_check_requested":"run tests"}'
-    mock_check.return_value = DynamicCheckExecution(target_selection_error="pytest selected zero tests")
+    mock_check.return_value = DynamicCheckExecution(target_selection_error="pytest selected zero tests", started=True, completed=True, returncode=5, execution_outcome="completed")
     manager = MagicMock()
     manager._last_session_id = "session"
     manager.continue_session.return_value = '{"result":"INCONCLUSIVE","summary":"retry","dynamic_check_requested":"tests/test_feature.py::missing"}'
@@ -141,7 +141,7 @@ def test_pass_after_correction_fails_closed_without_current_ci(mock_prompt, _moc
 @patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check")
 def test_runtime_target_correction_reuses_refreshed_canonical_ci(mock_check, mock_prompt, _mock_context) -> None:
     mock_prompt.return_value = '{"result":"INCONCLUSIVE","summary":"select",' '"dynamic_check_requested":"tests/test_adversarial_validator.py::missing"}'
-    mock_check.return_value = DynamicCheckExecution(target_selection_error="pytest selected zero tests")
+    mock_check.return_value = DynamicCheckExecution(target_selection_error="pytest selected zero tests", started=True, completed=True, returncode=5, execution_outcome="completed")
     manager = MagicMock()
     manager._last_session_id = "session"
     manager.continue_session.return_value = '{"result":"PASS","summary":"retry","dynamic_check_requested":"all"}'
@@ -2558,7 +2558,7 @@ class TestRunAdversarialValidation:
         manager.get_current_backend_identity.return_value = ("reviewer", "codex", "strong")
         manager._last_session_id = "review-session"
         manager.continue_session.return_value = followup_response
-        mock_dynamic_check.return_value = DynamicCheckExecution(success=True, output="1 passed", executed_sha="same-head")
+        mock_dynamic_check.return_value = DynamicCheckExecution(success=True, output="1 passed", executed_sha="same-head", started=True, completed=True, returncode=0, execution_outcome="completed")
         registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
 
         result = run_adversarial_validation(
@@ -3231,7 +3231,7 @@ class TestRunAdversarialValidation:
             '{"result": "PASS", "summary": "Reviewer confirmed reload output satisfies spec", "requirement_coverage_complete": true, "unverified_requirements": [], "findings": []}',
         ]
         # run_local_tests returns dict with output and errors
-        mock_run_tests.return_value = DynamicCheckExecution(success=True, output="PASSED tests/test_feature.py::test_reload_scenario", errors="DeprecationWarning: something deprecated", executed_sha="b" * 40)
+        mock_run_tests.return_value = DynamicCheckExecution(success=True, output="PASSED tests/test_feature.py::test_reload_scenario", errors="DeprecationWarning: something deprecated", executed_sha="b" * 40, started=True, completed=True, returncode=0, execution_outcome="completed")
 
         config = AutomationConfig()
         pr_data = {"number": 100, "title": "Add feature", "body": "Fixes #1", "head_sha": "b" * 40}
@@ -3984,7 +3984,7 @@ class TestRunAdversarialValidation:
     {"thread_id": "thread-1", "status": "ADDRESSED", "rationale": "Looks fixed", "evidence": "Code inspection"}
   ]
 }"""
-        mock_run_tests.return_value = DynamicCheckExecution(success=False, output="FAILED tests/test_feature.py::test_reload", executed_sha="b" * 40)
+        mock_run_tests.return_value = DynamicCheckExecution(success=False, output="FAILED tests/test_feature.py::test_reload", executed_sha="b" * 40, started=True, completed=True, returncode=1, execution_outcome="completed")
 
         config = AutomationConfig()
         pr_data = {"number": 100, "title": "Add feature", "body": "Fixes #1", "head_sha": "b" * 40}
@@ -4028,7 +4028,7 @@ class TestRunAdversarialValidation:
     {"thread_id": "thread-1", "status": "INCONCLUSIVE", "rationale": "Cannot tell from the diff alone", "evidence": "No dynamic evidence yet"}
   ]
 }"""
-        mock_run_tests.return_value = DynamicCheckExecution(success=True, output="PASSED tests/test_feature.py::test_reload", executed_sha="b" * 40)
+        mock_run_tests.return_value = DynamicCheckExecution(success=True, output="PASSED tests/test_feature.py::test_reload", executed_sha="b" * 40, started=True, completed=True, returncode=0, execution_outcome="completed")
 
         config = AutomationConfig()
         pr_data = {"number": 100, "title": "Add feature", "body": "Fixes #1", "head_sha": "b" * 40}
@@ -4074,7 +4074,7 @@ class TestRunAdversarialValidation:
     {"thread_id": "thread-1", "status": "ADDRESSED", "rationale": "Looks fixed", "evidence": "Code inspection"}
   ]
 }"""
-        mock_run_tests.return_value = DynamicCheckExecution(success=True, output="PASSED", executed_sha="b" * 40)
+        mock_run_tests.return_value = DynamicCheckExecution(success=True, output="PASSED", executed_sha="b" * 40, started=True, completed=True, returncode=0, execution_outcome="completed")
 
         config = AutomationConfig()
         pr_data = {"number": 100, "title": "Add feature", "body": "Fixes #1", "head_sha": "b" * 40}
@@ -4135,7 +4135,7 @@ class TestRunAdversarialValidation:
   ]
 }""",
         ]
-        mock_run_tests.return_value = DynamicCheckExecution(success=False, output="FAILED tests/test_feature.py::test_reload", errors="AssertionError: 1 != 2", executed_sha="b" * 40)
+        mock_run_tests.return_value = DynamicCheckExecution(success=False, output="FAILED tests/test_feature.py::test_reload", errors="AssertionError: 1 != 2", executed_sha="b" * 40, started=True, completed=True, returncode=1, execution_outcome="completed")
 
         config = AutomationConfig()
         pr_data = {"number": 100, "title": "Add feature", "body": "Fixes #1", "head_sha": "b" * 40}
@@ -4191,7 +4191,12 @@ class TestRunAdversarialValidation:
         assert not result.is_pass
         assert result.is_blocked
         assert result.result == "BLOCKED"
-        assert "could not be completed" in result.summary
+        assert result.diagnostic_category == "dynamic_check_execution_failed"
+        assert result.verification_execution.started is None
+        assert result.verification_execution.completed is None
+        assert result.verification_execution.returncode is None
+        assert result.verification_execution.execution_outcome == "unknown"
+        assert result.verification_execution.verification_phase == "execution"
 
     @patch("auto_coder.adversarial_validator.build_adversarial_validation_context")
     @patch("auto_coder.adversarial_validator.run_llm_prompt")

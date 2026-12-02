@@ -351,9 +351,12 @@ def test_recursive_followup_request_is_terminal(repository):
 def test_production_snapshot_change_never_approves(repository, snapshots, started):
     result, _, manager = _review(repository, snapshot_results=snapshots)
     assert not result.is_pass
-    assert (result.verification_execution is not None) is started
-    if started:
-        assert result.verification_execution.completed is True
+    assert result.verification_execution is not None
+    assert result.verification_execution.started is started
+    assert result.verification_execution.completed is started
+    if not started:
+        assert result.verification_execution.returncode is None
+        assert result.verification_execution.execution_outcome == "not_started"
     assert manager.continue_session.call_count == (1 if len(snapshots) == 3 else 0)
 
 

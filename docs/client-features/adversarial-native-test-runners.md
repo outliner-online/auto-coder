@@ -160,6 +160,9 @@ boundaries are `tests/test_adversarial_ci_evidence.py`,
 
 This change uses existing validation verdict and diagnostic presentation paths;
 it adds no processing stage, business-effect event or dashboard rendering branch.
-The runner receipt is internal execution evidence and prompt metadata at this
-stage. It does not assert publication, semantic review completion or merge.
-See `docs/dashboard-observability.md` for the existing generic diagnostic path.
+The runner receipt also reaches ordinary saved results, review summaries,
+native audit records, attempt-bound evidence and existing production trace/detail
+rows. It preserves actual execution when a later adjudicator fails and does not
+assert publication or merge. See the
+[outcome mapping](adversarial-verification-outcomes.md) and
+[dashboard observability](../dashboard-observability.md) for the diagnostic path.

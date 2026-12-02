@@ -105,7 +105,7 @@ def test_released_local_dynamic_followup_reaches_final_review_with_real_manager(
     registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
     with (
         patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=_context()),
-        patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check", return_value=DynamicCheckExecution(success=True, output="1 passed", executed_sha=HEAD)),
+        patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check", return_value=DynamicCheckExecution(success=True, output="1 passed", executed_sha=HEAD, started=True, completed=True, returncode=0, execution_outcome="completed")),
         patch("auto_coder.backend_manager.observe_local_llm_call", wraps=observe_local_llm_call) as observed_calls,
     ):
         result = run_adversarial_validation("owner/repo", {"number": 2944, "head_sha": HEAD}, AutomationConfig(), backend_manager=manager, session_registry=registry)
@@ -144,8 +144,8 @@ def test_dynamic_review_selects_fresh_followups_with_complete_evidence(tmp_path:
 
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/test_feature.py").write_text("def test_feature():\n    assert True\n")
-    check_result = DynamicCheckExecution(success=True, output="focused-current-head-result", executed_sha=HEAD)
-    results = [DynamicCheckExecution(target_selection_error="pytest selected zero tests"), check_result] if route == "unselectable_target" else [check_result]
+    check_result = DynamicCheckExecution(success=True, output="focused-current-head-result", executed_sha=HEAD, started=True, completed=True, returncode=0, execution_outcome="completed")
+    results = [DynamicCheckExecution(target_selection_error="pytest selected zero tests", started=True, completed=True, returncode=5, execution_outcome="completed"), check_result] if route == "unselectable_target" else [check_result]
     registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
     with (
         patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=_context()),
@@ -214,7 +214,7 @@ def test_fresh_dynamic_followup_edits_cannot_approve_the_changed_source(reposito
         bind_pr_review_designation(),
         patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=_context()),
         patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=invoke),
-        patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check", return_value=DynamicCheckExecution(success=True, output="1 passed", executed_sha=head)),
+        patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check", return_value=DynamicCheckExecution(success=True, output="1 passed", executed_sha=head, started=True, completed=True, returncode=0, execution_outcome="completed")),
     ):
         with pytest.raises(ReviewChangesProduced) as changed:
             run_adversarial_validation("owner/repo", {"number": 2944, "head_sha": head}, AutomationConfig(), backend_manager=manager, session_registry=registry)

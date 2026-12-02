@@ -12,6 +12,7 @@ from .ci_observation import CIObservationSnapshot, ObservationAvailability, Work
 from .github_ci_observer import is_current_ci_observation
 from .logger_config import get_logger
 from .security_utils import redact_string
+from .validation_runners import redact_verification_text
 
 logger = get_logger(__name__)
 _OMISSION = "\n... [OUTPUT OMITTED BY EVIDENCE BUDGET] ...\n"
@@ -71,14 +72,94 @@ class CIReviewEvidence:
     limits: CIReviewEvidenceLimits = field(default_factory=CIReviewEvidenceLimits)
 
 
+@dataclass(frozen=True)
+class CIJobReviewMetadata:
+    """Bounded collection facts; never a job log or inferred test result."""
+
+    job_id: int
+    name: str
+    status: str
+    conclusion: str
+    disposition: str
+    log_excerpt_scope: str = ""
+    diagnostic: str = ""
+
+
+@dataclass(frozen=True)
+class CIRunReviewMetadata:
+    workflow_path: str
+    run_id: str
+    run_attempt: int | None
+    associated_head_sha: str
+    disposition: str
+    jobs: tuple[CIJobReviewMetadata, ...] = ()
+    omitted_job_count: int | None = 0
+    diagnostic: str = ""
+
+
+@dataclass(frozen=True)
+class CIReviewEvidenceMetadata:
+    """One collected phase's historical diagnostics, without decision authority."""
+
+    phase: str
+    repository: str
+    pr_number: int
+    admitted_head_sha: str
+    observation_availability: str
+    collection_disposition: str
+    observation_cycle: str = ""
+    invalidation_epoch: int | None = None
+    runs: tuple[CIRunReviewMetadata, ...] = ()
+    omitted_run_count: int = 0
+    diagnostic: str = ""
+
+
+def ci_review_evidence_metadata(
+    evidence: CIReviewEvidence,
+    *,
+    phase: str,
+    observation_availability: str,
+) -> CIReviewEvidenceMetadata:
+    """Project the actual collector graph before prompt serialization."""
+
+    def safe(value: str) -> str:
+        return redact_verification_text(value, 300)[0]
+
+    runs = tuple(
+        CIRunReviewMetadata(
+            workflow_path=safe(run.workflow_path),
+            run_id=safe(run.run_id),
+            run_attempt=run.run_attempt,
+            associated_head_sha=safe(run.associated_head_sha),
+            disposition=safe(run.disposition),
+            jobs=tuple(CIJobReviewMetadata(job.job_id, safe(job.name), safe(job.status), safe(job.conclusion), safe(job.disposition), safe(job.log_excerpt_scope), safe(job.diagnostic)) for job in run.jobs),
+            omitted_job_count=run.omitted_job_count,
+            diagnostic=safe(run.diagnostic),
+        )
+        for run in evidence.runs
+    )
+    return CIReviewEvidenceMetadata(
+        phase=safe(phase),
+        repository=safe(evidence.repository),
+        pr_number=evidence.pr_number,
+        admitted_head_sha=safe(evidence.admitted_head_sha),
+        observation_availability=safe(observation_availability),
+        collection_disposition=safe(evidence.disposition),
+        observation_cycle=safe(evidence.observation_cycle),
+        invalidation_epoch=evidence.invalidation_epoch,
+        runs=runs,
+        omitted_run_count=evidence.omitted_run_count,
+        diagnostic=safe(evidence.diagnostic),
+    )
+
+
 class _NativeIdentityMismatch(ValueError):
     """Native metadata does not identify the admitted execution."""
 
 
 def _text(value: object) -> str:
     """Keep provider metadata bounded and redact it before prompt delivery."""
-    text = redact_string(str(value or ""))
-    return text if len(text) <= 300 else text[:300] + " [truncated]"
+    return redact_verification_text(str(value or ""), 300)[0]
 
 
 def _object(value: object) -> dict[str, object]:
