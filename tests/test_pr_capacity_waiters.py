@@ -167,11 +167,14 @@ def test_capacity_deferral_is_not_worker_completion(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(engine, "_process_single_candidate", process)
 
     async def scenario():
+        def capacity_events():
+            return [event for event in get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=100).events if event.stage_id == "pr.capacity-wait" and event.kind == "stage-result"]
+
         await engine.invalidate_entity(REPO, "pr", 100)
         worker = asyncio.create_task(engine._worker_loop(REPO, 0))
         try:
             for _ in range(200):
-                if engine.invalidations.pending_count(REPO) and engine.invalidations._connection.execute("SELECT capacity_waiting FROM entity_invalidations").fetchone() == (1,):
+                if engine.invalidations.pending_count(REPO) and engine.invalidations._connection.execute("SELECT capacity_waiting FROM entity_invalidations").fetchone() == (1,) and [event.outcome for event in capacity_events()] == ["deferred"]:
                     break
                 await asyncio.sleep(0.005)
             assert heads == ["old"]
@@ -188,11 +191,11 @@ def test_capacity_deferral_is_not_worker_completion(tmp_path: Path, monkeypatch)
                 await asyncio.sleep(0.005)
             assert heads == ["old", "new"]
             for _ in range(200):
-                if engine.invalidations._connection.execute("SELECT capacity_waiting FROM entity_invalidations").fetchone() == (1,):
+                if engine.invalidations._connection.execute("SELECT capacity_waiting FROM entity_invalidations").fetchone() == (1,) and [event.outcome for event in capacity_events()] == ["deferred", "completed", "deferred"]:
                     break
                 await asyncio.sleep(0.005)
             assert engine.invalidations.claim(REPO) is None
-            events = [e for e in get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=100).events if e.stage_id == "pr.capacity-wait" and e.kind == "stage-result"]
+            events = capacity_events()
             assert [e.outcome for e in events] == ["deferred", "completed", "deferred"]
             assert all(e.facts["effect"] == "scheduling-only" for e in events)
             assert [row["outcome"] for row in evidence_rows(events)] == ["deferred", "completed", "deferred"]
