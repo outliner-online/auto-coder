@@ -26,10 +26,12 @@ def test_dynamic_target_protocol_rejects_prose_before_execution(tmp_path: Path) 
     test_file.write_text("def test_case(): pass\n")
     assert validate_dynamic_check_target("run the dashboard tests", tmp_path) == "target contains prose, whitespace, or shell/control syntax"
     assert validate_dynamic_check_target("tests/test_feature.py::test_case", tmp_path) is None
-    assert validate_dynamic_check_target("tests/../outside.py", tmp_path) == "target must resolve inside the repository tests/ tree"
+    assert validate_dynamic_check_target("tests/../outside.py", tmp_path) == "target must be a repository-relative path without traversal"
 
 
-def test_pytest_unknown_node_is_target_selection_error() -> None:
+def test_pytest_unknown_node_is_target_selection_error(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_feature.py").write_text("def test_case(): pass\n")
     sha = "a" * 40
     with patch("auto_coder.adversarial_validator.CommandExecutor") as executor_type:
         executor = executor_type.return_value
@@ -39,13 +41,15 @@ def test_pytest_unknown_node_is_target_selection_error() -> None:
             CommandResult(False, "collected 0 items", "ERROR: not found: tests/test_feature.py::missing", 4),
             CommandResult(True, sha, "", 0),
         ]
-        result = run_exact_head_dynamic_check(AutomationConfig(), "tests/test_feature.py::missing", sha)
+        result = run_exact_head_dynamic_check(AutomationConfig(), "tests/test_feature.py::missing", sha, str(tmp_path))
 
     assert result.target_selection_error == "pytest could not resolve the requested file/node or selected zero tests"
     assert result.verification_error is None
 
 
-def test_collection_import_failure_is_not_target_selection_error() -> None:
+def test_collection_import_failure_is_not_target_selection_error(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_feature.py").write_text("def test_case(): pass\n")
     sha = "b" * 40
     with patch("auto_coder.adversarial_validator.CommandExecutor") as executor_type:
         executor = executor_type.return_value
@@ -55,7 +59,7 @@ def test_collection_import_failure_is_not_target_selection_error() -> None:
             CommandResult(False, "collected 0 items / 1 error", "ERROR collecting tests/test_feature.py\nImportError while importing", 4),
             CommandResult(True, sha, "", 0),
         ]
-        result = run_exact_head_dynamic_check(AutomationConfig(), "tests/test_feature.py::missing", sha)
+        result = run_exact_head_dynamic_check(AutomationConfig(), "tests/test_feature.py::missing", sha, str(tmp_path))
 
     assert result.target_selection_error is None
     assert result.success is False

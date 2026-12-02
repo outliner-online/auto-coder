@@ -261,7 +261,9 @@ def test_corrected_complete_pass_accepts_fresh_observer_identity_with_identical_
     assert result.diagnostic_category is None
 
 
-def test_exact_head_dynamic_check_bypasses_container_and_asserts_sha_before_and_after() -> None:
+def test_exact_head_dynamic_check_bypasses_container_and_asserts_sha_before_and_after(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_feature.py").write_text("def test_head(): pass\n")
     sha = "b" * 40
     with patch("auto_coder.adversarial_validator.CommandExecutor") as executor_type:
         executor = executor_type.return_value
@@ -272,9 +274,13 @@ def test_exact_head_dynamic_check_bypasses_container_and_asserts_sha_before_and_
             CommandResult(True, f"{sha}\n", "", 0),
         ]
 
-        result = run_exact_head_dynamic_check(AutomationConfig(), "tests/test_feature.py::test_head", sha)
+        result = run_exact_head_dynamic_check(AutomationConfig(), "tests/test_feature.py::test_head", sha, str(tmp_path))
 
-    assert result == DynamicCheckExecution(success=True, output="focused test passed", executed_sha=sha)
+    assert result.success is True
+    assert result.output == "focused test passed"
+    assert result.executed_sha == sha and result.final_sha == sha
+    assert result.started is None and result.completed is None
+    assert result.profile_name == "python-tests"
     assert executor.run_command.call_args_list[1].args[0] == [
         "bash",
         AutomationConfig().TEST_SCRIPT_PATH,
@@ -291,6 +297,7 @@ def test_exact_head_dynamic_check_real_script_does_not_redirect_in_autocoder_con
     (repo / "scripts").mkdir()
     (repo / "src" / "auto_coder").mkdir(parents=True)
     (repo / "tests").mkdir()
+    (repo / "tests/test_head.py").write_text("def test_head(): pass\n")
     script = repo / "scripts" / "test.sh"
     script.write_text((Path(__file__).parents[1] / "scripts" / "test.sh").read_text(encoding="utf-8"), encoding="utf-8")
     script.chmod(0o755)
@@ -335,7 +342,7 @@ def test_exact_head_dynamic_check_rejects_known_mismatch_without_running_test() 
 
     assert result.executed_sha == "a" * 40
     assert "execution-target mismatch" in (result.verification_error or "")
-    executor.run_command.assert_called_once_with(["git", "rev-parse", "HEAD"])
+    executor.run_command.assert_called_once_with(["git", "rev-parse", "HEAD"], cwd=str(Path.cwd().resolve()))
 
 
 @pytest.mark.parametrize(

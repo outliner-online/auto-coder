@@ -47,7 +47,20 @@ from .reviewer_session_registry import RecoveredFileEvidence, ReviewerSession, R
 from .security_utils import redact_string
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient, PartialPRChangedFilesError
-from .utils import CommandExecutor
+from .utils import CommandExecutor, CommandProcessObservation
+from .validation_runners import (
+    DynamicCheckExecution,
+    ValidationRunnerProfile,
+    ValidationTargetError,
+    default_validation_runner_profiles,
+    dynamic_check_execution_metadata,
+    effective_validation_runner_profiles,
+    format_validation_runner_capabilities,
+    missing_runner_commands,
+    native_target_selection_error,
+    resolve_validation_target,
+)
+from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
     from .review_thread_validation import ClaimedReviewThread
@@ -169,45 +182,17 @@ class IssueRequirement:
     text: str = ""
 
 
-@dataclass
-class DynamicCheckExecution:
-    """A dynamic-check result bound to the repository revision it executed."""
-
-    success: bool = False
-    output: str = ""
-    errors: str = ""
-    executed_sha: Optional[str] = None
-    verification_error: Optional[str] = None
-    target_selection_error: Optional[str] = None
-
-
 CANONICAL_PR_TESTS_WORKFLOW = ".github/workflows/test-source-for-runtime.yml"
 
 
-def validate_dynamic_check_target(check_target: str, repository_root: Path) -> Optional[str]:
-    """Validate the intentionally narrow reviewer-to-test-runner protocol."""
-    if check_target == "all":
-        return None
-    if not check_target or check_target != check_target.strip():
-        return "target must be 'all' or one repository-relative tests path"
-    if any(character.isspace() for character in check_target) or any(character in check_target for character in ";|&`$<>\\"):
-        return "target contains prose, whitespace, or shell/control syntax"
-    path_text, *selectors = check_target.split("::")
-    if selectors and (not path_text.endswith(".py") or any(not selector for selector in selectors)):
-        return "pytest node selectors require a .py file and non-empty components"
-    candidate = Path(path_text)
-    if candidate.is_absolute() or not candidate.parts or candidate.parts[0] != "tests" or ".." in candidate.parts:
-        return "target must resolve inside the repository tests/ tree"
-    tests_root = (repository_root / "tests").resolve()
-    resolved = (repository_root / candidate).resolve()
-    if not resolved.is_relative_to(tests_root):
-        return "target resolves outside the repository tests/ tree"
-    if not resolved.exists():
-        return "requested test file or directory does not exist"
-    if resolved.is_file() and resolved.suffix != ".py":
-        return "requested test file must have a .py suffix"
-    if not resolved.is_file() and not resolved.is_dir():
-        return "requested target is not a regular file or directory"
+def validate_dynamic_check_target(check_target: str, repository_root: Path, profiles: Optional[tuple[ValidationRunnerProfile, ...]] = None) -> Optional[str]:
+    """Validate the request against exactly one configured native runner."""
+    if profiles is None:
+        profiles = default_validation_runner_profiles()
+    try:
+        resolve_validation_target(check_target, repository_root, profiles)
+    except (ValidationTargetError, OSError, RuntimeError) as exc:
+        return str(exc)
     return None
 
 
@@ -319,27 +304,20 @@ def format_ci_execution_evidence(status: Optional["GitHubActionsStatusResult"]) 
     )
 
 
-def _pytest_target_selection_error(test_result: Any) -> Optional[str]:
-    """Recognize pure pytest selection failures without hiding collection errors."""
-    output = f"{test_result.stdout}\n{test_result.stderr}".lower()
-    collection_failure = any(marker in output for marker in ("error collecting", "collection error", "importerror while importing", "modulenotfounderror"))
-    selection_failure = test_result.returncode in {4, 5} and any(
-        marker in output
-        for marker in (
-            "not found:",
-            "found no collectors",
-            "no tests ran",
-            "collected 0 items",
-            "0 tests collected",
-        )
-    )
-    if selection_failure and not collection_failure:
-        return "pytest could not resolve the requested file/node or selected zero tests"
-    return None
-
-
 class ReviewCheckInterrupted(RuntimeError):
     """An interrupted check cannot publish its partially modified source."""
+
+    def __init__(self, message: str, execution: Optional[DynamicCheckExecution] = None) -> None:
+        self.dynamic_check_execution = execution
+        super().__init__(message)
+
+
+class DynamicCheckWorkspaceError(WorkspaceHandoffError):
+    """Preserve direct-process facts when the bound source identity is rejected."""
+
+    def __init__(self, message: str, execution: DynamicCheckExecution) -> None:
+        self.dynamic_check_execution = execution
+        super().__init__(message)
 
 
 def run_exact_head_dynamic_check(
@@ -348,79 +326,98 @@ def run_exact_head_dynamic_check(
     expected_head_sha: str,
     execution_cwd: Optional[str] = None,
 ) -> DynamicCheckExecution:
-    """Run a focused check locally only after proving the current exact HEAD.
-
-    Adversarial validation enters a detached PR-head worktree before reaching
-    this boundary.  Unlike ordinary local testing, this runner deliberately
-    does not consult test-watcher or target-container routing: either could
-    substitute evidence from a different checkout.  A second SHA assertion
-    prevents a check that moved HEAD from being accepted as evidence.
-    """
-    target_error = validate_dynamic_check_target(check_target, Path(execution_cwd).resolve()) if execution_cwd else None
-    if target_error:
-        return DynamicCheckExecution(verification_error=f"dynamic-check target protocol error: {target_error}")
+    """Run one configured command in the admitted checkout, without routing away."""
+    root = Path(execution_cwd).resolve() if execution_cwd else Path.cwd().resolve()
+    execution = DynamicCheckExecution(requested_target=check_target, started=False, completed=False, execution_outcome="not_started")
+    try:
+        profiles = effective_validation_runner_profiles(config)
+    except ValueError as exc:
+        execution.capability_error = str(exc)
+        execution.error_stage = "configuration"
+        return execution
+    try:
+        target = resolve_validation_target(check_target, root, profiles)
+    except (ValidationTargetError, OSError, RuntimeError) as exc:
+        execution.target_selection_error = str(exc)
+        execution.error_stage = "target_selection"
+        return execution
+    execution.profile_name = target.profile.name
+    execution.command = target.command
+    missing = missing_runner_commands(target.profile, root)
+    if missing:
+        execution.capability_error = f"runner '{target.profile.name}' requires unavailable runtime commands: {', '.join(missing)}"
+        execution.error_stage = "prerequisites"
+        return execution
     executor = CommandExecutor()
 
     def current_head() -> Any:
-        command = ["git", "rev-parse", "HEAD"]
-        return executor.run_command(command, cwd=execution_cwd) if execution_cwd else executor.run_command(command)
+        return executor.run_command(["git", "rev-parse", "HEAD"], cwd=str(root))
+
+    def verify_source(stage: str) -> None:
+        try:
+            assert_review_workspace_unchanged()
+        except ReviewChangesProduced as exc:
+            execution.error_stage = stage
+            execution.verification_error = str(exc)
+            exc.dynamic_check_execution = execution
+            raise
+        except WorkspaceHandoffError as exc:
+            execution.error_stage = stage
+            execution.verification_error = str(exc)
+            raise DynamicCheckWorkspaceError(str(exc), execution) from exc
 
     before = current_head()
     if not before.success or not before.stdout.strip():
-        reason = (before.stderr or "git rev-parse HEAD returned no revision").strip()
-        return DynamicCheckExecution(verification_error=reason)
-
-    executed_sha = before.stdout.strip().lower()
+        execution.verification_error = (before.stderr or "git rev-parse HEAD returned no revision").strip()
+        execution.error_stage = "head_before"
+        return execution
+    execution.executed_sha = before.stdout.strip().lower()
     expected_sha = expected_head_sha.strip().lower()
-    if executed_sha != expected_sha:
-        return DynamicCheckExecution(
-            executed_sha=executed_sha,
-            verification_error=f"execution-target mismatch: expected {expected_sha}, found {executed_sha}",
-        )
-
-    command = ["bash", config.TEST_SCRIPT_PATH]
-    if check_target != "all":
-        command.append(check_target)
-    # scripts/test.sh normally redirects from the Auto-Coder service container
-    # to its configured target container.  This worktree is itself the verified
-    # execution target, so explicitly suppress that redirect at the script's
-    # supported boundary.  Otherwise the surrounding SHA assertions would
-    # prove only the caller's checkout, not the repository that ran the tests.
+    if execution.executed_sha != expected_sha:
+        execution.verification_error = f"execution-target mismatch: expected {expected_sha}, found {execution.executed_sha}"
+        execution.error_stage = "head_before"
+        return execution
+    verify_source("source_before")
+    # The default script's existing routing guard binds it to this checkout.
+    # Configured native commands also run here, with only the translated target
+    # appended as one argument; no command text comes from the reviewer.
     test_result = executor.run_command(
-        command,
-        timeout=executor.DEFAULT_TIMEOUTS["test"],
+        list(target.command),
+        timeout=target.profile.timeout_seconds,
         env_overrides={"INSIDE_TARGET_EXECUTION": "true"},
-        cwd=execution_cwd,
+        cwd=str(root),
     )
+    execution.success = test_result.success
+    execution.output = test_result.stdout
+    execution.errors = test_result.stderr
+    observed = getattr(test_result, "process_observation", None)
+    execution.started = observed.started if isinstance(observed, CommandProcessObservation) else None
+    execution.completed = observed.completed if isinstance(observed, CommandProcessObservation) else None
+    execution.returncode = observed.returncode if isinstance(observed, CommandProcessObservation) else None
+    execution.execution_outcome = observed.outcome if isinstance(observed, CommandProcessObservation) else "unknown"
+    if execution.execution_outcome in {"timed_out", "interrupted", "startup_failed"}:
+        execution.error_stage = "execution"
     if pr_review_designated() and (test_result.returncode < 0 or test_result.returncode in {126, 127} or 128 <= test_result.returncode <= 255):
-        raise ReviewCheckInterrupted(f"Reviewer dynamic check was interrupted or could not start (exit={test_result.returncode}); no source candidate was accepted")
-    assert_review_workspace_unchanged()
-
+        execution.error_stage = "execution"
+        raise ReviewCheckInterrupted(f"Reviewer dynamic check was interrupted or could not start (exit={test_result.returncode}); no source candidate was accepted", execution)
+    verify_source("source_after")
     after = current_head()
     if not after.success or not after.stdout.strip():
-        reason = (after.stderr or "git rev-parse HEAD returned no revision after the check").strip()
-        return DynamicCheckExecution(
-            success=test_result.success,
-            output=test_result.stdout,
-            errors=test_result.stderr,
-            verification_error=reason,
-        )
-    final_sha = after.stdout.strip().lower()
-    if final_sha != expected_sha:
-        return DynamicCheckExecution(
-            success=test_result.success,
-            output=test_result.stdout,
-            errors=test_result.stderr,
-            executed_sha=final_sha,
-            verification_error=f"execution-target mismatch after check: expected {expected_sha}, found {final_sha}",
-        )
-    return DynamicCheckExecution(
-        success=test_result.success,
-        output=test_result.stdout,
-        errors=test_result.stderr,
-        executed_sha=executed_sha,
-        target_selection_error=_pytest_target_selection_error(test_result),
-    )
+        execution.verification_error = (after.stderr or "git rev-parse HEAD returned no revision after the check").strip()
+        execution.error_stage = "head_after"
+        return execution
+    execution.final_sha = after.stdout.strip().lower()
+    if execution.final_sha != expected_sha:
+        execution.verification_error = f"execution-target mismatch after check: expected {expected_sha}, found {execution.final_sha}"
+        execution.error_stage = "head_after"
+        return execution
+    if execution.execution_outcome == "startup_failed":
+        execution.capability_error = f"runner '{target.profile.name}' could not start: {execution.errors}"
+    else:
+        execution.target_selection_error = native_target_selection_error(target.profile.selection_kind, test_result.returncode, test_result.stdout, test_result.stderr)
+        if execution.target_selection_error:
+            execution.error_stage = "target_selection"
+    return execution
 
 
 @dataclass
@@ -4146,6 +4143,11 @@ def run_adversarial_validation(
     logger.info(f"Starting strong-model adversarial validation for PR #{pr_number}")
     get_trace_logger().log("Adversarial Validation", f"Validating PR #{pr_number} against specification", item_type="pr", item_number=pr_number)
 
+    runner_root = Path(execution_cwd).resolve() if execution_cwd else Path.cwd().resolve()
+    runner_capabilities = format_validation_runner_capabilities(config, runner_root)
+    configured_runners = config.VALIDATION_RUNNER_PROFILES
+    default_ci_reuse = configured_runners is None and not config.VALIDATION_RUNNER_CONFIGURATION_ERROR
+
     # 1. Build validation context
     context = build_adversarial_validation_context(repo_name, pr_data, config, github_client)
 
@@ -4338,6 +4340,7 @@ def run_adversarial_validation(
         accepted_strong_findings=render_accepted_findings(accepted_projection),
         correction_references=json.dumps({"context_fingerprint": context.correction_reference_context.fingerprint, **asdict(context.correction_reference_context)}, indent=2) if context.correction_reference_context is not None else "null",
         ci_execution_evidence=current_ci_review_evidence(),
+        runner_capabilities=runner_capabilities,
         adjacent_exploration_budget=ADVERSARIAL_ADJACENT_EXPLORATION_BUDGET,
         evidence_recovery_budget=ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET,
         closure_extension=closure_extension,
@@ -4421,7 +4424,7 @@ def run_adversarial_validation(
         # can freshly prove it is still current.
         if refresh_ci_status is not None:
             ci_status = refresh_ci_status()
-        target_error = validate_dynamic_check_target(check_target, Path(execution_cwd).resolve()) if execution_cwd else None
+        target_error = validate_dynamic_check_target(check_target, Path(execution_cwd).resolve(), configured_runners) if execution_cwd and not config.VALIDATION_RUNNER_CONFIGURATION_ERROR else None
         correction_used = False
         if target_error:
             correction_used = True
@@ -4433,6 +4436,7 @@ def run_adversarial_validation(
                     invalid_target=check_target,
                     target_diagnostic=target_error,
                     ci_evidence=correction_ci_evidence,
+                    runner_capabilities=runner_capabilities,
                 )
                 + closure_extension
             )
@@ -4465,7 +4469,7 @@ def run_adversarial_validation(
                 current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
                 _log_contextual_parse_diagnostics(result, correction_response, backend_manager, pr_number, "target_correction")
                 corrected_target = (result.dynamic_check_requested or "").strip()
-                repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve()) if corrected_target and execution_cwd else None
+                repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve(), configured_runners) if corrected_target and execution_cwd else None
                 if repeated_error:
                     result = AdversarialValidationResult(
                         result="ERROR",
@@ -4474,14 +4478,14 @@ def run_adversarial_validation(
                         diagnostic_reason=repeated_error,
                     )
                 check_target = corrected_target
-                if result.result.strip().upper() == "PASS" and not _ci_decision_evidence_equivalent(correction_ci_status, ci_status):
+                if result.result.strip().upper() == "PASS" and not result.dynamic_check_requested and not _ci_decision_evidence_equivalent(correction_ci_status, ci_status):
                     return AdversarialValidationResult(
                         result="INCONCLUSIVE",
                         summary="Current exact-head CI evidence is unavailable or changed after target correction",
                         diagnostic_category="validator_evidence_unavailable",
                         diagnostic_reason=format_ci_execution_evidence(ci_status),
                     )
-        if (check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target)):
+        if default_ci_reuse and ((check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target))):
             logger.info("Reusing successful current-head canonical source CI evidence instead of rerunning the suite")
             result.dynamic_check_requested = None
             result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
@@ -4507,6 +4511,7 @@ def run_adversarial_validation(
                             invalid_target=check_target,
                             target_diagnostic=test_res.target_selection_error,
                             ci_evidence=correction_ci_evidence,
+                            runner_capabilities=runner_capabilities,
                         )
                         + closure_extension
                     )
@@ -4547,7 +4552,7 @@ def run_adversarial_validation(
                                 diagnostic_reason=format_ci_execution_evidence(ci_status),
                             )
                         result.dynamic_check_requested = None
-                    repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve()) if execution_cwd else None
+                    repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve(), configured_runners) if corrected_target and execution_cwd else None
                     if repeated_error:
                         return AdversarialValidationResult(
                             result="ERROR",
@@ -4556,7 +4561,7 @@ def run_adversarial_validation(
                             diagnostic_reason=repeated_error,
                         )
                     check_target = corrected_target
-                    if (check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target)):
+                    if default_ci_reuse and ((check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target))):
                         logger.info("Reusing refreshed exact-head CI evidence after dynamic-target correction")
                         result.dynamic_check_requested = None
                         result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
@@ -4571,6 +4576,15 @@ def run_adversarial_validation(
                         )
                 if not result.dynamic_check_requested:
                     pass
+                elif test_res.capability_error:
+                    result.source_response_id = ""
+                    result.result = "INCONCLUSIVE"
+                    result.summary = f"Dynamic validation capability unavailable: {test_res.capability_error}"
+                    result.diagnostic_category = "dynamic_check_configuration_error" if test_res.error_stage == "configuration" else "dynamic_check_capability_unavailable"
+                    result.diagnostic_reason = test_res.capability_error
+                    result.thread_dispositions = []
+                    if lifecycle_session is not None:
+                        result.test_oracle_gaps = [replace(gap) for gap in lifecycle_session.test_oracle_gaps]
                 elif test_res.verification_error:
                     known_mismatch = test_res.executed_sha is not None
                     result.source_response_id = ""  # a controller-local verdict never borrows the earlier response
@@ -4605,6 +4619,7 @@ def run_adversarial_validation(
                             check_target=check_target,
                             test_status="PASSED" if test_success else "FAILED",
                             test_success="True" if test_success else "False",
+                            dynamic_check_execution=dynamic_check_execution_metadata(test_res),
                             test_output=test_output[: config.MAX_PROMPT_SIZE * 2],
                             original_summary=result.summary,
                             original_findings=original_findings_str,

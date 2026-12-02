@@ -1,5 +1,18 @@
 # Dashboard observability verification
 
+Repository-native adversarial test profiles use the existing validation result
+and generic diagnostic projection. `dynamic_check_configuration_error` and
+`dynamic_check_capability_unavailable` are nonpassing controller diagnostics;
+unsupported/ambiguous targets retain `dynamic_check_target_protocol_error`.
+This stage adds no event kind, processing stage, dashboard row or business-effect
+completion claim. The identified runner/process receipt is internal evidence
+and reviewer-prompt metadata; it is not a new published-report or trace schema.
+`tests/test_validation_runners.py` exercises production configuration/capability
+refusal and proves no process, finding or test-oracle gap is fabricated. Existing
+trace emission and generic result rendering remain unchanged. The native-runner
+contract and bounded test command are documented in
+`docs/client-features/adversarial-native-test-runners.md`.
+
 Ordinary native-review publication failures preserve the existing
 `pr.adversarial-validation` / `FAILED`, `phase=publication`, exact `attempt_id`,
 `examined_head` and `reason`, and add `definitely_not_sent` to the trace facts and
