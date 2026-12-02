@@ -5223,9 +5223,18 @@ def run_adversarial_validation(
             raise failure from exc
         retain_exception(exc)
         raise
-    # Local terminal failures retain their established retry/verdict semantics;
-    # the model-only INCONCLUSIVE recovery contract does not describe them.
-    if not result.is_exhausted and not verification_terminal:
+    # Attribute terminal controller outcomes independently of prior responses,
+    # while preserving their verdict instead of applying model-only contracts.
+    if verification_terminal:
+        terminal_check = validation_evidence.observe_coverage_check_begin(
+            result.source_response_id,
+            _manifest_input(context),
+            [entry.requirement_id for entry in result.requirement_coverage],
+            result.result,
+            not_performed_reason="terminal_verification_result",
+        )
+        validation_evidence.observe_coverage_check_end(terminal_check, result.result, result.diagnostic_category, result.diagnostic_reason)
+    elif not result.is_exhausted:
         result = _apply_coverage_and_verdict_precedence(result, context)
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
