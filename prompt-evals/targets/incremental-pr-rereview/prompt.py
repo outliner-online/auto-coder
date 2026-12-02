@@ -62,6 +62,7 @@ def render(context):
         "correction_references": "null",
         "ordinary_requirement_ids": '["REQ-001"]',
         "ci_execution_evidence": "Current-head focused tests passed; semantic judgment remains independent.",
+        "validation_runner_capabilities": "- python (aggregate): root=tests; suffixes=.py; selector=pytest; argv=['bash', 'scripts/test.sh']; argument_base=.; timeout=1800s; prerequisites=bash",
         "adjacent_exploration_budget": "0",
         "evidence_recovery_budget": "0",
         "closure_extension": "",

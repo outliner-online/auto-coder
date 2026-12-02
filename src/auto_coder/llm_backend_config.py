@@ -18,6 +18,7 @@ from .logger_config import get_logger
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .validation_runners import ValidationRunnerProfile
 
 # Define implementation-required options for each backend type. Codex execution
 # policies are validated by mode in ``BackendConfig.validate_required_options``
@@ -2236,7 +2237,7 @@ def get_validation_runner_profiles_from_config(
     repo_name: Optional[str] = None,
 ) -> "tuple[ValidationRunnerProfile, ...]":
     """Load adversarial runner profiles through normal repository precedence."""
-    from .validation_runners import ValidationRunnerProfile, load_validation_runner_profiles
+    from .validation_runners import load_validation_runner_profiles
 
     return load_validation_runner_profiles(load_app_config_data(config_path=config_path, repo_name=repo_name))
 
