@@ -12889,12 +12889,13 @@ def _merge_pr(
                     controller.login,
                 )
             correlation = {}
-            if effect_name is EffectName.MERGE and expected_operation is not None:
+            if expected_operation is not None:
                 correlation = {
                     "expected_generation": expected_operation.generation,
                     "expected_head_sha": expected_operation.expected_head_sha,
-                    "require_approval_complete": require_approval_complete,
                 }
+                if effect_name is EffectName.MERGE:
+                    correlation["require_approval_complete"] = require_approval_complete
             return attempt_fn(
                 store,
                 mutation_token,
@@ -12950,7 +12951,12 @@ def _merge_pr(
                         observation_api=api,
                     )
                 else:
-                    approval_result = _advance(EffectName.APPROVAL, attempt_approval, reconcile_approval)
+                    approval_result = _advance(
+                        EffectName.APPROVAL,
+                        attempt_approval,
+                        reconcile_approval,
+                        expected_operation=operation,
+                    )
                 if not _confirms_invocation_effect(approval_result, EffectName.APPROVAL):
                     if approval_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED):
                         return AdapterResult(

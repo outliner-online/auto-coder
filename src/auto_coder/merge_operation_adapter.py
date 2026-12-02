@@ -349,13 +349,31 @@ def attempt_approval(
     sender_binding: EffectSenderBinding | None = None,
     observation_api: Any | None = None,
     new_effect_authorizer: Optional[Callable[[], None]] = None,
+    expected_generation: int | None = None,
+    expected_head_sha: str | None = None,
 ) -> AdapterResult:
     """Perform one approval attempt: reserve, check-then-post, record (REQ-002/003/004/005)."""
     operation = _require_operation(store, identity)
-    reservation = store.reserve_app_attempt(identity, EffectName.APPROVAL, sender_binding) if sender_binding is not None else store.reserve_attempt(identity, EffectName.APPROVAL)
+    reservation = (
+        store.reserve_app_attempt(
+            identity,
+            EffectName.APPROVAL,
+            sender_binding,
+            expected_generation=expected_generation,
+            expected_head_sha=expected_head_sha,
+        )
+        if sender_binding is not None
+        else store.reserve_attempt(
+            identity,
+            EffectName.APPROVAL,
+            expected_generation=expected_generation,
+            expected_head_sha=expected_head_sha,
+        )
+    )
     if not reservation.granted:
         return AdapterResult(AdapterOutcomeKind.ALREADY_SATISFIED, reservation.operation)
 
+    operation = reservation.operation
     attempt_id, generation = reservation.attempt_id, reservation.generation
     owner, repo = _owner_repo(identity)
     mutation_api = get_ghapi_client(token)
@@ -375,7 +393,15 @@ def attempt_approval(
         receipt = EffectReceipt(ConfirmationSource.STATE_OBSERVATION, review_id=str(existing.review_id), reviewer_identity=existing.reviewer_identity, target_head_sha=existing.head_sha)
         return _record_correlated_completion(store, identity, EffectName.APPROVAL, attempt_id, generation, receipt, operation, reason="existing_approval_observed")
 
-    _authorize_new_effect(store, identity, EffectName.APPROVAL, attempt_id, generation, new_effect_authorizer)
+    def authorize_correlated_approval() -> None:
+        current = _require_operation(store, identity)
+        current_effect = current.effect(EffectName.APPROVAL)
+        if current.generation != generation or current.expected_head_sha != operation.expected_head_sha or current_effect.generation != generation or current_effect.attempt_id != attempt_id:
+            raise RuntimeError("Approval reservation no longer belongs to the active target")
+        if new_effect_authorizer is not None:
+            new_effect_authorizer()
+
+    _authorize_new_effect(store, identity, EffectName.APPROVAL, attempt_id, generation, authorize_correlated_approval)
     try:
         response = mutation_api.pulls.create_review(owner, repo, identity.pr_number, event="APPROVE", commit_id=operation.expected_head_sha)
     except Exception as exc:  # noqa: BLE001 - classified by _dispatch_mutation_failure
