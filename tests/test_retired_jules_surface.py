@@ -56,3 +56,15 @@ def test_active_root_operating_guide_does_not_advertise_retired_cli_switches():
     assert "--jules-mode" not in instructions
     assert "--no-jules-mode" not in instructions
     assert "Jules Mode" not in instructions
+
+
+def test_active_repair_and_selection_docs_do_not_describe_retired_routing():
+    docs = Path(__file__).resolve().parents[1] / "docs/client-features"
+    repair = (docs / "typed-pr-repair-dispatch.md").read_text(encoding="utf-8")
+    selection = (docs / "ordinary-issue-jules-retirement.md").read_text(encoding="utf-8")
+    normalized_selection = " ".join(selection.split())
+
+    assert "Jules" not in repair
+    assert "JulesClient" not in repair
+    assert "fails configuration resolution before dispatch" in normalized_selection
+    assert "excludes every candidate" not in selection
