@@ -30,7 +30,7 @@ from .accepted_finding_bridge import (
 from .automation_config import AutomationConfig
 from .backend_manager import CLOUD_BACKEND_TYPES, BackendManager, run_llm_prompt
 from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObservation
-from .ci_review_evidence import CIReviewEvidence, collect_ci_review_evidence, format_ci_review_evidence
+from .ci_review_evidence import collect_ci_review_evidence
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged
 from .invocation_admission import pr_review_designated
@@ -314,43 +314,6 @@ def format_ci_execution_evidence(status: Optional["GitHubActionsStatusResult"]) 
             },
             "provider_facts": facts,
             "gate_pass_eligible": bool(status.success and not status.in_progress and not status.error),
-        },
-        sort_keys=True,
-    )
-
-
-def _collect_adversarial_ci_evidence(
-    status: Optional["GitHubActionsStatusResult"],
-    github_client: Optional[Any],
-    refresh_ci_status: Optional[Callable[[], "GitHubActionsStatusResult"]],
-) -> str:
-    """Join observation facts to native evidence, fencing provider reads."""
-    observation_text = format_ci_execution_evidence(status)
-    if status is None or status.observation is None or github_client is None:
-        native = CIReviewEvidence("", 0, "", "", 0, "unavailable:collector_inputs_missing")
-    else:
-        try:
-            native = collect_ci_review_evidence(status.observation, github_client)
-            if refresh_ci_status is not None:
-                refreshed = refresh_ci_status()
-                if not _ci_decision_evidence_equivalent(status, refreshed) or refreshed.observation.invalidation_epoch != status.observation.invalidation_epoch:
-                    native = replace(native, disposition="superseded:observation_changed_during_collection", runs=())
-                    observation_text = format_ci_execution_evidence(refreshed)
-        except Exception as exc:
-            logger.warning("Native CI review evidence collection failed: {}", type(exc).__name__)
-            snapshot = status.observation
-            native = CIReviewEvidence(
-                snapshot.subject.repository,
-                snapshot.subject.pr_number,
-                snapshot.subject.head_sha,
-                snapshot.cycle_id,
-                snapshot.invalidation_epoch,
-                f"unavailable:{type(exc).__name__}",
-            )
-    return json.dumps(
-        {
-            "observation": json.loads(observation_text),
-            "native_job_execution": json.loads(format_ci_review_evidence(native)),
         },
         sort_keys=True,
     )
@@ -4147,6 +4110,27 @@ def run_adversarial_validation(
     pr_number = pr_data.get("number", 0)
     head_sha = str((pr_data.get("head") or {}).get("sha") or pr_data.get("head_sha") or "")
 
+    def current_ci_review_evidence() -> str:
+        evidence = collect_ci_review_evidence(
+            github_client,
+            ci_status.observation if ci_status else None,
+            repo_name,
+            pr_number,
+            head_sha,
+            retrieval_hints="\n".join([*context.all_changed_files, *context.changed_tests, *(requirement.text for requirement in context.issue_requirements), context.issue_context]),
+        )
+        payload = json.loads(format_ci_execution_evidence(ci_status))
+        if evidence.disposition == "superseded":
+            # A read invalidated during log collection cannot retain authority
+            # merely because the earlier aggregate observation looked current.
+            payload["availability"] = "superseded"
+            payload["gate_pass_eligible"] = False
+            payload["provider_facts"] = []
+            if isinstance(payload.get("observation"), dict):
+                payload["observation"]["availability"] = "superseded"
+        payload["job_execution_evidence"] = asdict(evidence)
+        return json.dumps(payload, sort_keys=True)
+
     def verify_execution_target(boundary: str) -> None:
         _assert_reviewer_workspace(backend_manager)
         if execution_cwd is None:
@@ -4353,7 +4337,7 @@ def run_adversarial_validation(
         prior_test_oracle_gaps=prior_test_oracle_gaps,
         accepted_strong_findings=render_accepted_findings(accepted_projection),
         correction_references=json.dumps({"context_fingerprint": context.correction_reference_context.fingerprint, **asdict(context.correction_reference_context)}, indent=2) if context.correction_reference_context is not None else "null",
-        ci_execution_evidence=_collect_adversarial_ci_evidence(ci_status, github_client, refresh_ci_status),
+        ci_execution_evidence=current_ci_review_evidence(),
         adjacent_exploration_budget=ADVERSARIAL_ADJACENT_EXPLORATION_BUDGET,
         evidence_recovery_budget=ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET,
         closure_extension=closure_extension,
@@ -4442,7 +4426,7 @@ def run_adversarial_validation(
         if target_error:
             correction_used = True
             correction_ci_status = ci_status
-            correction_ci_evidence = _collect_adversarial_ci_evidence(ci_status, github_client, refresh_ci_status)
+            correction_ci_evidence = current_ci_review_evidence()
             correction_prompt = (
                 render_prompt(
                     "pr.adversarial_validation_target_correction",
@@ -4516,7 +4500,7 @@ def run_adversarial_validation(
                     if refresh_ci_status is not None:
                         ci_status = refresh_ci_status()
                     correction_ci_status = ci_status
-                    correction_ci_evidence = _collect_adversarial_ci_evidence(ci_status, github_client, refresh_ci_status)
+                    correction_ci_evidence = current_ci_review_evidence()
                     correction_prompt = (
                         render_prompt(
                             "pr.adversarial_validation_target_correction",
@@ -4731,7 +4715,7 @@ def run_adversarial_validation(
             prior_adjudication=result.raw_response,
             changed_tests=changed_tests_str,
             changed_files=changed_files_str,
-            ci_execution_evidence=format_ci_execution_evidence(ci_status),
+            ci_execution_evidence=current_ci_review_evidence(),
         )
         validation_evidence.observe_prompt("test_oracle_gap_completion", completion_prompt, _manifest_input(context))
         try:

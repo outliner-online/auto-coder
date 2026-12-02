@@ -1,182 +1,453 @@
+"""Native CI evidence reaches the real adversarial prompt without gate authority."""
+
+from __future__ import annotations
+
+import io
 import json
+import zipfile
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-from auto_coder.adversarial_validator import _collect_adversarial_ci_evidence
-from auto_coder.ci_observation import CIConclusion, CIObservationSnapshot, ObservationAvailability, ObservationRequest, ObservationSubject, WorkflowExecutionIdentity, WorkflowObservation
-from auto_coder.ci_review_evidence import collect_ci_review_evidence, format_ci_review_evidence
-from auto_coder.util.github_action import GitHubActionsStatusResult
+import pytest
+
+from auto_coder.adversarial_validator import AdversarialValidationContext, IssueRequirement, run_adversarial_validation
+from auto_coder.automation_config import AutomationConfig
+from auto_coder.ci_review_evidence import CIReviewEvidenceLimits, collect_ci_review_evidence
+from auto_coder.github_ci_observer import ci_read_phase, end_ci_read_phase
+from auto_coder.reviewer_session_registry import ReviewerSessionRegistry
+from auto_coder.util.github_action import _check_github_actions_status
+from auto_coder.utils import CommandResult
+
+REPOSITORY = "owner/repo"
+HEAD = "a" * 40
+PR = {"number": 7, "head": {"sha": HEAD}, "base": {"sha": "b" * 40}}
+RESPONSE = json.dumps(
+    {
+        "result": "INCONCLUSIVE",
+        "summary": "Execution output inspected; semantic adjudication remains incomplete.",
+        "decision_critical_evidence_gaps": [{"requirement_id": "#1/REQ-001", "evidence_needed": "Independent evidence of dependency acquisition behavior", "recovery_attempts": ["Inspected available CI execution evidence; semantics remain undecided."]}],
+        "requirement_coverage": [{"requirement_id": "#1/REQ-001", "status": "UNVERIFIED", "evidence": "No semantic conclusion from aggregate CI success."}],
+    }
+)
 
 
-class NativeAPI:
-    def __init__(self, *, run_head: str, attempt: int = 2, log: str = "42 passed\n") -> None:
-        self.run_head = run_head
-        self.attempt = attempt
-        self.log = log
-        self.actions = SimpleNamespace(download_job_logs_for_workflow_run=self.download)
+class NativeCI:
+    """Controlled native API, shared by the production observer and collector."""
 
-    def __call__(self, path: str, verb: str = "GET", query: object = None) -> dict[str, object]:
-        if path.endswith(f"/attempts/{self.attempt}"):
-            return {
-                "id": 10,
-                "run_attempt": self.attempt,
-                "head_sha": self.run_head,
-                "event": "pull_request",
-                "path": ".github/workflows/test-source-for-runtime.yml@refs/heads/main",
-                "repository": {"full_name": "owner/repo"},
-                "pull_requests": [{"number": 7, "head": {"sha": self.run_head}}],
-            }
-        assert query == {"per_page": 100}
-        return {
-            "jobs": [
-                {
-                    "id": 99,
-                    "run_id": 10,
-                    "run_attempt": self.attempt,
-                    "head_sha": self.run_head,
-                    "name": "environment tests",
-                    "status": "completed",
-                    "conclusion": "success",
-                }
-            ]
+    def __init__(self) -> None:
+        self.actions = self
+        self.checks = SimpleNamespace(list_for_ref=lambda *args, **kwargs: {"check_runs": []})
+        self.run = {
+            "id": 10,
+            "workflow_id": 2,
+            "run_attempt": 1,
+            "head_sha": HEAD,
+            "path": ".github/workflows/environment.yml",
+            "status": "completed",
+            "conclusion": "success",
+            "repository": {"full_name": REPOSITORY},
+            "event": "pull_request",
+            "pull_requests": [{"number": 7, "head": {"sha": HEAD}}],
         }
+        self.jobs = [{"id": 100, "run_id": 10, "run_attempt": 1, "head_sha": HEAD, "name": "Environment verification", "status": "completed", "conclusion": "success"}]
+        self.log: str | bytes = "HTTP 403 reproduced\nRequired dependency refused exclusion\nBrowser launched\n"
+        self.log_error = False
+        self.downloads: list[int] = []
+        self.run_reads = 0
+        self.run_override: dict[str, object] = {}
+        self.on_download = lambda: None
+        self.on_run_read = lambda: None
+        self.catalog_total: int | None = None
 
-    def download(self, **kwargs: object) -> str:
+    def api_for(self, repository: str, **kwargs: object) -> NativeCI:
+        assert repository == REPOSITORY
+        return self
+
+    def authority_key_for(self, repository: str, **kwargs: object) -> str:
+        return "controlled-native-credential"
+
+    def list_workflow_runs_for_repo(self, *args: object, **kwargs: object) -> dict[str, object]:
+        return {"workflow_runs": [dict(self.run)]}
+
+    def __call__(self, path: str, *, verb: str, query: dict[str, int] | None = None) -> dict[str, object]:
+        assert verb == "GET"
+        if path.endswith("/jobs"):
+            assert path == f"/repos/{REPOSITORY}/actions/runs/10/attempts/{self.run['run_attempt']}/jobs"
+            assert query is not None
+            return {"jobs": self.jobs[: query["per_page"]], "total_count": self.catalog_total if self.catalog_total is not None else len(self.jobs)}
+        assert path == f"/repos/{REPOSITORY}/actions/runs/10"
+        self.run_reads += 1
+        self.on_run_read()
+        return {**self.run, **self.run_override}
+
+    def download_job_logs_for_workflow_run(self, *, owner: str, repo: str, job_id: int) -> str | bytes:
+        assert f"{owner}/{repo}" == REPOSITORY
+        self.downloads.append(job_id)
+        self.on_download()
+        if self.log_error:
+            raise RuntimeError("native log not available")
         return self.log
 
 
-class NativeClient:
-    def __init__(self, api: NativeAPI) -> None:
-        self.api = api
-        self.calls: list[dict[str, object]] = []
-
-    def api_for(self, repository: str, **kwargs: object) -> NativeAPI:
-        self.calls.append({"repository": repository, **kwargs})
-        return self.api
-
-
-def snapshot(*, attempt: int = 2, include_old_attempt: bool = False) -> CIObservationSnapshot:
-    head = "a" * 40
-    facts = [WorkflowObservation(WorkflowExecutionIdentity("1", "10", attempt), CIConclusion.SUCCESS, workflow_path=".github/workflows/test-source-for-runtime.yml")]
-    if include_old_attempt:
-        facts.insert(0, WorkflowObservation(WorkflowExecutionIdentity("1", "10", 1), CIConclusion.FAILURE, workflow_path=".github/workflows/test-source-for-runtime.yml"))
-    return CIObservationSnapshot(
-        ObservationSubject("https://api.github.com", "owner/repo", 7, head),
-        ObservationRequest("github-actions", "checks+workflows"),
-        "cycle-current",
-        3,
-        ObservationAvailability.KNOWN,
-        tuple(facts),
+def _context() -> AdversarialValidationContext:
+    return AdversarialValidationContext(
+        repo_name=REPOSITORY,
+        pr_number=7,
+        pr_title="Environment acquisition",
+        pr_diff="diff content",
+        changed_tests=["scripts/tests/environment.spec.ts"],
+        issue_context="REQ-001: dependency acquisition must be safe",
+        issue_requirements=[IssueRequirement("#1/REQ-001", "Dependency acquisition must be safe")],
     )
 
 
-def test_successful_native_log_reaches_production_prompt_evidence_without_semantic_claims() -> None:
-    current = snapshot(include_old_attempt=True)
-    client = NativeClient(NativeAPI(run_head=current.subject.head_sha, log="scenario completed\nsecret ghp_abcdefghijklmnopqrstuvwxyz123456"))
-    status = GitHubActionsStatusResult(success=True, ids=[10], observation=current)
+def _review(api: NativeCI, tmp_path: Path, *, response: str = RESPONSE, correction: bool = False, context: AdversarialValidationContext | None = None):
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("controlled", "codex", "test")
+    manager._last_session_id = "controlled-session"
+    manager.continue_session.return_value = RESPONSE
+    context = context or _context()
+    config = AutomationConfig()
+    with ci_read_phase("production-ci-review-test"):
+        status = _check_github_actions_status(REPOSITORY, PR, config, api)
 
-    rendered = json.loads(_collect_adversarial_ci_evidence(status, client, lambda: status))
-    native = rendered["native_job_execution"]
+        def refresh():
+            end_ci_read_phase("target-correction-refresh")
+            api.run["run_attempt"] = 2
+            api.jobs[0]["run_attempt"] = 2
+            api.log = "New attempt provides fresh execution output"
+            return _check_github_actions_status(REPOSITORY, PR, config, api)
 
-    assert native["disposition"] == "complete"
-    assert len(native["runs"]) == 1
-    assert native["runs"][0]["attempt"] == 2
-    assert native["runs"][0]["jobs"][0]["log"].startswith("scenario completed")
-    assert "ghp_" not in native["runs"][0]["jobs"][0]["log"]
-    assert native["runs"][0]["jobs"][0]["checkout_provenance"] == "unproven:run_head_is_not_checkout_sha"
-    assert "Requirement coverage" in native["authority_notice"]
-    assert client.calls[0]["required_permissions"] == {"actions": "read"}
+        with (
+            patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+            patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response) as prompt,
+            patch("auto_coder.adversarial_validator.CommandExecutor.run_command", return_value=CommandResult(True, HEAD, "", 0)),
+        ):
+            result = run_adversarial_validation(
+                REPOSITORY,
+                PR,
+                config,
+                github_client=api,
+                backend_manager=manager,
+                session_registry=ReviewerSessionRegistry(tmp_path / "sessions.json"),
+                ci_status=status,
+                refresh_ci_status=refresh if correction else None,
+                execution_cwd=str(tmp_path) if correction else None,
+            )
+    return result, prompt.call_args.args[0], manager
 
 
-def test_wrong_native_head_is_rejected_without_downloading_log() -> None:
-    api = NativeAPI(run_head="b" * 40)
-    evidence = collect_ci_review_evidence(snapshot(), NativeClient(api))
+def _payload(prompt: str, *, correction: bool = False) -> dict:
+    heading = "Current exact-head CI evidence: " if correction else "Exact-head CI execution evidence carried from production PR processing:\n"
+    return json.JSONDecoder().raw_decode(prompt.split(heading, 1)[1].lstrip())[0]
 
+
+def test_successful_native_logs_reach_production_review_without_success_claims(tmp_path: Path) -> None:
+    api = NativeCI()
+    result, prompt, _ = _review(api, tmp_path)
+    payload = _payload(prompt)
+    evidence = payload["job_execution_evidence"]
+    assert evidence["disposition"] == "complete"
+    assert (evidence["repository"], evidence["pr_number"], evidence["admitted_head_sha"]) == (REPOSITORY, 7, HEAD)
+    assert evidence["observation_cycle"] == payload["observation"]["cycle_id"]
+    run = evidence["runs"][0]
+    assert (run["workflow_path"], run["run_id"], run["run_attempt"], run["associated_head_sha"]) == (api.run["path"], "10", 1, HEAD)
+    assert run["checkout_provenance"].startswith("UNKNOWN")
+    assert run["jobs"][0]["log"] == api.log
+    assert run["jobs"][0]["conclusion"] == "success"
+    assert payload["provider_facts"][0]["successful_test_targets"] == []
+    assert result.result == "INCONCLUSIVE"
+    assert result.findings == []
+    assert not result.is_pass
+
+
+@pytest.mark.parametrize("field,value", [("run_id", 999), ("run_attempt", 3), ("head_sha", "c" * 40)])
+def test_wrong_native_job_identity_never_reaches_prompt(tmp_path: Path, field: str, value: object) -> None:
+    api = NativeCI()
+    api.jobs[0][field] = value
+    result, prompt, _ = _review(api, tmp_path)
+    job = _payload(prompt)["job_execution_evidence"]["runs"][0]["jobs"][0]
+    assert job["disposition"] == "mismatched"
+    assert job["log"] == ""
+    assert api.downloads == []
+    assert result.findings == []
+
+
+def test_invalidation_during_collection_discards_logs_and_current_aggregate(tmp_path: Path) -> None:
+    api = NativeCI()
+    api.on_download = lambda: end_ci_read_phase("webhook invalidated observation")
+    result, prompt, _ = _review(api, tmp_path)
+    payload = _payload(prompt)
+    assert payload["job_execution_evidence"]["disposition"] == "superseded"
+    assert payload["job_execution_evidence"]["runs"] == []
+    assert payload["observation"]["availability"] == "superseded"
+    assert payload["provider_facts"] == []
+    assert payload["gate_pass_eligible"] is False
+    assert "HTTP 403 reproduced" not in prompt
+    assert result.findings == []
+
+
+def test_new_native_attempt_during_download_discards_previous_attempt_output(tmp_path: Path) -> None:
+    api = NativeCI()
+    api.on_download = lambda: api.run_override.update(run_attempt=2)
+    _, prompt, _ = _review(api, tmp_path)
+    payload = _payload(prompt)
+    evidence = payload["job_execution_evidence"]
+    assert evidence["disposition"] == "superseded"
+    assert evidence["runs"] == []
+    assert "identity mismatch" in evidence["diagnostic"]
+    assert payload["provider_facts"] == []
+    assert payload["gate_pass_eligible"] is False
+    assert payload["observation"]["availability"] == "superseded"
+    assert "HTTP 403 reproduced" not in prompt
+
+
+def test_unavailable_log_is_diagnostic_without_fabricated_finding(tmp_path: Path) -> None:
+    api = NativeCI()
+    api.log_error = True
+    result, prompt, _ = _review(api, tmp_path)
+    job = _payload(prompt)["job_execution_evidence"]["runs"][0]["jobs"][0]
+    assert job["disposition"] == "unavailable"
+    assert job["log"] == ""
+    assert result.result == "INCONCLUSIVE"
+    assert result.findings == []
+
+
+def test_log_excerpts_are_redacted_and_explicitly_truncated(tmp_path: Path) -> None:
+    api = NativeCI()
+    api.log = "ghp_secretforredaction\n" + "actual output " * 1000
+    _, prompt, _ = _review(api, tmp_path)
+    job = _payload(prompt)["job_execution_evidence"]["runs"][0]["jobs"][0]
+    assert job["disposition"] == "truncated"
+    assert len(job["log"]) == 4000
+    assert job["log"].startswith("[REDACTED]")
+    assert "ghp_secretforredaction" not in prompt
+
+
+def test_target_correction_recollects_new_observation_and_attempt(tmp_path: Path) -> None:
+    api = NativeCI()
+    requested = json.loads(RESPONSE)
+    requested["dynamic_check_requested"] = "run environment tests"
+    _, prompt, manager = _review(api, tmp_path, response=json.dumps(requested), correction=True)
+    correction_prompt = manager.continue_session.call_args.args[1]
+    initial = _payload(prompt)["job_execution_evidence"]
+    corrected = _payload(correction_prompt, correction=True)["job_execution_evidence"]
+    assert initial["runs"][0]["run_attempt"] == 1
+    assert corrected["runs"][0]["run_attempt"] == 2
+    assert corrected["observation_cycle"] != initial["observation_cycle"]
+    assert corrected["runs"][0]["jobs"][0]["log"] == "New attempt provides fresh execution output"
+    assert "HTTP 403 reproduced" not in correction_prompt
+
+
+def test_catalog_limits_retain_metadata_and_identify_omitted_logs() -> None:
+    api = NativeCI()
+    api.jobs.extend({**api.jobs[0], "id": 100 + index} for index in range(1, 30))
+    limits = CIReviewEvidenceLimits(max_jobs_per_run=3, max_logs=1, max_log_characters=12)
+    with ci_read_phase("catalog-budgets"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD, limits=limits)
+    assert evidence.runs[0].omitted_job_count == 27
+    assert len(evidence.runs[0].jobs) == 3
+    assert [job.disposition for job in evidence.runs[0].jobs] == ["truncated", "omitted", "omitted"]
+    assert api.downloads == [100]
+
+
+def test_incomplete_job_catalog_is_not_presented_as_empty_complete() -> None:
+    api = NativeCI()
+    api.catalog_total = 5
+    with ci_read_phase("incomplete-catalog"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD)
     assert evidence.disposition == "partial"
-    assert evidence.runs[0].disposition == "rejected:native_run_identity_mismatch"
-    assert evidence.runs[0].jobs == ()
+    assert evidence.runs[0].omitted_job_count is None
+    assert "incomplete native job catalog" in evidence.runs[0].diagnostic
+    assert api.downloads == []
 
 
-def test_collection_reports_log_truncation_and_stale_observation() -> None:
-    current = snapshot()
-    client = NativeClient(NativeAPI(run_head=current.subject.head_sha, log="x" * 20_000))
-    collected = collect_ci_review_evidence(current, client)
-    job = collected.runs[0].jobs[0]
-    assert job.log_disposition == "truncated"
-    assert job.omitted_log_chars == 12_000
-    assert len(job.log) == 8_000
-
-    status = GitHubActionsStatusResult(success=True, ids=[10], observation=current)
-    stale = GitHubActionsStatusResult(success=True, ids=[11], observation=snapshot(attempt=3))
-    rendered = json.loads(_collect_adversarial_ci_evidence(status, client, lambda: stale))
-    assert rendered["native_job_execution"]["disposition"] == "superseded:observation_changed_during_collection"
-    assert rendered["native_job_execution"]["runs"] == []
+def test_job_archive_is_read_with_decompression_budget() -> None:
+    api = NativeCI()
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("step.txt", "verification output\n" * 1000)
+    api.log = data.getvalue()
+    with ci_read_phase("archive-budget"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_log_bytes=500))
+    job = evidence.runs[0].jobs[0]
+    assert job.disposition == "truncated"
+    assert len(job.log.encode("utf-8")) == 500
 
 
-def test_unavailable_log_retains_native_job_catalog() -> None:
-    current = snapshot()
-    api = NativeAPI(run_head=current.subject.head_sha)
-
-    def unavailable(**kwargs: object) -> str:
-        raise RuntimeError("provider unavailable")
-
-    api.actions.download_job_logs_for_workflow_run = unavailable
-    evidence = collect_ci_review_evidence(current, NativeClient(api))
-
-    assert evidence.runs[0].jobs[0].name == "environment tests"
-    assert evidence.runs[0].jobs[0].log_disposition == "unavailable:RuntimeError"
-    assert "named-test success" in json.loads(format_ci_review_evidence(evidence))["authority_notice"]
+def test_mismatched_admitted_subject_does_not_read_provider() -> None:
+    api = NativeCI()
+    with ci_read_phase("subject-mismatch"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        observation = replace(status.observation, subject=replace(status.observation.subject, pr_number=8))
+        evidence = collect_ci_review_evidence(api, observation, REPOSITORY, 7, HEAD)
+    assert evidence.disposition == "mismatched"
+    assert api.run_reads == 0
+    assert api.downloads == []
 
 
-def test_invalidation_with_identical_facts_fences_old_logs() -> None:
-    current = snapshot()
-    status = GitHubActionsStatusResult(success=True, ids=[10], observation=current)
-    refreshed = GitHubActionsStatusResult(success=True, ids=[10], observation=replace(current, invalidation_epoch=4))
-    result = json.loads(_collect_adversarial_ci_evidence(status, NativeClient(NativeAPI(run_head=current.subject.head_sha)), lambda: refreshed))
-    assert result["native_job_execution"]["disposition"] == "superseded:observation_changed_during_collection"
-    assert result["native_job_execution"]["runs"] == []
+class MultiWorkflowCI(NativeCI):
+    """Representative CI shape: earlier workflows, then a 69-job workflow."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.run["path"] = ".github/workflows/ci.yml"
+        self.jobs = [{**self.jobs[0], "id": 100 + index, "name": f"Guard check {index}"} for index in range(69)]
+        self.jobs[21]["name"] = "e2e-test / Verify bounded direct-runner OS acquisition"
+        self.other_runs = [{**self.run, "id": 20 + index, "workflow_id": 30 + index, "path": f".github/workflows/0{index}-guard.yml"} for index in range(3)]
+
+    def list_workflow_runs_for_repo(self, *args: object, **kwargs: object) -> dict[str, object]:
+        return {"workflow_runs": [*self.other_runs, dict(self.run)]}
+
+    def __call__(self, path: str, *, verb: str, query: dict[str, int] | None = None) -> dict[str, object]:
+        for run in self.other_runs:
+            run_path = f"/repos/{REPOSITORY}/actions/runs/{run['id']}"
+            if path == run_path:
+                return run
+            if path == f"{run_path}/attempts/1/jobs":
+                return {"total_count": 1, "jobs": [{**self.jobs[0], "id": 1000 + run["id"], "run_id": run["id"], "name": "Unrelated guard"}]}
+        return super().__call__(path, verb=verb, query=query)
 
 
-def test_failed_downloads_consume_the_download_budget() -> None:
-    current = snapshot()
-    api = NativeAPI(run_head=current.subject.head_sha)
-    original = api.__call__
-
-    class ManyJobs(NativeAPI):
-        def __call__(self, path: str, verb: str = "GET", query: object = None) -> dict[str, object]:
-            result = original(path, verb, query)
-            if path.endswith("/jobs"):
-                job = result["jobs"][0]
-                return {"jobs": [dict(job, id=i) for i in range(20)], "total_count": 20}
-            return result
-
-    provider = ManyJobs(run_head=current.subject.head_sha)
-    attempts = []
-
-    def unavailable(**kwargs: object) -> str:
-        attempts.append(kwargs)
-        raise RuntimeError("unavailable")
-
-    provider.actions.download_job_logs_for_workflow_run = unavailable
-    evidence = collect_ci_review_evidence(current, NativeClient(provider))
-    assert len(attempts) == 12
-    assert evidence.runs[0].jobs[12].log_disposition == "not_downloaded:budget"
+def test_context_hints_reach_late_native_job_after_cataloging_all_runs(tmp_path: Path) -> None:
+    api = MultiWorkflowCI()
+    context = _context()
+    context.all_changed_files = ["scripts/direct-runner-os-acquisition.sh"]
+    context.issue_requirements[0] = IssueRequirement("#1/REQ-001", "Direct-runner OS acquisition must stop when required dependencies cannot be acquired")
+    _, prompt, _ = _review(api, tmp_path, context=context)
+    evidence = _payload(prompt)["job_execution_evidence"]
+    assert len(evidence["runs"]) == 4
+    workflow = next(run for run in evidence["runs"] if run["run_id"] == "10")
+    assert workflow["omitted_job_count"] == 44
+    assert len(workflow["jobs"]) == 25
+    assert api.downloads[0] == 121
+    assert len(api.downloads) == 8
+    assert workflow["jobs"][21]["log"] == api.log
+    assert all(fact["successful_test_targets"] == [] for fact in _payload(prompt)["provider_facts"] if "successful_test_targets" in fact)
 
 
-def test_incomplete_or_rejected_catalog_is_not_reported_complete() -> None:
-    current = snapshot()
-    api = NativeAPI(run_head=current.subject.head_sha)
-    original = api.__call__
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_large_native_text_retains_actual_source_tail_before_both_budgets(tmp_path: Path, as_bytes: bool) -> None:
+    api = NativeCI()
+    log = "SOURCE START ghp_secretforredaction\n" + "runner setup output\n" * 20000 + "\nFINAL REQUIRED ACQUISITION RESULT"
+    api.log = log.encode("utf-8") if as_bytes else log
+    _, prompt, _ = _review(api, tmp_path)
+    job = _payload(prompt)["job_execution_evidence"]["runs"][0]["jobs"][0]
+    assert job["disposition"] == "truncated"
+    assert job["log_excerpt_scope"] == "source_head_and_tail"
+    assert job["log"].startswith("SOURCE START [REDACTED]")
+    assert job["log"].endswith("FINAL REQUIRED ACQUISITION RESULT")
+    assert "OUTPUT OMITTED BY EVIDENCE BUDGET" in job["log"]
+    assert len(job["log"]) == 4000
+    assert "ghp_secretforredaction" not in prompt
 
-    class PartialJobs(NativeAPI):
-        def __call__(self, path: str, verb: str = "GET", query: object = None) -> dict[str, object]:
-            result = original(path, verb, query)
-            if path.endswith("/jobs"):
-                result["total_count"] = 2
-                result["jobs"][0]["run_id"] = 11
-            return result
 
-    evidence = collect_ci_review_evidence(current, NativeClient(PartialJobs(run_head=current.subject.head_sha)))
-    assert evidence.disposition == "partial"
-    assert evidence.runs[0].omitted_jobs == 2
-    assert evidence.runs[0].jobs == ()
+def test_unavailable_ci_log_does_not_override_independently_demonstrated_defect(tmp_path: Path) -> None:
+    api = NativeCI()
+    api.log_error = True
+    response = json.dumps(
+        {
+            "result": "NEEDS_FIX",
+            "summary": "The required dependency can be silently excluded.",
+            "findings": [
+                {
+                    "finding_identity": "required-dependency-excluded",
+                    "correction_identity": "required-dependency-exclusion",
+                    "violated_requirement": "Dependency acquisition must be safe",
+                    "reachability": "The ordinary acquisition path accepts the configured required package.",
+                    "required_behavior": "Stop if a required dependency cannot be acquired.",
+                    "actual_behavior": "The exclusion branch silently omits the required package and returns success.",
+                    "counterexample": "A required package returns HTTP 403; the branch removes it from the install list and returns 0.",
+                    "anchor_path": "scripts/acquire.sh",
+                    "anchor_line": 20,
+                    "evidence": "The unconditional exclusion branch at scripts/acquire.sh:20-24 returns exit 0 after deleting the required package from the install list.",
+                    "evidence_classification": "DEMONSTRATED",
+                    "requirement_id": "#1/REQ-001",
+                }
+            ],
+            "requirement_coverage": [{"requirement_id": "#1/REQ-001", "status": "VIOLATED", "evidence": "The required package is removed by the current unconditional branch."}],
+        }
+    )
+    result, prompt, _ = _review(api, tmp_path, response=response)
+    assert _payload(prompt)["job_execution_evidence"]["runs"][0]["jobs"][0]["disposition"] == "unavailable"
+    assert result.result == "NEEDS_FIX"
+    assert len(result.findings) == 1
+    assert "silently omits" in result.findings[0].actual_behavior
+
+
+def test_byte_boundaries_drop_secret_fragments_before_redaction() -> None:
+    api = NativeCI()
+    api.log = "safe start\nsk-" + "A" * 48 + "\n" + "middle\n" * 100 + "sk-" + "B" * 48 + "\nsafe end"
+    with ci_read_phase("secret-boundary"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_log_bytes=100))
+    job = evidence.runs[0].jobs[0]
+    assert job.disposition == "truncated"
+    assert job.log.startswith("safe start\n")
+    assert job.log.endswith("safe end")
+    assert "AAAA" not in job.log
+    assert "BBBB" not in job.log
+    assert "sk-" not in job.log
+
+
+def test_archive_prefix_drops_partial_secret_boundary_line() -> None:
+    api = NativeCI()
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("step.txt", "safe\n" + "x" * 475 + "\nsk-" + "A" * 48 + "\n" + "more output\n" * 1000)
+    api.log = data.getvalue()
+    with ci_read_phase("archive-secret-boundary"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_log_bytes=500))
+    job = evidence.runs[0].jobs[0]
+    assert job.disposition == "truncated"
+    assert job.log_excerpt_scope == "archive_prefix; source tail unavailable"
+    assert "AAAA" not in job.log
+    assert "sk-" not in job.log
+
+
+def test_conflicting_native_run_before_log_admission_suppresses_aggregate(tmp_path: Path) -> None:
+    api = NativeCI()
+    api.run_override["run_attempt"] = 2
+    _, prompt, _ = _review(api, tmp_path)
+    payload = _payload(prompt)
+    assert payload["job_execution_evidence"]["disposition"] == "superseded"
+    assert payload["provider_facts"] == []
+    assert payload["gate_pass_eligible"] is False
+    assert api.downloads == []
+
+
+def test_hint_context_preserves_late_spec_and_adjacent_summary_before_cleanup(tmp_path: Path) -> None:
+    api = NativeCI()
+    test_path = "env-direct-runner-os-acquisition-5921b0ad.spec.ts"
+    api.log = (
+        "SOURCE BEGIN\n"
+        + "runner bootstrap\n" * 25000
+        + f"{test_path} (11 tests | 5 skipped)\n"
+        + "required packages are acquired and an independent browser actually executes\n"
+        + "nonroot Playwright acquisition closes its tee pipeline within the budget\n"
+        + "Test Files 1 passed (1)\nTests 6 passed | 5 skipped (11)\n"
+        + "actions/checkout credential cleanup\n" * 500
+        + "SOURCE END\n"
+    )
+    context = _context()
+    context.changed_tests = [test_path]
+    context.all_changed_files = [test_path]
+    _, prompt, _ = _review(api, tmp_path, context=context)
+    payload = _payload(prompt)
+    job = payload["job_execution_evidence"]["runs"][0]["jobs"][0]
+    assert job["disposition"] == "truncated"
+    assert job["log_excerpt_scope"] == "source_head_tail_and_hint_context"
+    assert job["log"].startswith("SOURCE BEGIN")
+    assert job["log"].endswith("SOURCE END\n")
+    assert test_path in job["log"]
+    assert "nonroot Playwright acquisition closes its tee pipeline" in job["log"]
+    assert "Tests 6 passed | 5 skipped" in job["log"]
+    assert job["log"].count("OUTPUT OMITTED BY EVIDENCE BUDGET") >= 2
+    assert len(job["log"]) <= 4000
+    assert payload["provider_facts"][0]["successful_test_targets"] == []
