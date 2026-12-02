@@ -12,6 +12,14 @@ availability and these limits. Python starts in the admitted repository, with
 the checkout on `PYTHONPATH`, so committed target code is loaded from that exact
 checkout rather than an unrelated installed copy.
 
+Repositories can replace the default through the normal application configuration
+precedence with `[[adversarial_validation.temporary_program_runtimes]]`. Every
+entry declares a distinct `runtime_id`, fixed command-name `executable`, fixed
+`arguments`, literal source `suffix`, and positive `timeout_seconds`,
+`max_source_bytes`, and `max_output_bytes`. An explicit empty array disables
+temporary programs; malformed selected configuration fails closed rather than
+falling back to Python.
+
 Each execution receives a unique invocation directory and source digest. Before
 launch, the controller verifies the admitted Git HEAD. The existing invocation
 supervisor installs the Linux no-edit policy: only that invocation's disposable

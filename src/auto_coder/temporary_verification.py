@@ -94,7 +94,38 @@ class TemporaryProgramEvidence:
 
 def default_temporary_runtimes() -> tuple[TemporaryRuntimeProfile, ...]:
     """The conservative production runtime profile."""
-    return (TemporaryRuntimeProfile("python", "python3", ("-I",)),)
+    bootstrap = "import os,runpy,sys;sys.path.insert(0,os.getcwd());runpy.run_path(sys.argv[1],run_name='__main__')"
+    return (TemporaryRuntimeProfile("python", "python3", ("-I", "-c", bootstrap)),)
+
+
+def parse_temporary_runtime_profiles(value: object) -> tuple[TemporaryRuntimeProfile, ...]:
+    """Parse the repository-scoped fixed runtime allow-list."""
+    if not isinstance(value, list):
+        raise ValueError("adversarial_validation.temporary_program_runtimes must be an array of tables")
+    fields = {"runtime_id", "executable", "arguments", "suffix", "timeout_seconds", "max_source_bytes", "max_output_bytes"}
+    profiles: list[TemporaryRuntimeProfile] = []
+    names: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, dict) or set(entry) != fields:
+            raise ValueError("temporary program runtime has unknown or missing configuration fields")
+        runtime_id = entry["runtime_id"]
+        executable = entry["executable"]
+        arguments = entry["arguments"]
+        suffix = entry["suffix"]
+        limits = (entry["timeout_seconds"], entry["max_source_bytes"], entry["max_output_bytes"])
+        if not isinstance(runtime_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", runtime_id) or runtime_id in names:
+            raise ValueError("temporary program runtimes require distinct normalized IDs")
+        if not isinstance(executable, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]+", executable):
+            raise ValueError("temporary program executable must be a fixed command name")
+        if not isinstance(arguments, list) or any(not isinstance(item, str) or not item or any(ord(char) < 32 for char in item) for item in arguments):
+            raise ValueError("temporary program arguments must be fixed nonempty strings")
+        if not isinstance(suffix, str) or not re.fullmatch(r"\.[A-Za-z0-9_.-]+", suffix):
+            raise ValueError("temporary program suffix must be a literal filename suffix")
+        if any(type(limit) is not int or limit <= 0 for limit in limits):
+            raise ValueError("temporary program limits must be positive integers")
+        profiles.append(TemporaryRuntimeProfile(runtime_id, executable, tuple(arguments), suffix, *limits))
+        names.add(runtime_id)
+    return tuple(profiles)
 
 
 def parse_temporary_program_request(
@@ -230,7 +261,7 @@ def execute_temporary_program(
             binding.admitted_head,
             binding.requirement_snapshot,
             binding.validation_snapshot,
-            str(source_path.relative_to(root)) if source_path.is_relative_to(root) else source_path.name,
+            str(source_path),
             argv,
             started_at,
             completed_at,

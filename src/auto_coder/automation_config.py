@@ -14,6 +14,7 @@ from .pr_repair_dispatch import PRRepairResult
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .temporary_verification import TemporaryRuntimeProfile
     from .validation_runners import ValidationRunnerProfile
 
 logger = get_logger(__name__)
@@ -87,6 +88,8 @@ class AutomationConfig:
     CI_CANCELLATION_RECOVERY: "tuple[RecoveryPolicy, ...]" = ()
     VALIDATION_RUNNER_PROFILES: "tuple[ValidationRunnerProfile, ...] | None" = None
     VALIDATION_RUNNER_CONFIGURATION_ERROR: Optional[str] = None
+    TEMPORARY_PROGRAM_RUNTIMES: "tuple[TemporaryRuntimeProfile, ...] | None" = None
+    TEMPORARY_PROGRAM_CONFIGURATION_ERROR: Optional[str] = None
 
     # Label prompt mappings for label-based issue/PR processing
     # Maps labels to prompt template keys
@@ -255,6 +258,7 @@ class AutomationConfig:
             get_max_concurrent_implementations_from_config,
             get_pr_allowlist_from_config,
             get_pr_repair_max_failed_corrections,
+            get_temporary_program_runtimes_from_config,
             get_validation_concurrency_from_config,
             get_validation_runner_profiles_from_config,
         )
@@ -271,6 +275,13 @@ class AutomationConfig:
             # Python runner after the operator supplied invalid profiles.
             object.__setattr__(self, "VALIDATION_RUNNER_PROFILES", ())
             object.__setattr__(self, "VALIDATION_RUNNER_CONFIGURATION_ERROR", str(exc))
+        try:
+            runtimes = get_temporary_program_runtimes_from_config(repo_name=effective_repo)
+            object.__setattr__(self, "TEMPORARY_PROGRAM_RUNTIMES", runtimes)
+            object.__setattr__(self, "TEMPORARY_PROGRAM_CONFIGURATION_ERROR", None)
+        except ValueError as exc:
+            object.__setattr__(self, "TEMPORARY_PROGRAM_RUNTIMES", ())
+            object.__setattr__(self, "TEMPORARY_PROGRAM_CONFIGURATION_ERROR", str(exc))
 
         object.__setattr__(self, "JULES_WAIT_TIMEOUT_HOURS", get_jules_wait_timeout_hours_from_config(repo_name=effective_repo))
         object.__setattr__(self, "JULES_PR_CI_TIMEOUT_HOURS", get_jules_pr_ci_timeout_hours_from_config(repo_name=effective_repo))

@@ -18,6 +18,7 @@ from .logger_config import get_logger
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .temporary_verification import TemporaryRuntimeProfile
     from .validation_runners import ValidationRunnerProfile
 
 # Define implementation-required options for each backend type. Codex execution
@@ -2257,11 +2258,29 @@ def get_validation_runner_profiles_from_config(
     section = data.get("adversarial_validation", {})
     if not isinstance(section, dict):
         raise ValueError("[adversarial_validation] must be a TOML table")
-    if set(section) - {"runner_profiles", "max_reviews", "max_validations", "max_attempts", "max_count"}:
+    if set(section) - {"runner_profiles", "temporary_program_runtimes", "max_reviews", "max_validations", "max_attempts", "max_count"}:
         raise ValueError("[adversarial_validation] contains unknown configuration fields")
     if "runner_profiles" not in section:
         return None
     return parse_validation_runner_profiles(section["runner_profiles"])
+
+
+def get_temporary_program_runtimes_from_config(
+    config_path: Optional[str] = None,
+    repo_name: Optional[str] = None,
+) -> "tuple[TemporaryRuntimeProfile, ...] | None":
+    """Read strict temporary-program runtimes through application config precedence."""
+    from .temporary_verification import parse_temporary_runtime_profiles
+
+    data = load_app_config_data(config_path=config_path, repo_name=repo_name, strict=True)
+    section = data.get("adversarial_validation", {})
+    if not isinstance(section, dict):
+        raise ValueError("[adversarial_validation] must be a TOML table")
+    if set(section) - {"runner_profiles", "temporary_program_runtimes", "max_reviews", "max_validations", "max_attempts", "max_count"}:
+        raise ValueError("[adversarial_validation] contains unknown configuration fields")
+    if "temporary_program_runtimes" not in section:
+        return None
+    return parse_temporary_runtime_profiles(section["temporary_program_runtimes"])
 
 
 def get_github_action_log_max_length_from_config(
