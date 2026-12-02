@@ -112,6 +112,10 @@ def test_process_issues_only_passes_configured_cloud_mode(mode):
         )
 
     assert result.exit_code == 0
+    assert "Jules mode" not in result.output
+    assert "Cloud mode" in result.output
+    if not resume:
+        assert "codex-cloud-spark" in result.output
     cloud_mode.assert_called_once_with(repo_name=repo_name)
     if resume:
         prerequisites.assert_not_called()

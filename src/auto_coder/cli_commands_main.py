@@ -271,7 +271,7 @@ def process_issues(
     logger.info(f"Auto-merge: {auto_merge}")
     logger.info(f"Auto-merge Dependabot PRs: {auto_merge_dependabot_prs}")
     logger.info(f"Force clean before checkout: {force_clean_before_checkout}")
-    logger.info(f"Jules mode: {configured_cloud_mode}")
+    logger.info(f"Cloud mode: {configured_cloud_mode}")
 
     # Configure engine behavior flags
     engine_config = AutomationConfig()
@@ -290,7 +290,7 @@ def process_issues(
         summary["Model"] = primary_model
     summary.update(
         {
-            "Jules mode": configured_cloud_mode,
+            "Cloud mode": configured_cloud_mode,
             "Disable labels": disable_labels,
             "Main update before fixes": policy_str,
             "Ignore Dependabot PRs": ignore_dependabot_prs,
@@ -308,7 +308,7 @@ def process_issues(
     # The general and no-edit/message managers are synchronous prompt clients:
     # they are never the ordinary per-issue dispatcher (that reads the full
     # ordinary pool fresh from config and routes task-only remote candidates,
-    # such as Jules, straight to their own provider adapter). Building them
+    # straight to their own provider adapter). Building them
     # from the full ordinary pool would try to construct a synchronous client
     # for a task-only remote backend, and an all-remote ordinary policy would
     # fail bootstrap entirely even though no synchronous manager is needed to
