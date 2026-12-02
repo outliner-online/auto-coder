@@ -204,11 +204,13 @@ def observe_required_approval(
     token: str,
     identity: MergeOperationIdentity,
     reviewer_identity: str,
+    *,
+    observation_api: Any | None = None,
 ) -> AdapterResult:
     """Read the current approval gate without rewriting legacy settlement."""
     operation = _require_operation(store, identity)
     owner, repo = _owner_repo(identity)
-    api = get_ghapi_client(token)
+    api = observation_api or get_ghapi_client(token)
     try:
         existing = _find_valid_approval(
             api,
@@ -345,6 +347,7 @@ def attempt_approval(
     identity: MergeOperationIdentity,
     *,
     sender_binding: EffectSenderBinding | None = None,
+    observation_api: Any | None = None,
     new_effect_authorizer: Optional[Callable[[], None]] = None,
 ) -> AdapterResult:
     """Perform one approval attempt: reserve, check-then-post, record (REQ-002/003/004/005)."""
@@ -355,10 +358,11 @@ def attempt_approval(
 
     attempt_id, generation = reservation.attempt_id, reservation.generation
     owner, repo = _owner_repo(identity)
-    api = get_ghapi_client(token)
+    mutation_api = get_ghapi_client(token)
+    read_api = observation_api or mutation_api
 
     try:
-        existing = _find_valid_approval(api, owner, repo, identity.pr_number, operation.expected_head_sha, operation.reviewer_identity)
+        existing = _find_valid_approval(read_api, owner, repo, identity.pr_number, operation.expected_head_sha, operation.reviewer_identity)
     except Exception as exc:  # noqa: BLE001 - classified by _dispatch_mutation_failure
         return _dispatch_mutation_failure(store, identity, EffectName.APPROVAL, attempt_id, generation, exc, operation)
 
@@ -373,7 +377,7 @@ def attempt_approval(
 
     _authorize_new_effect(store, identity, EffectName.APPROVAL, attempt_id, generation, new_effect_authorizer)
     try:
-        response = api.pulls.create_review(owner, repo, identity.pr_number, event="APPROVE", commit_id=operation.expected_head_sha)
+        response = mutation_api.pulls.create_review(owner, repo, identity.pr_number, event="APPROVE", commit_id=operation.expected_head_sha)
     except Exception as exc:  # noqa: BLE001 - classified by _dispatch_mutation_failure
         return _dispatch_mutation_failure(store, identity, EffectName.APPROVAL, attempt_id, generation, exc, operation)
 
@@ -445,6 +449,7 @@ def reconcile_approval(
     identity: MergeOperationIdentity,
     *,
     reviewer_identity: Optional[str] = None,
+    observation_api: Any | None = None,
 ) -> AdapterResult:
     """Resolve a delivery_unknown approval via a fresh, explicit read-only check (REQ-003/004/007).
 
@@ -461,7 +466,7 @@ def reconcile_approval(
         return AdapterResult(AdapterOutcomeKind.NO_RECONCILIATION_NEEDED, operation)
 
     owner, repo = _owner_repo(identity)
-    api = get_ghapi_client(token)
+    api = observation_api or get_ghapi_client(token)
     try:
         existing = _find_valid_approval(
             api,
@@ -482,7 +487,13 @@ def reconcile_approval(
     return _record_correlated_completion(store, identity, EffectName.APPROVAL, effect.attempt_id, effect.generation, receipt, operation, reason="state_observation")
 
 
-def reconcile_merge(store: MergeOperationStore, token: str, identity: MergeOperationIdentity) -> AdapterResult:
+def reconcile_merge(
+    store: MergeOperationStore,
+    token: str,
+    identity: MergeOperationIdentity,
+    *,
+    observation_api: Any | None = None,
+) -> AdapterResult:
     """Resolve a delivery_unknown merge via a fresh, authoritative PR read (REQ-005/007/008).
 
     Confirms via a fresh ``GET /pulls/{number}``: ``merged=true``, the PR's
@@ -501,7 +512,7 @@ def reconcile_merge(store: MergeOperationStore, token: str, identity: MergeOpera
         return AdapterResult(AdapterOutcomeKind.NO_RECONCILIATION_NEEDED, operation)
 
     owner, repo = _owner_repo(identity)
-    api = get_ghapi_client(token)
+    api = observation_api or get_ghapi_client(token)
     try:
         pr_info = api.pulls.get(owner, repo, identity.pr_number)
     except Exception as exc:  # noqa: BLE001 - the reconciliation read itself is inconclusive

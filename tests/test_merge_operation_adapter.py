@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -132,6 +132,41 @@ def test_app_bound_approval_requires_exact_response_author(tmp_path, login):
     assert effect.receipt is None
     assert effect.sender_binding == reviewer_binding(identity).canonical()
     assert len(calls["create_review"]) == 1
+
+
+def test_approval_reads_use_operational_api_while_mutation_uses_reviewer_token(tmp_path):
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+    operational_api = MagicMock()
+    operational_api.pulls.list_reviews.return_value = []
+    reviewer_api = MagicMock()
+    reviewer_api.pulls.create_review.return_value = approval_review(
+        10,
+        "auto-coder[bot]",
+        "APPROVED",
+        "deadbeef",
+    )
+
+    with patch.object(
+        merge_operation_adapter,
+        "get_ghapi_client",
+        return_value=reviewer_api,
+    ) as mutation_client:
+        result = attempt_approval(
+            store,
+            "reviewer-token",
+            identity,
+            sender_binding=reviewer_binding(identity),
+            observation_api=operational_api,
+        )
+
+    assert result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    operational_api.pulls.list_reviews.assert_called_once()
+    operational_api.pulls.create_review.assert_not_called()
+    mutation_client.assert_called_once_with("reviewer-token")
+    reviewer_api.pulls.list_reviews.assert_not_called()
+    reviewer_api.pulls.create_review.assert_called_once()
 
 
 def routing_handler(*, on_list_reviews=None, on_create_review=None, on_merge=None, on_get_pr=None):

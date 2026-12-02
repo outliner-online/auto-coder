@@ -12668,9 +12668,12 @@ def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> Non
     """Settle already-sent receipts without authorizing another mutation."""
     from .merge_operation_adapter import reconcile_approval, reconcile_merge
     from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .util.gh_cache import GitHubClient as SharedGitHubClient
+    from .util.gh_cache import get_ghapi_client
 
     store = get_merge_operation_store()
     identity = MergeOperationIdentity("https://api.github.com", repo_name, pr_number)
+    operational_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}) if isinstance(client, SharedGitHubClient) else get_ghapi_client(client.token)
     current = store.get(identity)
     if current is None:
         return
@@ -12681,10 +12684,11 @@ def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> Non
             credential.token,
             identity,
             reviewer_identity=credential.bot_login,
+            observation_api=operational_api,
         )
     current = store.get(identity)
     if current is not None and current.effect(EffectName.MERGE).state is EffectState.DELIVERY_UNKNOWN:
-        reconcile_merge(store, client.token, identity)
+        reconcile_merge(store, client.token, identity, observation_api=operational_api)
 
 
 def _merge_pr(
@@ -12858,9 +12862,10 @@ def _merge_pr(
                         mutation_token,
                         identity,
                         reviewer_identity=reviewer_credential.bot_login,
+                        observation_api=api,
                     )
             elif effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
-                return reconcile_fn(store, mutation_token, identity)
+                return reconcile_fn(store, mutation_token, identity, observation_api=api)
             _authorize_new_merge_effect()
             if effect_name is EffectName.MERGE and isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
                 controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
@@ -12881,6 +12886,7 @@ def _merge_pr(
                 mutation_token,
                 identity,
                 sender_binding=sender_binding,
+                **({"observation_api": api} if effect_name is EffectName.APPROVAL else {}),
                 new_effect_authorizer=_authorize_new_merge_effect,
             )
 
@@ -12926,10 +12932,17 @@ def _merge_pr(
                         reviewer_credential.token,
                         identity,
                         reviewer_credential.bot_login,
+                        observation_api=api,
                     )
                 else:
                     approval_result = _advance(EffectName.APPROVAL, attempt_approval, reconcile_approval)
                 if not _confirms_invocation_effect(approval_result, EffectName.APPROVAL):
+                    if approval_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED):
+                        return AdapterResult(
+                            AdapterOutcomeKind.SUPERSEDED,
+                            approval_result.operation,
+                            reason="uncorrelated_approval_completion",
+                        )
                     return approval_result
             merge_result = _advance(EffectName.MERGE, attempt_merge, reconcile_merge)
             if merge_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and not _confirms_invocation_effect(merge_result, EffectName.MERGE):
