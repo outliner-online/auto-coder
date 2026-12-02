@@ -2715,11 +2715,33 @@ The legacy `Codex Cloud Feedback` log uses the same receipt-limited wording and
 facts. The generic mounted detail view renders the new stage and evidence without
 changing the structured schema or renderer.
 
-Run `bash scripts/test.sh --ci-tests-only tests/test_ci_repair_feedback.py
- tests/test_codex_cloud_pr_ci_flow.py`. The native regression drives fresh CI
-observation, actual continuation/journal/accounting, and the mounted detail view;
-it distinguishes new same-head failures from stable evidence replay and confirms
-that indeterminate ownership and cancellation-only evidence cannot start work.
+A bounded recovery after a causally verified failed Codex CI execution uses that
+same production stage with `effect=failed-execution-recovery` and label
+`CI failed-execution recovery`. `ci_request_identity` remains the canonical CI
+request, while `native_request_identity`, `recovery_of`, and `failed_turn_id`
+identify its separately journaled recovery. `new_request_sent` distinguishes a
+newly accepted provider POST from reuse of an earlier receipt; neither value
+establishes execution progress. `attempt_started=null` and `ci_success=false`
+remain unchanged. Refused or indeterminate recovery is deferred and never emits
+an accepted delivery event. The mounted detail projection exposes these facts
+without changing its renderer or structured event schema.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_codex_ci_failed_execution_recovery.py
+ tests/test_ci_repair_feedback.py tests/test_codex_cloud_pr_ci_flow.py`. The native
+regressions drive fresh CI observation, actual continuation/journal/accounting,
+and the mounted detail view. They distinguish new same-head failures from stable
+evidence replay and one bounded recovery after a verified execution failure,
+including the usable-turn transport resolver, failed-branch history replacement,
+restart deduplication and final-boundary refusal. The new recovery journal retains
+the original failure witness for retirement; otherwise authorized later CI
+requests retain their own failed predecessors before replacing native history.
+These directly bound witnesses keep the original operation's historical target,
+while every new send needs fresh current-target authority. The failed execution
+ID remains distinct from the actual transport baseline, and neither proves
+recovery success. The latest accepted work still needs fresh native completion.
+Witness retention is internal accounting evidence and adds no dashboard event or
+new provider authority. Indeterminate ownership and cancellation-only evidence
+cannot start work.
 
 Normal and startup reclamation now consume that same reconstructed accounting,
 fresh Codex/PR observations, and guarded settlement certificates before removing

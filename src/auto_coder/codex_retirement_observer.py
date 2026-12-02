@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Optional
@@ -114,7 +115,87 @@ def _request_matches(turn: WhamTurn, request_id: str) -> bool:
     return values.get("request_id") == request_id or values.get("source_request_id") == request_id
 
 
-def _settlement(operation: CodexWorkOperation, task: Optional[WhamTask], turns: list[WhamTurn], *, repository: Optional[str] = None) -> Optional[OperationSettlementCertificate]:
+def _retained_failed_ci_settlement(
+    operation: CodexWorkOperation,
+    turns: list[WhamTurn],
+    repository: Optional[str],
+    owner: Optional[ImplementationOwner],
+    incarnation: Optional[str],
+) -> Optional[OperationSettlementCertificate]:
+    """Use one direct failure witness after native branch replacement.
+
+    Each new CI receipt retains only its directly observed failed predecessor.
+    A later continuation may prune the witness carrier too; its stored proof
+    still certifies that old failure. Every accepted operation needs its own
+    certificate, and the latest execution still requires fresh native evidence.
+    """
+    from .codex_cloud_client import _codex_followup_state_path, _followup_state_lock, _load_pending_followups
+
+    if repository is None or owner is None or owner.kind != "issue" or not incarnation or operation.task_id is None or not (operation.publication_complete and operation.tracking_complete):
+        return None
+    task_id = operation.task_id
+    canonical = operation.source_request_id
+    original_key = hashlib.sha256(f"{task_id}\0{canonical}".encode()).hexdigest()
+    try:
+        with _followup_state_lock:
+            records = _load_pending_followups(_codex_followup_state_path(repository))
+        original = records.get(original_key)
+        carriers = [(key, record) for key, record in records.items() if record.task_id == task_id and record.failed_ci_execution is not None and record.failed_ci_execution.source_identity == canonical]
+        if original is None or len(carriers) != 1:
+            return None
+        carrier_key, recovery = carriers[0]
+        proof = recovery.failed_ci_execution
+        if proof is None:
+            return None
+        canonical_carrier = bool(re.fullmatch(r"ci-repair:[0-9a-f]{64}", recovery.logical_identity))
+        bounded_recovery = bool(re.fullmatch(r"ci-repair:[0-9a-f]{64}", canonical) and recovery.logical_identity == canonical + ":failed-execution-recovery")
+        if not (canonical_carrier or bounded_recovery) or recovery.logical_identity == canonical or carrier_key != hashlib.sha256(f"{task_id}\0{recovery.logical_identity}".encode()).hexdigest():
+            return None
+        if (
+            original.task_id != task_id
+            or recovery.task_id != task_id
+            or original.logical_identity != canonical
+            or recovery.message_fingerprint == original.message_fingerprint
+            or (bounded_recovery and recovery.repair_head_sha != original.repair_head_sha)
+            or original.status != "delivered"
+            or recovery.status != "delivered"
+            or proof.source_identity != canonical
+            or proof.source_baseline != original.pre_send_turn_id
+            or proof.source_baseline != recovery.pre_send_turn_id
+            or proof.source_baseline != operation.causal_baseline
+            or proof.source_fingerprint != original.message_fingerprint
+            or proof.source_fingerprint != operation.request_fingerprint
+            or original.repair_repository != repository
+            or type(original.repair_issue_number) is not int
+            or original.repair_issue_number != owner.number
+            or original.repair_owner_incarnation != incarnation
+            or original.repair_pr_number != operation.handoff_pr_number
+        ):
+            return None
+        provenance = operation.send_provenance
+        if provenance is not None and (
+            provenance.fingerprint != original.message_fingerprint
+            or provenance.logical_identities != (canonical,)
+            or provenance.pr_number != original.repair_pr_number
+            or provenance.head_sha != original.repair_head_sha
+            or provenance.head_branch != original.repair_head_branch
+            or provenance.base_branch != original.repair_base_branch
+        ):
+            return None
+        binding = ("repair_repository", "repair_issue_number", "repair_owner_incarnation", "repair_pr_number", "repair_head_branch", "repair_base_branch")
+        if any(getattr(original, field) != getattr(recovery, field) for field in binding):
+            return None
+        identities = {turn.id for turn in turns}
+        if proof.user_turn_id in identities or proof.failed_turn_id in identities:
+            return None
+        # Do not recurse through or copy another witness. The carrier's own
+        # operation is independently checked by the owner-wide observation.
+        return OperationSettlementCertificate(operation.logical_operation_id, task_id, proof.failed_turn_id, proof.user_turn_id)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _settlement(operation: CodexWorkOperation, task: Optional[WhamTask], turns: list[WhamTurn], *, repository: Optional[str] = None, owner: Optional[ImplementationOwner] = None, incarnation: Optional[str] = None) -> Optional[OperationSettlementCertificate]:
     if operation.task_id is None or task is None or not operation.accepted or task.id != operation.task_id:
         return None
     current = task.current_assistant_turn
@@ -125,7 +206,7 @@ def _settlement(operation: CodexWorkOperation, task: Optional[WhamTask], turns: 
             return None
         completed = followup_completion(operation.task_id, operation.causal_baseline, operation.request_fingerprint, turns)
         if completed is None:
-            return None
+            return _retained_failed_ci_settlement(operation, turns, repository, owner, incarnation)
         user_id, assistant_id = completed
         if not (operation.publication_complete and operation.tracking_complete):
             from .pr_repair import observed_existing_pr_repair_target
@@ -237,7 +318,7 @@ def collect_codex_retirement_observation(
 
     certificates: list[OperationSettlementCertificate] = []
     for operation in accounting_snapshot.operations:
-        certificate = _settlement(operation, task_payloads.get(operation.task_id or ""), task_turns.get(operation.task_id or "", []), repository=repository)
+        certificate = _settlement(operation, task_payloads.get(operation.task_id or ""), task_turns.get(operation.task_id or "", []), repository=repository, owner=owner, incarnation=incarnation)
         if certificate is None:
             cancelled_before_delivery = operation.settled and operation.definite_non_delivery and not operation.accepted
             if not cancelled_before_delivery:

@@ -17,14 +17,14 @@ from auto_coder.ci_observation import CheckExecutionIdentity, CheckObservation, 
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.ci_repair_feedback import build_ci_repair_feedback
 from auto_coder.codex_cloud_client import CodexCloudClient, _codex_followup_state_path, _load_pending_followups
-from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDeliveryResult
+from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDeliveryResult, WhamTask, WhamTurn
 from auto_coder.codex_work_accounting import CodexWorkAccounting
 from auto_coder.execution_trace import Outcome, TraceCollector, get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from tests.test_ci_cancelled_timeout_evidence import TimeoutRepairAPI
 from tests.test_dashboard_observability import _mounted_detail
 from tests.test_legacy_review_source_evidence import ordinary  # noqa: F401
-from tests.test_scoped_review_followup import HEAD, PR, REPO
+from tests.test_scoped_review_followup import HEAD, PR, REPO, TASK
 
 pytestmark = pytest.mark.pr_repair_contract
 
@@ -39,6 +39,7 @@ def isolated_ci_feedback_runtime(tmp_path, monkeypatch):
 class NativeCITransport:
     """Control external REST facts without replacing either production CI reader."""
 
+    head_sha: str = HEAD
     failure_attempt: int = 1
     failure_check_id: int = 701
     has_failure: bool = True
@@ -55,23 +56,23 @@ class NativeCITransport:
         return self
 
     def list_workflow_runs_for_repo(self, owner: str, repo: str, **query: object) -> dict:
-        assert (owner, repo, query["head_sha"]) == ("owner", "repo", HEAD)
+        assert (owner, repo, query["head_sha"]) == ("owner", "repo", self.head_sha)
         assert query["page"] == 1
         self.reads.append("workflows")
         runs = [
-            {"id": 400, "workflow_id": 91, "run_attempt": 5, "head_sha": HEAD, "status": "completed", "conclusion": "cancelled", "name": "Interrupted source tests", "path": ".github/workflows/source.yml"},
+            {"id": 400, "workflow_id": 91, "run_attempt": 5, "head_sha": self.head_sha, "status": "completed", "conclusion": "cancelled", "name": "Interrupted source tests", "path": ".github/workflows/source.yml"},
         ]
         if self.has_failure:
-            runs.append({"id": 300, "workflow_id": 90, "run_attempt": self.failure_attempt, "head_sha": HEAD, "status": "completed", "conclusion": "failure", "name": self.failure_name, "path": ".github/workflows/tests.yml"})
+            runs.append({"id": 300, "workflow_id": 90, "run_attempt": self.failure_attempt, "head_sha": self.head_sha, "status": "completed", "conclusion": "failure", "name": self.failure_name, "path": ".github/workflows/tests.yml"})
         return {"workflow_runs": list(reversed(runs)) if self.reverse_order else runs}
 
     def list_for_ref(self, owner: str, repo: str, **query: object) -> dict:
-        assert (owner, repo, query["ref"]) == ("owner", "repo", HEAD)
+        assert (owner, repo, query["ref"]) == ("owner", "repo", self.head_sha)
         assert query["page"] == 1
         self.reads.append("checks")
-        checks = [{"id": 702, "app": {"id": 15368}, "head_sha": HEAD, "status": "completed", "conclusion": "cancelled", "name": "Interrupted tables shard"}]
+        checks = [{"id": 702, "app": {"id": 15368}, "head_sha": self.head_sha, "status": "completed", "conclusion": "cancelled", "name": "Interrupted tables shard"}]
         if self.has_failure:
-            checks.append({"id": self.failure_check_id, "app": {"id": 15368}, "head_sha": HEAD, "status": "completed", "conclusion": "failure", "name": self.failure_name})
+            checks.append({"id": self.failure_check_id, "app": {"id": 15368}, "head_sha": self.head_sha, "status": "completed", "conclusion": "failure", "name": self.failure_name})
         return {"check_runs": list(reversed(checks)) if self.reverse_order else checks}
 
 
@@ -101,6 +102,7 @@ class NativeCIRepairHarness:
 def native_ci_repair(ordinary, monkeypatch) -> NativeCIRepairHarness:
     _run, _old, _new, wham, github, incarnation = ordinary
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
+    wham.get_task.return_value = WhamTask(id=TASK, status="completed", latest_turn_status="completed", current_assistant_turn=WhamTurn(id=TASK + "~assttrn_1", role="assistant", status="completed"))
     github.token = "controlled-github-token"
     api = NativeCITransport()
     factory_calls: list[tuple[str, str, dict[str, str]]] = []
