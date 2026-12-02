@@ -1010,6 +1010,18 @@ class GitHubClient:
             return auth_provider.credential_for(repo_name, required_permissions)
         return ControllerCredential(self.token, "personal", repository=repo_name, permissions=tuple(sorted(required_permissions.items())), snapshot_id="legacy")
 
+    def configured_controller_app_id(self, repo_name: str) -> int | None:
+        """Return the configured controller App ID without minting a credential."""
+        from ..github_controller_auth import GitHubAppControllerAuth
+
+        auth_provider = getattr(self, "_auth_provider", None)
+        auth_repository = getattr(self, "_auth_repository", None)
+        if auth_provider is None or not isinstance(auth_provider, GitHubAppControllerAuth):
+            return None
+        if auth_repository is None or repo_name.casefold() != auth_repository.casefold():
+            raise RuntimeError("Controller client repository binding mismatch")
+        return auth_provider.config.app_id
+
     def api_for(
         self,
         repo_name: str,

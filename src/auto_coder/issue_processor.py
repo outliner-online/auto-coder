@@ -27,6 +27,8 @@ from .execution_trace import EventKind, Outcome, get_trace_collector
 from .git_branch import branch_context, extract_attempt_from_branch
 from .git_commit import commit_and_push_changes, git_push
 from .git_info import get_commit_log, get_current_branch
+from .github_app_reviewer import load_reviewer_app_config
+from .github_controller_auth import require_distinct_reviewer_app
 from .implementation_ownership import confirm_implementation_ownership
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
@@ -1540,13 +1542,6 @@ def _create_pr_for_issue(
 
         # Create PR using GhApi
         try:
-            if isinstance(github_client, GitHubClient):
-                api = github_client.api_for(repo_name, required_permissions={"pull_requests": "write", "issues": "write"})
-            else:
-                # Lightweight third-party/test adapters retain the historical
-                # explicit-token interface. Production controller clients are
-                # always GitHubClient instances and take the renewable route.
-                api = get_ghapi_client(github_client.token)
             owner, repo = repo_name.split("/")
 
             # Check if PR already exists
@@ -1559,6 +1554,22 @@ def _create_pr_for_issue(
                 logger.info(f"PR already exists for issue #{issue_number}: {pr_url}")
                 _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.COMPLETED, {"pr_number": pr_number, "pr_url": pr_url, "already_existed": True})
                 return f"PR already exists for issue #{issue_number}: {pr_url}"
+
+            if isinstance(github_client, GitHubClient):
+                controller_app_id = github_client.configured_controller_app_id(repo_name)
+                if controller_app_id is not None:
+                    reviewer_config = load_reviewer_app_config(repo_name=repo_name)
+                    require_distinct_reviewer_app(
+                        repo_name,
+                        int(reviewer_config.app_id),
+                        controller_app_id=controller_app_id,
+                    )
+                api = github_client.api_for(repo_name, required_permissions={"pull_requests": "write", "issues": "write"})
+            else:
+                # Lightweight third-party/test adapters retain the historical
+                # explicit-token interface. Production controller clients are
+                # always GitHubClient instances and take the renewable route.
+                api = get_ghapi_client(github_client.token)
 
             # Create the PR
             logger.info(f"Creating PR for issue #{issue_number} via GhApi: {pr_title}")

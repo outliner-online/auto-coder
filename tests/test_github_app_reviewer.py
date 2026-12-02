@@ -299,6 +299,36 @@ def test_missing_selected_key_does_not_fall_back_to_personal_key(tmp_path: Path)
     assert personal_key.read_text() == "synthetic-personal-key"
 
 
+def test_native_approval_refuses_same_controller_app_before_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_dir = tmp_path / ".auto-coder"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[github-app-auto-coder-controller]\n" "app_id = 9999\n" 'private_key_path = "~/.auto-coder/controller.pem"\n' "[github-app-auto-coder-reviewer]\n" 'app_id = "9999"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    client = RecordingClient([])
+    reviewer = GitHubAppReviewer(
+        ReviewerAppConfig(app_id="9999"),
+        client=client,
+    )
+
+    result = reviewer.publish(
+        "owner/repo",
+        42,
+        "head",
+        AdversarialValidationResult(result="PASS"),
+    )
+
+    assert result.success is False
+    assert result.event == "APPROVE"
+    assert result.definitely_not_sent is True
+    assert client.calls == []
+
+
 @pytest.mark.parametrize("accepted_review_id", [None, 501])
 @pytest.mark.parametrize("visible_old_review", [False, True])
 def test_app_switch_keeps_old_unconfirmed_publication_without_resending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accepted_review_id: int | None, visible_old_review: bool) -> None:

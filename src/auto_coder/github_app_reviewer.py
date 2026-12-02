@@ -666,6 +666,11 @@ class GitHubAppReviewer:
         stage = "installation_token"
         effect_entered = False
         try:
+            if event == "APPROVE":
+                from .github_controller_auth import require_distinct_reviewer_app
+
+                stage = "role_composition"
+                require_distinct_reviewer_app(repo_name, int(self._config.app_id))
             token = self._installation_token(repo_name, frozenset([("pull_requests", "write")]))
             stage = "head_confirmation"
             current_pr = self._request("GET", f"/repos/{repo_name}/pulls/{pr_number}", token).json()

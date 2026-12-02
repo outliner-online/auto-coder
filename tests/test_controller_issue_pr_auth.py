@@ -16,7 +16,7 @@ from auto_coder.pr_processor import (
     evaluate_dependency_bot_admission,
 )
 from auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
-from auto_coder.util.gh_cache import GitHubClient
+from auto_coder.util.gh_cache import GitHubClient, create_controller_client
 from tests.pr_automation_fakes import install_pr_history
 
 
@@ -586,6 +586,49 @@ def test_issue_pr_publication_retains_server_author_observation():
         "pr_url": "https://github.com/owner/repo/pull/73",
         "pr_author": {"login": "server-observed[bot]", "id": 909},
     }
+
+
+def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
+    tmp_path,
+    monkeypatch,
+):
+    config_dir = tmp_path / ".auto-coder"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[github-app-auto-coder-controller]\n" "app_id = 7\n" 'private_key_path = "~/.auto-coder/controller.pem"\n' "[github-app-auto-coder-reviewer]\n" 'app_id = "7"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    client = create_controller_client("owner/repo")
+    config = AutomationConfig()
+    config.PR_LABEL_COPYING_ENABLED = False
+
+    with (
+        patch("auto_coder.issue_processor.validate_issue_references"),
+        patch("auto_coder.issue_processor.get_commit_log", return_value="commit"),
+        patch(
+            "auto_coder.issue_processor.run_llm_noedit_prompt",
+            return_value='{"title":"Controller PR","body":"Publication body"}',
+        ),
+        patch(
+            "auto_coder.issue_processor.parse_llm_output_as_json",
+            return_value={"title": "Controller PR", "body": "Publication body"},
+        ),
+        patch.object(client, "find_pr_by_head_branch", return_value=None),
+        patch.object(client, "api_for") as api_for,
+    ):
+        result = _create_pr_for_issue(
+            "owner/repo",
+            {"number": 42, "title": "Route controller auth", "body": "Body"},
+            "issue-42",
+            "main",
+            "Implemented",
+            client,
+            config,
+        )
+
+    assert result == "Failed to create PR for issue #42: Controller authentication failed (role_composition/same_app_id)"
+    api_for.assert_not_called()
 
 
 def test_issue_authority_read_renews_repository_credential_on_each_page():
