@@ -215,12 +215,13 @@ and source-free diagnostic previews. The related gap-completion tests in
 accepting closure. Prompt-rendering regressions also cover the offline
 `incremental-pr-rereview` renderer's explicit no-program capability context.
 
-This stage adds the typed result receipt and probe-specific nonpassing
-diagnostics through existing validation result handling. It adds no processing
-stage, event kind or dashboard rendering branch. Execution metadata persistence
-is distinct from publication: a full projection into review summaries, attempt
-evidence and production dashboard trace facts, with unified execution/adjudication
-failure classification, belongs to the follow-on work in Issue #2983.
+The typed result receipt and probe-specific nonpassing diagnostics reach
+ordinary saved results, review summaries/comments, native audit records,
+attempt-bound evidence and existing production trace/detail rows. Execution
+completion remains separate from semantic adjudication. The
+[outcome mapping](adversarial-verification-outcomes.md) documents the final
+phase, unknown observations, metadata limits and producer-to-view regressions.
+No new processing stage, event kind or dashboard rendering branch is added.
 The existing CI, saved-result and Strong/merge gates remain authoritative.
 See [dashboard observability](../dashboard-observability.md) and
 [attempt-bound validation evidence](validation-attempt-evidence.md).

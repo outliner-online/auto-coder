@@ -6,9 +6,9 @@ import json
 import os
 import re
 import shutil
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .security_utils import redact_string
 
@@ -112,10 +112,87 @@ class VerificationExecutionMetadata:
     stdout_complete: bool | None = None
     stderr_complete: bool | None = None
     policy_violation: bool = False
+    verification_phase: str = ""
+    adjudication_status: str = ""
+    metadata_truncated: bool = False
+    command_omitted_count: int = 0
 
 
-def verification_execution_metadata(execution: DynamicCheckExecution) -> VerificationExecutionMetadata:
-    return VerificationExecutionMetadata(**{field.name: getattr(execution, field.name) for field in fields(VerificationExecutionMetadata)})
+VERIFICATION_METADATA_TEXT_LIMIT = 512
+VERIFICATION_METADATA_COMMAND_LIMIT = 32
+
+
+def redact_verification_text(value: str, limit: int = VERIFICATION_METADATA_TEXT_LIMIT) -> tuple[str, bool]:
+    """Apply the ordinary credential policy before any durable text clipping."""
+    # These imports remain local because attempt capture consumes the receipt type.
+    from .review_audit import redact_sensitive_data
+    from .review_capture.validation_evidence import configured_credentials
+
+    redacted = redact_string(str(redact_sensitive_data(value, configured_credentials())))
+    if len(redacted) <= limit:
+        return redacted, False
+    marker = " [truncated]"
+    return redacted[: max(0, limit - len(marker))] + marker, True
+
+
+def _safe_verification_metadata(metadata: VerificationExecutionMetadata) -> VerificationExecutionMetadata:
+    changes: dict[str, Any] = {}
+    truncated = metadata.metadata_truncated
+    omitted = metadata.command_omitted_count
+    for item in fields(metadata):
+        value = getattr(metadata, item.name)
+        if isinstance(value, str):
+            changes[item.name], clipped = redact_verification_text(value)
+            truncated = truncated or clipped
+        elif isinstance(value, tuple):
+            retained = value
+            if item.name == "command":
+                omitted += max(0, len(value) - VERIFICATION_METADATA_COMMAND_LIMIT)
+                retained = value[:VERIFICATION_METADATA_COMMAND_LIMIT]
+                truncated = truncated or len(retained) != len(value)
+            sanitized = []
+            for entry in retained:
+                safe, clipped = redact_verification_text(entry)
+                sanitized.append(safe)
+                truncated = truncated or clipped
+            changes[item.name] = tuple(sanitized)
+    changes["metadata_truncated"] = truncated
+    changes["command_omitted_count"] = omitted
+    return replace(metadata, **changes)
+
+
+def verification_execution_metadata(
+    execution: DynamicCheckExecution,
+    *,
+    phase: str = "",
+    adjudication_status: str = "",
+) -> VerificationExecutionMetadata:
+    """Retain observed process facts and the controller's separate review phase."""
+    controller_fields = {"verification_phase", "adjudication_status", "metadata_truncated", "command_omitted_count"}
+    metadata = VerificationExecutionMetadata(
+        **{item.name: getattr(execution, item.name) for item in fields(VerificationExecutionMetadata) if item.name not in controller_fields},
+        verification_phase=phase,
+        adjudication_status=adjudication_status,
+    )
+    return _safe_verification_metadata(metadata)
+
+
+def verification_metadata_from_exception(exc: BaseException) -> VerificationExecutionMetadata | None:
+    """Recover an observed receipt without inferring facts from an exception."""
+    from .editable_review import ReviewChangesProduced
+    from .worktree_utils import WorkspaceHandoffError
+
+    source_rejected = isinstance(exc, (ReviewChangesProduced, WorkspaceHandoffError))
+    retained = getattr(exc, "verification_execution", None)
+    if isinstance(retained, VerificationExecutionMetadata):
+        if source_rejected:
+            retained = replace(retained, verification_phase="evidence_verification")
+        return _safe_verification_metadata(retained)
+    execution = getattr(exc, "dynamic_check_execution", None)
+    if not isinstance(execution, DynamicCheckExecution):
+        return None
+    phase = "evidence_verification" if source_rejected or execution.verification_error or (execution.error_stage or "").startswith(("head_", "source_")) else "execution"
+    return verification_execution_metadata(execution, phase=phase, adjudication_status="not_requested")
 
 
 class ValidationTargetError(ValueError):

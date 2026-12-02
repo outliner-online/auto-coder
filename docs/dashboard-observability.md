@@ -1,35 +1,32 @@
 # Dashboard observability verification
 
-Temporary Python verification programs add a metadata-only
-`AdversarialValidationResult.verification_execution` receipt and use the existing
-ordinary validation verdict/diagnostic handling. Failed final adjudication
-retains observed completion and exit status, while pending saved requests remain
-nonapproving and probe-bearing normal diagnostic previews omit program source.
-This stage adds no processing origin, event kind, dashboard row or automatic
-success inference. Unified execution/adjudication classification and projection
-of the receipt into production trace facts and public review summaries are
-follow-on work in Issue #2983, not claims made by the current UI.
-`tests/test_verification_probes.py` exercises the real runtime and production
-review function, including completed-execution/follow-up failure, historical-gap
-no-replay, saved-result roundtrip and trace-preview omission. Gap-completion
-regressions in `tests/test_adversarial_test_oracle_gaps.py` reject new execution
-requests before merging closure evidence. These tests do not claim a new
-dashboard rendering path. The exact limits, configuration and bounded command
-are documented in
-[temporary adversarial verification](client-features/adversarial-verification-probes.md).
+Adversarial native tests and temporary programs retain one metadata-only
+`verification_execution` receipt. Existing `pr.adversarial-validation` stage
+events now include explicit started/completed facts, actual exit status,
+test/probe identity, execution outcome, final verification phase and semantic
+adjudication status. Unknown observations render as `unknown`; false renders
+as false. A completed process followed by failed adjudication remains a
+nonpassing validation event with completed process facts.
 
-Repository-native adversarial test profiles use the existing validation result
-and generic diagnostic projection. `dynamic_check_configuration_error` and
-`dynamic_check_capability_unavailable` are nonpassing controller diagnostics;
-unsupported/ambiguous targets retain `dynamic_check_target_protocol_error`.
-This stage adds no event kind, processing stage, dashboard row or business-effect
-completion claim. The identified runner/process receipt is internal evidence
-and reviewer-prompt metadata; it is not a new published-report or trace schema.
-`tests/test_validation_runners.py` exercises production configuration/capability
-refusal and proves no process, finding or test-oracle gap is fabricated. Existing
-trace emission and generic result rendering remain unchanged. The native-runner
-contract and bounded test command are documented in
-`docs/client-features/adversarial-native-test-runners.md`.
+CI retrieval facts separately show observation availability, collection/run/job
+dispositions, known omitted-job counts and an explicit unknown-count flag.
+Unavailable job catalogs and unavailable logs are distinct from budget omissions
+and superseded collections. Compact report lines and native audit records retain
+the same metadata graph without raw CI logs or program output.
+
+The production regression starts at `_handle_pr_merge`, executes real bounded
+native/probe subprocesses, uses actual attempt/audit capture and follows
+`_record_pr_stage` → `TraceCollector` → `dashboard_detail.evidence_rows`.
+`tests/test_pr_adversarial_validation_evidence.py` covers completed execution
+followed by transport or malformed adjudication failure, real nonzero execution,
+target refusal, current CI log unavailability, source/HEAD rejection and
+unrelated post-return cleanup errors. `tests/test_verification_reporting.py`
+covers unknown/false rendering, CI catalog-versus-budget distinctions, redaction
+bounds and EXHAUSTED retry-marker preservation. Existing detail rows render
+these facts; no new processing origin, event kind, public API schema or dashboard
+workflow is introduced. See
+[verification outcome mapping](client-features/adversarial-verification-outcomes.md)
+for limits and regression commands.
 
 Ordinary native-review publication failures preserve the existing
 `pr.adversarial-validation` / `FAILED`, `phase=publication`, exact `attempt_id`,
@@ -1892,7 +1889,6 @@ also mount and refresh the detail view from that snapshot.
 | Adversarial gap-state acceptance fence | `tests/test_adversarial_validation_pr_flow.py::TestAdversarialValidationPRFlow::test_forced_only_retry_runs_for_an_already_validated_head` (registers a newer attempt before the owning serialized application boundary and proves the stale reviewer checkpoint is not saved or published). `tests/test_effective_decision_pr_flow.py::test_checkpoint_write_preserves_result_and_returned_disposition` runs the real validator with failing and successful checkpoint saves: persistence failure retains the original normalized PASS and checkpoint proposal, records attempt `AWAITING_ACCEPTANCE`, emits deferred `pr.adversarial-validation` with `effect=validation-result-retained` and a retry deadline, and returns `RECONCILIATION_WAIT` with no review publication, correction or merge. The successful control reaches the final merge boundary. `tests/test_pr_adversarial_review_audit.py::TestStaleHeadPublicationAndRestart::test_head_observation_failure_before_durable_acceptance_appends_pending_effect` verifies that unavailable HEAD confirmation appends a non-authorizing pending audit effect with the same retry obligation while preserving the native verdict. |
 | Deferred PR validation result acceptance | `tests/test_deferred_pr_validation.py` drives the real PR coordinator, validator parse, attempt registry and publication boundary through post-model GitHub refusal and reconstructed same-attempt resumption. It verifies one model invocation, retained retry timing, no effects while unavailable, current-input invalidation and mounted Decision Log facts. `tests/test_deferred_pr_validation_store.py` checks durable normalized result/checkpoint recovery and exact-attempt retirement. The existing `pr.adversarial-validation` stage emits deferred `validation-result-retained` and `validation-result-resumed`, or superseded `validation-result-superseded`; facts retain the attempt, head, reason and retry time. `tests/test_ordinary_publisher_identity.py` also preserves the original pending result and publisher binding when publication identity cannot be confirmed, with a specific publisher-pending diagnostic and no new effects. No new provider execution or effect completion is inferred from retention/resumption. |
 | PR adversarial-validation backend exhaustion (`EXHAUSTED`) | `tests/test_adversarial_validation_config.py::TestResolveAdversarialValidationAvailabilityExhaustion` (candidate-route classification: whole-set exhaustion, disabled/incapable exclusion, non-quota unavailability, quota-unknown/runnable fallback, missing-reset-time cooldown); `tests/test_adversarial_validator.py::TestRunAdversarialValidation::test_run_adversarial_validation_reports_exhaustion_instead_of_blocked` (fresh selection surfaces `EXHAUSTED` instead of the generic `BLOCKED`); `tests/test_adversarial_validation_pr_flow.py::TestAdversarialValidationPRFlow::test_fresh_exhaustion_publishes_exhausted_and_does_not_merge`, `test_exhausted_same_sha_not_due_skips_revalidation`, `test_exhausted_same_sha_due_triggers_automatic_retry_without_force`, and `test_exhausted_retry_superseded_by_newer_attempt_performs_no_publication` (drive `_handle_pr_merge` end to end: publication, fail-closed non-merge, same-HEAD dedup while not due, the automatic due retry without `--force`, and supersession of a pending retry by a newer same-HEAD attempt). `EXHAUSTED` reuses the existing `pr.adversarial-validation` event schema; the new distinguishing signal is `Outcome.DEFERRED` (instead of `Outcome.BLOCKED`) plus a `retry_not_before_epoch` metadata field, and the retry-not-before time itself is carried durably in the published comment/review body rather than in a new local store, so it survives restart without a bespoke schema addition. |
-| Adversarial verification outcome diagnostics (issue #2983) | `tests/test_adversarial_dynamic_followup.py::test_completed_dynamic_check_is_retained_when_adjudication_transport_fails`, `tests/test_verification_probes.py::test_failed_followup_preserves_completed_receipt_without_reexecution`, and focused production runner/probe regressions distinguish protocol, capability, evidence, execution and adjudication failures. The existing `pr.adversarial-validation` event carries a bounded `verification_execution` object with kind/identity, started/completed, exit status, process outcome and failure stage; the review formatter renders the same sanitized facts. A completed check followed by reviewer failure is therefore visible as adjudication failure rather than a failed or unstarted test, while the event remains non-passing and existing retry and merge semantics are unchanged. |
 | Forced same-head admission past the unresolved-thread gate (issue #2106) | `tests/test_adversarial_validation_pr_flow.py::TestClaimedReviewThreadValidationFlow::test_forced_revalidation_reaches_validation_despite_same_head_error_and_unresolved_thread`, `test_forced_revalidation_with_mixed_threads_only_promotes_authentic_root`, `test_forced_revalidation_bypasses_post_codex_recheck_blocker`, and `test_non_forced_run_with_same_head_error_and_unresolved_thread_does_not_start_validation` (drive `_handle_pr_merge` end to end through the initial unresolved-thread gate and the post-Codex-review recheck). Both existing `pr.review-thread-gate` and `pr.repair-delegation` events keep their schema; the new admission path is distinguished by a `Continuing to forced adversarial validation` / `Forcing adversarial validation ... via explicit --force` action rather than a new field. The forced attempt still reuses the unchanged `pr.adversarial-validation` event for its own result. |
 | Current-head review after acknowledged cloud repairs | `tests/test_adversarial_validation_pr_flow.py::TestClaimedReviewThreadValidationFlow::test_acknowledged_mixed_reviews_admit_only_current_head_reassessment` drives the coordinator through mixed App/external threads and an unreviewed current head with only acknowledged ordinary roots, unchanged and changed post-Codex observations, same-head reuse, active and uncertain corrections, review-count limits, and the final merge gate. `tests/test_codex_cloud_pr_review_flow.py::test_review_repair_acknowledgement_preserves_delivery_and_closure_boundaries` and `test_review_repair_native_uncertainty_prevents_acknowledged_admission` exercise the production observation producer. The existing `pr.review-thread-gate` stage emits `DEFERRED` with `effect=acknowledged-review-reassessment`, `examined_head`, `blocking_thread_ids` and `revalidation_thread_ids`. For ordinary-only admission, `revalidation_thread_ids` is empty. This records only current-head review admission; the existing repair stage remains deferred, only authenticated findings enter closure, and unresolved external roots still block merge. The generic detail renderer displays these existing-schema facts without a new origin, outcome or history schema. |
 | First current-head review after completed ordinary Codex feedback | `tests/test_completed_cloud_review_reassessment.py` exercises the production repair observation and coordinator admission; `tests/test_codex_completed_review_feedback.py` exercises native completion evidence. `tests/test_codex_failed_task_review_feedback.py` and `tests/test_codex_failed_current_task.py` cover a later failed/error request with positively completed older feedback, exact complete idle native history, a stable current-task recheck and immutable receipts; the production coordinator regression uses the real readiness observer and mounted detail view. The completed-feedback event never declares that later failed request successful. Confirmed selected delivery receipts, complete discussion, exact current PR/task ownership and a native completed assistant turn chronologically later than every retained pre-send baseline admit review only when no current-head saved verdict exists. The existing `pr.review-thread-gate` stage emits `DEFERRED` with `effect=completed-cloud-review-reassessment`, `examined_head` and `blocking_thread_ids`. The existing generic detail renderer displays admission separately from the deferred repair observation and subsequent validation; no task identity or comment content is added. Ordinary roots retain their closure/merge gate, and saved-verdict deduplication, reviewer limits and uncertain-delivery waits remain active. |
