@@ -64,6 +64,7 @@ def render(context):
         "ci_execution_evidence": "Current-head focused tests passed; semantic judgment remains independent.",
         # This offline semantic corpus does not inspect or execute local runtimes.
         "runner_capabilities": json.dumps({"profiles": [], "all_profile": None, "diagnostic": "This semantic corpus supplies no local runner execution."}, sort_keys=True),
+        "probe_capabilities": json.dumps({"supported_runtimes": [], "diagnostic": "This offline semantic corpus executes no temporary programs."}, sort_keys=True),
         "adjacent_exploration_budget": "0",
         "evidence_recovery_budget": "0",
         "closure_extension": "",

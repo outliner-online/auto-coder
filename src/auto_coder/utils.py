@@ -1117,10 +1117,14 @@ class CommandExecutor:
                     # An unavailable supervisor result can follow a launched
                     # process whose monitor failed. Its enum alone proves no
                     # negative launch/completion fact.
-                    started=True if result.lifecycle_complete or result.returncode is not None else None,
-                    completed=True if result.lifecycle_complete or result.returncode is not None else None,
+                    started=result.started if result.started is not None else True if result.lifecycle_complete or result.returncode is not None else None,
+                    completed=result.completed if result.completed is not None else True if result.lifecycle_complete or result.returncode is not None else None,
                     returncode=result.returncode,
-                    outcome=("timed_out" if result.outcome is InvocationOutcome.TIMED_OUT else "interrupted" if result.outcome is InvocationOutcome.CANCELLED or (result.returncode is not None and result.returncode < 0) else "completed" if result.returncode is not None else "unknown"),
+                    outcome=(
+                        "not_started"
+                        if result.started is False
+                        else "timed_out" if result.outcome is InvocationOutcome.TIMED_OUT else "interrupted" if result.outcome is InvocationOutcome.CANCELLED or (result.returncode is not None and result.returncode < 0) else "completed" if result.returncode is not None else "unknown"
+                    ),
                 ),
             )
 
