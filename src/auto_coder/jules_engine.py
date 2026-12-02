@@ -486,9 +486,7 @@ def check_and_resume_or_archive_sessions(
                             # Try to get repo name from PR data or session context
                             # Assuming pullRequest dict might have repo info
                             if "repository" in pull_request:
-                                repo_name_pr = pull_request["repository"].get("name")  # format owner/repo?
-                                if not repo_name_pr and "full_name" in pull_request["repository"]:
-                                    repo_name_pr = pull_request["repository"]["full_name"]
+                                repo_name_pr = pull_request["repository"].get("full_name") or pull_request["repository"].get("name")
                             # Try to parse repository and PR number from URL if repository is missing but URL is present
                             if not repo_name_pr and "url" in pull_request:
                                 url = pull_request["url"]
@@ -758,9 +756,7 @@ def check_and_start_recurrent_jules_tasks(
                         if isinstance(pull_request, dict):
                             pr_number = pull_request.get("number")
                             if "repository" in pull_request:
-                                repo_name_pr = pull_request["repository"].get("name")
-                                if not repo_name_pr and "full_name" in pull_request["repository"]:
-                                    repo_name_pr = pull_request["repository"]["full_name"]
+                                repo_name_pr = pull_request["repository"].get("full_name") or pull_request["repository"].get("name")
                             if not repo_name_pr and "url" in pull_request:
                                 url = pull_request["url"]
                                 if isinstance(url, str) and "github.com" in url:

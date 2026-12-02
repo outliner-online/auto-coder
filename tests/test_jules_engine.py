@@ -1326,7 +1326,7 @@ def test_resume_background_uses_target_installation_not_wrong_singleton(tmp_path
         {
             "name": "projects/p/locations/l/sessions/session-1",
             "state": "COMPLETED",
-            "outputs": {"pullRequest": {"number": 7, "repository": {"name": "owner/repo"}}},
+            "outputs": {"pullRequest": {"number": 7, "repository": {"name": "repo", "full_name": "owner/repo"}}},
         }
     ]
     GitHubClient.reset_singleton()
@@ -1375,7 +1375,7 @@ Maintain the repository.
             "name": "projects/p/locations/l/sessions/session-2",
             "state": "COMPLETED",
             "prompt": prompt,
-            "outputs": {"pullRequest": "https://github.com/owner/repo/pull/8"},
+            "outputs": {"pullRequest": {"number": 8, "repository": {"name": "repo", "full_name": "owner/repo"}}},
         }
     ]
     GitHubClient.reset_singleton()
