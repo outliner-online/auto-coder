@@ -13,6 +13,8 @@ only Codex Cloud and Claude Routine candidates.
 Cloud startup is derived from the supported remote providers in the effective
 ordinary selector, not from Jules configuration. The legacy
 `--jules-mode`/`--no-jules-mode` CLI selector is no longer available.
+Retired speculative parallelism settings do not participate in supported
+startup configuration.
 
 This change is observability-neutral for supported dispatches: existing selection
 and provider handoff events retain their stages and fields. Unsupported provider

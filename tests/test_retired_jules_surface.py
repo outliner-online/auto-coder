@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.cloud_provider_instructions import SUPPORTED_CLOUD_PROVIDERS, prepare_cloud_task
 from auto_coder.cloud_task_engine import CloudTaskEngine
 from auto_coder.llm_backend_config import is_jules_mode_enabled
@@ -28,6 +29,15 @@ def test_jules_cannot_resolve_a_transport_or_configuration():
     assert CloudTaskEngine().get_client_for_provider("jules", "owner/repo") is None
     assert "jules" not in SUPPORTED_CLOUD_PROVIDERS
     assert is_jules_mode_enabled("owner/repo") is False
+
+
+def test_retired_speculative_setting_does_not_block_supported_startup(tmp_path, monkeypatch):
+    config = tmp_path / ".auto-coder" / "config.toml"
+    config.parent.mkdir()
+    config.write_text("[jules]\nspeculative_parallelism = 0\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    assert AutomationConfig(repo_name="owner/repo").repo_name == "owner/repo"
 
 
 def test_jules_has_no_prompt_or_provider_instruction_surface():
