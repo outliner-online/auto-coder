@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from auto_coder.adversarial_validator import AdversarialValidationContext, DynamicCheckExecution, IssueRequirement, _run_dynamic_reviewer_followup, run_adversarial_validation
+from auto_coder.adversarial_validator import AdversarialValidationContext, DynamicCheckExecution, IssueRequirement, _run_dynamic_reviewer_followup, format_adversarial_validation_comment, run_adversarial_validation
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.backend_manager import BackendManager
 from auto_coder.editable_review import ReviewChangesProduced, bind_editable_review, capture_review_workspace
@@ -59,6 +59,56 @@ def _manager() -> MagicMock:
     manager.has_retained_local_session.return_value = False
     manager._last_session_id = "initial-session"
     return manager
+
+
+def test_completed_dynamic_check_is_retained_when_adjudication_transport_fails(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_feature.py").write_text("def test_feature():\n    assert True\n")
+    manager = _manager()
+    manager.get_current_backend_identity.return_value = ("codex-cloud", "codex-cloud", "strong")
+    manager.continue_session.side_effect = RuntimeError("controlled reviewer transport failure")
+    manager.get_last_backend_and_model.return_value = ("codex-review", "strong")
+    execution = DynamicCheckExecution(
+        success=True,
+        output="1 passed",
+        executed_sha=HEAD,
+        final_sha=HEAD,
+        requested_target="tests/test_feature.py",
+        profile_name="python-tests",
+        started=True,
+        completed=True,
+        returncode=0,
+        execution_outcome="completed",
+    )
+    registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=_context()),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response(target="tests/test_feature.py")),
+        patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check", return_value=execution) as run_check,
+        patch("auto_coder.adversarial_validator.CommandExecutor.run_command", return_value=CommandResult(True, HEAD, "", 0)),
+    ):
+        result = run_adversarial_validation(
+            "owner/repo",
+            {"number": 2944, "head_sha": HEAD},
+            AutomationConfig(),
+            backend_manager=manager,
+            session_registry=registry,
+            execution_cwd=str(tmp_path),
+        )
+
+    assert result.result == "BLOCKED"
+    assert result.diagnostic_category == "dynamic_check_adjudication_failed"
+    assert "completed" in result.summary and "adjudication failed" in result.summary
+    assert result.verification_execution is not None
+    assert result.verification_execution.completed is True
+    assert result.verification_execution.returncode == 0
+    assert result.verification_execution.requested_target == "tests/test_feature.py"
+    assert run_check.call_count == 1
+    assert manager.continue_session.call_count == 1
+    comment = format_adversarial_validation_comment(result, HEAD)
+    assert "Stage: `adjudication`" in comment
+    assert "Completed: `True`" in comment
+    assert "Exit status: `0`" in comment
 
 
 class FreshOnlyLocalReviewer:

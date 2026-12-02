@@ -8148,6 +8148,7 @@ def _coordinate_pr_review(
                         "summary": val_result.summary,
                         "diagnostic_category": val_result.diagnostic_category,
                         "diagnostic_reason": val_result.diagnostic_reason,
+                        **({"verification_execution": asdict(val_result.verification_execution)} if val_result.verification_execution is not None else {}),
                         "review_disposition": (ReviewDisposition.RECONCILIATION_WAIT if effective_application is not None and effective_application.decision.next_action in {EffectiveNextAction.RECONCILIATION, EffectiveNextAction.CLOSURE_ACCEPTANCE} else ReviewDisposition.OPERATIONAL_FAILURE).value,
                         **({"retry_not_before_epoch": val_result.retry_not_before_epoch} if is_exhausted else {}),
                     },
@@ -8159,7 +8160,18 @@ def _coordinate_pr_review(
                 return actions
             else:
                 actions.append(f"Adversarial validation passed for PR #{pr_number}: {val_result.summary}")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"examined_head": head_sha, "result": val_result.result, "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value})
+                _record_pr_stage(
+                    pr_number,
+                    "pr.adversarial-validation",
+                    f"pr#{pr_number} adversarial validation",
+                    Outcome.COMPLETED,
+                    {
+                        "examined_head": head_sha,
+                        "result": val_result.result,
+                        "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value,
+                        **({"verification_execution": asdict(val_result.verification_execution)} if val_result.verification_execution is not None else {}),
+                    },
+                )
                 actions.disposition = ReviewDisposition.REVIEW_VERIFIED
 
     # An ordinary PASS is convergence, not merge authority, when the

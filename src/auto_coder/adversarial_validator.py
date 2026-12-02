@@ -826,6 +826,24 @@ def format_adversarial_validation_comment(result: AdversarialValidationResult, h
     if result.dynamic_check_requested:
         lines.extend(["", f"Dynamic check requested: `{_bounded_comment_field(result.dynamic_check_requested)}`"])
 
+    if result.verification_execution is not None:
+        execution = result.verification_execution
+        identity = execution.requested_target or execution.invocation_id or "unavailable"
+        stage = execution.error_stage or ("adjudication" if result.diagnostic_category and "adjudication" in result.diagnostic_category else "execution")
+        lines.extend(
+            [
+                "",
+                "### Verification execution",
+                f"- Kind: `{_bounded_comment_field(execution.execution_kind)}`",
+                f"- Identity: `{_bounded_comment_field(identity)}`",
+                f"- Stage: `{_bounded_comment_field(stage)}`",
+                f"- Started: `{execution.started}`",
+                f"- Completed: `{execution.completed}`",
+                f"- Exit status: `{execution.returncode if execution.returncode is not None else 'unavailable'}`",
+                f"- Process outcome: `{_bounded_comment_field(execution.execution_outcome)}`",
+            ]
+        )
+
     if result.requirement_coverage:
         coverage_by_status: Dict[str, List[str]] = {}
         for entry in result.requirement_coverage:
@@ -4663,8 +4681,12 @@ def run_adversarial_validation(
             result.dynamic_check_requested = None
             result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
         elif check_target and result.dynamic_check_requested:
+            dynamic_execution: Optional[DynamicCheckExecution] = None
+            dynamic_phase = "execution"
             try:
                 test_res = run_exact_head_dynamic_check(config, check_target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, check_target, head_sha)
+                dynamic_execution = test_res
+                result.verification_execution = verification_execution_metadata(test_res)
                 if test_res.target_selection_error:
                     if correction_used:
                         return AdversarialValidationResult(
@@ -4697,6 +4719,7 @@ def run_adversarial_validation(
                             diagnostic_reason=test_res.target_selection_error,
                         )
                     verify_execution_target("target_selection_correction invocation")
+                    dynamic_phase = "adjudication"
                     correction_response = _run_dynamic_reviewer_followup(
                         backend_manager,
                         correction_session_id,
@@ -4739,7 +4762,10 @@ def run_adversarial_validation(
                         result.dynamic_check_requested = None
                         result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
                     if check_target and result.dynamic_check_requested:
+                        dynamic_phase = "execution"
                         test_res = run_exact_head_dynamic_check(config, check_target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, check_target, head_sha)
+                        dynamic_execution = test_res
+                        result.verification_execution = verification_execution_metadata(test_res)
                     if result.dynamic_check_requested and test_res.target_selection_error:
                         return AdversarialValidationResult(
                             result="ERROR",
@@ -4806,6 +4832,7 @@ def run_adversarial_validation(
                         + closure_extension
                     )
                     with ProgressStage("Adversarial dynamic check follow-up"):
+                        dynamic_phase = "adjudication"
                         verify_execution_target("dynamic-check follow-up invocation")
                         followup_session_id = getattr(backend_manager, "_last_session_id", None)
                         if isinstance(followup_session_id, str) and followup_session_id:
@@ -4828,6 +4855,7 @@ def run_adversarial_validation(
                     used_backend, used_type, used_model = manager_identity()
                     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
                     result = _parse_reviewer_response("dynamic_check_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                    result.verification_execution = verification_execution_metadata(test_res)
                     current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
                     _log_contextual_parse_diagnostics(result, followup_response, backend_manager, pr_number, "dynamic_check_followup")
                     result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
@@ -4859,11 +4887,20 @@ def run_adversarial_validation(
                     backend_manager.release_local_session(session_id)
                 raise
             except Exception as e:
-                logger.warning(f"Failed to execute dynamic validation check '{check_target}': {e}")
+                logger.warning(f"Dynamic validation {dynamic_phase} failed for '{check_target}': {e}")
                 # Inability to complete a requested check must be treated as non-pass (fail-closed)
                 result.source_response_id = ""  # no semantic answer produced this outcome
                 result.result = "BLOCKED"
-                result.summary = f"Dynamic validation check '{check_target}' could not be completed: {e}"
+                if dynamic_execution is not None:
+                    result.verification_execution = verification_execution_metadata(dynamic_execution)
+                if dynamic_phase == "adjudication" and dynamic_execution is not None:
+                    result.summary = f"Dynamic check '{check_target}' completed, but reviewer adjudication failed"
+                    result.diagnostic_category = "dynamic_check_adjudication_failed"
+                    result.diagnostic_reason = redact_string(str(e))
+                else:
+                    result.summary = f"Dynamic validation check '{check_target}' could not be completed: {e}"
+                    result.diagnostic_category = "dynamic_check_execution_failed"
+                    result.diagnostic_reason = redact_string(str(e))
                 if initial_thread_dispositions:
                     # Once dynamic re-adjudication starts, an initial disposition is
                     # provisional: it was explicitly not trusted enough to skip the
