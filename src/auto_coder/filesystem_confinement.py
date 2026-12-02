@@ -177,7 +177,7 @@ class LandlockFilesystemPolicy:
                     raise FilesystemConfinementUnavailable("writable roots must be directories")
                 rules.append((fd, _write_rights(abi)))
             self._rules = rules
-            if context.backend_type.lower() == "codex":
+            if context.backend_type.lower() == "codex" or context.purpose.value == "verification":
                 # Git opens the kernel null sink O_RDWR during repository reads.
                 # Pin that exact device, without granting any writable /dev root
                 # or permission to create/remove devices or change metadata.
@@ -185,7 +185,7 @@ class LandlockFilesystemPolicy:
                 null_stat = os.fstat(null_fd)
                 if not stat.S_ISCHR(null_stat.st_mode) or null_stat.st_rdev != os.makedev(1, 3):
                     os.close(null_fd)
-                    raise FilesystemConfinementUnavailable("Codex requires the kernel null device")
+                    raise FilesystemConfinementUnavailable("The invocation requires the kernel null device")
                 rules.append((null_fd, _WRITE_FILE | _TRUNCATE))
             self._abi = abi
             self._monitor = PtraceDenialMonitor(writable_roots)

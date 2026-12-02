@@ -15,14 +15,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Optional
 
+from .checkout_lock import worktree_registry_lock
 from .local_review_repair import (
     LocalReviewRepairOutcome,
+    LocalReviewRepairRecord,
     LocalReviewRepairRequest,
     LocalReviewRepairStore,
     _resume_publication,
     execute_local_review_repair,
     get_origin_push_url,
     local_review_repair_db_path,
+    review_correction_basis_refusal,
 )
 from .review_correction_policy import ReviewCorrectionBasis, validate_review_correction_basis_json
 from .review_supersession import ReviewSupersessionTarget, reconcile_review_supersession
@@ -36,6 +39,7 @@ from .worktree_utils import (
 
 if TYPE_CHECKING:
     from .controller_git_identity import ControllerGitIdentity
+    from .validation_runners import DynamicCheckExecution
 
 REVIEW_OUTPUT_PREFIX = "review-output:"
 PublicationAuthorityCheck = Callable[[str, str], bool]
@@ -57,6 +61,7 @@ class ReviewChangesProduced(RuntimeError):
 
     def __init__(self, snapshot: ReviewWorkspaceSnapshot, correction_basis: Optional[ReviewCorrectionBasis] = None, refusal_reason: str = "") -> None:
         self.snapshot = snapshot
+        self.dynamic_check_execution: Optional[DynamicCheckExecution] = None
         self.correction_basis = correction_basis
         self.refusal_reason = refusal_reason
         super().__init__("Reviewer changed source; a validated pre-edit blocker is required before publication")
@@ -271,3 +276,54 @@ def resume_pending_review_publication(
         if not acquired:
             return LocalReviewRepairOutcome("indeterminate", "reviewer publication recovery is owned by another evaluator", executed=True)
         return resume()
+
+
+def published_review_correction_for_head(
+    *,
+    repository: str,
+    pr_number: int,
+    head_ref: str,
+    head_sha: str,
+    root: str | Callable[[], str],
+    store: Optional[LocalReviewRepairStore] = None,
+) -> Optional[LocalReviewRepairRecord]:
+    """Observe published reviewer output in the candidate's lineage, without approving it."""
+    if not head_ref or not head_sha:
+        return None
+    store = store or LocalReviewRepairStore(local_review_repair_db_path(repository))
+    request = LocalReviewRepairRequest(repository, pr_number, repository, head_ref, head_sha, (), "")
+    record = store.get_awaiting_review_validation(request)
+    if record is None or not record.result_sha or record.result_sha == record.head_sha or review_correction_basis_refusal(record):
+        return None
+    if record.result_sha != head_sha:
+        repository_root = Path(root() if callable(root) else root).resolve()
+        # Formatting may advance the published candidate. Admit that descendant
+        # only from positive Git ancestry in the explicitly selected checkout.
+        with worktree_registry_lock(str(repository_root)):
+            objects = subprocess.run(
+                ["git", "cat-file", "-e", f"{head_sha}^{{commit}}"],
+                cwd=repository_root,
+                capture_output=True,
+                timeout=30,
+            )
+            if objects.returncode != 0:
+                fetched = subprocess.run(
+                    ["git", "fetch", "--no-write-fetch-head", "--no-auto-maintenance", "origin", f"pull/{pr_number}/head"],
+                    cwd=repository_root,
+                    capture_output=True,
+                    timeout=60,
+                )
+                if fetched.returncode != 0:
+                    raise RuntimeError("Published reviewer correction ancestry could not be fetched")
+            ancestry = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", record.result_sha, head_sha],
+                cwd=repository_root,
+                capture_output=True,
+                timeout=30,
+            )
+            if ancestry.returncode == 1:
+                return None
+            if ancestry.returncode != 0:
+                raise RuntimeError("Published reviewer correction ancestry is unavailable")
+    # A concurrent recovery must not replace the observed publication record.
+    return record if store.get(request, record.attempt_id) == record else None

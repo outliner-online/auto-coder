@@ -4,18 +4,23 @@ import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from auto_coder.adversarial_validator import AdversarialValidationResult, adversarial_validation_comment_marker
 from auto_coder.automation_config import AutomationConfig, CandidateProcessingResult, PRProcessingOutcome
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.dashboard_detail import evidence_rows
 from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
 from auto_coder.execution_trace import TraceCollector, get_trace_collector
+from auto_coder.github_app_reviewer import ReviewerAppIdentity
+from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.util.gh_cache import GitHubClient
 from tests.pr_automation_fakes import install_pr_history
+from tests.test_pr_lifecycle_contract import _simulated_pr_review_worktree
 
 REPO = "owner/repo"
 PR = EntityIdentity(REPO, "pr", 100)
@@ -273,3 +278,162 @@ def test_woken_worker_rechecks_closed_pr_instead_of_processing_old_snapshot(tmp_
             await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("current_ci_passes", "current_review_passes"),
+    [(True, True), (False, True), (True, False)],
+    ids=["both-current-head-gates-pass", "current-head-ci-blocks", "current-head-review-blocks"],
+)
+def test_normal_capacity_release_rechecks_current_head_before_merge_handoff(tmp_path, monkeypatch, current_ci_passes, current_review_passes):
+    """The ordinary merge handoff must use both gates from the head woken from SQLite."""
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "queue.db"))
+    monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(tmp_path / "runtime"))
+    monkeypatch.setattr("auto_coder.automation_engine.CAPACITY_STATE_CHECK_INTERVAL_SECONDS", 0.01)
+    config = AutomationConfig()
+    config.AUTO_MERGE = True
+    github = MagicMock(spec=GitHubClient, token="test-token")
+    engine = AutomationEngine(github, config)
+    slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
+    occupying = ImplementationOwner("issue", 7)
+    assert slots.reserve_new(occupying)
+    monkeypatch.setattr(engine, "_get_implementation_slots", lambda *_: slots)
+    monkeypatch.setattr(engine, "_run_due_reclamation_checks", AsyncMock(return_value=0))
+    monkeypatch.setattr(engine, "_refill_normal_implementation_slots", AsyncMock(return_value=True))
+
+    old_head, new_head = "a" * 40, "b" * 40
+    current_head = [old_head]
+
+    def metadata(*_args, **_kwargs):
+        return {
+            "number": PR.number,
+            "state": "open",
+            "title": "ordinary capacity waiter",
+            "body": "",
+            "labels": [],
+            "mergeable": True,
+            "user": {"login": "ordinary-contributor", "id": 42},
+            "head": {"ref": "feature/capacity-waiter", "sha": current_head[0]},
+            "base": {"ref": "main", "sha": "c" * 40},
+        }
+
+    github.get_pull_request_metadata_strict.side_effect = metadata
+    github.get_pull_request_routing_metadata_strict.side_effect = metadata
+    github.get_pull_request_repair_metadata_strict.side_effect = metadata
+    github.get_pr_details.side_effect = metadata
+    github.get_pull_request.side_effect = metadata
+    github.get_authenticated_controller_identity.return_value = ControllerIdentity("auto-coder", account_id=1)
+    github.get_pr_comments_strict.return_value = []
+    github.get_pr_review_threads_strict.return_value = []
+    github.get_pr_reviews_strict.return_value = [
+        {
+            "id": 1,
+            "state": "APPROVED",
+            "body": f"{adversarial_validation_comment_marker(old_head)}\n## PR adversarial validation: PASS\nFormer-head passing review.",
+            "user": {"login": "auto-coder-reviewer[bot]"},
+        }
+    ]
+    install_pr_history(github, lambda *_: current_head[0])
+
+    merge_handoffs = []
+    ci_heads = []
+    review_publications = []
+    reviewer_identity = ReviewerAppIdentity("auto-coder-reviewer[bot]", 1)
+
+    def list_checks(_owner, _repo, *, ref, **_kwargs):
+        ci_heads.append(ref)
+        passes = ref == old_head or current_ci_passes
+        return {"check_runs": [{"id": 1 if passes else 2, "name": "PR Tests", "status": "completed", "conclusion": "success" if passes else "failure", "head_sha": ref, "app": {"id": 1}}]}
+
+    ci_api = SimpleNamespace(
+        checks=SimpleNamespace(list_for_ref=list_checks),
+        actions=SimpleNamespace(list_workflow_runs_for_repo=lambda *_args, **_kwargs: {"workflow_runs": []}),
+    )
+
+    def merge_stage(_repo, number, _analysis, *_args, **kwargs):
+        merge_handoffs.append((number, kwargs["expected_head_sha"]))
+        return True
+
+    review_result = AdversarialValidationResult(
+        result="PASS" if current_review_passes else "NEEDS_FIX",
+        summary="controlled current-head review",
+        findings=[],
+    )
+
+    def reviewer_request(_reviewer, method, path, _token, json=None):
+        if method == "GET" and path == f"/repos/{REPO}/pulls/{PR.number}":
+            return SimpleNamespace(json=lambda: metadata())
+        if method == "GET" and path.startswith(f"/repos/{REPO}/pulls/{PR.number}/comments?"):
+            return SimpleNamespace(json=lambda: [])
+        if method == "POST" and path == f"/repos/{REPO}/pulls/{PR.number}/reviews":
+            review_publications.append((json["commit_id"], json["event"]))
+            return SimpleNamespace(json=lambda: {"id": len(review_publications)})
+        raise AssertionError(f"unexpected reviewer request: {method} {path}")
+
+    async def scenario():
+        await engine.invalidate_entity(REPO, "pr", PR.number)
+        worker = asyncio.create_task(engine._worker_loop(REPO, 0))
+        scheduler = asyncio.create_task(engine._invalidation_loop(REPO))
+        observer = asyncio.create_task(engine._capacity_refill_loop(REPO))
+        try:
+            for _ in range(400):
+                row = engine.invalidations._connection.execute("SELECT capacity_waiting FROM entity_invalidations").fetchone()
+                if row == (1,):
+                    break
+                await asyncio.sleep(0.005)
+            assert row == (1,)
+            assert engine.invalidations.claim(REPO) is None
+
+            current_head[0] = new_head
+            slots.release(occupying)
+            for _ in range(400):
+                review_blocked = not current_review_passes and bool(review_publications)
+                if new_head in ci_heads and (merge_handoffs or review_blocked or engine.invalidations.pending_count(REPO) == 0):
+                    break
+                await asyncio.sleep(0.005)
+        finally:
+            observer.cancel()
+            scheduler.cancel()
+            worker.cancel()
+            await asyncio.gather(observer, scheduler, worker, return_exceptions=True)
+
+    with (
+        patch("auto_coder.pr_processor._close_empty_pr", return_value=SimpleNamespace(closed=False)),
+        patch("auto_coder.pr_processor.evaluate_retired_jules_ingress", return_value=SimpleNamespace(allow_ordinary_processing=True)),
+        patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+        patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
+        patch("auto_coder.util.github_action._ci_api_for", return_value=ci_api),
+        patch("auto_coder.util.github_action._ci_authority_key", return_value="controlled-token"),
+        patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True),
+        patch("auto_coder.pr_processor.has_unresolved_review_threads", return_value=False),
+        patch(
+            "auto_coder.pr_processor._get_adversarial_validation_eligibility",
+            return_value=SimpleNamespace(is_applicable=True, lookup_error="", issue_numbers=(99,)),
+        ),
+        patch(
+            "auto_coder.pr_processor.resolve_reviewer_app_identity",
+            return_value=reviewer_identity,
+        ),
+        patch("auto_coder.github_app_reviewer.load_reviewer_app_config", return_value=SimpleNamespace(app_id="2")),
+        patch("auto_coder.github_app_reviewer.GitHubAppReviewer.get_identity", return_value=reviewer_identity),
+        patch("auto_coder.github_app_reviewer.GitHubAppReviewer._installation_token", return_value="reviewer-token"),
+        patch("auto_coder.github_app_reviewer.GitHubAppReviewer._request", side_effect=reviewer_request, autospec=True),
+        patch("auto_coder.pr_processor.isolated_pr_head_worktree", return_value=_simulated_pr_review_worktree(tmp_path / "review", new_head)),
+        patch("auto_coder.pr_processor.run_adversarial_validation", return_value=review_result) as run_review,
+        patch("auto_coder.pr_processor._merge_pr", side_effect=merge_stage),
+    ):
+        asyncio.run(scenario())
+
+    assert new_head in ci_heads
+    assert old_head not in ci_heads
+    if current_ci_passes:
+        run_review.assert_called_once()
+        assert review_publications == [(new_head, "APPROVE" if current_review_passes else "COMMENT")]
+    else:
+        run_review.assert_not_called()
+        assert review_publications == []
+    if current_ci_passes and current_review_passes:
+        assert merge_handoffs == [(PR.number, new_head)], "ordinary downstream merge stage receives the new SHA exactly once"
+    else:
+        assert merge_handoffs == []
+        assert not any(event == "APPROVE" for _head, event in review_publications)

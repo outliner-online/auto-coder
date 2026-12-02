@@ -76,7 +76,7 @@ from .controller_git_identity import resolve_controller_git_identity
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
 from .deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStateError, DeferredPRValidationStore, deferred_validation_policy_identity
 from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
-from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, publish_review_changes, resume_pending_review_publication
+from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, publish_review_changes, published_review_correction_for_head, resume_pending_review_publication
 from .effective_decision_application import (
     HANDOFF_DISPATCHED,
     HANDOFF_PENDING,
@@ -215,6 +215,9 @@ from .two_tier_pr_gate import TwoTierPrGate
 from .util.github_action import _create_github_action_log_summary
 from .util.github_request_outcome import GitHubRequestError
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, CommandResult, bind_command_execution_cwd, get_pr_author_login, is_same_github_login, log_action, reset_command_execution_cwd
+from .validation_runners import verification_metadata_from_exception
+from .verification_reporting import verification_trace_facts
+from .worktree_utils import WorkspaceHandoffError
 
 logger = get_logger(__name__)
 cmd = CommandExecutor()
@@ -2636,12 +2639,14 @@ class CloudReviewRepairResult(list[str]):
         acknowledged_no_actionable_feedback: bool = False,
         completed_no_actionable_feedback: bool = False,
         settled_no_actionable_feedback: bool = False,
+        no_pending_feedback: bool = False,
     ) -> None:
         super().__init__(values)
         self.diagnostic_reason = diagnostic_reason
         self.acknowledged_no_actionable_feedback = acknowledged_no_actionable_feedback
         self.completed_no_actionable_feedback = completed_no_actionable_feedback
         self.settled_no_actionable_feedback = settled_no_actionable_feedback
+        self.no_pending_feedback = no_pending_feedback
         self.wait_reason = wait_reason
         self.delivered = delivered
         self.deferred = deferred
@@ -6565,6 +6570,27 @@ def _reconcile_deferred_validation_publication(
     return False
 
 
+def _published_reviewer_correction_applies(github_client: Any, repo_name: str, pr_data: dict) -> bool:
+    """Bind a confirmed correction to this live candidate for review admission only."""
+    pr_number = int(pr_data["number"])
+    expected_head = pr_data.get("head") or {}
+    expected_base = pr_data.get("base") or {}
+    # Ordinary receipt waits without our own publication need no additional
+    # GitHub observation and must preserve their existing routing diagnostics.
+    record = published_review_correction_for_head(
+        repository=repo_name,
+        pr_number=pr_number,
+        head_ref=expected_head.get("ref", ""),
+        head_sha=expected_head.get("sha", ""),
+        root=lambda: _pr_validation_repository_cwd(repo_name),
+    )
+    if record is None:
+        return False
+    current = _strict_pull_request_target(github_client, repo_name, pr_number)
+    head = current["head"]
+    return current.get("number") == pr_number and (head.get("repo") or {}).get("full_name") == repo_name and (head.get("sha"), head.get("ref"), current["base"].get("sha")) == (expected_head.get("sha"), expected_head.get("ref"), expected_base.get("sha"))
+
+
 def _coordinate_pr_review(
     github_client: Any,
     repo_name: str,
@@ -6681,6 +6707,7 @@ def _coordinate_pr_review(
     acknowledged_repair_threads: Tuple[ReviewThread, ...] = ()
     completed_repair_threads: Tuple[ReviewThread, ...] = ()
     settled_repair_threads: Tuple[ReviewThread, ...] = ()
+    published_reviewer_repair_threads: Tuple[ReviewThread, ...] = ()
     current_head_unreviewed = False
     reviewer_login = ""
     claimed_review_threads: Sequence[Any] = ()
@@ -6841,6 +6868,23 @@ def _coordinate_pr_review(
                         # Current native task settlement permits examination of this
                         # head without claiming discarded historical work completed.
                         settled_repair_threads = repair_threads
+                    if (
+                        current_head_unreviewed
+                        and not force_admission_eligible
+                        and not pending_provenance
+                        and not (acknowledged_repair_threads or completed_repair_threads or settled_repair_threads)
+                        and repair_result.deferred
+                        and not repair_result.delivered
+                        and not repair_result.wait_reason
+                        and repair_result.no_pending_feedback
+                        and all(not thread.is_resolved and not thread.comments_truncated and thread.comments for thread in repair_threads)
+                    ):
+                        try:
+                            if _published_reviewer_correction_applies(github_client, repo_name, pr_data):
+                                published_reviewer_repair_threads = repair_threads
+                        except Exception as exc:
+                            _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, f"published reviewer correction evidence is unavailable: {exc}")
+                            return actions
                     if repair_result.deferred and processing_status is not None:
                         processing_status.error = None
                         processing_status.outcome = PRProcessingOutcome.DEFERRED
@@ -6857,7 +6901,7 @@ def _coordinate_pr_review(
                     if repair_result.local_phase in {"completed_no_change", "awaiting_validation"} and adv_enabled:
                         _verify_pending_local_correction(github_client, repo_name, pr_data, config, actions, processing_status, retry_failed=force_adversarial_validation)
                         return actions
-            if not force_admission_eligible and not acknowledged_repair_threads and not completed_repair_threads and not settled_repair_threads:
+            if not force_admission_eligible and not acknowledged_repair_threads and not completed_repair_threads and not settled_repair_threads and not published_reviewer_repair_threads:
                 return actions
             if completed_repair_threads:
                 actions.append(f"Continuing to first current-head adversarial validation for PR #{pr_number} after completed cloud review repairs; ordinary unresolved threads remain merge blockers")
@@ -6883,6 +6927,19 @@ def _coordinate_pr_review(
                         "effect": "settled-cloud-task-reassessment",
                         "examined_head": head_sha_for_gate,
                         "blocking_thread_ids": [thread.id for thread in settled_repair_threads],
+                    },
+                )
+            elif published_reviewer_repair_threads:
+                actions.append(f"Continuing to independent current-head validation for PR #{pr_number} after a published reviewer correction; ordinary unresolved threads remain merge blockers")
+                _record_pr_stage(
+                    pr_number,
+                    "pr.review-thread-gate",
+                    f"pr#{pr_number} review-thread gate",
+                    Outcome.DEFERRED,
+                    {
+                        "effect": "published-reviewer-correction-reassessment",
+                        "examined_head": head_sha_for_gate,
+                        "blocking_thread_ids": [thread.id for thread in published_reviewer_repair_threads],
                     },
                 )
             elif acknowledged_repair_threads:
@@ -7104,6 +7161,8 @@ def _coordinate_pr_review(
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged completed repairs; ordinary unresolved threads remain merge blockers")
                     elif settled_repair_threads and post_codex_thread_state.blocking_unresolved == settled_repair_threads:
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged retained historical feedback; ordinary unresolved threads remain merge blockers")
+                    elif published_reviewer_repair_threads and post_codex_thread_state.blocking_unresolved == published_reviewer_repair_threads:
+                        actions.append(f"Continuing to independent current-head validation for PR #{pr_number} after Codex review confirmed unchanged discussion of a published reviewer correction; ordinary unresolved threads remain merge blockers")
                     elif acknowledged_repair_threads and post_codex_thread_state.blocking_unresolved == acknowledged_repair_threads:
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged acknowledged repairs; ordinary unresolved threads remain merge blockers")
                     else:
@@ -7433,6 +7492,7 @@ def _coordinate_pr_review(
                 review_policy_identity = _pr_adversarial_policy_identity(config, thread_gate_enabled)
                 review_related_issue_membership = _pr_adversarial_linked_issue_membership(repo_name, pr_data, adversarial_eligibility.issue_numbers)
                 active_review_id: Optional[str] = None
+                observed_validation_result: Optional[AdversarialValidationResult] = None
                 closure_input: Optional[ReviewExecutionInput] = None
                 closure_inputs: Optional[TwoTierGateInputs] = None
                 closure_gate: Optional[TwoTierPrGate] = None
@@ -7461,7 +7521,13 @@ def _coordinate_pr_review(
                         fresh_ordinary_result = True
                         proposal_context_identity = deferred_result.context_identity
                         actions.append(f"Resuming retained adversarial-validation attempt {attempt.sequence} for PR #{pr_number} without another reviewer")
-                        _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.DEFERRED, {"effect": "validation-result-resumed", "attempt_id": attempt.attempt_id, "attempt_sequence": attempt.sequence, "examined_head": head_sha})
+                        _record_pr_stage(
+                            pr_number,
+                            "pr.adversarial-validation",
+                            f"pr#{pr_number} adversarial validation",
+                            Outcome.DEFERRED,
+                            {"effect": "validation-result-resumed", "attempt_id": attempt.attempt_id, "attempt_sequence": attempt.sequence, "examined_head": head_sha, **verification_trace_facts(val_result)},
+                        )
                     elif retained_reuse is not None:
                         # The accepted closure's own ordinary result is consumed without a reviewer.
                         val_result = restore_ordinary_result(retained_reuse)
@@ -7520,6 +7586,7 @@ def _coordinate_pr_review(
                                             refresh_ci_status=lambda: _refresh_adversarial_ci_status(repo_name, pr_data, config, github_client),
                                             closure_input=closure_input,
                                         )
+                                        observed_validation_result = val_result
                                         assert_review_workspace_unchanged()
                                 except ReviewChangesProduced as changes:
                                     # The editing invocation cannot approve its output.
@@ -7527,16 +7594,28 @@ def _coordinate_pr_review(
                                     # a candidate for fresh independent validation.
                                     ReviewerSessionRegistry().invalidate_transport_for_pr(repo_name, pr_number)
                                     runtime.active_attempt_status = "INCONCLUSIVE"
+                                    receipt = verification_metadata_from_exception(changes)
+                                    if receipt is None and observed_validation_result is not None:
+                                        receipt = observed_validation_result.verification_execution
+                                    source_change_result = AdversarialValidationResult(
+                                        result="INCONCLUSIVE",
+                                        attempt_id=attempt.attempt_id,
+                                        attempt_sequence=attempt.sequence,
+                                        summary=changes.refusal_reason or "Reviewer produced source changes requiring independent validation",
+                                        diagnostic_category="reviewer_correction_refused" if changes.correction_basis is None else "reviewer_source_changes",
+                                        verification_execution=replace(receipt, verification_phase="evidence_verification") if receipt is not None else None,
+                                        ci_review_evidence_history=getattr(changes, "ci_review_evidence_history", ()) or (observed_validation_result.ci_review_evidence_history if observed_validation_result is not None else ()),
+                                    )
+                                    observed_validation_result = source_change_result
                                     if active_review_id:
-                                        finish_executed_review(
-                                            active_review_id,
-                                            review_target,
-                                            AdversarialValidationResult(
-                                                result="INCONCLUSIVE",
-                                                summary=changes.refusal_reason or "Reviewer produced source changes requiring independent validation",
-                                                diagnostic_category="reviewer_correction_refused" if changes.correction_basis is None else "reviewer_source_changes",
-                                            ),
-                                        )
+                                        finish_executed_review(active_review_id, review_target, source_change_result)
+                                    _record_pr_stage(
+                                        pr_number,
+                                        "pr.adversarial-validation",
+                                        f"pr#{pr_number} adversarial validation",
+                                        Outcome.BLOCKED,
+                                        {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "phase": "source-verification", "diagnostic_category": source_change_result.diagnostic_category, **verification_trace_facts(source_change_result)},
+                                    )
                                     correction = publish_review_changes(
                                         source_snapshot,
                                         repository=repo_name,
@@ -7562,11 +7641,18 @@ def _coordinate_pr_review(
                     if processing_status is not None:
                         processing_status.error = str(e)
                         processing_status.outcome = PRProcessingOutcome.FAILED
+                    receipt = verification_metadata_from_exception(e)
+                    if receipt is None and observed_validation_result is not None:
+                        receipt = observed_validation_result.verification_execution
+                        if receipt is not None:
+                            receipt = replace(receipt, verification_phase="evidence_verification" if isinstance(e, (WorkspaceHandoffError, ReviewChangesProduced)) else "controller")
                     val_result = AdversarialValidationResult(
                         result="ERROR",
-                        summary="Adversarial validation execution failed; see the structured interaction log for details",
-                        diagnostic_category="validation_execution_error",
+                        summary="Adversarial validation failed after verification; observed process facts are retained" if receipt is not None else "Adversarial validation execution failed; see the structured interaction log for details",
+                        diagnostic_category="verification_evidence_rejected" if receipt is not None and receipt.verification_phase == "evidence_verification" else "validation_execution_error",
                         diagnostic_reason=type(e).__name__,
+                        verification_execution=receipt,
+                        ci_review_evidence_history=getattr(e, "ci_review_evidence_history", ()) or (observed_validation_result.ci_review_evidence_history if observed_validation_result is not None else ()),
                     )
 
                 val_result.attempt_id = attempt.attempt_id
@@ -7954,7 +8040,7 @@ def _coordinate_pr_review(
                                 "pr.adversarial-validation",
                                 f"pr#{pr_number} adversarial validation",
                                 Outcome.FAILED,
-                                {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "reason": publication.reason, "phase": "publication", "definitely_not_sent": publication.definitely_not_sent is True},
+                                {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "reason": publication.reason, "phase": "publication", "definitely_not_sent": publication.definitely_not_sent is True, **verification_trace_facts(val_result)},
                             )
                             # An ordinary publication failure must not erase the
                             # already-retained semantic review report (REQ-006).
@@ -8001,7 +8087,7 @@ def _coordinate_pr_review(
             elif val_result.needs_fix:
                 actions.append(f"Adversarial validation failed for PR #{pr_number}: {len(val_result.findings)} specification violation(s) found")
                 logger.warning(f"PR #{pr_number} failed adversarial validation: {val_result.summary}")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "findings": len(val_result.findings), "reason": "needs_fix"})
+                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "findings": len(val_result.findings), "reason": "needs_fix", **verification_trace_facts(val_result)})
                 if not new_work_allowed():
                     actions.append(f"Deferred adversarial correction feedback for PR #{pr_number}: graceful shutdown is draining")
                     _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.DEFERRED, {"effect": "adversarial-fix-feedback", "reason": "graceful shutdown is draining"})
@@ -8036,7 +8122,7 @@ def _coordinate_pr_review(
             elif val_result.needs_tests:
                 actions.append(f"Adversarial validation requested focused regression protection for PR #{pr_number}: {len(val_result.open_test_oracle_gaps)} material test-oracle gap(s)")
                 logger.warning(f"PR #{pr_number} has material test-oracle gaps: {val_result.summary}")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "test_oracle_gaps": len(val_result.open_test_oracle_gaps), "reason": "needs_tests"})
+                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "test_oracle_gaps": len(val_result.open_test_oracle_gaps), "reason": "needs_tests", **verification_trace_facts(val_result)})
                 if not new_work_allowed():
                     actions.append(f"Deferred adversarial test feedback for PR #{pr_number}: graceful shutdown is draining")
                     _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.DEFERRED, {"effect": "adversarial-test-feedback", "reason": "graceful shutdown is draining"})
@@ -8094,16 +8180,23 @@ def _coordinate_pr_review(
                         "diagnostic_reason": val_result.diagnostic_reason,
                         "review_disposition": (ReviewDisposition.RECONCILIATION_WAIT if effective_application is not None and effective_application.decision.next_action in {EffectiveNextAction.RECONCILIATION, EffectiveNextAction.CLOSURE_ACCEPTANCE} else ReviewDisposition.OPERATIONAL_FAILURE).value,
                         **({"retry_not_before_epoch": val_result.retry_not_before_epoch} if is_exhausted else {}),
+                        **verification_trace_facts(val_result),
                     },
                 )
                 return actions
             elif not val_result.allows_auto_merge:
                 actions.append(f"Automatic merge disabled for PR #{pr_number}: {len(val_result.specification_gaps)} unresolved specification gap(s) require human policy review")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "reason": "unresolved specification gaps require human policy review", "specification_gaps": len(val_result.specification_gaps)})
+                _record_pr_stage(
+                    pr_number,
+                    "pr.adversarial-validation",
+                    f"pr#{pr_number} adversarial validation",
+                    Outcome.BLOCKED,
+                    {"examined_head": head_sha, "reason": "unresolved specification gaps require human policy review", "specification_gaps": len(val_result.specification_gaps), **verification_trace_facts(val_result)},
+                )
                 return actions
             else:
                 actions.append(f"Adversarial validation passed for PR #{pr_number}: {val_result.summary}")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"examined_head": head_sha, "result": val_result.result, "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value})
+                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"examined_head": head_sha, "result": val_result.result, "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value, **verification_trace_facts(val_result)})
                 actions.disposition = ReviewDisposition.REVIEW_VERIFIED
 
     # An ordinary PASS is convergence, not merge authority, when the
@@ -11201,6 +11294,7 @@ def _deliver_cloud_review_thread_feedback(
             acknowledged_no_actionable_feedback=acknowledged_no_actionable_feedback,
             completed_no_actionable_feedback=completed_no_actionable_feedback,
             settled_no_actionable_feedback=settled_no_actionable_feedback,
+            no_pending_feedback=bool(unresolved_threads) and all(not thread.is_resolved and not thread.comments_truncated and thread.comments for thread in unresolved_threads) and not any(identity.startswith(prefix) for identity in indeterminate),
         )
 
     blocked = [(thread, comment, identity) for thread, comment, identity in pending if identity in indeterminate]
@@ -12157,8 +12251,27 @@ def _send_codex_cloud_error_feedback(
             if not guard.allowed:
                 actions.append(guard.reason)
                 return CodexCloudFeedbackResult(retryable=not guard.stopped, actions=tuple(actions), deferred=True)
+            continuation = None
             with _new_pr_correction_request(repo_name, pr_number, github_client):
-                resumed = client.continue_if_paused(task_id, **kwargs)
+                if callable(getattr(type(client), "continue_ci_repair", None)):
+
+                    def authorize_ci_recovery() -> bool:
+                        decision = _pr_automation_decision(github_client, repo_name, pr_number)
+                        if not decision.allowed or decision.head_sha != expected_head or target is None or github_client is None:
+                            return False
+                        current_pr = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+                        if not isinstance(current_pr, dict) or current_pr.get("state") != "open" or current_pr.get("merged") is True or current_pr.get("merged_at") is not None:
+                            return False
+                        if resolve_existing_pr_repair_target(repo_name, current_pr) != target:
+                            return False
+                        return not _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
+
+                    continuation = client.continue_ci_repair(task_id, recovery_effect_authorizer=authorize_ci_recovery, **kwargs)
+                    resumed = continuation.delivered
+                else:
+                    resumed = client.continue_if_paused(task_id, **kwargs)
+            if continuation is not None and continuation.reason:
+                actions.append(continuation.reason)
 
         if resumed:
             delivery_facts = {
@@ -12170,7 +12283,18 @@ def _send_codex_cloud_error_feedback(
                 "attempt_started": None,
                 "ci_success": False,
             }
-            _record_pr_stage(pr_number, "pr.ci-repair-request", f"pr#{pr_number} CI repair delivery", Outcome.ACCEPTED_HANDOFF, delivery_facts)
+            label = "CI repair delivery"
+            if continuation is not None:
+                delivery_facts.update(
+                    native_request_identity=continuation.logical_identity,
+                    new_request_sent=continuation.new_request_sent,
+                    recovery_of=continuation.recovery_of,
+                    failed_turn_id=continuation.failed_turn_id,
+                )
+                if continuation.recovery_of:
+                    delivery_facts["effect"] = "failed-execution-recovery"
+                    label = "CI failed-execution recovery"
+            _record_pr_stage(pr_number, "pr.ci-repair-request", f"pr#{pr_number} {label}", Outcome.ACCEPTED_HANDOFF, delivery_facts)
             get_trace_logger().log(
                 "Codex Cloud Feedback",
                 f"Confirmed continuation delivery to Codex Cloud task '{task_id}' for PR #{pr_number}",

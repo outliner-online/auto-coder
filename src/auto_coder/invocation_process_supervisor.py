@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -30,6 +31,11 @@ class InvocationOutcome(str, Enum):
     TIMED_OUT = "timed-out"
     CANCELLED = "cancelled"
     PRESTART_UNAVAILABLE = "pre-start-unavailable"
+
+
+class InvocationPurpose(str, Enum):
+    PROVIDER = "provider"
+    VERIFICATION = "verification"
 
 
 class PromptTransport(str, Enum):
@@ -65,6 +71,7 @@ class InstallationContext:
     ownership_path: Path
     protected_paths: tuple[Path, ...] = ()
     runtime_inputs: tuple[Path, ...] = ()
+    purpose: InvocationPurpose = InvocationPurpose.PROVIDER
 
 
 class ExecutionPolicyInstaller(Protocol):
@@ -97,6 +104,8 @@ class InvocationLaunch:
     environment: Optional[dict[str, str]] = None
     protected_paths: tuple[Path, ...] = ()
     runtime_inputs: tuple[Path, ...] = ()
+    purpose: InvocationPurpose = InvocationPurpose.PROVIDER
+    max_output_bytes: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +119,13 @@ class SupervisedInvocationResult:
     detail: str = ""
     policy_installations: tuple[PolicyInstallation, ...] = ()
     direct_process_complete: bool = False
+    started: Optional[bool] = None
+    completed: Optional[bool] = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    policy_violation: bool = False
+    stdout_complete: Optional[bool] = None
+    stderr_complete: Optional[bool] = None
 
     @property
     def writer_complete(self) -> bool:
@@ -236,6 +252,34 @@ class CgroupV2Owner:
 
 
 @dataclass
+class _OutputCapture:
+    limit: Optional[int] = None
+    chunks: list[bytes] = field(default_factory=list)
+    retained_bytes: int = 0
+    truncated: bool = False
+    complete: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def append(self, chunk: bytes) -> None:
+        with self.lock:
+            available = len(chunk) if self.limit is None else max(0, self.limit - self.retained_bytes)
+            retained = chunk[:available]
+            if retained:
+                self.chunks.append(retained)
+                self.retained_bytes += len(retained)
+            self.truncated |= len(retained) < len(chunk)
+
+    def snapshot(self) -> tuple[str, bool, bool]:
+        with self.lock:
+            text = b"".join(self.chunks).decode("utf-8", errors="replace")
+            encoded = text.encode("utf-8")
+            clipped = self.limit is not None and len(encoded) > self.limit
+            if clipped:
+                text = encoded[: self.limit].decode("utf-8", errors="ignore")
+            return text, self.truncated or clipped, self.complete
+
+
+@dataclass
 class InvocationProcessSupervisor:
     owner: CgroupV2Owner = field(default_factory=CgroupV2Owner)
     filesystem_policy_factory: Callable[[], ExecutionPolicyInstaller] = _default_filesystem_policy
@@ -264,11 +308,16 @@ class InvocationProcessSupervisor:
             return self._unavailable(request, "launch does not match its invocation boundary")
         if self.state(request.invocation_id) is not WriterState.NOT_STARTED:
             return self._unavailable(request, "invocation identity has already been used")
-        direct_mode = uses_direct_process_supervision(request.backend_type, editable=request.effective_mode != "no-edit")
+        verification = request.purpose is InvocationPurpose.VERIFICATION
+        if verification and request.effective_mode != "no-edit":
+            return self._unavailable(request, "verification invocations require no-edit mode")
+        if request.max_output_bytes is not None and (type(request.max_output_bytes) is not int or request.max_output_bytes <= 0):
+            return self._unavailable(request, "output byte limit must be a positive integer")
+        direct_mode = verification or uses_direct_process_supervision(request.backend_type, editable=request.effective_mode != "no-edit")
         try:
             if direct_mode:
                 if os.geteuid() == 0:
-                    return self._unavailable(request, "local Codex requires a non-root controller identity")
+                    return self._unavailable(request, "temporary verification requires a non-root controller identity" if verification else "local Codex requires a non-root controller identity")
                 with self._lock:
                     if request.invocation_id in self._direct_invocations:
                         return self._unavailable(request, "invocation identity has already been reserved")
@@ -296,6 +345,7 @@ class InvocationProcessSupervisor:
             group,
             request.protected_paths,
             request.runtime_inputs,
+            request.purpose,
         )
         installations: list[PolicyInstallation] = []
         for policy in selected_policies:
@@ -328,6 +378,7 @@ class InvocationProcessSupervisor:
             for setup in child_setups:
                 setup()
 
+        start = time.monotonic()
         try:
             process = subprocess.Popen(
                 [request.executable, *request.arguments],
@@ -337,6 +388,7 @@ class InvocationProcessSupervisor:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 preexec_fn=prepare_child,
+                start_new_session=verification,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             for policy in selected_policies:
@@ -357,20 +409,42 @@ class InvocationProcessSupervisor:
             for monitor in monitors:
                 monitor.attach(process)
         except (OSError, RuntimeError) as exc:
-            if direct_mode:
-                process.kill()
+            # A monitor may fail after Popen. Preserve the actual launch and
+            # observed cleanup instead of deriving "never started" from an enum.
+            state = WriterState.TERMINATION_UNKNOWN
+            cleanup_detail = ""
+            try:
+                if direct_mode:
+                    process.kill()
+                    for monitor in monitors:
+                        terminate = getattr(monitor, "terminate_remaining", None)
+                        if terminate is not None:
+                            terminate()
+                else:
+                    self.owner.stop_and_confirm(group, time.monotonic() + self.settlement_timeout)
                 process.wait(timeout=self.settlement_timeout)
-            else:
-                self.owner.stop_and_confirm(group, time.monotonic() + self.settlement_timeout)
-            discard_owner()
+                state = WriterState.DIRECT_PROCESS_STOPPED if direct_mode else WriterState.POSITIVELY_STOPPED
+                discard_owner()
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as cleanup_error:
+                cleanup_detail = f"; cleanup unconfirmed: {cleanup_error}"
+                with self._lock:
+                    self._retained[request.invocation_id] = (process, group)
+            self._set_state(request.invocation_id, state)
             if boundary is not None:
                 boundary.record_filesystem_enforcement(request.invocation_id, EvidenceStatus.FAILED)
-            return self._unavailable(request, f"denial observation unavailable: {exc}", tuple(installations))
+            return self._unavailable(
+                request,
+                f"denial observation unavailable: {exc}{cleanup_detail}",
+                tuple(installations),
+                started=True,
+                completed=True if process.returncode is not None else None,
+                returncode=process.returncode,
+                writer_state=state,
+            )
 
         self._set_state(request.invocation_id, WriterState.ACTIVE)
-        start = time.monotonic()
-        stdout_chunks: list[bytes] = []
-        stderr_chunks: list[bytes] = []
+        stdout_chunks = _OutputCapture(request.max_output_bytes)
+        stderr_chunks = _OutputCapture(request.max_output_bytes)
         readers = [
             self._start_reader(process.stdout, stdout_chunks),
             self._start_reader(process.stderr, stderr_chunks),
@@ -422,7 +496,13 @@ class InvocationProcessSupervisor:
                 # Only unreaped direct/traced children are addressed. This
                 # cleanup is best effort and never certifies all descendants.
                 if process.returncode is None:
-                    process.kill()
+                    if verification:
+                        # This is a still-owned unreaped group leader; known
+                        # traced children are also cleaned below without claiming
+                        # that every detached descendant has terminated.
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
                 for monitor in monitors:
                     terminate = getattr(monitor, "terminate_remaining", None)
                     if terminate is not None:
@@ -471,16 +551,25 @@ class InvocationProcessSupervisor:
         if direct_mode:
             detail = "\n".join(filter(None, (detail, f"{request.backend_type} direct-process completion policy; descendant termination is unproven")))
         detail = "\n".join(part for part in (detail, *dict.fromkeys(policy_denials)) if part)
+        stdout, stdout_truncated, stdout_complete = stdout_chunks.snapshot()
+        stderr, stderr_truncated, stderr_complete = stderr_chunks.snapshot()
         return SupervisedInvocationResult(
             request.invocation_id,
             outcome,
             writer_state,
             process.returncode,
-            b"".join(stdout_chunks).decode("utf-8", errors="replace"),
-            b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+            stdout,
+            stderr,
             detail,
             tuple(installations),
             writer_state is WriterState.DIRECT_PROCESS_STOPPED,
+            started=True,
+            completed=True if process.returncode is not None else None,
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
+            policy_violation=bool(policy_denials),
+            stdout_complete=stdout_complete,
+            stderr_complete=stderr_complete,
         )
 
     def authorize_replacement(self, predecessor: SupervisedInvocationResult, *, controller_decision: bool) -> bool:
@@ -507,7 +596,7 @@ class InvocationProcessSupervisor:
         return True
 
     @staticmethod
-    def _start_reader(stream: Optional[IO[bytes]], chunks: list[bytes]) -> Optional[threading.Thread]:
+    def _start_reader(stream: Optional[IO[bytes]], chunks: _OutputCapture) -> Optional[threading.Thread]:
         if stream is None:
             return None
 
@@ -515,6 +604,8 @@ class InvocationProcessSupervisor:
             try:
                 while chunk := os.read(stream.fileno(), 65536):
                     chunks.append(chunk)
+                with chunks.lock:
+                    chunks.complete = True
             except OSError:
                 pass
             finally:
@@ -550,14 +641,22 @@ class InvocationProcessSupervisor:
         request: InvocationLaunch,
         detail: str,
         installations: tuple[PolicyInstallation, ...] = (),
+        *,
+        started: bool = False,
+        completed: Optional[bool] = False,
+        returncode: Optional[int] = None,
+        writer_state: WriterState = WriterState.NOT_STARTED,
     ) -> SupervisedInvocationResult:
         return SupervisedInvocationResult(
             request.invocation_id,
             InvocationOutcome.PRESTART_UNAVAILABLE,
-            WriterState.NOT_STARTED,
-            None,
+            writer_state,
+            returncode,
             "",
             "",
             detail,
             installations,
+            direct_process_complete=writer_state is WriterState.DIRECT_PROCESS_STOPPED,
+            started=started,
+            completed=completed,
         )

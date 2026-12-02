@@ -46,7 +46,8 @@ version, embedded revision, origin, availability, reason).
 * **responses** (`r1`, `r2`, ...): one per semantic response consumed by the
   parser, with `stage` (`initial`, `target_correction`,
   `target_selection_correction`, `dynamic_check_followup`,
-  `evidence_completion`), the submitted prompt fingerprint recorded *before*
+  `verification_probe_followup`, `evidence_completion`), the submitted prompt
+  fingerprint recorded *before*
   invocation, `manifest_transmitted` and either `supplied_manifest_id` or
   `continues_manifest_id` (or `continues_unavailable_reason`), the review-scoped
   interaction IDs/backend/provider/requested model/reported model, verified only
@@ -63,6 +64,12 @@ version, embedded revision, origin, availability, reason).
   (returned evidence, never acceptance), `verdict_before` (parsed) and
   `verdict_after` (controller), and the diagnostic category/reason. A branch that
   does not check records `performed: false` with `not_performed_reason`.
+* **verification_execution**: the latest controller-observed metadata-only
+  test/probe receipt, captured before semantic follow-up and updated with its
+  final phase/adjudication status. Completed execution survives reviewer failure.
+* **ci_review_evidence_history**: up to four controller collection summaries with
+  distinct observation, run/job retrieval and budget dispositions. Unknown
+  omitted-job counts remain unknown; raw logs are excluded.
 * **final**: the result returned to the caller, its `kind`
   (`semantic_response|local_without_semantic_response|exception`) and the
   `source_response_id` it came from. A later local override (including a failed follow-up or a dynamic-check
@@ -100,7 +107,7 @@ in free text become `[LOCATION]`. An identity changed by redaction, longer than
 the text cap, or path/URL-like is never rewritten: it is replaced by
 `{"omitted": true, "reason", "sha256", "byte_length"}`. Full bodies, prompts,
 diffs, transcripts, environment and provider URLs are never stored; the existing
-bounded `raw_response_preview` is unchanged and separate.
+bounded `raw_response_preview` is separate and also redacts before clipping.
 
 ## Non-interference
 
@@ -112,9 +119,10 @@ written onto a business object is the diagnostic `source_response_id` on
 
 ## Observability
 
-No processing origin, admission gate, outcome, provider routing, durable
-resumption path or structured trace event changed, and no UI projection was
-added (the public HTTP projection only reads the audit store and emits no trace
-events; it is covered by production-origin-to-mounted-HTTP tests in
-`tests/test_public_validation_attempts.py`), so `docs/dashboard-observability.md` needs no update: this is audit-store
-diagnostic data read only through `ReviewAuditStore`.
+Verification facts also reach existing `pr.adversarial-validation` events and
+dashboard detail evidence rows through the production processor. This does not
+add a processing origin, event kind, retry or merge gate, nor expand the public
+validation-attempt API schema. The public HTTP projection keeps its separate
+bounded contract. See [verification outcomes](adversarial-verification-outcomes.md)
+and [dashboard observability](../dashboard-observability.md) for actual
+producer-to-view regressions.

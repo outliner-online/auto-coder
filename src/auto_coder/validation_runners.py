@@ -1,0 +1,367 @@
+"""Configured repository-native runners for reviewer-requested checks."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from dataclasses import asdict, dataclass, fields, replace
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from .security_utils import redact_string
+
+if TYPE_CHECKING:
+    from .automation_config import AutomationConfig
+
+SelectorKind = Literal["none", "pytest"]
+SelectionKind = Literal["none", "pytest", "vitest"]
+
+
+@dataclass(frozen=True)
+class ValidationRunnerProfile:
+    """An operator-selected command and its accepted target language."""
+
+    name: str
+    argv: tuple[str, ...]
+    target_root: str
+    suffixes: tuple[str, ...]
+    argument_base: str
+    selector_kind: SelectorKind
+    selection_kind: SelectionKind
+    timeout_seconds: int
+    required_commands: tuple[str, ...]
+    aggregate: bool = False
+
+
+@dataclass(frozen=True)
+class ResolvedValidationTarget:
+    profile: ValidationRunnerProfile
+    requested_target: str
+    translated_target: str | None
+    command: tuple[str, ...]
+
+
+@dataclass
+class DynamicCheckExecution:
+    """Observed execution facts, separate from a semantic review verdict.
+
+    ``completed`` means termination of the direct process was observed, including
+    a killed/reaped process. ``execution_outcome`` distinguishes timeout or
+    interruption from normal completion. Unknown producer facts remain None.
+    """
+
+    success: bool = False
+    output: str = ""
+    errors: str = ""
+    executed_sha: str | None = None
+    verification_error: str | None = None
+    target_selection_error: str | None = None
+    capability_error: str | None = None
+    profile_name: str | None = None
+    requested_target: str | None = None
+    command: tuple[str, ...] = ()
+    started: bool | None = None
+    completed: bool | None = None
+    returncode: int | None = None
+    execution_outcome: str = "unknown"
+    error_stage: str | None = None
+    final_sha: str | None = None
+    execution_kind: str = "test"
+    invocation_id: str | None = None
+    source_digest: str | None = None
+    request_digest: str | None = None
+    repository: str | None = None
+    pr_number: int | None = None
+    base_sha: str | None = None
+    validation_snapshot: str | None = None
+    requirement_ids: tuple[str, ...] = ()
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    stdout_complete: bool | None = None
+    stderr_complete: bool | None = None
+    policy_violation: bool = False
+
+
+@dataclass(frozen=True)
+class VerificationExecutionMetadata:
+    """Controller facts safe to retain without source or subprocess output."""
+
+    profile_name: str | None = None
+    requested_target: str | None = None
+    command: tuple[str, ...] = ()
+    executed_sha: str | None = None
+    final_sha: str | None = None
+    started: bool | None = None
+    completed: bool | None = None
+    returncode: int | None = None
+    execution_outcome: str = "unknown"
+    error_stage: str | None = None
+    execution_kind: str = "test"
+    invocation_id: str | None = None
+    source_digest: str | None = None
+    request_digest: str | None = None
+    repository: str | None = None
+    pr_number: int | None = None
+    base_sha: str | None = None
+    validation_snapshot: str | None = None
+    requirement_ids: tuple[str, ...] = ()
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    stdout_complete: bool | None = None
+    stderr_complete: bool | None = None
+    policy_violation: bool = False
+    verification_phase: str = ""
+    adjudication_status: str = ""
+    metadata_truncated: bool = False
+    command_omitted_count: int = 0
+
+
+VERIFICATION_METADATA_TEXT_LIMIT = 512
+VERIFICATION_METADATA_COMMAND_LIMIT = 32
+
+
+def redact_verification_text(value: str, limit: int = VERIFICATION_METADATA_TEXT_LIMIT) -> tuple[str, bool]:
+    """Apply the ordinary credential policy before any durable text clipping."""
+    # These imports remain local because attempt capture consumes the receipt type.
+    from .review_audit import redact_sensitive_data
+    from .review_capture.validation_evidence import configured_credentials
+
+    redacted = redact_string(str(redact_sensitive_data(value, configured_credentials())))
+    if len(redacted) <= limit:
+        return redacted, False
+    marker = " [truncated]"
+    return redacted[: max(0, limit - len(marker))] + marker, True
+
+
+def _safe_verification_metadata(metadata: VerificationExecutionMetadata) -> VerificationExecutionMetadata:
+    changes: dict[str, Any] = {}
+    truncated = metadata.metadata_truncated
+    omitted = metadata.command_omitted_count
+    for item in fields(metadata):
+        value = getattr(metadata, item.name)
+        if isinstance(value, str):
+            changes[item.name], clipped = redact_verification_text(value)
+            truncated = truncated or clipped
+        elif isinstance(value, tuple):
+            retained = value
+            if item.name == "command":
+                omitted += max(0, len(value) - VERIFICATION_METADATA_COMMAND_LIMIT)
+                retained = value[:VERIFICATION_METADATA_COMMAND_LIMIT]
+                truncated = truncated or len(retained) != len(value)
+            sanitized = []
+            for entry in retained:
+                safe, clipped = redact_verification_text(entry)
+                sanitized.append(safe)
+                truncated = truncated or clipped
+            changes[item.name] = tuple(sanitized)
+    changes["metadata_truncated"] = truncated
+    changes["command_omitted_count"] = omitted
+    return replace(metadata, **changes)
+
+
+def verification_execution_metadata(
+    execution: DynamicCheckExecution,
+    *,
+    phase: str = "",
+    adjudication_status: str = "",
+) -> VerificationExecutionMetadata:
+    """Retain observed process facts and the controller's separate review phase."""
+    controller_fields = {"verification_phase", "adjudication_status", "metadata_truncated", "command_omitted_count"}
+    metadata = VerificationExecutionMetadata(
+        **{item.name: getattr(execution, item.name) for item in fields(VerificationExecutionMetadata) if item.name not in controller_fields},
+        verification_phase=phase,
+        adjudication_status=adjudication_status,
+    )
+    return _safe_verification_metadata(metadata)
+
+
+def verification_metadata_from_exception(exc: BaseException) -> VerificationExecutionMetadata | None:
+    """Recover an observed receipt without inferring facts from an exception."""
+    from .editable_review import ReviewChangesProduced
+    from .worktree_utils import WorkspaceHandoffError
+
+    source_rejected = isinstance(exc, (ReviewChangesProduced, WorkspaceHandoffError))
+    retained = getattr(exc, "verification_execution", None)
+    if isinstance(retained, VerificationExecutionMetadata):
+        if source_rejected:
+            retained = replace(retained, verification_phase="evidence_verification")
+        return _safe_verification_metadata(retained)
+    execution = getattr(exc, "dynamic_check_execution", None)
+    if not isinstance(execution, DynamicCheckExecution):
+        return None
+    phase = "evidence_verification" if source_rejected or execution.verification_error or (execution.error_stage or "").startswith(("head_", "source_")) else "execution"
+    return verification_execution_metadata(execution, phase=phase, adjudication_status="not_requested")
+
+
+class ValidationTargetError(ValueError):
+    """The request does not identify one supported repository target."""
+
+
+def _relative_path(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value) or any(character in value for character in "\\;|&`$<>"):
+        raise ValueError(f"runner {field} must be a normalized repository-relative path")
+    path = PurePosixPath(value)
+    if path.is_absolute() or (value != "." and any(part in {"", ".", ".."} for part in value.split("/"))):
+        raise ValueError(f"runner {field} must not be absolute or contain traversal")
+    return value
+
+
+def _strings(value: object, field: str, *, nonempty: bool = True) -> tuple[str, ...]:
+    if not isinstance(value, list) or (nonempty and not value) or any(not isinstance(item, str) or not item or item != item.strip() or any(ord(character) < 32 or ord(character) == 127 for character in item) for item in value):
+        raise ValueError(f"runner {field} must be an array of nonempty strings without control characters")
+    return tuple(value)
+
+
+def parse_validation_runner_profiles(value: object) -> tuple[ValidationRunnerProfile, ...]:
+    """Reject malformed profiles; an explicit empty array disables the defaults."""
+    if not isinstance(value, list):
+        raise ValueError("adversarial_validation.runner_profiles must be an array of tables")
+    fields = {"name", "argv", "target_root", "suffixes", "argument_base", "selector_kind", "selection_kind", "timeout_seconds", "required_commands", "aggregate"}
+    required = fields - {"aggregate"}
+    profiles: list[ValidationRunnerProfile] = []
+    names: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, dict) or set(entry) - fields or required - set(entry):
+            raise ValueError("runner profile has unknown or missing configuration fields")
+        name = entry["name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name in names:
+            raise ValueError("runner profiles require distinct nonempty names")
+        argv = _strings(entry["argv"], "argv")
+        target_root = _relative_path(entry["target_root"], "target_root")
+        argument_base = _relative_path(entry["argument_base"], "argument_base")
+        if not PurePosixPath(target_root).is_relative_to(PurePosixPath(argument_base)):
+            raise ValueError("runner target_root must be contained in argument_base")
+        suffixes = _strings(entry["suffixes"], "suffixes")
+        if len(set(suffixes)) != len(suffixes) or any(not re.fullmatch(r"\.[A-Za-z0-9_.-]+", suffix) for suffix in suffixes):
+            raise ValueError("runner suffixes must be distinct literal filename suffixes")
+        selector = entry["selector_kind"]
+        selection = entry["selection_kind"]
+        if not isinstance(selector, str) or not isinstance(selection, str) or selector not in {"none", "pytest"} or selection not in {"none", "pytest", "vitest"}:
+            raise ValueError("runner selector_kind or selection_kind is unsupported")
+        if selector == "pytest" and (selection != "pytest" or any(not suffix.endswith(".py") for suffix in suffixes)):
+            raise ValueError("pytest selectors require pytest selection semantics and Python filename suffixes")
+        timeout = entry["timeout_seconds"]
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError("runner timeout_seconds must be a positive integer")
+        commands = _strings(entry["required_commands"], "required_commands", nonempty=False)
+        if len(set(commands)) != len(commands) or any(not re.fullmatch(r"[A-Za-z0-9_.+-]+", command) for command in commands):
+            raise ValueError("runner required_commands must be distinct executable names")
+        aggregate = entry.get("aggregate", False)
+        if type(aggregate) is not bool:
+            raise ValueError("runner aggregate must be a boolean")
+        profiles.append(ValidationRunnerProfile(name, argv, target_root, suffixes, argument_base, cast(SelectorKind, selector), cast(SelectionKind, selection), timeout, commands, aggregate))
+        names.add(name)
+    if sum(profile.aggregate for profile in profiles) > 1:
+        raise ValueError("at most one runner profile may designate the aggregate 'all' target")
+    return tuple(profiles)
+
+
+def default_validation_runner_profiles(test_script_path: str = "scripts/test.sh") -> tuple[ValidationRunnerProfile, ...]:
+    return (ValidationRunnerProfile("python-tests", ("bash", test_script_path), "tests", (".py",), ".", "pytest", "pytest", 3600, ("bash",), True),)
+
+
+def effective_validation_runner_profiles(config: AutomationConfig) -> tuple[ValidationRunnerProfile, ...]:
+    if config.VALIDATION_RUNNER_CONFIGURATION_ERROR:
+        raise ValueError(config.VALIDATION_RUNNER_CONFIGURATION_ERROR)
+    if config.VALIDATION_RUNNER_PROFILES is not None:
+        return config.VALIDATION_RUNNER_PROFILES
+    return default_validation_runner_profiles(config.TEST_SCRIPT_PATH)
+
+
+def _profile_paths(profile: ValidationRunnerProfile, root: Path) -> tuple[Path, Path]:
+    target_root = (root / profile.target_root).resolve()
+    argument_base = (root / profile.argument_base).resolve()
+    if not target_root.is_relative_to(root) or not argument_base.is_relative_to(root) or not target_root.is_relative_to(argument_base):
+        raise ValidationTargetError(f"runner '{profile.name}' paths resolve outside their configured repository boundary")
+    if not target_root.is_dir() or not argument_base.is_dir():
+        raise ValidationTargetError(f"runner '{profile.name}' target_root and argument_base must be existing directories")
+    return target_root, argument_base
+
+
+def resolve_validation_target(check_target: str, repository_root: Path, profiles: tuple[ValidationRunnerProfile, ...]) -> ResolvedValidationTarget:
+    root = repository_root.resolve()
+    if check_target == "all":
+        aggregate = [profile for profile in profiles if profile.aggregate]
+        if len(aggregate) != 1:
+            raise ValidationTargetError("'all' requires exactly one designated aggregate runner profile")
+        profile = aggregate[0]
+        _profile_paths(profile, root)
+        return ResolvedValidationTarget(profile, check_target, None, profile.argv)
+    if not check_target or check_target != check_target.strip():
+        raise ValidationTargetError("target must be 'all' or one repository-relative existing test path")
+    if any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in check_target) or any(character in check_target for character in ";|&`$<>\\"):
+        raise ValidationTargetError("target contains prose, whitespace, or shell/control syntax")
+    path_text, *selectors = check_target.split("::")
+    candidate = PurePosixPath(path_text)
+    if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts or any(not part for part in path_text.split("/")):
+        raise ValidationTargetError("target must be a repository-relative path without traversal")
+    resolved = (root / path_text).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValidationTargetError("target resolves outside the repository")
+    if not resolved.exists():
+        raise ValidationTargetError("requested test file or directory does not exist")
+    if not resolved.is_file() and not resolved.is_dir():
+        raise ValidationTargetError("requested target is not a regular file or directory")
+    matches: list[tuple[ValidationRunnerProfile, Path]] = []
+    for profile in profiles:
+        target_root, argument_base = _profile_paths(profile, root)
+        if resolved.is_relative_to(target_root) and (resolved.is_dir() or resolved.name.endswith(profile.suffixes)):
+            matches.append((profile, argument_base))
+    if len(matches) != 1:
+        detail = "no configured runner accepts this target" if not matches else "target is ambiguous across runner profiles: " + ", ".join(profile.name for profile, _ in matches)
+        raise ValidationTargetError(detail)
+    profile, argument_base = matches[0]
+    if selectors and (profile.selector_kind != "pytest" or not resolved.is_file() or not path_text.endswith(".py") or any(not selector for selector in selectors)):
+        raise ValidationTargetError(f"runner '{profile.name}' does not support these selectors; pytest selectors require a .py file and nonempty components")
+    translated = resolved.relative_to(argument_base).as_posix()
+    if translated.startswith("-"):
+        raise ValidationTargetError("translated target must not be a runner option")
+    if selectors:
+        translated += "::" + "::".join(selectors)
+    return ResolvedValidationTarget(profile, check_target, translated, (*profile.argv, translated))
+
+
+def resolve_runtime_command(command: str, repository_root: Path) -> str | None:
+    """Resolve one operator command from the same cwd/PATH as its child."""
+    search_path = os.pathsep.join(entry if Path(entry).is_absolute() else str(repository_root / entry) for entry in os.environ.get("PATH", os.defpath).split(os.pathsep))
+    executable = str(repository_root / command) if "/" in command and not Path(command).is_absolute() else command
+    return shutil.which(executable, path=search_path)
+
+
+def missing_runner_commands(profile: ValidationRunnerProfile, repository_root: Path) -> tuple[str, ...]:
+    return tuple(command for command in dict.fromkeys((profile.argv[0], *profile.required_commands)) if resolve_runtime_command(command, repository_root) is None)
+
+
+def format_validation_runner_capabilities(config: AutomationConfig, repository_root: Path) -> str:
+    try:
+        profiles = effective_validation_runner_profiles(config)
+    except ValueError as exc:
+        return json.dumps({"configuration_error": str(exc), "profiles": []}, sort_keys=True)
+    payload = {
+        "profiles": [{**asdict(profile), "missing_commands": missing_runner_commands(profile, repository_root)} for profile in profiles],
+        "timeout_semantics": "inactivity timeout; the existing executor resets its timer on output",
+        "all_profile": next((profile.name for profile in profiles if profile.aggregate), None),
+    }
+    return redact_string(json.dumps(payload, sort_keys=True))
+
+
+def native_target_selection_error(selection_kind: SelectionKind, returncode: int, stdout: str, stderr: str) -> str | None:
+    output = re.sub(r"\x1b\[[0-9;]*m", "", f"{stdout}\n{stderr}").lower()
+    if selection_kind == "pytest":
+        collection_failure = any(marker in output for marker in ("error collecting", "collection error", "importerror while importing", "modulenotfounderror"))
+        if returncode in {4, 5} and not collection_failure and any(marker in output for marker in ("not found:", "found no collectors", "no tests ran", "collected 0 items", "0 tests collected")):
+            return "pytest could not resolve the requested file/node or selected zero tests"
+    elif selection_kind == "vitest":
+        collection_failure = any(marker in output for marker in ("failed suites", "failed to", "error:", "syntaxerror", "cannot find", "unhandled error"))
+        selected_tests = bool(re.search(r"^\s*(?:tests|test files)\s+[^\n]*\b[1-9]\d* (?:passed|failed|skipped|todo)\b|^\s*(?:fail|assertionerror)\b", output, re.MULTILINE))
+        no_selection = bool(re.search(r"^\s*no test(?: files|s) found(?:, exiting with code [01])?\.?\s*$", output, re.MULTILINE))
+        if returncode in {0, 1} and not collection_failure and not selected_tests and no_selection:
+            return "vitest could not resolve the requested target or selected zero tests"
+    return None
+
+
+def dynamic_check_execution_metadata(execution: DynamicCheckExecution) -> str:
+    """Expose identified process facts without duplicating raw output in metadata."""
+    return redact_string(json.dumps(asdict(verification_execution_metadata(execution)), sort_keys=True))

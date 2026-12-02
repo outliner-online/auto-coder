@@ -1,5 +1,33 @@
 # Dashboard observability verification
 
+Adversarial native tests and temporary programs retain one metadata-only
+`verification_execution` receipt. Existing `pr.adversarial-validation` stage
+events now include explicit started/completed facts, actual exit status,
+test/probe identity, execution outcome, final verification phase and semantic
+adjudication status. Unknown observations render as `unknown`; false renders
+as false. A completed process followed by failed adjudication remains a
+nonpassing validation event with completed process facts.
+
+CI retrieval facts separately show observation availability, collection/run/job
+dispositions, known omitted-job counts and an explicit unknown-count flag.
+Unavailable job catalogs and unavailable logs are distinct from budget omissions
+and superseded collections. Compact report lines and native audit records retain
+the same metadata graph without raw CI logs or program output.
+
+The production regression starts at `_handle_pr_merge`, executes real bounded
+native/probe subprocesses, uses actual attempt/audit capture and follows
+`_record_pr_stage` → `TraceCollector` → `dashboard_detail.evidence_rows`.
+`tests/test_pr_adversarial_validation_evidence.py` covers completed execution
+followed by transport or malformed adjudication failure, real nonzero execution,
+target refusal, current CI log unavailability, source/HEAD rejection and
+unrelated post-return cleanup errors. `tests/test_verification_reporting.py`
+covers unknown/false rendering, CI catalog-versus-budget distinctions, redaction
+bounds and EXHAUSTED retry-marker preservation. Existing detail rows render
+these facts; no new processing origin, event kind, public API schema or dashboard
+workflow is introduced. See
+[verification outcome mapping](client-features/adversarial-verification-outcomes.md)
+for limits and regression commands.
+
 Ordinary native-review publication failures preserve the existing
 `pr.adversarial-validation` / `FAILED`, `phase=publication`, exact `attempt_id`,
 `examined_head` and `reason`, and add `definitely_not_sent` to the trace facts and
@@ -1865,6 +1893,7 @@ also mount and refresh the detail view from that snapshot.
 | Current-head review after acknowledged cloud repairs | `tests/test_adversarial_validation_pr_flow.py::TestClaimedReviewThreadValidationFlow::test_acknowledged_mixed_reviews_admit_only_current_head_reassessment` drives the coordinator through mixed App/external threads and an unreviewed current head with only acknowledged ordinary roots, unchanged and changed post-Codex observations, same-head reuse, active and uncertain corrections, review-count limits, and the final merge gate. `tests/test_codex_cloud_pr_review_flow.py::test_review_repair_acknowledgement_preserves_delivery_and_closure_boundaries` and `test_review_repair_native_uncertainty_prevents_acknowledged_admission` exercise the production observation producer. The existing `pr.review-thread-gate` stage emits `DEFERRED` with `effect=acknowledged-review-reassessment`, `examined_head`, `blocking_thread_ids` and `revalidation_thread_ids`. For ordinary-only admission, `revalidation_thread_ids` is empty. This records only current-head review admission; the existing repair stage remains deferred, only authenticated findings enter closure, and unresolved external roots still block merge. The generic detail renderer displays these existing-schema facts without a new origin, outcome or history schema. |
 | First current-head review after completed ordinary Codex feedback | `tests/test_completed_cloud_review_reassessment.py` exercises the production repair observation and coordinator admission; `tests/test_codex_completed_review_feedback.py` exercises native completion evidence. `tests/test_codex_failed_task_review_feedback.py` and `tests/test_codex_failed_current_task.py` cover a later failed/error request with positively completed older feedback, exact complete idle native history, a stable current-task recheck and immutable receipts; the production coordinator regression uses the real readiness observer and mounted detail view. The completed-feedback event never declares that later failed request successful. Confirmed selected delivery receipts, complete discussion, exact current PR/task ownership and a native completed assistant turn chronologically later than every retained pre-send baseline admit review only when no current-head saved verdict exists. The existing `pr.review-thread-gate` stage emits `DEFERRED` with `effect=completed-cloud-review-reassessment`, `examined_head` and `blocking_thread_ids`. The existing generic detail renderer displays admission separately from the deferred repair observation and subsequent validation; no task identity or comment content is added. Ordinary roots retain their closure/merge gate, and saved-verdict deduplication, reviewer limits and uncertain-delivery waits remain active. |
 | First current-head review with retained historical Codex feedback | `tests/test_codex_settled_review_feedback.py` exercises complete native graph/current-turn evidence and immutable confirmed receipts when an old baseline is absent. `tests/test_completed_cloud_review_reassessment.py` drives the production observer/coordinator, unchanged and changed post-Codex thread snapshots, review limits, saved verdicts, final merge refusal and mounted dashboard detail for both readiness outcomes. The existing `pr.review-thread-gate` emits `DEFERRED` with `effect=settled-cloud-task-reassessment`, `examined_head` and `blocking_thread_ids`. It records first-review admission from settled current execution, without asserting historical request completion or settling work accounting. The generic detail renderer needs no new origin/schema; receipt deduplication, correction allowance and thread closure/merge authority are unchanged. |
+| Current-head review after a published reviewer correction | `tests/test_published_reviewer_correction_reassessment.py` drives the production publisher and coordinator with real Git history, a formatting descendant, ordinary unresolved threads, changed post-Codex discussion, new or uncertain feedback and saved-verdict suppression. It checks the mounted detail view. The existing `pr.review-thread-gate` emits `DEFERRED` with `effect=published-reviewer-correction-reassessment`, `examined_head` and `blocking_thread_ids`. The generic renderer needs no schema change. This records independent-review admission from confirmed publication, not cloud completion, new delivery, closure or merge. Ordinary thread and final merge gates remain active. |
 | Fresh review-thread read at the merge boundary (issue #2106) | Same tests as above, plus `test_forced_revalidation_with_mixed_threads_only_promotes_authentic_root` (asserts `merge_pr` is not called and the human thread remains unresolved). This adds one more `pr.review-thread-gate` emission (`phase: "merge-boundary"` in its metadata) immediately before merge, reusing the existing event name/schema; it fires for every merge attempt (forced or not) whenever the review-thread gate is enabled, not only the forced path. |
 | Green-CI non-merge routing (issue #2195) | `tests/test_pr_adversarial_validation_kill_switch.py::TestAS005NonAdversarialMergeGatesStillApply::test_legacy_false_merge_result_is_deferred_without_ci_repair` covers the opaque legacy-false result. `tests/test_adversarial_validation_pr_flow.py::TestAdversarialValidationPRFlow::test_configured_strong_tier_blocks_real_merge_boundary_after_cached_ordinary_pass` reaches the production-created pending strong-audit gate, while `test_definitive_merge_rejection_remains_failed_without_ci_repair` verifies rejection mapping. Together they assert returned dispositions and zero CI/provider/local repair effects. The shared boundary emits `pr.merge-route` with `Outcome.DEFERRED` for pending or unconfirmed work and `Outcome.FAILED` for a definitive rejection, always with the merge reason and `ci_failure=false`; existing strong-audit and merge-delivery owners are unchanged. |
 | Two-tier accepted-review publication (issue #2209) | `tests/test_pr_review_effects.py` exercises exact accepted payload preservation, reservation contention, uncertain-response reconciliation across restart, and stale-authority rejection at the production effect journal. Its parametrized `test_production_consumer_publishes_exact_accepted_record_and_persists_receipt` covers both PASS and FINDINGS through real cycle acceptance and verifies that claim-owned findings survive publication under the distinct accepted round ID. Production PR processing emits `pr.two-tier-review-effect` after the strong-audit stage with `effect="review-publication"`, the current review-cycle phase, and a receipt/reconciliation reason. `COMPLETED` means the authenticated exact publication was confirmed; every unconfirmed, unavailable, or contended effect is `DEFERRED`, remains outside CI-repair routing, and cannot grant merge authority. |
@@ -2714,11 +2743,33 @@ The legacy `Codex Cloud Feedback` log uses the same receipt-limited wording and
 facts. The generic mounted detail view renders the new stage and evidence without
 changing the structured schema or renderer.
 
-Run `bash scripts/test.sh --ci-tests-only tests/test_ci_repair_feedback.py
- tests/test_codex_cloud_pr_ci_flow.py`. The native regression drives fresh CI
-observation, actual continuation/journal/accounting, and the mounted detail view;
-it distinguishes new same-head failures from stable evidence replay and confirms
-that indeterminate ownership and cancellation-only evidence cannot start work.
+A bounded recovery after a causally verified failed Codex CI execution uses that
+same production stage with `effect=failed-execution-recovery` and label
+`CI failed-execution recovery`. `ci_request_identity` remains the canonical CI
+request, while `native_request_identity`, `recovery_of`, and `failed_turn_id`
+identify its separately journaled recovery. `new_request_sent` distinguishes a
+newly accepted provider POST from reuse of an earlier receipt; neither value
+establishes execution progress. `attempt_started=null` and `ci_success=false`
+remain unchanged. Refused or indeterminate recovery is deferred and never emits
+an accepted delivery event. The mounted detail projection exposes these facts
+without changing its renderer or structured event schema.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_codex_ci_failed_execution_recovery.py
+ tests/test_ci_repair_feedback.py tests/test_codex_cloud_pr_ci_flow.py`. The native
+regressions drive fresh CI observation, actual continuation/journal/accounting,
+and the mounted detail view. They distinguish new same-head failures from stable
+evidence replay and one bounded recovery after a verified execution failure,
+including the usable-turn transport resolver, failed-branch history replacement,
+restart deduplication and final-boundary refusal. The new recovery journal retains
+the original failure witness for retirement; otherwise authorized later CI
+requests retain their own failed predecessors before replacing native history.
+These directly bound witnesses keep the original operation's historical target,
+while every new send needs fresh current-target authority. The failed execution
+ID remains distinct from the actual transport baseline, and neither proves
+recovery success. The latest accepted work still needs fresh native completion.
+Witness retention is internal accounting evidence and adds no dashboard event or
+new provider authority. Indeterminate ownership and cancellation-only evidence
+cannot start work.
 
 Normal and startup reclamation now consume that same reconstructed accounting,
 fresh Codex/PR observations, and guarded settlement certificates before removing

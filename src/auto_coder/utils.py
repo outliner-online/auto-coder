@@ -413,6 +413,20 @@ def is_running_in_container() -> bool:
 
 
 @dataclass
+class CommandProcessObservation:
+    """Direct-process facts observed at the executor, not descendant settlement.
+
+    Completion includes a killed/reaped process. The separate outcome preserves
+    timeout/interruption; absent facts from other producers remain unknown.
+    """
+
+    started: Optional[bool] = None
+    completed: Optional[bool] = None
+    returncode: Optional[int] = None
+    outcome: str = "unknown"
+
+
+@dataclass
 class CommandResult:
     """Result of a command execution."""
 
@@ -422,6 +436,7 @@ class CommandResult:
     returncode: int
     writer_settled: Optional[bool] = None
     direct_process_complete: Optional[bool] = None
+    process_observation: Optional[CommandProcessObservation] = None
 
 
 class CommandExecutor:
@@ -563,6 +578,7 @@ class CommandExecutor:
         log_output: bool = True,
         use_pty: bool = False,
         stdin_bytes: Optional[bytes] = None,
+        process_observation: Optional[CommandProcessObservation] = None,
     ) -> Tuple[int, str, str]:
         """Run a command while streaming stdout/stderr to the logger.
 
@@ -573,6 +589,11 @@ class CommandExecutor:
         an interactive terminal (e.g. `claude --cloud`) work. stdout and stderr are
         merged into stdout because a pty exposes a single stream.
         """
+        if process_observation is not None:
+            process_observation.started = False
+            process_observation.completed = False
+            process_observation.returncode = None
+            process_observation.outcome = "not_started"
         process: "subprocess.Popen[Any]"
         pty_master: Optional[int] = None
         stdin_write_fd: Optional[int] = None
@@ -591,6 +612,10 @@ class CommandExecutor:
                     close_fds=True,
                     start_new_session=True,
                 )
+                if process_observation is not None:
+                    process_observation.started = True
+                    process_observation.completed = None
+                    process_observation.outcome = "unknown"
             except Exception:
                 os.close(pty_master)
                 os.close(pty_slave)
@@ -626,6 +651,10 @@ class CommandExecutor:
                         cwd=cwd,
                         env=env,
                     )
+                if process_observation is not None:
+                    process_observation.started = True
+                    process_observation.completed = None
+                    process_observation.outcome = "unknown"
             except BaseException:
                 for fd in (stdin_reader_fd, stdin_write_fd):
                     if fd is not None:
@@ -811,6 +840,10 @@ class CommandExecutor:
                     pass
 
             return_code = process.returncode
+            if process_observation is not None:
+                process_observation.completed = True
+                process_observation.returncode = return_code
+                process_observation.outcome = "interrupted" if shutdown_interrupted or input_error is not None or return_code < 0 else "completed"
             stdout = "".join(stdout_lines)
             stderr = "".join(stderr_lines)
             if shutdown_interrupted:
@@ -819,7 +852,13 @@ class CommandExecutor:
                 diagnostic = input_error + "\n"
                 return -1, stdout, stderr + diagnostic
             return return_code, stdout, stderr
+        except subprocess.TimeoutExpired:
+            if process_observation is not None:
+                process_observation.outcome = "timed_out"
+            raise
         except KeyboardInterrupt:
+            if process_observation is not None:
+                process_observation.outcome = "interrupted"
             process.send_signal(signal.SIGINT)
             try:
                 process.wait(timeout=5)
@@ -848,6 +887,11 @@ class CommandExecutor:
                             pass
             except Exception:
                 pass
+            if process_observation is not None and process.returncode is not None:
+                process_observation.completed = True
+                process_observation.returncode = process.returncode
+                if process_observation.outcome == "unknown":
+                    process_observation.outcome = "interrupted" if process.returncode < 0 else "completed"
             # Join reader threads (daemon) briefly; do not hard-block
             for reader in readers:
                 try:
@@ -889,11 +933,11 @@ class CommandExecutor:
         the existing inherited-stdin behavior.
         """
         if stdin_text is not None and use_pty:
-            return CommandResult(False, "", "stdin_text is incompatible with use_pty", -1)
+            return CommandResult(False, "", "stdin_text is incompatible with use_pty", -1, process_observation=CommandProcessObservation(False, False, outcome="not_started"))
         try:
             stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
         except UnicodeEncodeError as exc:
-            return CommandResult(False, "", f"stdin input preparation failed: {exc}", -1)
+            return CommandResult(False, "", f"stdin input preparation failed: {exc}", -1, process_observation=CommandProcessObservation(False, False, outcome="not_started"))
         if cwd is None:
             cwd = _COMMAND_EXECUTION_CWD.get()
         if timeout is None:
@@ -940,7 +984,7 @@ class CommandExecutor:
                 launch_env.pop(name, None)
             selected_cwd = Path(cwd or str(binding.workspace)).resolve()
             if selected_cwd != binding.workspace.resolve():
-                return CommandResult(False, "", "supervised provider cwd does not match the bound private result root", -1)
+                return CommandResult(False, "", "supervised provider cwd does not match the bound private result root", -1, process_observation=CommandProcessObservation(False, False, outcome="not_started"))
             owner = getattr(supervised.supervisor, "owner", None)
             worker_uid = getattr(owner, "worker_uid", None)
             worker_gid = getattr(owner, "worker_gid", None)
@@ -1016,6 +1060,7 @@ class CommandExecutor:
                     f"private workspace repository preparation failed for {binding.workspace} ({identity}): {exc}",
                     -1,
                     False,
+                    process_observation=CommandProcessObservation(False, False, outcome="not_started"),
                 )
             request = InvocationLaunch(
                 invocation_id=binding.invocation_id,
@@ -1068,8 +1113,22 @@ class CommandExecutor:
                 result.returncode if result.returncode is not None else -1,
                 result.writer_complete,
                 result.direct_process_complete if direct_mode else None,
+                CommandProcessObservation(
+                    # An unavailable supervisor result can follow a launched
+                    # process whose monitor failed. Its enum alone proves no
+                    # negative launch/completion fact.
+                    started=result.started if result.started is not None else True if result.lifecycle_complete or result.returncode is not None else None,
+                    completed=result.completed if result.completed is not None else True if result.lifecycle_complete or result.returncode is not None else None,
+                    returncode=result.returncode,
+                    outcome=(
+                        "not_started"
+                        if result.started is False
+                        else "timed_out" if result.outcome is InvocationOutcome.TIMED_OUT else "interrupted" if result.outcome is InvocationOutcome.CANCELLED or (result.returncode is not None and result.returncode < 0) else "completed" if result.returncode is not None else "unknown"
+                    ),
+                ),
             )
 
+        process_observation = CommandProcessObservation()
         try:
             if should_stream:
                 return_code, stdout, stderr = cls._run_with_streaming(
@@ -1083,6 +1142,7 @@ class CommandExecutor:
                     log_output=True,
                     use_pty=use_pty,
                     stdin_bytes=stdin_bytes,
+                    process_observation=process_observation,
                 )
             else:
                 # Use _run_with_streaming even when not streaming to logger,
@@ -1098,6 +1158,7 @@ class CommandExecutor:
                     log_output=False,
                     use_pty=use_pty,
                     stdin_bytes=stdin_bytes,
+                    process_observation=process_observation,
                 )
 
             # Auto-resolve git dubious ownership in container / multi-user environments
@@ -1122,25 +1183,30 @@ class CommandExecutor:
                         log_output=should_stream,
                         use_pty=use_pty,
                         stdin_bytes=stdin_bytes,
+                        process_observation=process_observation,
                     )
                 except Exception as ex:
                     logger.debug(f"Failed to auto-configure safe.directory: {ex}")
 
             success = return_code == 0
 
-            return CommandResult(success=success, stdout=stdout, stderr=stderr, returncode=return_code)
+            return CommandResult(success=success, stdout=stdout, stderr=stderr, returncode=return_code, process_observation=process_observation)
 
         except subprocess.TimeoutExpired:
+            process_observation.outcome = "timed_out"
             logger.error(f"Command timed out after {timeout}s: {' '.join(cmd)}")
             return CommandResult(
                 success=False,
                 stdout="",
                 stderr=f"Command timed out after {timeout}s",
                 returncode=-1,
+                process_observation=process_observation,
             )
         except Exception as e:
+            if process_observation.started is False:
+                process_observation.outcome = "startup_failed"
             logger.error(f"Command execution failed: {' '.join(cmd)}: {e}")
-            return CommandResult(success=False, stdout="", stderr=str(e), returncode=-1)
+            return CommandResult(success=False, stdout="", stderr=str(e), returncode=-1, process_observation=process_observation)
 
 
 def change_fraction(old: str, new: str) -> float:

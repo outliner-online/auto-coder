@@ -671,6 +671,7 @@ class GitHubAppReviewer:
 
                 stage = "role_composition"
                 require_distinct_reviewer_app(repo_name, int(self._config.app_id))
+                stage = "installation_token"
             token = self._installation_token(repo_name, frozenset([("pull_requests", "write")]))
             stage = "head_confirmation"
             current_pr = self._request("GET", f"/repos/{repo_name}/pulls/{pr_number}", token).json()

@@ -1578,3 +1578,44 @@ def test_qualified_gap_thread_evidence_requires_exact_issue_and_requirement(root
     assert bool(evidence) is matches
     if matches:
         assert set(evidence) == {gap.gap_id}
+
+
+@pytest.mark.parametrize("request_kind", ["probe", "test"])
+def test_gap_completion_cannot_close_gap_while_requesting_another_execution(tmp_path, request_kind):
+    gap = parsed_result(gap_payload()).test_oracle_gaps[0]
+    gap.status = "RESOLVED"
+    gap.resolution_evidence = "Historical H1 evidence."
+    gap.resolution_head_sha = "sha-h1"
+    registry = ReviewerSessionRegistry(tmp_path / "probe-gap-sessions.json")
+    registry.save(prior_session(gap, "sha-h1"))
+    validation_context = context()
+    validation_context.issue_context = "Linked Issue requires independent server validation."
+    validation_context.validation_snapshot = "snapshot-h2"
+    completion = json.loads(
+        validation_response(
+            gap_payload(
+                status="RESOLVED",
+                phase="REREVIEW",
+                resolution_evidence="tests/test_grid.py exercises GridMutation.apply_candidate and verifies the recorded invariant on sha-h2.",
+            )
+        )
+    )
+    if request_kind == "probe":
+        completion["verification_probe"] = {"runtime": "python", "purpose": "Pending independent experiment", "requirement_ids": ["REQ-001"], "source": "print('pending')"}
+    else:
+        completion["dynamic_check_requested"] = "all"
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("reviewer", "codex", "strong")
+    manager._last_session_id = "session-1"
+    manager.continue_session.side_effect = [
+        json.dumps({"result": "PASS", "summary": "Coverage complete.", "requirement_coverage": [{"requirement_id": "REQ-001", "status": "VERIFIED", "evidence": "Implementation inspected."}], "findings": [], "test_oracle_gaps": []}),
+        json.dumps(completion),
+    ]
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=validation_context), patch("auto_coder.adversarial_validator.run_verification_probe", side_effect=AssertionError("no recursive execution")):
+        result = run_adversarial_validation("owner/repo", {"number": 1, "head": {"sha": "sha-h2"}}, AutomationConfig(), backend_manager=manager, session_registry=registry)
+    assert not result.is_pass
+    assert result.diagnostic_category == "test_oracle_gap_completion_failed"
+    assert "cannot request another verification" in result.diagnostic_reason
+    assert manager.continue_session.call_count == 2
+    saved = registry.get("owner/repo", 1, "reviewer", "codex", "strong")
+    assert saved.test_oracle_gaps[0].resolution_head_sha == "sha-h1"

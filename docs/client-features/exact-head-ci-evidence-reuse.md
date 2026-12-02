@@ -25,3 +25,9 @@ round trip fails closed when current authoritative CI evidence is unavailable.
 Focused reruns are suppressed only when a current pass-eligible canonical
 workflow fact explicitly reports the exact requested target as successful;
 aggregate suite success never implies that target-level fact.
+
+Ordinary review and target correction also receive bounded native job catalogs
+and execution logs, including successful output. See
+[Native CI job evidence](adversarial-ci-job-evidence.md) for collection identity,
+availability and limits. Those logs do not produce the optional authoritative
+named-target success field.

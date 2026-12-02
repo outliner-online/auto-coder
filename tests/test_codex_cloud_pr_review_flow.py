@@ -1780,6 +1780,7 @@ def test_review_repair_acknowledgement_preserves_delivery_and_closure_boundaries
         result = _delegate_cloud_review_thread_repair("owner/repo", _pr_data(), github_client=github, unresolved_threads=threads)
 
     assert result.acknowledged_no_actionable_feedback is expected_acknowledgement
+    assert result.no_pending_feedback is (case in {"addressed", "escaped_newlines", "no_receipts", "unrelated_pending", "unmarked", "delivered_guidance", "unacknowledged_sibling"})
     assert result.diagnostic_reason == expected_reason
     assert result.delivered is bool(expected_sends)
     assert result.deferred is (not bool(expected_sends))
@@ -1812,6 +1813,7 @@ def test_review_repair_native_uncertainty_prevents_acknowledged_admission(tmp_pa
         result = _delegate_cloud_review_thread_repair("owner/repo", _pr_data(), github_client=github, unresolved_threads=(thread,))
 
     assert result.acknowledged_no_actionable_feedback is False
+    assert result.no_pending_feedback is False
     assert result.diagnostic_reason == "actionable_feedback_already_delivered"
     assert result.delivered is False
     assert result.deferred is True
