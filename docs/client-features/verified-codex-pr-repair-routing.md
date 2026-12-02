@@ -30,8 +30,13 @@ current failed execution. The final provider boundary repeats the routing and
 native failure checks. The actual transport baseline is the prior usable assistant
 turn, not the failed turn. A narrowly bound failure witness is retained on the
 new recovery record before sending so replacement of the failed native branch
-cannot strand the original operation's retirement. The recovery needs its own
-fresh native completion evidence. The same trace adds `effect=failed-execution-recovery`,
+cannot strand the original operation's retirement. An otherwise authorized new
+CI request similarly retains its failed predecessor before replacing native
+history. Each original head remains bound to its original operation, while the
+new request requires its own fresh target authority. These direct witnesses do
+not grant a send or replenish the recovery budget. The latest accepted work still
+needs fresh native completion evidence, and the whole owner remains subject to
+current-task and terminal-PR retirement checks. The same trace adds `effect=failed-execution-recovery`,
 `native_request_identity`, `recovery_of`, `failed_turn_id` and `new_request_sent`
 while retaining the original CI identity and delivery-only outcome. A consumed
 recovery is reused across restart and cannot start an automatic recovery chain.

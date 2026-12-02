@@ -118,11 +118,21 @@ Codex may remove the failed branch from its active history when it resumes from
 that usable baseline. Before sending, Auto-Coder therefore preserves the exact
 observed failed user/assistant pair and its canonical receipt, task, owner and PR
 target bindings in the new recovery record under the owner fence. The original
-receipt remains unchanged. Retirement can use this narrowly bound evidence for
-the original failed execution after history replacement. The recovery still
-requires fresh native request/response completion, and all ordinary handoff,
-tracking and current PR checks remain required. No missing or ambiguous history
-is treated as successful execution, and generic causal checks remain strict.
+receipt remains unchanged. An otherwise authorized new canonical CI request
+also retains an exact witness for its current failed CI predecessor, including a
+failed bounded recovery, before continuation can replace that branch. The witness
+does not authorize another send or replenish the recovery allowance. Its original
+head stays bound to the original operation; the new request independently needs
+fresh authority for its own current head.
+
+Retirement validates each older failed operation against its directly bound
+durable witness, even if a later continuation has replaced the carrier's native
+turn. It does not recursively copy proofs or depend on elapsed time. The newest
+accepted work still requires fresh native request/response completion, and all
+ordinary handoff, tracking, current-task and terminal-PR checks remain required.
+Ambiguous witnesses, mismatched original provenance and contradictory retained
+native turns remain blocking. No missing history is treated as successful
+execution, and generic causal checks remain strict.
 
 Recovery requires the original receipt to match the current repository, Issue
 owner incarnation, task, PR, exact head and head/base branches. The owner's
@@ -159,8 +169,8 @@ unknown and `ci_success=false`; the dashboard does not infer implementation
 progress from a delivery receipt.
 
 `tests/test_codex_ci_failed_execution_recovery.py` exercises the production
-sender and usable-turn resolver, native history replacement, durable
-receipt/accounting, restart deduplication, both operations' retirement and mounted
-dashboard projection. Run `bash scripts/test.sh --ci-tests-only
+sender and usable-turn resolver, successive native history replacement, durable
+receipt/accounting, restart deduplication, all affected operations' retirement
+and mounted dashboard projection. Run `bash scripts/test.sh --ci-tests-only
  tests/test_codex_ci_failed_execution_recovery.py tests/test_ci_repair_feedback.py
  tests/test_codex_cloud_pr_ci_flow.py`.

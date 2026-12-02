@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Optional
@@ -121,11 +122,12 @@ def _retained_failed_ci_settlement(
     owner: Optional[ImplementationOwner],
     incarnation: Optional[str],
 ) -> Optional[OperationSettlementCertificate]:
-    """Preserve a proven failure only after its recovery replaced that branch.
+    """Use one direct failure witness after native branch replacement.
 
-    The recovery receipt is the producer's before-wire proof, already covered
-    by native-journal reconstruction consistency. It cannot replace fresh
-    execution evidence for the recovery or override a retained native branch.
+    Each new CI receipt retains only its directly observed failed predecessor.
+    A later continuation may prune the witness carrier too; its stored proof
+    still certifies that old failure. Every accepted operation needs its own
+    certificate, and the latest execution still requires fresh native evidence.
     """
     from .codex_cloud_client import _codex_followup_state_path, _followup_state_lock, _load_pending_followups
 
@@ -133,21 +135,28 @@ def _retained_failed_ci_settlement(
         return None
     task_id = operation.task_id
     canonical = operation.source_request_id
-    recovery_identity = canonical + ":failed-execution-recovery"
     original_key = hashlib.sha256(f"{task_id}\0{canonical}".encode()).hexdigest()
-    recovery_key = hashlib.sha256(f"{task_id}\0{recovery_identity}".encode()).hexdigest()
     try:
         with _followup_state_lock:
             records = _load_pending_followups(_codex_followup_state_path(repository))
-        original, recovery = records.get(original_key), records.get(recovery_key)
-        if original is None or recovery is None or recovery.failed_ci_execution is None:
+        original = records.get(original_key)
+        carriers = [(key, record) for key, record in records.items() if record.task_id == task_id and record.failed_ci_execution is not None and record.failed_ci_execution.source_identity == canonical]
+        if original is None or len(carriers) != 1:
             return None
+        carrier_key, recovery = carriers[0]
         proof = recovery.failed_ci_execution
+        if proof is None:
+            return None
+        canonical_carrier = bool(re.fullmatch(r"ci-repair:[0-9a-f]{64}", recovery.logical_identity))
+        bounded_recovery = bool(re.fullmatch(r"ci-repair:[0-9a-f]{64}", canonical) and recovery.logical_identity == canonical + ":failed-execution-recovery")
+        if not (canonical_carrier or bounded_recovery) or recovery.logical_identity == canonical or carrier_key != hashlib.sha256(f"{task_id}\0{recovery.logical_identity}".encode()).hexdigest():
+            return None
         if (
             original.task_id != task_id
             or recovery.task_id != task_id
             or original.logical_identity != canonical
-            or recovery.logical_identity != recovery_identity
+            or recovery.message_fingerprint == original.message_fingerprint
+            or (bounded_recovery and recovery.repair_head_sha != original.repair_head_sha)
             or original.status != "delivered"
             or recovery.status != "delivered"
             or proof.source_identity != canonical
@@ -173,16 +182,14 @@ def _retained_failed_ci_settlement(
             or provenance.base_branch != original.repair_base_branch
         ):
             return None
-        binding = ("repair_repository", "repair_issue_number", "repair_owner_incarnation", "repair_pr_number", "repair_head_sha", "repair_head_branch", "repair_base_branch")
+        binding = ("repair_repository", "repair_issue_number", "repair_owner_incarnation", "repair_pr_number", "repair_head_branch", "repair_base_branch")
         if any(getattr(original, field) != getattr(recovery, field) for field in binding):
             return None
         identities = {turn.id for turn in turns}
         if proof.user_turn_id in identities or proof.failed_turn_id in identities:
             return None
-        # This fresh, strict observation also rejects missing, active, duplicate,
-        # contradictory or unrelated recovery execution. No sibling rule changes.
-        if followup_completion(task_id, recovery.pre_send_turn_id, recovery.message_fingerprint, turns) is None:
-            return None
+        # Do not recurse through or copy another witness. The carrier's own
+        # operation is independently checked by the owner-wide observation.
         return OperationSettlementCertificate(operation.logical_operation_id, task_id, proof.failed_turn_id, proof.user_turn_id)
     except (OSError, ValueError, TypeError):
         return None
