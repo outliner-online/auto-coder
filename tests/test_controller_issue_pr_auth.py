@@ -891,6 +891,39 @@ def test_controller_local_merge_does_not_enter_dependency_approval(tmp_path):
     terminal_api.pulls.merge.assert_called_once_with("owner", "repo", 7, merge_method="squash", sha=head_sha)
 
 
+def test_personal_provider_merge_uses_legacy_token_without_reviewer_auth(tmp_path):
+    from auto_coder.github_controller_auth import PersonalControllerAuth
+    from auto_coder.merge_operation_state import EffectName, MergeOperationIdentity, MergeOperationStore
+    from auto_coder.pr_processor import _merge_pr
+
+    head_sha = "c" * 40
+    provider = PersonalControllerAuth("owner/repo", "personal-token", httpx.Client(), "https://api.github.com")
+    provider._identity = ControllerIdentity("person", account_id=42)
+    client = GitHubClient(auth_provider=provider, repository="owner/repo")
+    install_pr_history(client, head_sha)
+    request = httpx.Request("GET", "https://api.github.com/repos/owner/repo/pulls/7")
+    transport = Mock()
+    transport.request.return_value = httpx.Response(200, json={"number": 7, "user": {"login": "human"}, "head": {"ref": "topic", "sha": head_sha}}, request=request)
+    terminal_api = Mock()
+    terminal_api.pulls.merge.return_value = {"merged": True, "sha": "merged"}
+    store = MergeOperationStore(db_path=tmp_path / "merge-operations.db")
+
+    with (
+        patch("auto_coder.util.gh_cache.get_caching_client", return_value=transport),
+        patch("auto_coder.merge_operation_adapter.get_ghapi_client", return_value=terminal_api) as mutation_client,
+        patch("auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
+        patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+        patch("auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
+        patch("auto_coder.pr_processor.resolve_reviewer_app_identity", side_effect=AssertionError("reviewer not needed")),
+        patch("auto_coder.pr_processor._close_linked_issues"),
+    ):
+        assert _merge_pr("owner/repo", 7, {}, AutomationConfig(), github_client=client) is True
+
+    mutation_client.assert_called_once_with("personal-token")
+    terminal_api.pulls.merge.assert_called_once_with("owner", "repo", 7, merge_method="squash", sha=head_sha)
+    assert store.get(MergeOperationIdentity("https://api.github.com", "owner/repo", 7)).effect(EffectName.MERGE).sender_binding is None
+
+
 def test_strict_open_pr_discovery_renews_credentials_on_each_page():
     provider = RenewableProvider()
     client = GitHubClient(auth_provider=provider, repository="owner/repo")

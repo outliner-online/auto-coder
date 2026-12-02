@@ -12822,7 +12822,7 @@ def _merge_pr(
         needs_approval = approval_applicability is True
         reviewer_identity = ""
         reviewer_app_identity = None
-        if needs_approval or controller_identity is not None:
+        if needs_approval or (controller_identity is not None and controller_identity.app_id is not None):
             try:
                 reviewer_app_identity = resolve_reviewer_app_identity(repo_name)
                 reviewer_identity = reviewer_app_identity.login
@@ -12876,18 +12876,21 @@ def _merge_pr(
             _authorize_new_merge_effect()
             if effect_name is EffectName.MERGE and isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
                 controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
-                controller = client.get_authenticated_controller_identity(repo_name)
-                if controller_credential.mode != "app" or controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:
-                    raise RuntimeError("Controller App mutation identity is unavailable")
                 mutation_token = controller_credential.token
-                sender_binding = EffectSenderBinding(
-                    "controller",
-                    controller_credential.api_origin,
-                    repo_name,
-                    controller_credential.app_id,
-                    controller_credential.installation_id,
-                    controller.login,
-                )
+                if controller_credential.mode == "app":
+                    controller = client.get_authenticated_controller_identity(repo_name)
+                    if controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:
+                        raise RuntimeError("Controller App mutation identity is unavailable")
+                    sender_binding = EffectSenderBinding(
+                        "controller",
+                        controller_credential.api_origin,
+                        repo_name,
+                        controller_credential.app_id,
+                        controller_credential.installation_id,
+                        controller.login,
+                    )
+                elif controller_credential.mode != "personal":
+                    raise RuntimeError("Controller mutation credential mode is unavailable")
             correlation = {}
             if expected_operation is not None:
                 correlation = {
