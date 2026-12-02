@@ -222,7 +222,7 @@ def test_run_command_rejects_pty_input_before_launch(tmp_path):
         use_pty=True,
     )
 
-    assert result == utils.CommandResult(False, "", "stdin_text is incompatible with use_pty", -1)
+    assert result == utils.CommandResult(False, "", "stdin_text is incompatible with use_pty", -1, process_observation=utils.CommandProcessObservation(False, False, outcome="not_started"))
     assert marker.exists() is False
 
 

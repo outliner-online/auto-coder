@@ -1,151 +1,258 @@
-"""Typed, repository-scoped runners for adversarial dynamic checks."""
+"""Configured repository-native runners for reviewer-requested checks."""
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import shutil
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Literal, cast
+
+from .security_utils import redact_string
+
+if TYPE_CHECKING:
+    from .automation_config import AutomationConfig
+
+SelectorKind = Literal["none", "pytest"]
+SelectionKind = Literal["none", "pytest", "vitest"]
 
 
 @dataclass(frozen=True)
 class ValidationRunnerProfile:
+    """An operator-selected command and its accepted target language."""
+
     name: str
     argv: tuple[str, ...]
     target_root: str
     suffixes: tuple[str, ...]
     argument_base: str
-    selector: str
-    timeout: int
-    runtime_commands: tuple[str, ...] = ()
+    selector_kind: SelectorKind
+    selection_kind: SelectionKind
+    timeout_seconds: int
+    required_commands: tuple[str, ...]
     aggregate: bool = False
 
 
 @dataclass(frozen=True)
 class ResolvedValidationTarget:
     profile: ValidationRunnerProfile
-    requested: str
-    argument: str | None
-    path: Path | None
+    requested_target: str
+    translated_target: str | None
+    command: tuple[str, ...]
 
 
-class ValidationRunnerConfigurationError(ValueError):
-    """The operator-supplied runner configuration is invalid."""
+@dataclass
+class DynamicCheckExecution:
+    """Observed execution facts, separate from a semantic review verdict.
+
+    ``completed`` means termination of the direct process was observed, including
+    a killed/reaped process. ``execution_outcome`` distinguishes timeout or
+    interruption from normal completion. Unknown producer facts remain None.
+    """
+
+    success: bool = False
+    output: str = ""
+    errors: str = ""
+    executed_sha: str | None = None
+    verification_error: str | None = None
+    target_selection_error: str | None = None
+    capability_error: str | None = None
+    profile_name: str | None = None
+    requested_target: str | None = None
+    command: tuple[str, ...] = ()
+    started: bool | None = None
+    completed: bool | None = None
+    returncode: int | None = None
+    execution_outcome: str = "unknown"
+    error_stage: str | None = None
+    final_sha: str | None = None
 
 
-DEFAULT_PYTHON_PROFILE = ValidationRunnerProfile(
-    name="python",
-    argv=("bash", "scripts/test.sh"),
-    target_root="tests",
-    suffixes=(".py",),
-    argument_base=".",
-    selector="pytest",
-    timeout=1800,
-    runtime_commands=("bash",),
-    aggregate=True,
-)
+class ValidationTargetError(ValueError):
+    """The request does not identify one supported repository target."""
 
 
-def _strings(value: Any, field: str, *, nonempty: bool = True) -> tuple[str, ...]:
-    if not isinstance(value, list) or (nonempty and not value) or any(not isinstance(item, str) or not item or item != item.strip() for item in value):
-        raise ValidationRunnerConfigurationError(f"validation runner {field} must be an array of nonempty exact strings")
+def _relative_path(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value) or any(character in value for character in "\\;|&`$<>"):
+        raise ValueError(f"runner {field} must be a normalized repository-relative path")
+    path = PurePosixPath(value)
+    if path.is_absolute() or (value != "." and any(part in {"", ".", ".."} for part in value.split("/"))):
+        raise ValueError(f"runner {field} must not be absolute or contain traversal")
+    return value
+
+
+def _strings(value: object, field: str, *, nonempty: bool = True) -> tuple[str, ...]:
+    if not isinstance(value, list) or (nonempty and not value) or any(not isinstance(item, str) or not item or item != item.strip() or any(ord(character) < 32 or ord(character) == 127 for character in item) for item in value):
+        raise ValueError(f"runner {field} must be an array of nonempty strings without control characters")
     return tuple(value)
 
 
-def load_validation_runner_profiles(data: Mapping[str, Any]) -> tuple[ValidationRunnerProfile, ...]:
-    """Parse profiles; an explicit section replaces the implicit Python profile."""
-    if "adversarial_test_runners" not in data:
-        return (DEFAULT_PYTHON_PROFILE,)
-    section = data["adversarial_test_runners"]
-    if not isinstance(section, Mapping) or set(section) != {"profiles"} or not isinstance(section.get("profiles"), list) or not section["profiles"]:
-        raise ValidationRunnerConfigurationError("[adversarial_test_runners] requires a nonempty profiles array")
+def parse_validation_runner_profiles(value: object) -> tuple[ValidationRunnerProfile, ...]:
+    """Reject malformed profiles; an explicit empty array disables the defaults."""
+    if not isinstance(value, list):
+        raise ValueError("adversarial_validation.runner_profiles must be an array of tables")
+    fields = {"name", "argv", "target_root", "suffixes", "argument_base", "selector_kind", "selection_kind", "timeout_seconds", "required_commands", "aggregate"}
+    required = fields - {"aggregate"}
     profiles: list[ValidationRunnerProfile] = []
-    allowed = {"name", "argv", "target_root", "suffixes", "argument_base", "selector", "timeout", "runtime_commands", "aggregate"}
-    for raw in section["profiles"]:
-        if not isinstance(raw, Mapping) or set(raw) - allowed:
-            raise ValidationRunnerConfigurationError("validation runner profile has invalid fields")
-        name = raw.get("name")
-        root = raw.get("target_root")
-        base = raw.get("argument_base")
-        selector = raw.get("selector")
-        timeout = raw.get("timeout")
-        aggregate = raw.get("aggregate", False)
-        if not isinstance(name, str) or not name or name != name.strip():
-            raise ValidationRunnerConfigurationError("validation runner name must be a nonempty exact string")
-        if selector not in {"none", "pytest", "vitest"}:
-            raise ValidationRunnerConfigurationError(f"validation runner {name} has unsupported selector semantics")
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
-            raise ValidationRunnerConfigurationError(f"validation runner {name} timeout must be a positive integer")
-        if not isinstance(aggregate, bool):
-            raise ValidationRunnerConfigurationError(f"validation runner {name} aggregate must be a boolean")
-        for field, value in (("target_root", root), ("argument_base", base)):
-            if not isinstance(value, str) or not value or Path(value).is_absolute() or ".." in Path(value).parts:
-                raise ValidationRunnerConfigurationError(f"validation runner {name} {field} must be repository-relative")
-        assert isinstance(root, str) and isinstance(base, str)
-        suffixes = _strings(raw.get("suffixes"), f"{name}.suffixes")
-        if any(not suffix.startswith(".") or "/" in suffix for suffix in suffixes):
-            raise ValidationRunnerConfigurationError(f"validation runner {name} suffixes must be file suffixes")
-        profiles.append(ValidationRunnerProfile(name, _strings(raw.get("argv"), f"{name}.argv"), root, suffixes, base, selector, timeout, _strings(raw.get("runtime_commands", []), f"{name}.runtime_commands", nonempty=False), aggregate))
-    names = [profile.name for profile in profiles]
-    if len(names) != len(set(names)):
-        raise ValidationRunnerConfigurationError("validation runner profile names must be unique")
-    if sum(profile.aggregate for profile in profiles) != 1:
-        raise ValidationRunnerConfigurationError("exactly one validation runner profile must be the aggregate profile")
+    names: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, dict) or set(entry) - fields or required - set(entry):
+            raise ValueError("runner profile has unknown or missing configuration fields")
+        name = entry["name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name in names:
+            raise ValueError("runner profiles require distinct nonempty names")
+        argv = _strings(entry["argv"], "argv")
+        target_root = _relative_path(entry["target_root"], "target_root")
+        argument_base = _relative_path(entry["argument_base"], "argument_base")
+        if not PurePosixPath(target_root).is_relative_to(PurePosixPath(argument_base)):
+            raise ValueError("runner target_root must be contained in argument_base")
+        suffixes = _strings(entry["suffixes"], "suffixes")
+        if len(set(suffixes)) != len(suffixes) or any(not re.fullmatch(r"\.[A-Za-z0-9_.-]+", suffix) for suffix in suffixes):
+            raise ValueError("runner suffixes must be distinct literal filename suffixes")
+        selector = entry["selector_kind"]
+        selection = entry["selection_kind"]
+        if not isinstance(selector, str) or not isinstance(selection, str) or selector not in {"none", "pytest"} or selection not in {"none", "pytest", "vitest"}:
+            raise ValueError("runner selector_kind or selection_kind is unsupported")
+        if selector == "pytest" and (selection != "pytest" or any(not suffix.endswith(".py") for suffix in suffixes)):
+            raise ValueError("pytest selectors require pytest selection semantics and Python filename suffixes")
+        timeout = entry["timeout_seconds"]
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError("runner timeout_seconds must be a positive integer")
+        commands = _strings(entry["required_commands"], "required_commands", nonempty=False)
+        if len(set(commands)) != len(commands) or any(not re.fullmatch(r"[A-Za-z0-9_.+-]+", command) for command in commands):
+            raise ValueError("runner required_commands must be distinct executable names")
+        aggregate = entry.get("aggregate", False)
+        if type(aggregate) is not bool:
+            raise ValueError("runner aggregate must be a boolean")
+        profiles.append(ValidationRunnerProfile(name, argv, target_root, suffixes, argument_base, cast(SelectorKind, selector), cast(SelectionKind, selection), timeout, commands, aggregate))
+        names.add(name)
+    if sum(profile.aggregate for profile in profiles) > 1:
+        raise ValueError("at most one runner profile may designate the aggregate 'all' target")
     return tuple(profiles)
 
 
-_CONTROL = frozenset(";|&`$<>\\")
+def default_validation_runner_profiles(test_script_path: str = "scripts/test.sh") -> tuple[ValidationRunnerProfile, ...]:
+    return (ValidationRunnerProfile("python-tests", ("bash", test_script_path), "tests", (".py",), ".", "pytest", "pytest", 3600, ("bash",), True),)
 
 
-def resolve_validation_target(requested: str, repository_root: Path, profiles: Sequence[ValidationRunnerProfile]) -> ResolvedValidationTarget:
-    """Resolve a reviewer path to exactly one profile without interpreting a shell."""
+def effective_validation_runner_profiles(config: AutomationConfig) -> tuple[ValidationRunnerProfile, ...]:
+    if config.VALIDATION_RUNNER_CONFIGURATION_ERROR:
+        raise ValueError(config.VALIDATION_RUNNER_CONFIGURATION_ERROR)
+    if config.VALIDATION_RUNNER_PROFILES is not None:
+        return config.VALIDATION_RUNNER_PROFILES
+    return default_validation_runner_profiles(config.TEST_SCRIPT_PATH)
+
+
+def _profile_paths(profile: ValidationRunnerProfile, root: Path) -> tuple[Path, Path]:
+    target_root = (root / profile.target_root).resolve()
+    argument_base = (root / profile.argument_base).resolve()
+    if not target_root.is_relative_to(root) or not argument_base.is_relative_to(root) or not target_root.is_relative_to(argument_base):
+        raise ValidationTargetError(f"runner '{profile.name}' paths resolve outside their configured repository boundary")
+    if not target_root.is_dir() or not argument_base.is_dir():
+        raise ValidationTargetError(f"runner '{profile.name}' target_root and argument_base must be existing directories")
+    return target_root, argument_base
+
+
+def resolve_validation_target(check_target: str, repository_root: Path, profiles: tuple[ValidationRunnerProfile, ...]) -> ResolvedValidationTarget:
     root = repository_root.resolve()
-    if requested == "all":
-        profile = next((item for item in profiles if item.aggregate), None)
-        if profile is None:
-            raise ValueError("no aggregate validation runner profile is configured")
-        _check_runtime(profile)
-        return ResolvedValidationTarget(profile, requested, None, None)
-    if not requested or requested != requested.strip() or any(ch.isspace() or ch in _CONTROL for ch in requested):
-        raise ValueError("target contains prose, whitespace, or shell/control syntax")
-    path_text, *selectors = requested.split("::")
-    candidate = Path(path_text)
-    if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts:
-        raise ValueError("target must resolve inside the repository tests/ tree")
-    resolved = (root / candidate).resolve()
-    if not resolved.is_relative_to(root) or not resolved.exists() or not (resolved.is_file() or resolved.is_dir()):
-        raise ValueError("requested test file or directory does not exist inside the repository")
-    matches: list[ValidationRunnerProfile] = []
+    if check_target == "all":
+        aggregate = [profile for profile in profiles if profile.aggregate]
+        if len(aggregate) != 1:
+            raise ValidationTargetError("'all' requires exactly one designated aggregate runner profile")
+        profile = aggregate[0]
+        _profile_paths(profile, root)
+        return ResolvedValidationTarget(profile, check_target, None, profile.argv)
+    if not check_target or check_target != check_target.strip():
+        raise ValidationTargetError("target must be 'all' or one repository-relative existing test path")
+    if any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in check_target) or any(character in check_target for character in ";|&`$<>\\"):
+        raise ValidationTargetError("target contains prose, whitespace, or shell/control syntax")
+    path_text, *selectors = check_target.split("::")
+    candidate = PurePosixPath(path_text)
+    if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts or any(not part for part in path_text.split("/")):
+        raise ValidationTargetError("target must be a repository-relative path without traversal")
+    resolved = (root / path_text).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValidationTargetError("target resolves outside the repository")
+    if not resolved.exists():
+        raise ValidationTargetError("requested test file or directory does not exist")
+    if not resolved.is_file() and not resolved.is_dir():
+        raise ValidationTargetError("requested target is not a regular file or directory")
+    matches: list[tuple[ValidationRunnerProfile, Path]] = []
     for profile in profiles:
-        allowed_root = (root / profile.target_root).resolve()
-        if resolved.is_relative_to(allowed_root) and (resolved.is_dir() or any(path_text.endswith(suffix) for suffix in profile.suffixes)):
-            matches.append(profile)
-    if not matches:
-        raise ValueError("target is unsupported by the configured validation runner profiles")
+        target_root, argument_base = _profile_paths(profile, root)
+        if resolved.is_relative_to(target_root) and (resolved.is_dir() or resolved.name.endswith(profile.suffixes)):
+            matches.append((profile, argument_base))
     if len(matches) != 1:
-        raise ValueError("target ambiguously matches multiple validation runner profiles")
-    profile = matches[0]
-    if selectors and (profile.selector != "pytest" or resolved.is_dir() or any(not selector for selector in selectors)):
-        raise ValueError(f"target selectors are unsupported by validation runner profile {profile.name}")
-    _check_runtime(profile)
-    base = (root / profile.argument_base).resolve()
-    if not base.is_relative_to(root):
-        raise ValueError(f"validation runner profile {profile.name} argument base leaves the repository")
-    argument = resolved.relative_to(base).as_posix() if resolved.is_relative_to(base) else None
-    if argument is None:
-        raise ValueError(f"target cannot be translated relative to profile {profile.name} argument base")
+        detail = "no configured runner accepts this target" if not matches else "target is ambiguous across runner profiles: " + ", ".join(profile.name for profile, _ in matches)
+        raise ValidationTargetError(detail)
+    profile, argument_base = matches[0]
+    if selectors and (profile.selector_kind != "pytest" or not resolved.is_file() or not path_text.endswith(".py") or any(not selector for selector in selectors)):
+        raise ValidationTargetError(f"runner '{profile.name}' does not support these selectors; pytest selectors require a .py file and nonempty components")
+    translated = resolved.relative_to(argument_base).as_posix()
+    if translated.startswith("-"):
+        raise ValidationTargetError("translated target must not be a runner option")
     if selectors:
-        argument += "::" + "::".join(selectors)
-    return ResolvedValidationTarget(profile, requested, argument, resolved)
+        translated += "::" + "::".join(selectors)
+    return ResolvedValidationTarget(profile, check_target, translated, (*profile.argv, translated))
 
 
-def _check_runtime(profile: ValidationRunnerProfile) -> None:
-    missing = [command for command in profile.runtime_commands if shutil.which(command) is None]
-    if missing:
-        raise ValueError(f"validation runner profile {profile.name} is unavailable; missing runtime commands: {', '.join(missing)}")
+def missing_runner_commands(profile: ValidationRunnerProfile, repository_root: Path) -> tuple[str, ...]:
+    missing: list[str] = []
+    # Relative PATH entries are interpreted by the child from the admitted cwd.
+    search_path = os.pathsep.join(entry if Path(entry).is_absolute() else str(repository_root / entry) for entry in os.environ.get("PATH", os.defpath).split(os.pathsep))
+    for command in dict.fromkeys((profile.argv[0], *profile.required_commands)):
+        executable = str(repository_root / command) if "/" in command and not Path(command).is_absolute() else command
+        if shutil.which(executable, path=search_path) is None:
+            missing.append(command)
+    return tuple(missing)
 
 
-def describe_validation_runner_profiles(profiles: Sequence[ValidationRunnerProfile]) -> str:
-    return "\n".join(
-        f"- {p.name}{' (aggregate)' if p.aggregate else ''}: root={p.target_root}; suffixes={','.join(p.suffixes)}; selector={p.selector}; argv={list(p.argv)!r}; argument_base={p.argument_base}; timeout={p.timeout}s; prerequisites={','.join(p.runtime_commands) or 'none'}" for p in profiles
+def format_validation_runner_capabilities(config: AutomationConfig, repository_root: Path) -> str:
+    try:
+        profiles = effective_validation_runner_profiles(config)
+    except ValueError as exc:
+        return json.dumps({"configuration_error": str(exc), "profiles": []}, sort_keys=True)
+    payload = {
+        "profiles": [{**asdict(profile), "missing_commands": missing_runner_commands(profile, repository_root)} for profile in profiles],
+        "timeout_semantics": "inactivity timeout; the existing executor resets its timer on output",
+        "all_profile": next((profile.name for profile in profiles if profile.aggregate), None),
+    }
+    return redact_string(json.dumps(payload, sort_keys=True))
+
+
+def native_target_selection_error(selection_kind: SelectionKind, returncode: int, stdout: str, stderr: str) -> str | None:
+    output = re.sub(r"\x1b\[[0-9;]*m", "", f"{stdout}\n{stderr}").lower()
+    if selection_kind == "pytest":
+        collection_failure = any(marker in output for marker in ("error collecting", "collection error", "importerror while importing", "modulenotfounderror"))
+        if returncode in {4, 5} and not collection_failure and any(marker in output for marker in ("not found:", "found no collectors", "no tests ran", "collected 0 items", "0 tests collected")):
+            return "pytest could not resolve the requested file/node or selected zero tests"
+    elif selection_kind == "vitest":
+        collection_failure = any(marker in output for marker in ("failed suites", "failed to", "error:", "syntaxerror", "cannot find", "unhandled error"))
+        selected_tests = bool(re.search(r"^\s*(?:tests|test files)\s+[^\n]*\b[1-9]\d* (?:passed|failed|skipped|todo)\b|^\s*(?:fail|assertionerror)\b", output, re.MULTILINE))
+        no_selection = bool(re.search(r"^\s*no test(?: files|s) found(?:, exiting with code [01])?\.?\s*$", output, re.MULTILINE))
+        if returncode in {0, 1} and not collection_failure and not selected_tests and no_selection:
+            return "vitest could not resolve the requested target or selected zero tests"
+    return None
+
+
+def dynamic_check_execution_metadata(execution: DynamicCheckExecution) -> str:
+    """Expose identified process facts without duplicating raw output in metadata."""
+    return redact_string(
+        json.dumps(
+            {
+                "profile_name": execution.profile_name,
+                "requested_target": execution.requested_target,
+                "command": execution.command,
+                "executed_sha": execution.executed_sha,
+                "final_sha": execution.final_sha,
+                "started": execution.started,
+                "completed": execution.completed,
+                "returncode": execution.returncode,
+                "execution_outcome": execution.execution_outcome,
+                "error_stage": execution.error_stage,
+            },
+            sort_keys=True,
+        )
     )

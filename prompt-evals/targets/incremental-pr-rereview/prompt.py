@@ -62,7 +62,8 @@ def render(context):
         "correction_references": "null",
         "ordinary_requirement_ids": '["REQ-001"]',
         "ci_execution_evidence": "Current-head focused tests passed; semantic judgment remains independent.",
-        "validation_runner_capabilities": "- python (aggregate): root=tests; suffixes=.py; selector=pytest; argv=['bash', 'scripts/test.sh']; argument_base=.; timeout=1800s; prerequisites=bash",
+        # This offline semantic corpus does not inspect or execute local runtimes.
+        "runner_capabilities": json.dumps({"profiles": [], "all_profile": None, "diagnostic": "This semantic corpus supplies no local runner execution."}, sort_keys=True),
         "adjacent_exploration_budget": "0",
         "evidence_recovery_budget": "0",
         "closure_extension": "",

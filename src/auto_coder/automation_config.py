@@ -85,7 +85,8 @@ class AutomationConfig:
     repo_name: Optional[str] = None
     jules_mode: Optional[bool] = None
     CI_CANCELLATION_RECOVERY: "tuple[RecoveryPolicy, ...]" = ()
-    VALIDATION_RUNNER_PROFILES: "tuple[ValidationRunnerProfile, ...]" = ()
+    VALIDATION_RUNNER_PROFILES: "tuple[ValidationRunnerProfile, ...] | None" = None
+    VALIDATION_RUNNER_CONFIGURATION_ERROR: Optional[str] = None
 
     # Label prompt mappings for label-based issue/PR processing
     # Maps labels to prompt template keys
@@ -261,7 +262,15 @@ class AutomationConfig:
         effective_repo = repo_name if repo_name is not None else get_active_repo_name()
         object.__setattr__(self, "repo_name", effective_repo)
         object.__setattr__(self, "CI_CANCELLATION_RECOVERY", get_ci_cancellation_recovery_from_config(repo_name=effective_repo))
-        object.__setattr__(self, "VALIDATION_RUNNER_PROFILES", get_validation_runner_profiles_from_config(repo_name=effective_repo))
+        try:
+            profiles = get_validation_runner_profiles_from_config(repo_name=effective_repo)
+            object.__setattr__(self, "VALIDATION_RUNNER_PROFILES", profiles)
+            object.__setattr__(self, "VALIDATION_RUNNER_CONFIGURATION_ERROR", None)
+        except ValueError as exc:
+            # Preserve an explicit capability failure; never fall back to the
+            # Python runner after the operator supplied invalid profiles.
+            object.__setattr__(self, "VALIDATION_RUNNER_PROFILES", ())
+            object.__setattr__(self, "VALIDATION_RUNNER_CONFIGURATION_ERROR", str(exc))
 
         object.__setattr__(self, "JULES_WAIT_TIMEOUT_HOURS", get_jules_wait_timeout_hours_from_config(repo_name=effective_repo))
         object.__setattr__(self, "JULES_PR_CI_TIMEOUT_HOURS", get_jules_pr_ci_timeout_hours_from_config(repo_name=effective_repo))
