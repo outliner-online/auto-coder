@@ -39,6 +39,7 @@ from .worktree_utils import (
 
 if TYPE_CHECKING:
     from .controller_git_identity import ControllerGitIdentity
+    from .validation_runners import DynamicCheckExecution
 
 REVIEW_OUTPUT_PREFIX = "review-output:"
 PublicationAuthorityCheck = Callable[[str, str], bool]
@@ -60,6 +61,7 @@ class ReviewChangesProduced(RuntimeError):
 
     def __init__(self, snapshot: ReviewWorkspaceSnapshot, correction_basis: Optional[ReviewCorrectionBasis] = None, refusal_reason: str = "") -> None:
         self.snapshot = snapshot
+        self.dynamic_check_execution: Optional[DynamicCheckExecution] = None
         self.correction_basis = correction_basis
         self.refusal_reason = refusal_reason
         super().__init__("Reviewer changed source; a validated pre-edit blocker is required before publication")
