@@ -11,6 +11,7 @@ from auto_coder.automation_config import AutomationConfig, Candidate, ProcessedP
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from auto_coder.invocation_admission import InvocationAdmissionGate
 from auto_coder.local_job_handoff import (
     DependabotRepairParticipation,
     InvocationOutcome,
@@ -19,13 +20,15 @@ from auto_coder.local_job_handoff import (
     LocalJobStore,
     LocalJobStoreUnavailable,
 )
-from auto_coder.local_job_runner import LocalJobExecutionResult
+from auto_coder.local_job_runner import LocalJobExecutionResult, LocalJobRunner
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters
 from auto_coder.pr_processor import _offer_selected_local_pr_repair, local_pr_repair_context
 from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
+from auto_coder.pr_repair_workspace import PRRepairWorkspaceProducer
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_local_pr_repair_engine_entry import _dependabot_pr
+from tests.test_z_local_ci_repair_job import Harness, wait_until
 
 
 def _participation(head: str) -> DependabotRepairParticipation:
@@ -100,6 +103,46 @@ def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters
         adapters = build_pr_local_job_adapters(github, config, store, repository_path=tmp_path)
         assert adapters[LocalJobKind.PR_CI_FAILURE]._ports.local_route(job, metadata) is True
         assert adapters[LocalJobKind.PR_MERGE_CONFLICT]._route_authority(job, metadata) is True
+
+
+def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path: Path, _use_real_commands) -> None:
+    """The supported handler, runtime adapter, workspace and result stay joined."""
+    harness = Harness.create(tmp_path)
+    harness.store.record_dependabot_repair_participation(
+        DependabotRepairParticipation(
+            repository="owner/repo",
+            pr_number=17,
+            head_repository="owner/repo",
+            head_ref="feature",
+            admitted_head_sha=harness.head,
+            base_repository="owner/repo",
+            base_ref="main",
+            admitted_base_identity=harness.base,
+            source_evidence_identity="workflow:101:run:202:attempt:1",
+        )
+    )
+    job_id = harness.offer_from_pr_handler(participating_dependabot=True)
+
+    with (
+        patch("auto_coder.ci_repair_authority.current_ci_failure_authority", harness.authority),
+        patch("auto_coder.pr_processor.build_durable_ci_correction", side_effect=lambda job, prepared, *_args: harness.correction(job, prepared)),
+    ):
+        adapters = build_pr_local_job_adapters(harness.github, AutomationConfig(), harness.store, repository_path=harness.controller)
+        runner = LocalJobRunner(harness.store, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters=adapters)
+        assert runner.poll() == 1
+        wait_until(lambda: runner.active_count() == 0)
+
+    completed = harness.store.get(job_id)
+    assert completed is not None and completed.provider_entered
+    assert completed.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
+    assert completed.invocation_outcome is InvocationOutcome.COMPLETED
+    artifact = harness.store.get_result_artifact(completed.result_reference)
+    assert artifact is not None
+    verified = PRRepairWorkspaceProducer(harness.store, harness.root / "workspaces").revalidate_result(completed, artifact)
+    assert dict(verified.manifest.changed_files)["feature.txt"] is not None
+    assert Path(verified.manifest.workspace, "feature.txt").read_text(encoding="utf-8") == "repaired\n"
+    assert harness.editor_calls == 1
+    runner.close()
 
 
 def _participating_production_scope(engine: AutomationEngine, pr: dict) -> ExitStack:
