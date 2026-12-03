@@ -4896,7 +4896,7 @@ def _start_mergeability_remediation(
             durable_snapshot = bool(head.get("sha") and head.get("ref") and (head.get("repo") or {}).get("full_name") and base.get("sha") and base.get("ref") and (base.get("repo") or {}).get("full_name"))
             controller_identity = client.get_authenticated_controller_identity(repo_name)
             retired_provider_origin = _has_retired_provider_bot_origin(pr_details)
-            selected_local = not (retired_provider_origin or _is_codex_or_claude_pr(pr_details) or _is_dependabot_pr(pr_details, controller_identity))
+            selected_local = not (retired_provider_origin or _is_codex_or_claude_pr(pr_details)) and (not _is_dependabot_pr(pr_details, controller_identity) or _has_dependabot_repair_participation(repo_name, {**pr_details, "number": pr_number}))
             if durable_snapshot and selected_local:
                 admission = _offer_selected_local_pr_repair(
                     repo_name,

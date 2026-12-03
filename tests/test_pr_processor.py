@@ -1690,6 +1690,35 @@ def test_participating_dependabot_reaches_definitive_merge_conflict_handoff(tmp_
     assert local_offer.call_args.args[2].value == "merge_conflict"
 
 
+def test_participating_dependabot_reaches_durable_mergeability_remediation(tmp_path):
+    from src.auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobStore
+    from src.auto_coder.pr_processor import LocalPRRepairContext, PRRepairResult, RepairDisposition, _start_mergeability_remediation, local_pr_repair_context
+
+    repository = "owner/repo"
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    store.record_dependabot_repair_participation(DependabotRepairParticipation(repository, 128, repository, "dependabot/pkg", "head", repository, "main", "base", "check:1"))
+    client = Mock()
+    client.get_authenticated_controller_identity.return_value = None
+    client.api_for.return_value.pulls.get.return_value = {
+        "number": 128,
+        "user": {"login": "dependabot[bot]"},
+        "head": {"ref": "dependabot/pkg", "sha": "head", "repo": {"full_name": repository}},
+        "base": {"ref": "main", "sha": "base", "repo": {"full_name": repository}},
+    }
+    admitted = PRRepairResult(RepairDisposition.ACCEPTED_OR_UNCERTAIN, reason="queued")
+    with (
+        local_pr_repair_context(LocalPRRepairContext(store, "execution-1")),
+        patch("src.auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None),
+        patch("src.auto_coder.pr_processor._admit_ordinary_cloud_conflict_handoff", return_value=None),
+        patch("src.auto_coder.pr_processor._offer_selected_local_pr_repair", return_value=admitted) as offer,
+        patch("src.auto_coder.pr_processor._checkout_pr_branch") as checkout,
+    ):
+        actions = _start_mergeability_remediation(128, "DIRTY", repository, client)
+    offer.assert_called_once()
+    checkout.assert_not_called()
+    assert actions.repair_result is admitted
+
+
 def test_controller_branch_origin_reaches_durable_mergeability_remediation():
     from src.auto_coder.github_controller_auth import ControllerIdentity
     from src.auto_coder.pr_processor import (
