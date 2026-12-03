@@ -1150,6 +1150,36 @@ def resolve_adversarial_validation_availability(validation_kind: Optional[str] =
     return AdversarialValidationAvailability(backend_manager=manager)
 
 
+def create_issue_guidance_backend_manager() -> Optional[BackendManager]:
+    """Resolve only management guidance generation, never implementation or review.
+
+    Absence preserves the historical route. Explicit selection is authoritative:
+    one recognized local read-only adapter, without quota ranking or failover.
+    """
+    config = get_llm_config()
+    name = config.backend_issue_guidance_correction
+    if name is None:
+        return create_adversarial_validation_backend_manager("issue")
+    backend = config.get_backend_config(name)
+    backend_type = get_effective_backend_type(name, config)
+    if backend is None or not backend.enabled or backend_type not in {"codex", "claude", "muse", "opencode"}:
+        raise ValueError("unsupported or disabled Issue guidance backend")
+    # Built-in names select their own factory, whereas aliases use backend_type.
+    if name in {"codex", "claude", "muse", "opencode", "codex-mcp", "antigravity", "gemini", "qwen", "auggie", "aider", "claude-routine", "codex-cloud"} and backend_type != name:
+        raise ValueError("Issue guidance backend type conflicts with its built-in name")
+    manager = build_backend_manager(
+        selected_backends=[name],
+        primary_backend=name,
+        models={name: config.get_model_for_backend(name) or name},
+        use_noedit_options=True,
+        capture_codex_final_message=True,
+        automatic_session_resume=False,
+    )
+    if manager.provider_manager.get_provider_count(name) > 1:
+        raise ValueError("Issue guidance generation requires a single provider")
+    return manager
+
+
 def create_adversarial_validation_backend_manager(validation_kind: Optional[str] = None) -> Optional[BackendManager]:
     """Create a BackendManager for the adversarial validation configuration.
 

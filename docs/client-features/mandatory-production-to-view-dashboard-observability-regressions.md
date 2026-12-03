@@ -1,5 +1,14 @@
 # Mandatory production-to-view dashboard observability regressions
 
+Management-only Issue guidance backend selection retains the private correction
+receipts and existing backend execution diagnostics. It creates no ordinary
+Issue/PR dashboard job or completion event, including during suspended Release
+maintenance. `tests/test_issue_guidance_backend.py` exercises the real config and
+private route with adapter doubles, confirming that generation never publishes
+without the existing digest-fenced command and failures retain FAILED. The
+production/view assessment and bounded command are recorded in
+`docs/dashboard-observability.md`; no trace schema or renderer change is needed.
+
 Repository-native adversarial test profiles use the existing validation result
 and generic diagnostic projection. `dynamic_check_configuration_error` and
 `dynamic_check_capability_unavailable` are nonpassing controller diagnostics;

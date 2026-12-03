@@ -18,3 +18,60 @@ READY observation; ordinary reevaluation still requires daemon-serving readiness
 The operation ID, Issue/body version, findings digest and authorization expiry
 must match the local operator grant, in addition to the existing authenticated
 principal, target, worker and publication checks. No legacy queue is polled.
+
+## Dedicated generation backend
+
+Select the generator independently of Issue/PR review, implementation,
+`backend_for_noedit`, and arbitrary verification execution:
+
+```toml
+[backend_issue_guidance_correction]
+backend = "codex"
+```
+
+The section accepts exactly one nonempty `backend` string referencing an enabled
+configured local `codex`, `claude`, `muse`, or `opencode` adapter (including aliases
+with that exact `backend_type`). Cloud, MCP, unknown and disabled adapters are
+refused. Built-in names cannot be remapped to a different adapter. Empty or
+malformed sections fail configuration loading. Explicit selection creates one
+fresh manager with no-edit options, no automatic session resume, and Codex final
+message capture. It does not quota-rank alternatives. Multiple metadata providers
+are refused; a missing CLI, unavailable provider, authentication failure or invalid
+output fails generation without a proposal or Issue PATCH, never falls back to a
+review/implementation backend, and never reopens automation. The existing no-edit
+execution boundary and provider authentication contract still apply.
+
+Omitting the entire section preserves the historical Issue adversarial-review
+route, including its existing fallback policy. There is no automatic default
+transition to Codex for existing installations: opt in by adding the section.
+Removing it restores that historical route. Ordinary review, implementation and
+verification selectors are unaffected.
+
+Configuration uses the normal base path precedence (`AUTO_CODER_CONFIG_PATH`,
+then `AUTO_CODER_LLM_CONFIG_PATH`, local `.auto-coder/llm_config.toml`, then
+`~/.auto-coder/llm_config.toml`) and merges
+`~/.auto-coder/<owner>/<repo>/llm_config.toml` for the authenticated worker's fixed
+repository. This context also applies in Release maintenance, which does not
+initialize the normal daemon's configuration context.
+
+For `compose.channels.yml` Release with repository `outliner-online/auto-coder`,
+the supported repository override is
+`/runtime/home/.auto-coder/outliner-online/auto-coder/llm_config.toml` inside the
+worker (`./runtime/release/home/.auto-coder/outliner-online/auto-coder/llm_config.toml`
+on the Compose host). Add the section above there. The effective Release file is
+operator-managed volume data, not a tracked deployment model configuration; the
+repository example specifies Codex but does not activate a live worker.
+
+Before controlled activation, install the changed source into an independently
+verified runtime, ensure the selected Codex CLI is available to the worker UID,
+and provision authentication through the existing Codex/provider contract.
+Do not print, extract, or copy credentials. Existing Controller Issue permissions,
+MCP grants/target policy, signed bridge, explicit guidance opt-in and (for
+maintenance) current pinned operator authorization remain prerequisites.
+Maintenance READY is not proof of provider availability. No live invocation or
+activation is performed by editing this configuration example.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_issue_guidance_backend.py
+tests/test_issue_guidance_correction.py tests/test_release_maintenance.py
+tests/test_management_runtime_mcp.py` for configuration/adapter doubles through
+the real private routes and unchanged authenticated management boundaries.

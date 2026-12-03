@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from .cli_helpers import create_adversarial_validation_backend_manager
+from .cli_helpers import create_issue_guidance_backend_manager
 from .issue_guidance_correction import FIELDS, HEX, PATH, PUBLISH_FIELDS, Correction, CorrectionQueue, IssueSnapshot
+from .llm_backend_config import active_repo_context
 from .logger_config import get_logger
 
 if TYPE_CHECKING:
@@ -63,15 +64,15 @@ class WorkerIssueGuidance:
         with github._issue_read_mutation(self.repository):
             api.issues.update(owner, repo, number, body=body)
 
-    @staticmethod
-    def _generate(prompt: str) -> str:
+    def _generate(self, prompt: str) -> str:
         # A new read-only backend manager has automatic session resume disabled
         # by the existing factory. No review transcript or continuation ID.
-        manager = create_adversarial_validation_backend_manager("issue")
-        if manager is None:
-            raise RuntimeError("read-only model unavailable")
-        result: str = manager._run_llm_cli(prompt, is_noedit=True)
-        return result
+        with active_repo_context(self.repository):
+            manager = create_issue_guidance_backend_manager()
+            if manager is None:
+                raise RuntimeError("read-only model unavailable")
+            result: str = manager._run_llm_cli(prompt, is_noedit=True)
+            return result
 
     def _target_matches(self, data: dict[str, object]) -> bool:
         return (

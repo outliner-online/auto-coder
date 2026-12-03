@@ -17,6 +17,12 @@ order = ["qwen-openrouter", "qwen", "gemini", "codex", "claude"]
 default = "qwen-openrouter"
 order = ["qwen-openrouter", "qwen", "gemini"]
 
+[backend_issue_guidance_correction]
+# Management MCP standalone Issue guidance generation only (also maintenance).
+# One read-only local adapter; no backend/provider fallback. Omit this entire
+# section to retain the historical Issue adversarial-review selection.
+backend = "codex"
+
 [backends]
 
 # Muse Code (Meta PAYG local CLI)
