@@ -21,6 +21,10 @@ from urllib.parse import parse_qsl, urlsplit
 
 from loguru import logger
 
+from .issue_guidance_correction import FIELDS as GUIDANCE_FIELDS
+from .issue_guidance_correction import HEX as GUIDANCE_ID
+from .issue_guidance_correction import PATH as GUIDANCE_PATH
+from .issue_guidance_correction import PUBLISH_FIELDS as GUIDANCE_PUBLISH_FIELDS
 from .worker_network_protocol import (
     MAX_CLOCK_SKEW,
     MAX_NONCES,
@@ -242,7 +246,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             self._send(401, "UNAUTHORIZED")
             return None, ""
         path = urlsplit(self.path).path
-        worker_request = path == "/v1/worker-observation" or path.startswith("/v1/diagnostics/") or path == "/v1/reevaluations" or path.startswith("/v1/reevaluations/")
+        worker_request = path == "/v1/worker-observation" or path.startswith("/v1/diagnostics/") or path == "/v1/reevaluations" or path.startswith("/v1/reevaluations/") or path == GUIDANCE_PATH or path.startswith(GUIDANCE_PATH + "/")
         if worker_request and (not worker_run or not worker_generation or len(worker_run) > 128 or len(worker_generation) > 128 or not self._current_worker_matches(worker_run, worker_generation)):
             self._send(409, "CONFLICT", request_id=request_id, generation=self.server.supervisor.incarnation)
             return None, ""
@@ -334,6 +338,21 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             if kind == "consumer-identity" and not self._current_worker_matches(self._expected_worker_run, self._expected_worker_generation):
                 return 409, "CONFLICT", None
             return self._translate_upstream(upstream)
+
+        if method == "POST" and path in {GUIDANCE_PATH, GUIDANCE_PATH + "/publish"} and not pairs:
+            value = self._parse_json(body, GUIDANCE_FIELDS if path == GUIDANCE_PATH else GUIDANCE_PUBLISH_FIELDS)
+            if value is None or not isinstance(value["operation_id"], str) or not GUIDANCE_ID.fullmatch(value["operation_id"]):
+                return 422, "UNSUPPORTED", None
+            if value["repository"] != self.server.bridge_config.repository or value["channel"] != self.server.bridge_config.channel:
+                return 409, "CONFLICT", None
+            if value["expected_process_run_id"] != self._expected_worker_run or value["expected_deployment_generation"] != self._expected_worker_generation:
+                return 409, "CONFLICT", None
+            return self._translate_upstream(self._worker_request("POST", path, body))
+
+        if method == "GET" and path.startswith(GUIDANCE_PATH + "/") and not pairs:
+            if not GUIDANCE_ID.fullmatch(path.removeprefix(GUIDANCE_PATH + "/")):
+                return 422, "UNSUPPORTED", None
+            return self._translate_upstream(self._worker_request("GET", path))
 
         if method == "POST" and path == "/v1/reevaluations" and not pairs:
             value = self._parse_json(body, {"operation_id", "repository", "channel", "expected_process_run_id", "expected_deployment_generation", "target"})
