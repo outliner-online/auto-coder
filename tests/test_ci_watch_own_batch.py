@@ -2,13 +2,16 @@
 
 import asyncio
 import sqlite3
+from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 import pytest
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine
+from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.entity_invalidation import CIWebhookDelivery, DurableInvalidationQueue, EntityIdentity
+from auto_coder.local_job_handoff import LocalJobStore
 from auto_coder.util.gh_cache import GitHubClient
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
@@ -43,7 +46,9 @@ def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path,
     metadata = []
     data = {"number": PR, "state": "open", "mergeable": True, "head": {"sha": "head", "ref": "dependabot/topic"}, "user": {"login": "dependabot[bot]"}, "body": "", "labels": []}
     monkeypatch.setattr(github, "get_pull_request_metadata_strict", lambda *_: metadata.append("read") or data.copy())
+    monkeypatch.setattr(github, "get_authenticated_controller_identity", lambda *_: None)
     engine = AutomationEngine(github, AutomationConfig())
+    engine.local_job_store = LocalJobStore(tmp_path / "local-jobs.db")
     engine.invalidations = seeded(path)
     adjudication = MagicMock()
     monkeypatch.setattr(engine, "refresh_review_adjudications", adjudication)
@@ -61,6 +66,18 @@ def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path,
         return result
 
     monkeypatch.setattr("auto_coder.pr_processor._check_github_actions_status", read)
+    monkeypatch.setattr("auto_coder.pr_processor._is_automatic_test_fix_enabled", lambda *_: True)
+    authority_reads = []
+
+    @contextmanager
+    def reject_incomplete_native_authority(*args, **kwargs):
+        authority_reads.append((args, kwargs))
+        yield CIRepairAuthority(False, "CI evidence is empty", "head")
+
+    monkeypatch.setattr(
+        "auto_coder.ci_repair_authority.current_ci_failure_authority",
+        reject_incomplete_native_authority,
+    )
     for i, receipt in enumerate((0, 1, 1.5)):
         assert deliver(engine.invalidations, str(i), receipt)
     assert not deliver(engine.invalidations, "2", 1.5)
@@ -85,6 +102,7 @@ def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path,
     print(f"receipt_sequence=0,1,1.5 metadata_reads={len(metadata)} canonical_ci_reads={len(observations)} adjudications={adjudication.call_count}")
     assert len(observations) == 1
     assert len(metadata) == 2
+    assert len(authority_reads) == 1
     assert adjudication.call_count == 1
     downstream.assert_not_called()
     slots.assert_not_called()
