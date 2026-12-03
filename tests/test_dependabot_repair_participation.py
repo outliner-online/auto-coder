@@ -1,11 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from auto_coder.automation_config import AutomationConfig, Candidate
+from auto_coder.automation_config import AutomationConfig, Candidate, ProcessedPRResult, PRProcessingOutcome
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -19,7 +20,8 @@ from auto_coder.local_job_handoff import (
 )
 from auto_coder.local_job_runner import LocalJobExecutionResult
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters
-from auto_coder.pr_repair_dispatch import RepairKind
+from auto_coder.pr_processor import _offer_selected_local_pr_repair, local_pr_repair_context
+from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_local_pr_repair_engine_entry import _dependabot_pr, _install_real_offer, _production_scope
@@ -151,11 +153,36 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
     # select ordinary ownership and offer exactly one durable job without a
     # second external event or a synthetic local-origin marker.
     restarted = build_engine()
+    contender = build_engine()
     restarted.implementation_slots.release(occupying)
-    with _production_scope(restarted), _install_real_offer(restarted, github, RepairKind.CI_FAILURE, ci_authority=authority):
-        resumed = restarted._process_single_candidate_unified("owner/repo", Candidate("pr", pr, 1), config, origin="capacity-release")
+    entered = Event()
+    release = Event()
+
+    def contested_process(_github, _config, repository, data, **kwargs):  # type: ignore[no-untyped-def]
+        entered.set()
+        assert release.wait(5)
+        with local_pr_repair_context(kwargs["local_repair_context"]):
+            repair = _offer_selected_local_pr_repair(repository, data, RepairKind.CI_FAILURE, github, ci_authority=authority)
+        assert repair is not None
+        return ProcessedPRResult(data, [repair.reason], outcome=PRProcessingOutcome.DEFERRED, repair_result=repair)
+
+    with _production_scope(restarted), patch("auto_coder.automation_engine.process_pull_request", side_effect=contested_process):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            winner = pool.submit(restarted._process_single_candidate_unified, "owner/repo", Candidate("pr", pr, 1), config, origin="capacity-release")
+            assert entered.wait(2)
+            loser = pool.submit(contender._process_single_candidate_unified, "owner/repo", Candidate("pr", pr, 1), config, origin="competing-worker")
+            # The first worker is held after reservation and before offer.  A
+            # contender must remain serialized at this material checkpoint;
+            # it cannot manufacture a second execution or job.
+            assert not loser.done()
+            assert len(restarted.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23))) == 1
+            assert LocalJobStore(jobs_path).discover_unsettled() == ()
+            release.set()
+            resumed = winner.result(timeout=5)
+            contested = loser.result(timeout=5)
 
     assert resumed.repair_result is not None and resumed.repair_result.local_handoff is not None
+    assert contested.repair_result is None or contested.repair_result.disposition is RepairDisposition.DEFERRED
     jobs = LocalJobStore(jobs_path).discover_unsettled()
     assert len(jobs) == 1
     assert jobs[0].target_number == 23
