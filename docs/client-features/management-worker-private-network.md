@@ -154,3 +154,18 @@ untrusted cross-host network. No bridge operation gains Docker Engine authority
 and neither the management container nor worker container mounts `docker.sock`.
 External Docker is permitted *only* for disposable integration fixtures and
 initial manual operator bootstrap, never inside the running management API.
+
+The worker-operation route additionally accepts `RECONCILE_STARTUP_FAILURE`
+with `launch_operation_id` and the original failed generation/selected runtime.
+It accepts a null process run ID only for an unobserved startup lifetime. HMAC,
+Supervisor incarnation, immutable operation digest and lifecycle serialization
+remain mandatory. `RECONCILED` acknowledges retained proof and history only;
+a separate authorized START is required. See
+[in-container-worker-supervisor.md](in-container-worker-supervisor.md#explicit-reconciliation-of-pre-dispatch-access-failures).
+
+For a lost reconciliation response, use the existing authenticated GET operation
+route with the same operation ID, after discovering the current Supervisor
+incarnation. Do not interpret the old worker-fenced POST's `CONFLICT` after
+reconciliation as a missing receipt: the failed worker is already cleared.
+GET retains the durable result without loosening POST fences for this or legacy
+operations. A separate authorized START remains the only retry ingress.

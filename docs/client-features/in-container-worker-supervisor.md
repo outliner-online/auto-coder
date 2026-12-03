@@ -282,3 +282,73 @@ run/attempt/shard artifact and the final aggregate `native-metrics.json`, not
 merely GitHub's current-attempt alias or runner setup timestamps. Actual test
 interval overlap must be observed in Actions before claiming acceleration;
 queue and image preparation costs remain outside the estimated test budget.
+
+## Explicit reconciliation of pre-dispatch access failures
+
+New supervised launches carry a launch-scoped binding into the real CLI startup
+access check. A handled access rejection before command work writes a distinct
+`startup_access_failed` terminal outcome under
+`supervisor/startup-outcomes/<deployment-generation>.json`, atomically with fsync.
+It binds the original operation/effect, repository, channel, selected runtime,
+deployment generation, PID and Linux start token. It stores no credentials or
+GitHub error text and is not a graceful drain receipt. The capability is removed
+before command dispatch. Failures later in startup or dispatch do not qualify.
+A child that exits before the Supervisor captures its lifetime remains fenced.
+
+An operator can explicitly request `RECONCILE_STARTUP_FAILURE` through the
+existing authenticated worker-operation route, supplying `launch_operation_id`
+and the expected failed generation and selected runtime (with a null worker run
+ID for this pre-management failure). The Supervisor requires the exact durable
+outcome, verified exit of that lifetime, no observed run ID, and no reachable
+worker socket. Uncertain process inspection, absent or conflicting evidence,
+and post-dispatch exits retain `NEEDS_ATTENTION`. Reconciliation itself never
+launches a successor, resolves unrelated operations, or authorizes old journals
+without original proof.
+
+A successful `RECONCILED` record retains the original operation requests/results,
+the failed worker and outcome, and explicit links from the bound launch/stop
+operations. Only those linked unresolved operations cease blocking a new START.
+The operator must separately request START with the current selected-runtime
+fence and desired runtime; normal runtime verification still applies. Neither
+reconstruction, inspection nor reconciliation triggers an automatic retry.
+The historical Release failure cannot acquire retrospective proof.
+
+`tests/test_supervisor_startup_access.py` uses local HTTP, real child processes,
+the CLI access check and authenticated bridge, and an independent event file;
+`tests/test_supervisor_startup_proof.py` checks the closed evidence fences and
+CLI pre-dispatch capability boundary without services.
+
+The launch binding has a closed schema: operation IDs use the Supervisor's
+bounded operation alphabet, effect and deployment generations must be exactly
+32 lowercase hexadecimal characters, runtime IDs are bounded ASCII alphanumeric
+strings, and repository/channel must be a nonempty owner/repository and an
+explicit `beta` or `release`. Duplicate JSON fields and extra fields are rejected
+before constructing the outcome path. Configured repository, channel and
+generation must match the binding. The writer also requires the same scope on
+the accepted operation and its selected runtime in the Supervisor journal.
+The Supervisor saves that scope in both the operation and launch intent in its
+atomic pre-Popen write. Thus the writer can corroborate an early failure even
+before the parent has published a PID or worker record. A published PID must
+match; after the intent is cleared, the recorded lifetime must match the writer.
+Missing historical scope cannot be inferred or backfilled.
+
+This is a consistency boundary between trusted Supervisor and worker processes
+sharing the configured private runtime volume. It assumes that the deployment's
+runtime root and journal are Supervisor-owned, and that processes allowed to
+write that volume are trusted. Ambient environment fields alone are not proof;
+this mechanism does not authenticate a journal against a principal that can
+arbitrarily rewrite that same trusted volume.
+
+Only the exact accepted launch and unresolved `UNKNOWN`/`DRAINING` ordinary stop
+receipts, with the same complete lifetime/runtime identity and matching accepted
+request, may receive reconciliation links. A separate RESTART operation retains
+its own successor obligation and cannot be exempted by a failed-worker snapshot.
+Completed stops and missing, mismatched or unrelated operation receipts remain
+unchanged. Unrelated unresolved effects still prevent START.
+
+After losing a reconciliation response, discover the current Supervisor
+incarnation and use authenticated `GET /v1/worker-operations/<operation_id>` to
+read the original `RECONCILED` receipt. The original worker fences still apply
+to POST replays: once that worker has been cleared, replaying its old fenced
+POST returns `CONFLICT`. This is intentional and does not require broadening
+legacy operation admission. Readback and reconstruction never spawn a child.

@@ -302,6 +302,7 @@ class WorkerNetworkClient:
         deployment_generation: str | None,
         selected_runtime_id: str | None,
         runtime_id: str | None = None,
+        launch_operation_id: str | None = None,
     ) -> WorkerNetworkResult:
         body: dict[str, object] = {
             "operation_id": operation_id,
@@ -312,6 +313,8 @@ class WorkerNetworkClient:
         }
         if runtime_id is not None:
             body["runtime_id"] = runtime_id
+        if launch_operation_id is not None:
+            body["launch_operation_id"] = launch_operation_id
         return self._call("POST", "/v1/worker-operations", body)
 
     def read_worker_operation(self, operation_id: str) -> WorkerNetworkResult:
