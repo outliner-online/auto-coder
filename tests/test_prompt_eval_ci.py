@@ -191,6 +191,9 @@ def test_incremental_rereview_semantic_cases_use_production_prompt_and_record_ex
         case_prompt = module.render({"vars": case["vars"]})
         assert "CONTROLLER CORRECTION REFERENCES:\nnull\n" in case_prompt
         assert "$correction_references" not in case_prompt
+        assert "$runner_capabilities" not in case_prompt
+        assert '"profiles": []' in case_prompt
+        assert "This semantic corpus supplies no local runner execution." in case_prompt
 
     record = json.loads((target / "execution-record.json").read_text())
     assert record["local_real_model_executed"] is False

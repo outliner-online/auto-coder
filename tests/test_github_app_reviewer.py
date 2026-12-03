@@ -299,6 +299,36 @@ def test_missing_selected_key_does_not_fall_back_to_personal_key(tmp_path: Path)
     assert personal_key.read_text() == "synthetic-personal-key"
 
 
+def test_native_approval_refuses_same_controller_app_before_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_dir = tmp_path / ".auto-coder"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[github-app-auto-coder-controller]\n" "app_id = 9999\n" 'private_key_path = "~/.auto-coder/controller.pem"\n' "[github-app-auto-coder-reviewer]\n" 'app_id = "9999"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    client = RecordingClient([])
+    reviewer = GitHubAppReviewer(
+        ReviewerAppConfig(app_id="9999"),
+        client=client,
+    )
+
+    result = reviewer.publish(
+        "owner/repo",
+        42,
+        "head",
+        AdversarialValidationResult(result="PASS"),
+    )
+
+    assert result.success is False
+    assert result.event == "APPROVE"
+    assert result.definitely_not_sent is True
+    assert client.calls == []
+
+
 @pytest.mark.parametrize("accepted_review_id", [None, 501])
 @pytest.mark.parametrize("visible_old_review", [False, True])
 def test_app_switch_keeps_old_unconfirmed_publication_without_resending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accepted_review_id: int | None, visible_old_review: bool) -> None:
@@ -653,12 +683,12 @@ def test_invalid_line_falls_back_to_valid_diff_line_anchor(tmp_path: Path, monke
     }
 
 
-def test_missing_changed_file_anchor_fails_without_submitting_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_empty_finding_anchor_fails_without_submitting_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     responses = auth_responses()[:-1]
     responses.append(response(200, [{"filename": "src/other.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]))
     client = RecordingClient(responses)
     reviewer = configured_reviewer(tmp_path, client, monkeypatch)
-    finding = AdversarialValidationFinding(violated_requirement="Requirement", anchor_path="src/missing.py")
+    finding = AdversarialValidationFinding(violated_requirement="Requirement", anchor_path="")
 
     publication = reviewer.publish("owner/repo", 42, "sha-a", AdversarialValidationResult(result="NEEDS_FIX", findings=[finding]))
 
@@ -1351,3 +1381,141 @@ def test_publication_diagnostic_does_not_expose_exception_or_cause_text(tmp_path
     assert diagnostic["endpoint"] == "unavailable"
     assert "secret" not in str(diagnostic) + records[-1]["message"] + result.reason
     assert reviewer._client.calls == []
+
+
+def test_invalid_finding_anchor_is_definitively_untransmitted(tmp_path, monkeypatch):
+    replies = auth_responses()[:3] + [response(200, [{"filename": "src/changed.py", "patch": "@@ -1 +1 @@\n-old\n+new"}])]
+    client = RecordingClient(replies)
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+    result = AdversarialValidationResult(result="NEEDS_FIX", findings=[AdversarialValidationFinding(requirement_id="REQ-001", anchor_path="")])
+
+    publication = reviewer.publish("owner/repo", 42, "sha-a", result)
+
+    assert publication.success is False
+    assert publication.definitely_not_sent is True
+    assert not any(method == "POST" and "/pulls/42/" in url for method, url, _kwargs in client.calls)
+    assert client.responses == []
+
+
+def test_review_request_entry_never_claims_definitely_unsent(tmp_path, monkeypatch):
+    class UncertainReviewClient(RecordingClient):
+        def request(self, method, url, **kwargs):
+            if method == "POST" and url.endswith("/reviews"):
+                self.calls.append((method, url, kwargs))
+                raise httpx.ReadTimeout("Response unavailable", request=httpx.Request(method, url))
+            return super().request(method, url, **kwargs)
+
+    client = UncertainReviewClient(auth_responses()[:3])
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+
+    publication = reviewer.publish("owner/repo", 42, "sha-a", AdversarialValidationResult(result="PASS"))
+
+    assert publication.success is False
+    assert publication.definitely_not_sent is False
+    assert len([call for call in client.calls if call[0] == "POST" and call[1].endswith("/reviews")]) == 1
+
+
+def test_later_refusal_does_not_erase_an_entered_file_comment(tmp_path, monkeypatch):
+    replies = auth_responses()[:3] + [response(200, [{"filename": "assets/generated.bin", "patch": None}]), response(201, {"id": 81})]
+    client = RecordingClient(replies)
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+    result = AdversarialValidationResult(result="INCONCLUSIVE", unexplained_changes=[ChangeProvenanceItem(paths=["assets/generated.bin"], why_unexplained="No generator input is evident")])
+
+    def refuse_after_comment():
+        return "Target changed after clarification" if any(method == "POST" and url.endswith("/pulls/42/comments") for method, url, _kwargs in client.calls) else ""
+
+    publication = reviewer.publish("owner/repo", 42, "sha-a", result, new_effect_authorizer=refuse_after_comment)
+
+    assert publication.success is False and publication.policy_refusal is True
+    assert publication.definitely_not_sent is False
+    assert len([call for call in client.calls if call[0] == "POST" and call[1].endswith("/pulls/42/comments")]) == 1
+    assert not any(method == "POST" and url.endswith("/reviews") for method, url, _kwargs in client.calls)
+    assert client.responses == []
+
+
+@pytest.mark.parametrize("preferred", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unchanged_file_finding_keeps_its_location_and_canonical_identity(preferred, reverse):
+    from copy import deepcopy
+
+    original_path = "src/auto_coder/jules_engine.py"
+    finding = AdversarialValidationFinding(
+        requirement_id="REQ-007",
+        finding_identity="unchanged-runtime-dispatch",
+        correction_identity="repair-runtime-dispatch",
+        violated_requirement="Use the configured runtime origin",
+        required_behavior="Preserve the controller-selected origin",
+        actual_behavior="The unchanged dispatcher still selects the old origin",
+        reachability=f"{original_path}:156",
+        evidence="The new caller in src/z_changed.py still enters the old dispatcher" if preferred else "The actual dispatcher ignores the selected origin",
+        anchor_path=original_path,
+        anchor_line=156,
+        anchor_side="LEFT",
+    )
+    original = deepcopy(finding)
+    files = [("src/a_changed.py", "@@ -10 +10 @@\n-old\n+new"), ("src/z_changed.py", "@@ -20 +20 @@\n-old\n+new")]
+    if reverse:
+        files.reverse()
+
+    comment = GitHubAppReviewer._finding_comment(finding, dict(files), "blk_unchanged_dispatch")
+
+    assert (comment["path"], comment["line"], comment["side"]) == (("src/z_changed.py", 20, "RIGHT") if preferred else ("src/a_changed.py", 10, "RIGHT"))
+    assert f"{original_path}:156" in comment["body"]
+    assert "LEFT" in comment["body"]
+    assert "attachment" in comment["body"].lower()
+    assert "Blocker identity: `blk_unchanged_dispatch`" in comment["body"]
+    assert "Use the configured runtime origin" in comment["body"]
+    assert "The unchanged dispatcher still selects the old origin" in comment["body"]
+    assert finding == original
+
+
+def test_unchanged_file_finding_without_represented_diff_still_refuses_publication(tmp_path, monkeypatch):
+    replies = auth_responses()[:3] + [response(200, [{"filename": "assets/generated.bin", "patch": None}])]
+    client = RecordingClient(replies)
+    reviewer = configured_reviewer(tmp_path, client, monkeypatch)
+    finding = AdversarialValidationFinding(requirement_id="REQ-007", anchor_path="src/auto_coder/jules_engine.py", anchor_line=156)
+
+    publication = reviewer.publish("owner/repo", 42, "sha-a", AdversarialValidationResult(result="NEEDS_FIX", findings=[finding]))
+
+    assert publication.success is False and publication.definitely_not_sent is True
+    assert not any(method == "POST" and "/pulls/42/" in url for method, url, _kwargs in client.calls)
+    assert client.responses == []
+
+
+def test_test_oracle_gap_does_not_borrow_an_ordinary_finding_attachment():
+    gap = TestOracleGap(gap_id="TOG-outside", requirement_id="REQ-007", anchor_path="src/unchanged.py")
+
+    with pytest.raises(ValueError, match="changed file"):
+        GitHubAppReviewer._test_oracle_gap_comment(gap, {"src/changed.py": "@@ -1 +1 @@\n-old\n+new"})
+
+
+def test_attachment_keeps_original_boundary_in_historical_root_parser():
+    from auto_coder.pr_finding_reconciliation import parse_historical_pr_review_roots
+
+    finding = AdversarialValidationFinding(requirement_id="REQ-007", violated_requirement="Preserve the existing dispatcher", actual_behavior="The selected state is discarded", anchor_path="src/auto_coder/jules_engine.py", anchor_line=156, reachability="")
+    comment = GitHubAppReviewer._finding_comment(finding, {"src/changed.py": "@@ -1 +1 @@\n-old\n+new"}, "blk_unchanged_dispatch")
+    parsed = parse_historical_pr_review_roots(
+        [{"id": 7001, **comment, "user": {"login": "auto-coder-reviewer[bot]"}, "commit_id": "head-a"}],
+        reviewer_identity=ReviewerAppIdentity("auto-coder-reviewer[bot]", 4765828),
+        repo_name="owner/repo",
+        pr_number=42,
+    )
+
+    assert len(parsed.corrections) == 1
+    assert parsed.corrections[0].authoritative_boundary == "src/auto_coder/jules_engine.py"
+    assert parsed.corrections[0].blocker_id == "blk_unchanged_dispatch"
+    assert parsed.corrections[0].path == "src/changed.py"
+
+
+def test_feedback_mapping_accepts_only_the_complete_attachment_suffix():
+    from auto_coder.adversarial_validator import format_adversarial_finding_comment
+    from auto_coder.pr_processor import _adversarial_feedback_matches_request
+
+    finding = AdversarialValidationFinding(requirement_id="REQ-007", violated_requirement="Preserve the existing dispatcher", actual_behavior="The selected state is discarded", anchor_path="src/auto_coder/jules_engine.py", anchor_line=156)
+    original = format_adversarial_finding_comment(finding)
+    comment = GitHubAppReviewer._finding_comment(finding, {"src/changed.py": "@@ -1 +1 @@\n-old\n+new"}, "blk_unchanged_dispatch")
+
+    assert _adversarial_feedback_matches_request(comment["body"], {original})
+    assert not _adversarial_feedback_matches_request(comment["body"] + "\n\nA separate requirement is also violated.", {original})
+    assert not _adversarial_feedback_matches_request(comment["body"].replace("<!-- /auto-coder-review-attachment:v1 -->", ""), {original})
+    assert not _adversarial_feedback_matches_request(comment["body"].replace("The selected state is discarded", "A different state is discarded"), {original})

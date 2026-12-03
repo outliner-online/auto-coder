@@ -50,6 +50,17 @@ def _workflow(path: Path) -> dict:
 
 def test_scheduling_report_includes_measured_workflow_durations():
     report = SCHEDULING_REPORT.read_text(encoding="utf-8")
+    current = report.split("Issue #2959 re-observed", 1)[1].split("Issue #2911's qualifying run", 1)[0]
+    assert "46232971668" in current and "queued for 17" in current
+    assert "ran for 816 seconds" in current and "live-test command took 732 seconds" in current
+    assert "runtime-image preparation took 63 seconds" in current
+    assert "longest individual pytest call was 277.30 seconds" in current
+    assert "fourth in-job\nworker" in current
+    assert "46648926403" in current and "job `142647515163`" in current
+    assert "queued for 3" in current and "successfully in 607 seconds" in current
+    assert "live-test command took 523 seconds" in current
+    assert "209-second reduction" in current
+    assert "summed\nrunner time equals family job elapsed time" in current
     baseline = report.split("Issue #2911's qualifying run", 1)[1].split("The changed pull-request run", 1)[0]
     changed = report.split("The changed pull-request run", 1)[1].split("Issue #2871's cited run", 1)[0]
     assert "45330611896" in baseline and "workflow 717 seconds" in baseline
@@ -90,8 +101,8 @@ def test_opencode_live_workflow_contract_and_limits():
     assert test_step["timeout-minutes"] == 30, "Live pytest execution must have a 30-minute step limit"
     assert test_step["env"]["AUTO_CODER_REQUIRE_OPENCODE_LIVE"] == "1"
     assert "-m opencode_live" in test_step["run"]
-    assert "-n 3" in test_step["run"], "Dedicated live pytest must execute with three xdist workers"
-    assert "-n 2" not in test_step["run"]
+    assert "-n 4" in test_step["run"], "Dedicated live pytest must execute with four xdist workers"
+    assert "-n 3" not in test_step["run"]
     assert "bash scripts/test.sh --ci-tests-only" in test_step["run"]
     assert "--dist load --maxschedchunk 1" in test_step["run"]
     assert "--durations=0" in test_step["run"]
@@ -143,7 +154,7 @@ def test_live_step_preserves_exact_selection_and_native_failure(tmp_path, bounde
     # An additional native test failure must fail even though completeness passes.
     assert "FAIL-CLOSED VALIDATION FAILED" not in result.stdout + result.stderr
     assert "LoadScheduling" in result.stdout
-    assert "3 workers" in result.stdout
+    assert "4 workers" in result.stdout
     if native_failure:
         assert "native-live-failure-oracle" in result.stdout
 

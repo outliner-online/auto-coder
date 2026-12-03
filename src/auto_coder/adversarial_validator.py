@@ -30,6 +30,7 @@ from .accepted_finding_bridge import (
 from .automation_config import AutomationConfig
 from .backend_manager import CLOUD_BACKEND_TYPES, BackendManager, run_llm_prompt
 from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObservation
+from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged
 from .invocation_admission import pr_review_designated
@@ -46,7 +47,32 @@ from .reviewer_session_registry import RecoveredFileEvidence, ReviewerSession, R
 from .security_utils import redact_string
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient, PartialPRChangedFilesError
-from .utils import CommandExecutor
+from .utils import CommandExecutor, CommandProcessObservation
+from .validation_runners import (
+    DynamicCheckExecution,
+    ValidationRunnerProfile,
+    ValidationTargetError,
+    VerificationExecutionMetadata,
+    default_validation_runner_profiles,
+    dynamic_check_execution_metadata,
+    effective_validation_runner_profiles,
+    format_validation_runner_capabilities,
+    missing_runner_commands,
+    native_target_selection_error,
+    redact_verification_text,
+    resolve_validation_target,
+    verification_execution_metadata,
+)
+from .verification_probes import (
+    VerificationProbeProtocolError,
+    VerificationProbeRequest,
+    VerificationProbeSubject,
+    format_verification_probe_capabilities,
+    parse_verification_probe_request,
+    run_verification_probe,
+)
+from .verification_reporting import verification_report_lines
+from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
     from .review_thread_validation import ClaimedReviewThread
@@ -168,45 +194,17 @@ class IssueRequirement:
     text: str = ""
 
 
-@dataclass
-class DynamicCheckExecution:
-    """A dynamic-check result bound to the repository revision it executed."""
-
-    success: bool = False
-    output: str = ""
-    errors: str = ""
-    executed_sha: Optional[str] = None
-    verification_error: Optional[str] = None
-    target_selection_error: Optional[str] = None
-
-
 CANONICAL_PR_TESTS_WORKFLOW = ".github/workflows/test-source-for-runtime.yml"
 
 
-def validate_dynamic_check_target(check_target: str, repository_root: Path) -> Optional[str]:
-    """Validate the intentionally narrow reviewer-to-test-runner protocol."""
-    if check_target == "all":
-        return None
-    if not check_target or check_target != check_target.strip():
-        return "target must be 'all' or one repository-relative tests path"
-    if any(character.isspace() for character in check_target) or any(character in check_target for character in ";|&`$<>\\"):
-        return "target contains prose, whitespace, or shell/control syntax"
-    path_text, *selectors = check_target.split("::")
-    if selectors and (not path_text.endswith(".py") or any(not selector for selector in selectors)):
-        return "pytest node selectors require a .py file and non-empty components"
-    candidate = Path(path_text)
-    if candidate.is_absolute() or not candidate.parts or candidate.parts[0] != "tests" or ".." in candidate.parts:
-        return "target must resolve inside the repository tests/ tree"
-    tests_root = (repository_root / "tests").resolve()
-    resolved = (repository_root / candidate).resolve()
-    if not resolved.is_relative_to(tests_root):
-        return "target resolves outside the repository tests/ tree"
-    if not resolved.exists():
-        return "requested test file or directory does not exist"
-    if resolved.is_file() and resolved.suffix != ".py":
-        return "requested test file must have a .py suffix"
-    if not resolved.is_file() and not resolved.is_dir():
-        return "requested target is not a regular file or directory"
+def validate_dynamic_check_target(check_target: str, repository_root: Path, profiles: Optional[tuple[ValidationRunnerProfile, ...]] = None) -> Optional[str]:
+    """Validate the request against exactly one configured native runner."""
+    if profiles is None:
+        profiles = default_validation_runner_profiles()
+    try:
+        resolve_validation_target(check_target, repository_root, profiles)
+    except (ValidationTargetError, OSError, RuntimeError) as exc:
+        return str(exc)
     return None
 
 
@@ -318,27 +316,20 @@ def format_ci_execution_evidence(status: Optional["GitHubActionsStatusResult"]) 
     )
 
 
-def _pytest_target_selection_error(test_result: Any) -> Optional[str]:
-    """Recognize pure pytest selection failures without hiding collection errors."""
-    output = f"{test_result.stdout}\n{test_result.stderr}".lower()
-    collection_failure = any(marker in output for marker in ("error collecting", "collection error", "importerror while importing", "modulenotfounderror"))
-    selection_failure = test_result.returncode in {4, 5} and any(
-        marker in output
-        for marker in (
-            "not found:",
-            "found no collectors",
-            "no tests ran",
-            "collected 0 items",
-            "0 tests collected",
-        )
-    )
-    if selection_failure and not collection_failure:
-        return "pytest could not resolve the requested file/node or selected zero tests"
-    return None
-
-
 class ReviewCheckInterrupted(RuntimeError):
     """An interrupted check cannot publish its partially modified source."""
+
+    def __init__(self, message: str, execution: Optional[DynamicCheckExecution] = None) -> None:
+        self.dynamic_check_execution = execution
+        super().__init__(message)
+
+
+class DynamicCheckWorkspaceError(WorkspaceHandoffError):
+    """Preserve direct-process facts when the bound source identity is rejected."""
+
+    def __init__(self, message: str, execution: DynamicCheckExecution) -> None:
+        self.dynamic_check_execution = execution
+        super().__init__(message)
 
 
 def run_exact_head_dynamic_check(
@@ -347,79 +338,98 @@ def run_exact_head_dynamic_check(
     expected_head_sha: str,
     execution_cwd: Optional[str] = None,
 ) -> DynamicCheckExecution:
-    """Run a focused check locally only after proving the current exact HEAD.
-
-    Adversarial validation enters a detached PR-head worktree before reaching
-    this boundary.  Unlike ordinary local testing, this runner deliberately
-    does not consult test-watcher or target-container routing: either could
-    substitute evidence from a different checkout.  A second SHA assertion
-    prevents a check that moved HEAD from being accepted as evidence.
-    """
-    target_error = validate_dynamic_check_target(check_target, Path(execution_cwd).resolve()) if execution_cwd else None
-    if target_error:
-        return DynamicCheckExecution(verification_error=f"dynamic-check target protocol error: {target_error}")
+    """Run one configured command in the admitted checkout, without routing away."""
+    root = Path(execution_cwd).resolve() if execution_cwd else Path.cwd().resolve()
+    execution = DynamicCheckExecution(requested_target=check_target, started=False, completed=False, execution_outcome="not_started")
+    try:
+        profiles = effective_validation_runner_profiles(config)
+    except ValueError as exc:
+        execution.capability_error = str(exc)
+        execution.error_stage = "configuration"
+        return execution
+    try:
+        target = resolve_validation_target(check_target, root, profiles)
+    except (ValidationTargetError, OSError, RuntimeError) as exc:
+        execution.target_selection_error = str(exc)
+        execution.error_stage = "target_selection"
+        return execution
+    execution.profile_name = target.profile.name
+    execution.command = target.command
+    missing = missing_runner_commands(target.profile, root)
+    if missing:
+        execution.capability_error = f"runner '{target.profile.name}' requires unavailable runtime commands: {', '.join(missing)}"
+        execution.error_stage = "prerequisites"
+        return execution
     executor = CommandExecutor()
 
     def current_head() -> Any:
-        command = ["git", "rev-parse", "HEAD"]
-        return executor.run_command(command, cwd=execution_cwd) if execution_cwd else executor.run_command(command)
+        return executor.run_command(["git", "rev-parse", "HEAD"], cwd=str(root))
+
+    def verify_source(stage: str) -> None:
+        try:
+            assert_review_workspace_unchanged()
+        except ReviewChangesProduced as exc:
+            execution.error_stage = stage
+            execution.verification_error = str(exc)
+            exc.dynamic_check_execution = execution
+            raise
+        except WorkspaceHandoffError as exc:
+            execution.error_stage = stage
+            execution.verification_error = str(exc)
+            raise DynamicCheckWorkspaceError(str(exc), execution) from exc
 
     before = current_head()
     if not before.success or not before.stdout.strip():
-        reason = (before.stderr or "git rev-parse HEAD returned no revision").strip()
-        return DynamicCheckExecution(verification_error=reason)
-
-    executed_sha = before.stdout.strip().lower()
+        execution.verification_error = (before.stderr or "git rev-parse HEAD returned no revision").strip()
+        execution.error_stage = "head_before"
+        return execution
+    execution.executed_sha = before.stdout.strip().lower()
     expected_sha = expected_head_sha.strip().lower()
-    if executed_sha != expected_sha:
-        return DynamicCheckExecution(
-            executed_sha=executed_sha,
-            verification_error=f"execution-target mismatch: expected {expected_sha}, found {executed_sha}",
-        )
-
-    command = ["bash", config.TEST_SCRIPT_PATH]
-    if check_target != "all":
-        command.append(check_target)
-    # scripts/test.sh normally redirects from the Auto-Coder service container
-    # to its configured target container.  This worktree is itself the verified
-    # execution target, so explicitly suppress that redirect at the script's
-    # supported boundary.  Otherwise the surrounding SHA assertions would
-    # prove only the caller's checkout, not the repository that ran the tests.
+    if execution.executed_sha != expected_sha:
+        execution.verification_error = f"execution-target mismatch: expected {expected_sha}, found {execution.executed_sha}"
+        execution.error_stage = "head_before"
+        return execution
+    verify_source("source_before")
+    # The default script's existing routing guard binds it to this checkout.
+    # Configured native commands also run here, with only the translated target
+    # appended as one argument; no command text comes from the reviewer.
     test_result = executor.run_command(
-        command,
-        timeout=executor.DEFAULT_TIMEOUTS["test"],
+        list(target.command),
+        timeout=target.profile.timeout_seconds,
         env_overrides={"INSIDE_TARGET_EXECUTION": "true"},
-        cwd=execution_cwd,
+        cwd=str(root),
     )
+    execution.success = test_result.success
+    execution.output = test_result.stdout
+    execution.errors = test_result.stderr
+    observed = getattr(test_result, "process_observation", None)
+    execution.started = observed.started if isinstance(observed, CommandProcessObservation) else None
+    execution.completed = observed.completed if isinstance(observed, CommandProcessObservation) else None
+    execution.returncode = observed.returncode if isinstance(observed, CommandProcessObservation) else None
+    execution.execution_outcome = observed.outcome if isinstance(observed, CommandProcessObservation) else "unknown"
+    if execution.execution_outcome in {"timed_out", "interrupted", "startup_failed"}:
+        execution.error_stage = "execution"
     if pr_review_designated() and (test_result.returncode < 0 or test_result.returncode in {126, 127} or 128 <= test_result.returncode <= 255):
-        raise ReviewCheckInterrupted(f"Reviewer dynamic check was interrupted or could not start (exit={test_result.returncode}); no source candidate was accepted")
-    assert_review_workspace_unchanged()
-
+        execution.error_stage = "execution"
+        raise ReviewCheckInterrupted(f"Reviewer dynamic check was interrupted or could not start (exit={test_result.returncode}); no source candidate was accepted", execution)
+    verify_source("source_after")
     after = current_head()
     if not after.success or not after.stdout.strip():
-        reason = (after.stderr or "git rev-parse HEAD returned no revision after the check").strip()
-        return DynamicCheckExecution(
-            success=test_result.success,
-            output=test_result.stdout,
-            errors=test_result.stderr,
-            verification_error=reason,
-        )
-    final_sha = after.stdout.strip().lower()
-    if final_sha != expected_sha:
-        return DynamicCheckExecution(
-            success=test_result.success,
-            output=test_result.stdout,
-            errors=test_result.stderr,
-            executed_sha=final_sha,
-            verification_error=f"execution-target mismatch after check: expected {expected_sha}, found {final_sha}",
-        )
-    return DynamicCheckExecution(
-        success=test_result.success,
-        output=test_result.stdout,
-        errors=test_result.stderr,
-        executed_sha=executed_sha,
-        target_selection_error=_pytest_target_selection_error(test_result),
-    )
+        execution.verification_error = (after.stderr or "git rev-parse HEAD returned no revision after the check").strip()
+        execution.error_stage = "head_after"
+        return execution
+    execution.final_sha = after.stdout.strip().lower()
+    if execution.final_sha != expected_sha:
+        execution.verification_error = f"execution-target mismatch after check: expected {expected_sha}, found {execution.final_sha}"
+        execution.error_stage = "head_after"
+        return execution
+    if execution.execution_outcome == "startup_failed":
+        execution.capability_error = f"runner '{target.profile.name}' could not start: {execution.errors}"
+    else:
+        execution.target_selection_error = native_target_selection_error(target.profile.selection_kind, test_result.returncode, test_result.stdout, test_result.stderr)
+        if execution.target_selection_error:
+            execution.error_stage = "target_selection"
+    return execution
 
 
 @dataclass
@@ -531,6 +541,9 @@ class AdversarialValidationResult:
     findings: List[AdversarialValidationFinding] = field(default_factory=list)
     raw_response: str = ""
     dynamic_check_requested: Optional[str] = None
+    verification_probe: Optional[VerificationProbeRequest] = field(default=None, repr=False)
+    verification_execution: Optional[VerificationExecutionMetadata] = None
+    ci_review_evidence_history: tuple[CIReviewEvidenceMetadata, ...] = ()
     diagnostic_category: Optional[str] = None
     diagnostic_reason: Optional[str] = None
     requirement_coverage: List[RequirementCoverageEntry] = field(default_factory=list)
@@ -575,7 +588,7 @@ class AdversarialValidationResult:
     @property
     def is_pass(self) -> bool:
         """Return whether all defined requirements passed (gaps are orthogonal)."""
-        return self.result.strip().upper() == "PASS" and len(self.findings) == 0 and not self.open_test_oracle_gaps
+        return self.result.strip().upper() == "PASS" and len(self.findings) == 0 and not self.open_test_oracle_gaps and self.verification_probe is None
 
     @property
     def open_test_oracle_gaps(self) -> List[TestOracleGap]:
@@ -816,6 +829,8 @@ def format_adversarial_validation_comment(result: AdversarialValidationResult, h
     if result.dynamic_check_requested:
         lines.extend(["", f"Dynamic check requested: `{_bounded_comment_field(result.dynamic_check_requested)}`"])
 
+    lines.extend(verification_report_lines(result))
+
     if result.requirement_coverage:
         coverage_by_status: Dict[str, List[str]] = {}
         for entry in result.requirement_coverage:
@@ -921,6 +936,9 @@ def format_adversarial_review_summary(
         result=result.result,
         summary=result.summary,
         dynamic_check_requested=result.dynamic_check_requested,
+        verification_execution=result.verification_execution,
+        ci_review_evidence_history=result.ci_review_evidence_history,
+        retry_not_before_epoch=result.retry_not_before_epoch,
         diagnostic_category=result.diagnostic_category,
         diagnostic_reason=result.diagnostic_reason,
         requirement_coverage=result.requirement_coverage,
@@ -1597,6 +1615,8 @@ def _optional_positive_int(value: Any) -> Optional[int]:
 
 def _bounded_response_preview(response: str) -> str:
     """Return a redacted, bounded response preview suitable for normal logs."""
+    if "verification_probe" in response:
+        return "[Temporary-program response omitted from retained raw diagnostics]"
     redacted = redact_string(response)
     if len(redacted) <= ADVERSARIAL_RESPONSE_PREVIEW_LIMIT:
         return redacted
@@ -1606,6 +1626,8 @@ def _bounded_response_preview(response: str) -> str:
 
 def _parse_error(response: str, category: str, summary: str, reason: str) -> AdversarialValidationResult:
     """Create and diagnose a fail-closed adversarial parse result."""
+    if "verification_probe" in response:
+        response = "[Temporary-program response omitted from retained raw diagnostics]"
     response_length = len(response)
     state = "empty" if not response.strip() else "non-empty"
     preview = _bounded_response_preview(response) if response else "<empty>"
@@ -1899,6 +1921,10 @@ def parse_adversarial_validation_response(
     effective_response = extracted_message if jsonl_detected and extracted_message is not None else raw_response
     validation_evidence.observe_semantic_payload(raw_response, effective_response)
     cleaned_response = effective_response.strip()
+    # Generated source is transient input, never ordinary retained report data.
+    # Keep malformed probe-bearing responses out of retained raw previews too.
+    if '"verification_probe"' in effective_response:
+        raw_response = "[Temporary-program response omitted from retained raw diagnostics]"
 
     # 1. Try parsing JSON block from markdown codeblock or direct JSON
     json_str = ""
@@ -1918,7 +1944,21 @@ def parse_adversarial_validation_response(
                 raw_result = str(parsed.get("result", "")).strip().upper()
                 validation_evidence.observe_model_verdict(raw_result)
                 summary = str(parsed.get("summary", "")).strip()
+                if isinstance(parsed, _DuplicateAwareDict) and "verification_probe" in parsed and set(parsed.duplicate_keys) & {"verification_probe", "dynamic_check_requested"}:
+                    return _parse_error(raw_response, "verification_probe_protocol_error", "Ambiguous temporary verification request", "verification request fields must not be duplicated")
                 dynamic_check = parsed.get("dynamic_check_requested")
+                probe = None
+                raw_probe = parsed.get("verification_probe")
+                if raw_probe is not None:
+                    retained = dict(parsed)
+                    retained["verification_probe"] = {"source_omitted": True}
+                    raw_response = json.dumps(retained, sort_keys=True)
+                    if dynamic_check not in (None, ""):
+                        return _parse_error(raw_response, "verification_probe_protocol_error", "Simultaneous repository-test and temporary-program requests are invalid", "request exactly one verification mechanism")
+                    try:
+                        probe = parse_verification_probe_request(raw_probe)
+                    except VerificationProbeProtocolError as exc:
+                        return _parse_error(raw_response, "verification_probe_protocol_error", "Temporary verification request was refused", str(exc))
                 if dynamic_check:
                     dynamic_check = str(dynamic_check).strip()
 
@@ -2240,6 +2280,11 @@ def parse_adversarial_validation_response(
                         "result must be PASS, NEEDS_FIX, NEEDS_TESTS, INCONCLUSIVE, or BLOCKED",
                     )
 
+                # A transient request must never become an ordinary persisted
+                # PASS when serialization omits its source-bearing field.
+                if probe is not None and result_val == "PASS":
+                    result_val = "INCONCLUSIVE"
+
                 thread_dispositions = _extract_thread_dispositions(parsed.get("thread_dispositions", []))
 
                 result_object = AdversarialValidationResult(
@@ -2249,6 +2294,7 @@ def parse_adversarial_validation_response(
                     raw_response=raw_response,
                     raw_model_result=raw_result,
                     dynamic_check_requested=dynamic_check,
+                    verification_probe=probe,
                     requirement_coverage=requirement_coverage,
                     evidence_recovery=evidence_recovery,
                     decision_critical_evidence_gaps=decision_gaps,
@@ -2730,7 +2776,7 @@ def _enforce_inconclusive_recovery_contract(
     incomplete_requirement_ids: List[str],
 ) -> AdversarialValidationResult:
     """Reject a final INCONCLUSIVE verdict without scoped recovery evidence."""
-    if result.result.strip().upper() != "INCONCLUSIVE" or result.dynamic_check_requested:
+    if result.result.strip().upper() != "INCONCLUSIVE" or result.dynamic_check_requested or result.verification_probe:
         return result
 
     missing_contract_parts: List[str] = []
@@ -4109,20 +4155,151 @@ def run_adversarial_validation(
     pr_number = pr_data.get("number", 0)
     head_sha = str((pr_data.get("head") or {}).get("sha") or pr_data.get("head_sha") or "")
 
+    ci_review_history: list[CIReviewEvidenceMetadata] = []
+
+    latest_execution: Optional[DynamicCheckExecution] = None
+    latest_verification: Optional[VerificationExecutionMetadata] = None
+    verification_terminal = False
+    verification_phase = ""
+    adjudication_status = "not_requested"
+
+    def retain_evidence(candidate: AdversarialValidationResult) -> AdversarialValidationResult:
+        candidate.ci_review_evidence_history = tuple(ci_review_history)
+        if latest_verification is not None:
+            candidate.verification_execution = latest_verification
+        return candidate
+
+    def observe_execution(execution: DynamicCheckExecution, phase: str, status: str = "not_requested") -> None:
+        nonlocal latest_execution, latest_verification, verification_phase, adjudication_status
+        # A later refused correction cannot erase the previous actual process.
+        if latest_execution is None or execution.started is not False or latest_execution.started is False:
+            latest_execution = execution
+        verification_phase, adjudication_status = phase, status
+        latest_verification = verification_execution_metadata(latest_execution, phase=phase, adjudication_status=status)
+        validation_evidence.observe_verification_execution(latest_verification)
+
+    def verification_state(phase: str, status: str = "not_requested") -> None:
+        nonlocal verification_phase, adjudication_status
+        verification_phase, adjudication_status = phase, status
+        if latest_execution is not None:
+            observe_execution(latest_execution, phase, status)
+
+    def execute_native_check(target: str) -> DynamicCheckExecution:
+        verification_state("execution")
+        try:
+            execution = run_exact_head_dynamic_check(config, target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, target, head_sha)
+        except Exception as exc:
+            # Only an exception from the invocation itself makes this new
+            # process observation unknown. Later preparation cannot erase it.
+            if not isinstance(getattr(exc, "dynamic_check_execution", None), DynamicCheckExecution):
+                observe_execution(DynamicCheckExecution(requested_target=target), "execution")
+            raise
+        observe_execution(execution, "execution")
+        return execution
+
+    def retain_exception(exc: BaseException, phase: str = "") -> None:
+        observed = getattr(exc, "dynamic_check_execution", None)
+        source_rejected = isinstance(exc, (ReviewChangesProduced, WorkspaceHandoffError))
+        error_phase = "evidence_verification" if source_rejected else phase or verification_phase or "execution"
+        status = "failed" if adjudication_status == "pending" else adjudication_status
+        if isinstance(observed, DynamicCheckExecution):
+            if observed.verification_error or (observed.error_stage or "").startswith(("head_", "source_")):
+                error_phase = "evidence_verification"
+            observe_execution(observed, error_phase, status)
+        elif latest_execution is not None:
+            verification_state(error_phase, status)
+        if latest_verification is not None:
+            setattr(exc, "verification_execution", latest_verification)
+        setattr(exc, "ci_review_evidence_history", tuple(ci_review_history))
+
+    def verification_failure(
+        category: str,
+        reason: str,
+        *,
+        verdict: str,
+        summary: str,
+        phase: str,
+        status: str = "not_requested",
+    ) -> AdversarialValidationResult:
+        nonlocal verification_terminal
+        verification_terminal = True
+        verification_state(phase, status)
+        # Keep independently established findings/coverage, but revoke all
+        # provisional closure claims after an incomplete verification path.
+        return retain_evidence(
+            replace(
+                result,
+                result=verdict,
+                summary=summary,
+                diagnostic_category=category,
+                diagnostic_reason=redact_verification_text(reason, 2000)[0],
+                raw_response="",
+                source_response_id="",
+                dynamic_check_requested=None,
+                verification_probe=None,
+                thread_dispositions=[],
+                closure_assessment=None,
+                current_test_oracle_gaps=[],
+                test_oracle_gaps=[replace(gap) for gap in canonical_recorded_gaps],
+            )
+        )
+
+    def current_ci_review_evidence(phase: str = "initial") -> str:
+        evidence = collect_ci_review_evidence(
+            github_client,
+            ci_status.observation if ci_status else None,
+            repo_name,
+            pr_number,
+            head_sha,
+            retrieval_hints="\n".join([*context.all_changed_files, *context.changed_tests, *(requirement.text for requirement in context.issue_requirements), context.issue_context]),
+        )
+        observation = ci_status.observation if ci_status else None
+        summary = ci_review_evidence_metadata(
+            evidence,
+            phase=phase,
+            observation_availability=observation.availability.value if observation is not None else "unavailable",
+        )
+        # The orchestration has at most initial, one correction and gap completion.
+        # Keep a hard bound without promoting this historical diagnostic to authority.
+        if len(ci_review_history) < 4:
+            ci_review_history.append(summary)
+            validation_evidence.observe_ci_review_evidence(summary)
+        payload = json.loads(format_ci_execution_evidence(ci_status))
+        if evidence.disposition == "superseded":
+            # A read invalidated during log collection cannot retain authority
+            # merely because the earlier aggregate observation looked current.
+            payload["availability"] = "superseded"
+            payload["gate_pass_eligible"] = False
+            payload["provider_facts"] = []
+            if isinstance(payload.get("observation"), dict):
+                payload["observation"]["availability"] = "superseded"
+        payload["job_execution_evidence"] = asdict(evidence)
+        return json.dumps(payload, sort_keys=True)
+
     def verify_execution_target(boundary: str) -> None:
-        _assert_reviewer_workspace(backend_manager)
-        if execution_cwd is None:
-            return
-        target = Path(execution_cwd)
-        verification = CommandExecutor.run_command(["git", "rev-parse", "HEAD"], cwd=str(target))
-        actual = verification.stdout.strip().lower()
-        if not target.is_dir() or not verification.success or not head_sha or actual != head_sha.lower():
-            detail = actual or verification.stderr.strip() or "unavailable"
-            raise RuntimeError(f"Adversarial validation execution target mismatch at {boundary}: expected {head_sha}, found {detail}")
+        try:
+            _assert_reviewer_workspace(backend_manager)
+            if execution_cwd is None:
+                return
+            target = Path(execution_cwd)
+            verification = CommandExecutor.run_command(["git", "rev-parse", "HEAD"], cwd=str(target))
+            actual = verification.stdout.strip().lower()
+            if not target.is_dir() or not verification.success or not head_sha or actual != head_sha.lower():
+                detail = actual or verification.stderr.strip() or "unavailable"
+                raise RuntimeError(f"Adversarial validation execution target mismatch at {boundary}: expected {head_sha}, found {detail}")
+        except Exception as exc:
+            retain_exception(exc, "evidence_verification")
+            raise
 
     verify_execution_target("context collection")
     logger.info(f"Starting strong-model adversarial validation for PR #{pr_number}")
     get_trace_logger().log("Adversarial Validation", f"Validating PR #{pr_number} against specification", item_type="pr", item_number=pr_number)
+
+    runner_root = Path(execution_cwd).resolve() if execution_cwd else Path.cwd().resolve()
+    runner_capabilities = format_validation_runner_capabilities(config, runner_root)
+    probe_capabilities = format_verification_probe_capabilities(config, runner_root)
+    configured_runners = config.VALIDATION_RUNNER_PROFILES
+    default_ci_reuse = configured_runners is None and not config.VALIDATION_RUNNER_CONFIGURATION_ERROR
 
     # 1. Build validation context
     context = build_adversarial_validation_context(repo_name, pr_data, config, github_client)
@@ -4130,45 +4307,55 @@ def run_adversarial_validation(
     # Oracle acquisition check: If no specification context exists, fail closed
     if not context.issue_context or not context.issue_context.strip():
         logger.warning(f"PR #{pr_number} has no linked issue specification / oracle. Blocking merge.")
-        return AdversarialValidationResult(
-            result="BLOCKED",
-            summary=f"Oracle acquisition failed for PR #{pr_number}: no linked issue specification found to falsify against",
+        return retain_evidence(
+            AdversarialValidationResult(
+                result="BLOCKED",
+                summary=f"Oracle acquisition failed for PR #{pr_number}: no linked issue specification found to falsify against",
+            )
         )
 
     if context.evidence_retrieval_error:
         logger.warning(f"PR #{pr_number} evidence retrieval failed. Blocking merge: {context.evidence_retrieval_error}")
-        return AdversarialValidationResult(
-            result="BLOCKED",
-            summary=context.evidence_retrieval_error,
-            diagnostic_category="evidence_retrieval_failure",
-            diagnostic_reason=context.evidence_retrieval_error,
+        return retain_evidence(
+            AdversarialValidationResult(
+                result="BLOCKED",
+                summary=context.evidence_retrieval_error,
+                diagnostic_category="evidence_retrieval_failure",
+                diagnostic_reason=context.evidence_retrieval_error,
+            )
         )
 
     if context.requirement_manifest_error:
         logger.warning(f"PR #{pr_number} has an invalid Issue requirement contract: {context.requirement_manifest_error}")
-        return AdversarialValidationResult(
-            result="BLOCKED",
-            summary=context.requirement_manifest_error,
-            diagnostic_category="invalid_requirement_contract",
-            diagnostic_reason=context.requirement_manifest_error,
+        return retain_evidence(
+            AdversarialValidationResult(
+                result="BLOCKED",
+                summary=context.requirement_manifest_error,
+                diagnostic_category="invalid_requirement_contract",
+                diagnostic_reason=context.requirement_manifest_error,
+            )
         )
 
     if context.requires_human_review:
         reason = "PR has more than 300 changed files; automated adversarial validation cannot authorize merge and human review is required"
         logger.warning(f"PR #{pr_number} exceeds the raw-diff coverage limit. Blocking automatic merge.")
-        return AdversarialValidationResult(
-            result="BLOCKED",
-            summary=reason,
-            diagnostic_category="human_review_required",
-            diagnostic_reason=reason,
+        return retain_evidence(
+            AdversarialValidationResult(
+                result="BLOCKED",
+                summary=reason,
+                diagnostic_category="human_review_required",
+                diagnostic_reason=reason,
+            )
         )
 
     # Diff accessibility check: If PR diff could not be retrieved, fail closed
     if not context.pr_diff or not context.pr_diff.strip():
         logger.warning(f"PR #{pr_number} has no accessible diff. Blocking merge.")
-        return AdversarialValidationResult(
-            result="BLOCKED",
-            summary=f"Diff retrieval failed for PR #{pr_number}: no PR diff available for adversarial validation",
+        return retain_evidence(
+            AdversarialValidationResult(
+                result="BLOCKED",
+                summary=f"Diff retrieval failed for PR #{pr_number}: no PR diff available for adversarial validation",
+            )
         )
 
     # 2. Select strong backend manager
@@ -4187,18 +4374,22 @@ def run_adversarial_validation(
             # non-result, not a configuration/capability failure, so it must not
             # collapse into the generic fail-closed BLOCKED below.
             logger.warning(f"Adversarial validation backends are quota/usage exhausted for PR #{pr_number}; deferring to automatic retry.")
-            return AdversarialValidationResult(
-                result="EXHAUSTED",
-                summary="Every otherwise-valid adversarial-validation backend is currently quota/usage exhausted; an automatic retry is deferred until capacity is expected to recover",
-                diagnostic_category="adversarial_validation_backend_exhausted",
-                retry_not_before_epoch=availability.retry_not_before_epoch,
+            return retain_evidence(
+                AdversarialValidationResult(
+                    result="EXHAUSTED",
+                    summary="Every otherwise-valid adversarial-validation backend is currently quota/usage exhausted; an automatic retry is deferred until capacity is expected to recover",
+                    diagnostic_category="adversarial_validation_backend_exhausted",
+                    retry_not_before_epoch=availability.retry_not_before_epoch,
+                )
             )
 
     if backend_manager is None:
         logger.error("No strong adversarial validation backend configured or available. Blocking merge.")
-        return AdversarialValidationResult(
-            result="BLOCKED",
-            summary="No strong adversarial validation backend configured or available",
+        return retain_evidence(
+            AdversarialValidationResult(
+                result="BLOCKED",
+                summary="No strong adversarial validation backend configured or available",
+            )
         )
 
     # 3. Render adversarial validation prompt with complete manifests and
@@ -4315,7 +4506,9 @@ def run_adversarial_validation(
         prior_test_oracle_gaps=prior_test_oracle_gaps,
         accepted_strong_findings=render_accepted_findings(accepted_projection),
         correction_references=json.dumps({"context_fingerprint": context.correction_reference_context.fingerprint, **asdict(context.correction_reference_context)}, indent=2) if context.correction_reference_context is not None else "null",
-        ci_execution_evidence=format_ci_execution_evidence(ci_status),
+        ci_execution_evidence=current_ci_review_evidence(),
+        runner_capabilities=runner_capabilities,
+        probe_capabilities=probe_capabilities,
         adjacent_exploration_budget=ADVERSARIAL_ADJACENT_EXPLORATION_BUDGET,
         evidence_recovery_budget=ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET,
         closure_extension=closure_extension,
@@ -4390,279 +4583,507 @@ def run_adversarial_validation(
 
     initial_thread_dispositions = result.thread_dispositions
 
-    # 6. Dynamic validation on suspicion (if requested)
-    if result.dynamic_check_requested and result.dynamic_check_requested.strip() and not result.needs_fix and not result.needs_tests:
-        check_target = result.dynamic_check_requested.strip()
-        logger.info(f"Adversarial reviewer requested dynamic validation check: {check_target}")
-        # The initial reviewer round trip is an external-work boundary.  Never
-        # use the carried observation to suppress execution unless production
-        # can freshly prove it is still current.
-        if refresh_ci_status is not None:
-            ci_status = refresh_ci_status()
-        target_error = validate_dynamic_check_target(check_target, Path(execution_cwd).resolve()) if execution_cwd else None
-        correction_used = False
-        if target_error:
-            correction_used = True
-            correction_ci_status = ci_status
-            correction_ci_evidence = format_ci_execution_evidence(ci_status)
-            correction_prompt = (
-                render_prompt(
-                    "pr.adversarial_validation_target_correction",
-                    invalid_target=check_target,
-                    target_diagnostic=target_error,
-                    ci_evidence=correction_ci_evidence,
-                )
-                + closure_extension
+    # A temporary program has one execution and one final semantic follow-up.
+    # Its process receipt survives every response replacement and local failure.
+    probe_terminal = False
+    probe_execution: Optional[DynamicCheckExecution] = None
+
+    def probe_failure(category: str, reason: str) -> AdversarialValidationResult:
+        if category == "verification_probe_adjudication_failed" and verification_phase == "evidence_verification":
+            category = "verification_probe_evidence_rejected"
+        if latest_execution is None:
+            not_started = verification_phase not in {"execution", "adjudication"}
+            observe_execution(
+                DynamicCheckExecution(
+                    execution_kind="probe",
+                    started=False if not_started else None,
+                    completed=False if not_started else None,
+                    execution_outcome="not_started" if not_started else "unknown",
+                    error_stage="protocol" if category == "verification_probe_protocol_error" else None,
+                ),
+                verification_phase or ("request" if category == "verification_probe_protocol_error" else "evidence_verification"),
             )
-            correction_session_id = getattr(backend_manager, "_last_session_id", None)
-            if not isinstance(correction_session_id, str) or not correction_session_id:
-                result = AdversarialValidationResult(
-                    result="ERROR",
-                    summary="Reviewer target correction could not continue without an explicit session",
-                    diagnostic_category="dynamic_check_target_protocol_error",
-                    diagnostic_reason=target_error,
-                )
+        phase = "adjudication" if category in {"verification_probe_adjudication_failed", "verification_probe_recursive_request"} else "evidence_verification" if category == "verification_probe_evidence_rejected" else verification_phase or "request"
+        return verification_failure(
+            category,
+            reason,
+            verdict="ERROR",
+            summary="Temporary verification could not establish a final current-head adjudication",
+            phase=phase,
+            status="failed" if phase == "adjudication" else adjudication_status,
+        )
+
+    if result.diagnostic_category == "verification_probe_protocol_error":
+        observe_execution(DynamicCheckExecution(execution_kind="probe", started=False, completed=False, execution_outcome="not_started", error_stage="protocol"), "request")
+        verification_terminal = True
+
+    if result.verification_probe is not None and not result.needs_fix and not result.needs_tests:
+        probe_terminal = True
+        probe_request = result.verification_probe
+        result.verification_probe = None
+        try:
+            if execution_cwd is None:
+                raise VerificationProbeProtocolError("temporary programs require the admitted private execution worktree")
+            if not set(probe_request.requirement_ids).issubset(requirement.requirement_id for requirement in context.issue_requirements):
+                raise VerificationProbeProtocolError("temporary program references unknown authoritative Requirement IDs")
+            if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                raise RuntimeError("repository/PR/head/base/Requirements snapshot is stale before temporary execution")
+            verify_execution_target("temporary-program invocation")
+            subject = VerificationProbeSubject(
+                repo_name,
+                pr_number,
+                head_sha,
+                projection_target.base_sha,
+                context.validation_snapshot,
+                tuple(requirement.requirement_id for requirement in context.issue_requirements),
+            )
+            verification_state("execution")
+            probe_execution = run_verification_probe(probe_request, subject, config, execution_cwd)
+            observe_execution(probe_execution, "execution")
+            retain_evidence(result)
+            if probe_execution.target_selection_error:
+                result = probe_failure("verification_probe_protocol_error", probe_execution.target_selection_error)
+            elif probe_execution.capability_error:
+                result = probe_failure("verification_probe_capability_unavailable", probe_execution.capability_error)
+            elif probe_execution.verification_error:
+                result = probe_failure("verification_probe_evidence_rejected", probe_execution.verification_error)
+            elif probe_execution.completed is not True or probe_execution.execution_outcome != "completed":
+                result = probe_failure("verification_probe_execution_incomplete", f"Observed program outcome: {probe_execution.execution_outcome}")
             else:
-                verify_execution_target("target_correction invocation")
-                correction_response = _run_dynamic_reviewer_followup(
-                    backend_manager,
-                    correction_session_id,
-                    correction_prompt,
-                    original_prompt=prompt,
-                    prior_response=result.raw_response,
-                    phase="target_correction",
-                    manifest=_manifest_input(context),
-                    response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+                verify_execution_target("temporary-program follow-up invocation")
+                if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                    raise RuntimeError("repository/PR/head/base/Requirements snapshot changed after temporary execution")
+                verification_state("adjudication")
+                followup_prompt = (
+                    render_prompt(
+                        "pr.adversarial_verification_probe_followup",
+                        repo_name=repo_name,
+                        pr_number=pr_number,
+                        head_sha=head_sha,
+                        base_sha=projection_target.base_sha,
+                        validation_snapshot=context.validation_snapshot,
+                        requirement_manifest=requirement_manifest,
+                        probe_purpose=probe_request.purpose,
+                        probe_requirement_ids=json.dumps(probe_request.requirement_ids),
+                        probe_source=probe_request.source,
+                        verification_execution=dynamic_check_execution_metadata(probe_execution),
+                        probe_stdout=probe_execution.output,
+                        probe_stderr=probe_execution.errors,
+                        prior_test_oracle_gaps=json.dumps([gap.__dict__ for gap in result.test_oracle_gaps], sort_keys=True),
+                        claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
+                    )
+                    + closure_extension
                 )
-                verify_execution_target("target_correction completion")
-                used_backend, used_type, used_model = manager_identity()
-                reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
-                if refresh_ci_status is not None:
-                    ci_status = refresh_ci_status()
-                result = _parse_reviewer_response("target_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
-                current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
-                _log_contextual_parse_diagnostics(result, correction_response, backend_manager, pr_number, "target_correction")
-                corrected_target = (result.dynamic_check_requested or "").strip()
-                repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve()) if corrected_target and execution_cwd else None
-                if repeated_error:
-                    result = AdversarialValidationResult(
-                        result="ERROR",
-                        summary="Reviewer repeated an invalid dynamic-check target after the bounded correction step",
-                        diagnostic_category="dynamic_check_target_protocol_error",
-                        diagnostic_reason=repeated_error,
+                followup_session_id = getattr(backend_manager, "_last_session_id", None)
+                if not isinstance(followup_session_id, str) or not followup_session_id:
+                    raise RuntimeError("Reviewer provider did not expose an explicit session for temporary-program adjudication")
+                try:
+                    verification_state("adjudication", "pending")
+                    followup_response = _run_dynamic_reviewer_followup(
+                        backend_manager,
+                        followup_session_id,
+                        followup_prompt,
+                        original_prompt=prompt,
+                        prior_response=result.raw_response,
+                        phase="verification_probe_followup",
+                        manifest=_manifest_input(context),
+                        followup_includes_manifest=True,
+                        response_check=lambda answer: check_reviewer_response(answer, result.test_oracle_gaps),
                     )
-                check_target = corrected_target
-                if result.result.strip().upper() == "PASS" and not _ci_decision_evidence_equivalent(correction_ci_status, ci_status):
-                    return AdversarialValidationResult(
-                        result="INCONCLUSIVE",
-                        summary="Current exact-head CI evidence is unavailable or changed after target correction",
-                        diagnostic_category="validator_evidence_unavailable",
-                        diagnostic_reason=format_ci_execution_evidence(ci_status),
+                    verify_execution_target("temporary-program follow-up completion")
+                    if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                        verification_state("evidence_verification", adjudication_status)
+                        raise RuntimeError("repository/PR/head/base/Requirements snapshot changed during temporary-program adjudication")
+                    used_backend, used_type, used_model = manager_identity()
+                    reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
+                    followup_result = _parse_reviewer_response("verification_probe_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                    if followup_result.result == "ERROR":
+                        result = probe_failure("verification_probe_adjudication_failed", f"{followup_result.diagnostic_category}: {followup_result.diagnostic_reason}")
+                    elif followup_result.is_exhausted:
+                        result = followup_result
+                        verification_terminal = True
+                        verification_state("adjudication", "deferred")
+                        retain_evidence(result)
+                    elif followup_result.verification_probe is not None or followup_result.dynamic_check_requested:
+                        result = probe_failure("verification_probe_recursive_request", "Final temporary-program adjudication requested another execution; the one-execution budget is exhausted")
+                    else:
+                        result = followup_result
+                        verification_state("adjudication", "completed")
+                        retain_evidence(result)
+                        current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
+                        result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
+                        result = _carry_forward_current_run_recovered_evidence(result, current_run_recovered_evidence)
+                        context.accepted_upheld_gap_ids = accepted_gap_ids & _upheld_test_oracle_gap_ids(result, claimed_review_threads, canonical_recorded_gaps, accepted_projection)
+                        result = _reconcile_test_oracle_gap_lifecycle(
+                            result,
+                            effective_lifecycle_session,
+                            head_sha,
+                            _addressed_test_oracle_gap_evidence(result, claimed_review_threads, canonical_recorded_gaps),
+                            accepted_gap_ids,
+                        )
+                        result = _apply_coverage_and_verdict_precedence(result, context)
+                except ReviewChangesProduced as exc:
+                    exc.dynamic_check_execution = probe_execution
+                    raise
+                except Exception as exc:
+                    result = probe_failure("verification_probe_adjudication_failed", str(exc))
+        except ReviewChangesProduced as exc:
+            if probe_execution is not None:
+                exc.dynamic_check_execution = probe_execution
+            retain_exception(exc)
+            raise
+        except VerificationProbeProtocolError as exc:
+            retain_exception(exc)
+            result = probe_failure("verification_probe_protocol_error", str(exc))
+        except Exception as exc:
+            retain_exception(exc)
+            category = "verification_probe_adjudication_failed" if verification_phase == "adjudication" else "verification_probe_execution_incomplete" if verification_phase == "execution" else "verification_probe_evidence_rejected"
+            result = probe_failure(category, str(exc))
+
+    # 6. Dynamic validation on suspicion (if requested)
+    try:
+        if not probe_terminal and result.dynamic_check_requested and result.dynamic_check_requested.strip() and not result.needs_fix and not result.needs_tests:
+            check_target = result.dynamic_check_requested.strip()
+            logger.info(f"Adversarial reviewer requested dynamic validation check: {check_target}")
+            # The initial reviewer round trip is an external-work boundary.  Never
+            # use the carried observation to suppress execution unless production
+            # can freshly prove it is still current.
+            if refresh_ci_status is not None:
+                ci_status = refresh_ci_status()
+            target_error = validate_dynamic_check_target(check_target, Path(execution_cwd).resolve(), configured_runners) if execution_cwd and not config.VALIDATION_RUNNER_CONFIGURATION_ERROR else None
+            correction_used = False
+            if target_error:
+                observe_execution(
+                    DynamicCheckExecution(
+                        requested_target=check_target,
+                        started=False,
+                        completed=False,
+                        execution_outcome="not_started",
+                        error_stage="target_selection",
+                    ),
+                    "request",
+                )
+                correction_used = True
+                verification_state("target_correction")
+                correction_ci_status = ci_status
+                correction_ci_evidence = current_ci_review_evidence("target_correction")
+                correction_prompt = (
+                    render_prompt(
+                        "pr.adversarial_validation_target_correction",
+                        invalid_target=check_target,
+                        target_diagnostic=target_error,
+                        ci_evidence=correction_ci_evidence,
+                        runner_capabilities=runner_capabilities,
                     )
-        if (check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target)):
-            logger.info("Reusing successful current-head canonical source CI evidence instead of rerunning the suite")
-            result.dynamic_check_requested = None
-            result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
-        elif check_target and result.dynamic_check_requested:
-            try:
-                test_res = run_exact_head_dynamic_check(config, check_target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, check_target, head_sha)
-                if test_res.target_selection_error:
-                    if correction_used:
-                        return AdversarialValidationResult(
-                            result="ERROR",
-                            summary="Reviewer repeated an unselectable dynamic-check target after the bounded correction step",
-                            diagnostic_category="dynamic_check_target_protocol_error",
-                            diagnostic_reason=test_res.target_selection_error,
-                        )
-                    correction_used = True
-                    if refresh_ci_status is not None:
-                        ci_status = refresh_ci_status()
-                    correction_ci_status = ci_status
-                    correction_ci_evidence = format_ci_execution_evidence(ci_status)
-                    correction_prompt = (
-                        render_prompt(
-                            "pr.adversarial_validation_target_correction",
-                            invalid_target=check_target,
-                            target_diagnostic=test_res.target_selection_error,
-                            ci_evidence=correction_ci_evidence,
-                        )
-                        + closure_extension
-                    )
-                    correction_session_id = getattr(backend_manager, "_last_session_id", None)
-                    if not isinstance(correction_session_id, str) or not correction_session_id:
-                        return AdversarialValidationResult(
-                            result="ERROR",
-                            summary="Reviewer target correction could not continue without an explicit session",
-                            diagnostic_category="dynamic_check_target_protocol_error",
-                            diagnostic_reason=test_res.target_selection_error,
-                        )
-                    verify_execution_target("target_selection_correction invocation")
+                    + closure_extension
+                )
+                verification_state("target_correction")
+                correction_session_id = getattr(backend_manager, "_last_session_id", None)
+                if not isinstance(correction_session_id, str) or not correction_session_id:
+                    result = verification_failure("dynamic_check_target_protocol_error", target_error, verdict="ERROR", summary="Reviewer target correction could not continue without an explicit session", phase="target_correction", status="failed")
+                else:
+                    verification_state("target_correction", "pending")
+                    verify_execution_target("target_correction invocation")
                     correction_response = _run_dynamic_reviewer_followup(
                         backend_manager,
                         correction_session_id,
                         correction_prompt,
                         original_prompt=prompt,
                         prior_response=result.raw_response,
-                        phase="target_selection_correction",
+                        phase="target_correction",
                         manifest=_manifest_input(context),
                         response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
                     )
-                    verify_execution_target("target_selection_correction completion")
+                    verify_execution_target("target_correction completion")
                     used_backend, used_type, used_model = manager_identity()
                     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
                     if refresh_ci_status is not None:
                         ci_status = refresh_ci_status()
-                    result = _parse_reviewer_response("target_selection_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                    correction_result = _parse_reviewer_response("target_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                    if correction_result.result == "ERROR":
+                        result = verification_failure("dynamic_check_target_protocol_error", correction_result.diagnostic_reason or correction_result.summary, verdict="ERROR", summary="Dynamic verification target correction returned invalid evidence", phase="target_correction", status="failed")
+                    else:
+                        result = correction_result
+                        verification_state("target_correction", "deferred" if result.is_exhausted else "completed")
+                        verification_terminal = verification_terminal or result.is_exhausted
                     current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
-                    _log_contextual_parse_diagnostics(result, correction_response, backend_manager, pr_number, "target_selection_correction")
+                    _log_contextual_parse_diagnostics(result, correction_response, backend_manager, pr_number, "target_correction")
                     corrected_target = (result.dynamic_check_requested or "").strip()
-                    if not corrected_target:
-                        if result.result.strip().upper() == "PASS" and not _ci_decision_evidence_equivalent(correction_ci_status, ci_status):
-                            return AdversarialValidationResult(
+                    repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve(), configured_runners) if corrected_target and execution_cwd else None
+                    if repeated_error:
+                        result = verification_failure("dynamic_check_target_protocol_error", repeated_error, verdict="ERROR", summary="Reviewer repeated an invalid dynamic-check target after the bounded correction step", phase="target_correction", status="failed")
+                    check_target = corrected_target
+                    if result.result.strip().upper() == "PASS" and not result.dynamic_check_requested and not _ci_decision_evidence_equivalent(correction_ci_status, ci_status):
+                        return retain_evidence(
+                            AdversarialValidationResult(
                                 result="INCONCLUSIVE",
                                 summary="Current exact-head CI evidence is unavailable or changed after target correction",
                                 diagnostic_category="validator_evidence_unavailable",
                                 diagnostic_reason=format_ci_execution_evidence(ci_status),
                             )
-                        result.dynamic_check_requested = None
-                    repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve()) if execution_cwd else None
-                    if repeated_error:
-                        return AdversarialValidationResult(
-                            result="ERROR",
-                            summary="Reviewer repeated an invalid dynamic-check target after the bounded correction step",
-                            diagnostic_category="dynamic_check_target_protocol_error",
-                            diagnostic_reason=repeated_error,
                         )
-                    check_target = corrected_target
-                    if (check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target)):
-                        logger.info("Reusing refreshed exact-head CI evidence after dynamic-target correction")
-                        result.dynamic_check_requested = None
-                        result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
-                    if check_target and result.dynamic_check_requested:
-                        test_res = run_exact_head_dynamic_check(config, check_target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, check_target, head_sha)
-                    if result.dynamic_check_requested and test_res.target_selection_error:
-                        return AdversarialValidationResult(
-                            result="ERROR",
-                            summary="Reviewer repeated an unselectable dynamic-check target after the bounded correction step",
-                            diagnostic_category="dynamic_check_target_protocol_error",
-                            diagnostic_reason=test_res.target_selection_error,
+            if default_ci_reuse and ((check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target))):
+                logger.info("Reusing successful current-head canonical source CI evidence instead of rerunning the suite")
+                result.dynamic_check_requested = None
+                result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
+            elif check_target and result.dynamic_check_requested:
+                try:
+                    test_res = execute_native_check(check_target)
+                    if test_res.target_selection_error:
+                        if correction_used:
+                            return retain_evidence(
+                                verification_failure("dynamic_check_target_protocol_error", test_res.target_selection_error, verdict="ERROR", summary="Reviewer repeated an unselectable dynamic-check target after the bounded correction step", phase="target_correction", status="failed")
+                            )
+                        correction_used = True
+                        verification_state("target_correction")
+                        if refresh_ci_status is not None:
+                            ci_status = refresh_ci_status()
+                        correction_ci_status = ci_status
+                        correction_ci_evidence = current_ci_review_evidence("target_selection_correction")
+                        correction_prompt = (
+                            render_prompt(
+                                "pr.adversarial_validation_target_correction",
+                                invalid_target=check_target,
+                                target_diagnostic=test_res.target_selection_error,
+                                ci_evidence=correction_ci_evidence,
+                                runner_capabilities=runner_capabilities,
+                            )
+                            + closure_extension
                         )
-                if not result.dynamic_check_requested:
-                    pass
-                elif test_res.verification_error:
-                    known_mismatch = test_res.executed_sha is not None
-                    result.source_response_id = ""  # a controller-local verdict never borrows the earlier response
-                    result.result = "ERROR" if known_mismatch else "INCONCLUSIVE"
-                    result.summary = f"Dynamic validation evidence rejected: {test_res.verification_error}"
-                    result.diagnostic_category = "dynamic_check_head_mismatch" if known_mismatch else "dynamic_check_head_unverifiable"
-                    result.diagnostic_reason = test_res.verification_error
-                    result.thread_dispositions = []
-                    # The prior lifecycle remains authoritative: invalid execution
-                    # evidence cannot resolve, invalidate, or recreate any gap.
-                    if lifecycle_session is not None:
-                        result.test_oracle_gaps = [replace(gap) for gap in lifecycle_session.test_oracle_gaps]
-                    logger.error(result.summary) if known_mismatch else logger.warning(result.summary)
-                else:
-                    test_success = test_res.success
-                    test_output = (test_res.output + "\n" + test_res.errors).strip()
+                        verification_state("target_correction")
+                        correction_session_id = getattr(backend_manager, "_last_session_id", None)
+                        if not isinstance(correction_session_id, str) or not correction_session_id:
+                            return retain_evidence(verification_failure("dynamic_check_target_protocol_error", test_res.target_selection_error, verdict="ERROR", summary="Reviewer target correction could not continue without an explicit session", phase="target_correction", status="failed"))
+                        verification_state("target_correction", "pending")
+                        verify_execution_target("target_selection_correction invocation")
+                        correction_response = _run_dynamic_reviewer_followup(
+                            backend_manager,
+                            correction_session_id,
+                            correction_prompt,
+                            original_prompt=prompt,
+                            prior_response=result.raw_response,
+                            phase="target_selection_correction",
+                            manifest=_manifest_input(context),
+                            response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+                        )
+                        verify_execution_target("target_selection_correction completion")
+                        used_backend, used_type, used_model = manager_identity()
+                        reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
+                        if refresh_ci_status is not None:
+                            ci_status = refresh_ci_status()
+                        correction_result = _parse_reviewer_response("target_selection_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                        if correction_result.result == "ERROR":
+                            result = verification_failure("dynamic_check_target_protocol_error", correction_result.diagnostic_reason or correction_result.summary, verdict="ERROR", summary="Dynamic verification target correction returned invalid evidence", phase="target_correction", status="failed")
+                        else:
+                            result = correction_result
+                            verification_state("target_correction", "deferred" if result.is_exhausted else "completed")
+                            verification_terminal = verification_terminal or result.is_exhausted
+                        current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
+                        _log_contextual_parse_diagnostics(result, correction_response, backend_manager, pr_number, "target_selection_correction")
+                        corrected_target = (result.dynamic_check_requested or "").strip()
+                        if not corrected_target:
+                            if result.result.strip().upper() == "PASS" and not _ci_decision_evidence_equivalent(correction_ci_status, ci_status):
+                                return retain_evidence(
+                                    AdversarialValidationResult(
+                                        result="INCONCLUSIVE",
+                                        summary="Current exact-head CI evidence is unavailable or changed after target correction",
+                                        diagnostic_category="validator_evidence_unavailable",
+                                        diagnostic_reason=format_ci_execution_evidence(ci_status),
+                                    )
+                                )
+                            result.dynamic_check_requested = None
+                        repeated_error = validate_dynamic_check_target(corrected_target, Path(execution_cwd).resolve(), configured_runners) if corrected_target and execution_cwd else None
+                        if repeated_error:
+                            return retain_evidence(verification_failure("dynamic_check_target_protocol_error", repeated_error, verdict="ERROR", summary="Reviewer repeated an invalid dynamic-check target after the bounded correction step", phase="target_correction", status="failed"))
+                        check_target = corrected_target
+                        if default_ci_reuse and ((check_target == "all" and canonical_pr_tests_succeeded(ci_status)) or (check_target != "all" and focused_ci_target_succeeded(ci_status, check_target))):
+                            logger.info("Reusing refreshed exact-head CI evidence after dynamic-target correction")
+                            result.dynamic_check_requested = None
+                            result.summary = f"{result.summary} Reused successful {CANONICAL_PR_TESTS_WORKFLOW} evidence for the current PR head."
+                        if check_target and result.dynamic_check_requested:
+                            test_res = execute_native_check(check_target)
+                        if result.dynamic_check_requested and test_res.target_selection_error:
+                            return retain_evidence(
+                                verification_failure("dynamic_check_target_protocol_error", test_res.target_selection_error, verdict="ERROR", summary="Reviewer repeated an unselectable dynamic-check target after the bounded correction step", phase="target_correction", status="failed")
+                            )
+                    if not result.dynamic_check_requested:
+                        pass
+                    elif test_res.capability_error:
+                        category = "dynamic_check_configuration_error" if test_res.error_stage == "configuration" else "dynamic_check_startup_failed" if test_res.execution_outcome == "startup_failed" else "dynamic_check_capability_unavailable"
+                        result = verification_failure(
+                            category,
+                            test_res.capability_error,
+                            verdict="INCONCLUSIVE",
+                            summary=f"Dynamic validation capability unavailable: {redact_verification_text(test_res.capability_error)[0]}",
+                            phase="execution",
+                        )
+                    elif test_res.verification_error:
+                        known_revision = test_res.executed_sha is not None
+                        mismatched = any(sha is not None and sha.lower() != head_sha.lower() for sha in (test_res.executed_sha, test_res.final_sha))
+                        category = "dynamic_check_source_rejected" if (test_res.error_stage or "").startswith("source_") else "dynamic_check_head_mismatch" if mismatched else "dynamic_check_head_unverifiable"
+                        result = verification_failure(
+                            category,
+                            test_res.verification_error,
+                            verdict="ERROR" if known_revision else "INCONCLUSIVE",
+                            summary="Dynamic validation execution evidence was rejected",
+                            phase="evidence_verification",
+                        )
+                    elif test_res.completed is not True or test_res.execution_outcome != "completed" or test_res.returncode is None:
+                        category = {"timed_out": "dynamic_check_timed_out", "interrupted": "dynamic_check_interrupted", "startup_failed": "dynamic_check_startup_failed"}.get(test_res.execution_outcome, "dynamic_check_execution_incomplete")
+                        result = verification_failure(
+                            category,
+                            f"Observed runner process outcome: {test_res.execution_outcome}",
+                            verdict="INCONCLUSIVE" if test_res.execution_outcome == "unknown" else "BLOCKED",
+                            summary="Dynamic validation did not produce a completed, admissible runner result",
+                            phase="execution",
+                        )
+                    else:
+                        verification_state("adjudication")
+                        test_success = test_res.success
+                        test_output = (test_res.output + "\n" + test_res.errors).strip()
 
-                    # Preserve original counterexamples and findings in the follow-up
-                    original_findings_blocks = []
-                    for idx, f in enumerate(result.findings, start=1):
-                        original_findings_blocks.append(f"Finding {idx}:\n" f"- Violated Requirement: {f.violated_requirement}\n" f"- Suspected Counterexample: {f.counterexample}\n" f"- Test Gap: {f.test_gap}\n" f"- Suggested Regression Scenario: {f.suggested_regression_scenario}\n")
-                    original_findings_str = "\n".join(original_findings_blocks) if original_findings_blocks else "(No initial findings recorded)"
+                        # Preserve original counterexamples and findings in the follow-up
+                        original_findings_blocks = []
+                        for idx, f in enumerate(result.findings, start=1):
+                            original_findings_blocks.append(f"Finding {idx}:\n" f"- Violated Requirement: {f.violated_requirement}\n" f"- Suspected Counterexample: {f.counterexample}\n" f"- Test Gap: {f.test_gap}\n" f"- Suggested Regression Scenario: {f.suggested_regression_scenario}\n")
+                        original_findings_str = "\n".join(original_findings_blocks) if original_findings_blocks else "(No initial findings recorded)"
 
-                    logger.info(f"Dynamic check executed on {check_target} (success={test_success}); querying reviewer with raw test output for final decision")
-                    initial_thread_dispositions_str = "\n".join(f"- {d.thread_id}: {d.status} — {d.rationale}" for d in initial_thread_dispositions) if initial_thread_dispositions else "(No initial thread dispositions recorded)"
-                    followup_prompt = (
-                        render_prompt(
-                            "pr.adversarial_validation_followup",
-                            repo_name=repo_name,
-                            pr_number=pr_number,
-                            pr_title=context.pr_title,
-                            check_target=check_target,
-                            test_status="PASSED" if test_success else "FAILED",
-                            test_success="True" if test_success else "False",
-                            test_output=test_output[: config.MAX_PROMPT_SIZE * 2],
-                            original_summary=result.summary,
-                            original_findings=original_findings_str,
-                            prior_test_oracle_gaps=json.dumps([gap.__dict__ for gap in result.test_oracle_gaps], indent=2, sort_keys=True),
-                            linked_issues_context=context.issue_context,
-                            pr_diff=context.pr_diff,
-                            requirement_manifest=requirement_manifest,
-                            claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
-                            initial_thread_dispositions=initial_thread_dispositions_str,
+                        logger.info(f"Dynamic check executed on {check_target} (success={test_success}); querying reviewer with raw test output for final decision")
+                        initial_thread_dispositions_str = "\n".join(f"- {d.thread_id}: {d.status} — {d.rationale}" for d in initial_thread_dispositions) if initial_thread_dispositions else "(No initial thread dispositions recorded)"
+                        followup_prompt = (
+                            render_prompt(
+                                "pr.adversarial_validation_followup",
+                                repo_name=repo_name,
+                                pr_number=pr_number,
+                                pr_title=context.pr_title,
+                                check_target=check_target,
+                                test_status="PASSED" if test_success else "FAILED",
+                                test_success="True" if test_success else "False",
+                                dynamic_check_execution=dynamic_check_execution_metadata(test_res),
+                                test_output=test_output[: config.MAX_PROMPT_SIZE * 2],
+                                original_summary=result.summary,
+                                original_findings=original_findings_str,
+                                prior_test_oracle_gaps=json.dumps([gap.__dict__ for gap in result.test_oracle_gaps], indent=2, sort_keys=True),
+                                linked_issues_context=context.issue_context,
+                                pr_diff=context.pr_diff,
+                                requirement_manifest=requirement_manifest,
+                                claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
+                                initial_thread_dispositions=initial_thread_dispositions_str,
+                            )
+                            + closure_extension
                         )
-                        + closure_extension
-                    )
-                    with ProgressStage("Adversarial dynamic check follow-up"):
-                        verify_execution_target("dynamic-check follow-up invocation")
-                        followup_session_id = getattr(backend_manager, "_last_session_id", None)
-                        if isinstance(followup_session_id, str) and followup_session_id:
-                            followup_response = _run_dynamic_reviewer_followup(
-                                backend_manager,
-                                followup_session_id,
-                                followup_prompt,
-                                original_prompt=prompt,
-                                prior_response=result.raw_response,
-                                phase="dynamic_check_followup",
-                                manifest=_manifest_input(context),
-                                followup_includes_manifest=True,
-                                response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+                        with ProgressStage("Adversarial dynamic check follow-up"):
+                            verification_state("adjudication", "pending")
+                            verify_execution_target("dynamic-check follow-up invocation")
+                            followup_session_id = getattr(backend_manager, "_last_session_id", None)
+                            if isinstance(followup_session_id, str) and followup_session_id:
+                                followup_response = _run_dynamic_reviewer_followup(
+                                    backend_manager,
+                                    followup_session_id,
+                                    followup_prompt,
+                                    original_prompt=prompt,
+                                    prior_response=result.raw_response,
+                                    phase="dynamic_check_followup",
+                                    manifest=_manifest_input(context),
+                                    followup_includes_manifest=True,
+                                    response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+                                )
+                            else:
+                                # Never guess an implicit last session. A provider that did not
+                                # expose an ID cannot safely retain dynamic-check context.
+                                raise RuntimeError("Reviewer provider did not return an explicit session ID for dynamic follow-up")
+                        verify_execution_target("dynamic-check follow-up completion")
+                        used_backend, used_type, used_model = manager_identity()
+                        reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
+                        followup_result = _parse_reviewer_response("dynamic_check_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                        _log_contextual_parse_diagnostics(followup_result, followup_response, backend_manager, pr_number, "dynamic_check_followup")
+                        if followup_result.result == "ERROR":
+                            result = verification_failure(
+                                "dynamic_check_adjudication_failed",
+                                followup_result.diagnostic_reason or followup_result.summary,
+                                verdict="ERROR",
+                                summary="Dynamic validation completed, but final reviewer adjudication returned invalid evidence",
+                                phase="adjudication",
+                                status="failed",
+                            )
+                        elif followup_result.is_exhausted:
+                            result = followup_result
+                            verification_terminal = True
+                            verification_state("adjudication", "deferred")
+                        elif followup_result.verification_probe is not None or followup_result.dynamic_check_requested:
+                            result = verification_failure(
+                                "dynamic_check_recursive_request",
+                                "Final adjudication requested another verification execution",
+                                verdict="ERROR",
+                                summary="Dynamic validation did not receive a final adjudication",
+                                phase="adjudication",
+                                status="failed",
                             )
                         else:
-                            # Never guess an implicit last session. A provider that did not
-                            # expose an ID cannot safely retain dynamic-check context.
-                            raise RuntimeError("Reviewer provider did not return an explicit session ID for dynamic follow-up")
-                    verify_execution_target("dynamic-check follow-up completion")
-                    used_backend, used_type, used_model = manager_identity()
-                    reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
-                    result = _parse_reviewer_response("dynamic_check_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
-                    current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
-                    _log_contextual_parse_diagnostics(result, followup_response, backend_manager, pr_number, "dynamic_check_followup")
-                    result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
-                    result = _carry_forward_current_run_recovered_evidence(result, current_run_recovered_evidence)
-                    context.accepted_upheld_gap_ids = accepted_gap_ids & _upheld_test_oracle_gap_ids(result, claimed_review_threads, canonical_recorded_gaps, accepted_projection)
-                    result = _reconcile_test_oracle_gap_lifecycle(
-                        result,
-                        effective_lifecycle_session,
-                        head_sha,
-                        _addressed_test_oracle_gap_evidence(
-                            result,
-                            claimed_review_threads,
-                            effective_lifecycle_session.test_oracle_gaps if effective_lifecycle_session else (),
-                        ),
-                        accepted_gap_ids,
+                            result = followup_result
+                            verification_state("adjudication", "completed")
+                            current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
+                            result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
+                            result = _carry_forward_current_run_recovered_evidence(result, current_run_recovered_evidence)
+                            context.accepted_upheld_gap_ids = accepted_gap_ids & _upheld_test_oracle_gap_ids(result, claimed_review_threads, canonical_recorded_gaps, accepted_projection)
+                            result = _reconcile_test_oracle_gap_lifecycle(
+                                result,
+                                effective_lifecycle_session,
+                                head_sha,
+                                _addressed_test_oracle_gap_evidence(result, claimed_review_threads, effective_lifecycle_session.test_oracle_gaps if effective_lifecycle_session else ()),
+                                accepted_gap_ids,
+                            )
+                        retain_evidence(result)
+                    if not result.is_exhausted and not verification_terminal:
+                        result = _apply_coverage_and_verdict_precedence(result, context)
+                    if initial_thread_dispositions and not result.thread_dispositions:
+                        # The follow-up prompt explicitly asks for a final disposition
+                        # per claimed thread grounded in the dynamic-check evidence.
+                        # Never resurrect the stale initial dispositions here: if the
+                        # follow-up omitted them, that thread must fail closed to
+                        # "no valid disposition" (stays unresolved) rather than reuse
+                        # evidence the dynamic check may have since contradicted.
+                        logger.warning(f"Dynamic-check follow-up for PR #{pr_number} returned no thread_dispositions; " f"{len(initial_thread_dispositions)} claimed thread(s) will not be resolved this run")
+                except (ReviewChangesProduced, ReviewCheckInterrupted) as exc:
+                    retain_exception(exc)
+                    session_id = getattr(backend_manager, "_last_session_id", None)
+                    if isinstance(session_id, str) and session_id:
+                        backend_manager.release_local_session(session_id)
+                    raise
+                except Exception as exc:
+                    retain_exception(exc)
+                    category = (
+                        "dynamic_check_adjudication_failed"
+                        if verification_phase == "adjudication"
+                        else "dynamic_check_target_protocol_error" if verification_phase == "target_correction" else "dynamic_check_source_rejected" if verification_phase == "evidence_verification" else "dynamic_check_execution_failed"
                     )
-                result = _apply_coverage_and_verdict_precedence(result, context)
-                if initial_thread_dispositions and not result.thread_dispositions:
-                    # The follow-up prompt explicitly asks for a final disposition
-                    # per claimed thread grounded in the dynamic-check evidence.
-                    # Never resurrect the stale initial dispositions here: if the
-                    # follow-up omitted them, that thread must fail closed to
-                    # "no valid disposition" (stays unresolved) rather than reuse
-                    # evidence the dynamic check may have since contradicted.
-                    logger.warning(f"Dynamic-check follow-up for PR #{pr_number} returned no thread_dispositions; " f"{len(initial_thread_dispositions)} claimed thread(s) will not be resolved this run")
-            except (ReviewChangesProduced, ReviewCheckInterrupted):
-                session_id = getattr(backend_manager, "_last_session_id", None)
-                if isinstance(session_id, str) and session_id:
-                    backend_manager.release_local_session(session_id)
-                raise
-            except Exception as e:
-                logger.warning(f"Failed to execute dynamic validation check '{check_target}': {e}")
-                # Inability to complete a requested check must be treated as non-pass (fail-closed)
-                result.source_response_id = ""  # no semantic answer produced this outcome
-                result.result = "BLOCKED"
-                result.summary = f"Dynamic validation check '{check_target}' could not be completed: {e}"
-                if initial_thread_dispositions:
-                    # Once dynamic re-adjudication starts, an initial disposition is
-                    # provisional: it was explicitly not trusted enough to skip the
-                    # dynamic check. If that check (or the follow-up call) fails
-                    # before a final disposition is obtained, the initial one must
-                    # not resolve any thread — clear it so every claimed thread
-                    # stays unresolved (REQ-006, REQ-008).
-                    logger.warning(f"Dynamic re-adjudication failed for PR #{pr_number}; discarding {len(initial_thread_dispositions)} initial thread disposition(s)")
-                    result.thread_dispositions = []
+                    result = verification_failure(
+                        category,
+                        str(exc),
+                        verdict="BLOCKED",
+                        summary="Dynamic validation reviewer adjudication failed" if verification_phase == "adjudication" else "Dynamic validation could not obtain admissible verification evidence",
+                        phase=verification_phase or "execution",
+                        status="failed" if verification_phase in {"adjudication", "target_correction"} else adjudication_status,
+                    )
+
+    except (ReviewChangesProduced, ReviewCheckInterrupted) as exc:
+        retain_exception(exc)
+        raise
+    except Exception as exc:
+        retain_exception(exc)
+        result = verification_failure(
+            "dynamic_check_target_protocol_error" if verification_phase == "target_correction" else "validator_evidence_unavailable",
+            str(exc),
+            verdict="ERROR",
+            summary="Dynamic validation request processing failed",
+            phase=verification_phase or "request",
+            status="failed" if adjudication_status == "pending" else adjudication_status,
+        )
+
+    if result.verification_probe is not None and not result.needs_fix and not result.needs_tests:
+        # Test corrections/follow-ups cannot open a second verification path.
+        probe_terminal = True
+        result = probe_failure("verification_probe_recursive_request", "A follow-up cannot introduce another temporary-program execution")
 
     # A replacement response can omit a recorded lifecycle entry even though
     # its Requirement coverage is otherwise complete. Give all such ordinary
@@ -4675,7 +5096,7 @@ def run_adversarial_validation(
             accepted_gap_ids,
             head_sha,
         )
-        if result.result not in {"ERROR", "EXHAUSTED"}
+        if not probe_terminal and not verification_terminal and result.result not in {"ERROR", "EXHAUSTED"}
         else ()
     )
     if completion_gap_ids:
@@ -4693,7 +5114,7 @@ def run_adversarial_validation(
             prior_adjudication=result.raw_response,
             changed_tests=changed_tests_str,
             changed_files=changed_files_str,
-            ci_execution_evidence=format_ci_execution_evidence(ci_status),
+            ci_execution_evidence=current_ci_review_evidence("test_oracle_gap_completion"),
         )
         validation_evidence.observe_prompt("test_oracle_gap_completion", completion_prompt, _manifest_input(context))
         try:
@@ -4724,6 +5145,8 @@ def run_adversarial_validation(
                 reviewer_provenance,
             )
             _log_contextual_parse_diagnostics(completion, completion_response, backend_manager, pr_number, "test_oracle_gap_completion")
+            if completion.verification_probe is not None or completion.dynamic_check_requested:
+                raise VerificationProbeProtocolError("A gap-completion response cannot request another verification execution")
             returned_ids = frozenset(gap.gap_id for gap in completion.test_oracle_gaps)
             omitted = sorted(set(completion_gap_ids) - returned_ids)
             invalid_evidence = sorted(gap.gap_id for gap in completion.test_oracle_gaps if gap.gap_id in completion_gap_ids and not _valid_focused_terminal_gap_evidence(gap))
@@ -4775,15 +5198,44 @@ def run_adversarial_validation(
         else:
             snapshot_current = validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot)
         if not snapshot_current:
-            return AdversarialValidationResult(
-                result="ERROR",
-                summary="Changed-file evidence adjudication became stale and requires revalidation",
-                diagnostic_category="validation_snapshot_stale",
-                diagnostic_reason="PR head, base/change representation, or Issue Requirement manifest changed or could not be reconfirmed",
+            verification_state("evidence_verification", adjudication_status)
+            return retain_evidence(
+                AdversarialValidationResult(
+                    result="ERROR",
+                    summary="Changed-file evidence adjudication became stale and requires revalidation",
+                    verification_execution=result.verification_execution,
+                    diagnostic_category="validation_snapshot_stale",
+                    diagnostic_reason="PR head, base/change representation, or Issue Requirement manifest changed or could not be reconfirmed",
+                )
             )
 
-    _assert_reviewer_workspace(backend_manager)
-    result = _apply_coverage_and_verdict_precedence(result, context)
+    try:
+        _assert_reviewer_workspace(backend_manager)
+    except ReviewChangesProduced as exc:
+        if latest_execution is not None:
+            exc.dynamic_check_execution = latest_execution
+        retain_exception(exc)
+        raise
+    except WorkspaceHandoffError as exc:
+        if latest_execution is not None:
+            failure = DynamicCheckWorkspaceError(str(exc), latest_execution)
+            retain_exception(failure)
+            raise failure from exc
+        retain_exception(exc)
+        raise
+    # Attribute terminal controller outcomes independently of prior responses,
+    # while preserving their verdict instead of applying model-only contracts.
+    if verification_terminal:
+        terminal_check = validation_evidence.observe_coverage_check_begin(
+            result.source_response_id,
+            _manifest_input(context),
+            [entry.requirement_id for entry in result.requirement_coverage],
+            result.result,
+            not_performed_reason="terminal_verification_result",
+        )
+        validation_evidence.observe_coverage_check_end(terminal_check, result.result, result.diagnostic_category, result.diagnostic_reason)
+    elif not result.is_exhausted:
+        result = _apply_coverage_and_verdict_precedence(result, context)
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
@@ -4853,4 +5305,4 @@ def run_adversarial_validation(
         details={"result": result.result, "findings_count": len(result.findings), "summary": result.summary},
     )
 
-    return result
+    return retain_evidence(result)

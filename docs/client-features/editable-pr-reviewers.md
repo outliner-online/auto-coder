@@ -132,6 +132,36 @@ source correction, its verdict is likewise withheld for the resulting candidate.
 Existing accepted findings, ordinary closure rules and Strong Audit requirements
 are not replaced by successful publication or a passing test command.
 
+## Independent review after publication with ordinary threads still open
+
+A controller-published reviewer correction in `awaiting_validation` can admit
+its first independent current-head review even when an ordinary unresolved
+thread has a consumed delivery receipt or an unclassified same-author reply.
+The correction record must belong to the same repository, PR and branch, retain
+its original valid correction basis, and identify the current commit or a
+positively established ancestor. This includes a later formatting commit.
+The current open PR identity is read strictly; unknown objects, a changed branch,
+an unrelated lineage or unavailable evidence cannot supply admission.
+
+Ordinary feedback delivery runs first. A newly delivered correction, incomplete
+discussion, pending provenance clarification or any unconfirmed ordinary-feedback receipt for the
+task retains its existing wait. The receipt producer explicitly reports that
+there is no pending actionable feedback; this does not claim the cloud task
+completed or turn ambiguous prose into corrective guidance. Publication evidence
+is read without modifying receipts or treating a reviewer output identity as
+accepted closure. Pending publication itself still requires reconciliation.
+
+The same ordinary-thread snapshot is checked after Codex review. Reviewer limits,
+current-head saved-result deduplication, fresh review conversations and the final
+unresolved-thread merge gate remain in force. No ordinary thread is promoted to
+an authenticated finding, marked addressed or resolved by this admission.
+`tests/test_published_reviewer_correction_reassessment.py` covers the production
+publisher/coordinator with real Git publication and a formatting descendant.
+The `pr.review-thread-gate` trace emits `DEFERRED` with
+`effect=published-reviewer-correction-reassessment`, `examined_head` and
+`blocking_thread_ids`; the dashboard displays this as admission rather than
+repair completion or merge approval.
+
 ## Evidence-only supersession of retained corrections
 
 Ordinary review resumption can release an old `indeterminate` correction only

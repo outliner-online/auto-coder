@@ -1,0 +1,168 @@
+# Repository-native tests for adversarial validation
+
+Reviewer-requested repository tests run through explicit application-configured
+runner profiles. The request remains a path or `all`; reviewers cannot supply a
+command or choose executable arguments. `validation_runners.py` owns the typed
+profile, strict target resolution and native selection diagnostics.
+`run_exact_head_dynamic_check` executes the selected command in the existing
+admitted PR worktree and preserves the source and revision fences.
+
+Ordinary local test execution still uses `TEST_SCRIPT_PATH`. These profiles
+configure only the adversarial reviewer's requested checks.
+
+## Configuration and precedence
+
+Set `[[adversarial_validation.runner_profiles]]` in application `config.toml`,
+using its existing precedence:
+
+1. An explicit application configuration path, or the first existing
+   `.auto-coder/config.toml` in the controller's current directory followed by
+   `~/.auto-coder/config.toml`.
+2. An inline `[repository."owner/repo"...]` overlay.
+3. `~/.auto-coder/<owner>/<repo>/config.toml`.
+
+The selected profile array replaces the previous array. It is not merged by
+profile name. An absent array supplies the default `python-tests` profile:
+`["bash", TEST_SCRIPT_PATH]`, target root `tests`, suffix `.py`, argument base
+`.`, pytest selectors and selection diagnostics, 3600-second timeout, required
+command `bash`, and `aggregate = true`. An explicit array is authoritative;
+`runner_profiles = []` declares no local runner capabilities.
+
+Runner loading rejects malformed selected configuration files, misspelled
+adversarial-validation keys, unknown/missing profile fields, invalid types,
+duplicate names, unsupported semantics and multiple aggregate profiles. It does
+not fall through to a home config or the default Python runner after such a
+failure. Existing review-limit keys in `[adversarial_validation]` remain valid.
+Other application settings retain their existing loading behavior.
+
+Each profile has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Unique nonempty name using letters, digits, dot, underscore or hyphen. |
+| `argv` | Nonempty fixed argument array, beginning with the executable. |
+| `target_root` | Normalized repository-relative directory containing allowed targets. |
+| `suffixes` | Nonempty distinct literal filename suffixes, such as `.py` or `.spec.ts`. |
+| `argument_base` | Repository-relative directory used to translate the one appended target argument; it contains `target_root`. |
+| `selector_kind` | `none` or `pytest`. Pytest node selectors require Python suffixes and pytest selection semantics. |
+| `selection_kind` | `none`, `pytest`, or `vitest`; declares the native zero-selection protocol. |
+| `timeout_seconds` | Positive integer passed to the existing command executor. This is an inactivity bound: output resets its timer, so it is not an absolute wall-clock deadline. |
+| `required_commands` | Explicit distinct executable names required on `PATH`; may be empty. The `argv` executable is also checked. |
+| `aggregate` | Optional Boolean, default false. At most one profile may accept `all`. |
+
+For Outliner's isolated environment tests, a repository override can contain:
+
+```toml
+[[adversarial_validation.runner_profiles]]
+name = "outliner-environment"
+argv = ["bash", "scripts/run-env-tests.sh", "--isolated"]
+target_root = "scripts/tests"
+suffixes = [".spec.ts"]
+argument_base = "scripts/tests"
+selector_kind = "none"
+selection_kind = "vitest"
+timeout_seconds = 1800
+required_commands = ["bash", "node", "npm", "docker"]
+aggregate = false
+```
+
+A request for
+`scripts/tests/env-direct-runner-os-acquisition-5921b0ad.spec.ts` becomes:
+
+```text
+bash scripts/run-env-tests.sh --isolated env-direct-runner-os-acquisition-5921b0ad.spec.ts
+```
+
+The executable still starts in the admitted repository root; the configured
+script owns its native working-directory change. This Outliner script requires
+an isolated target, so this example deliberately does not designate `all`.
+Configure another explicitly supported aggregate profile if the repository needs
+that request. Auto-Coder does not discover npm scripts, install Docker, provision
+OS packages or route execution into a different checkout.
+
+## Target resolution and execution
+
+A target must be one existing regular file or directory inside both the admitted
+repository and a profile's resolved target root. Both the root and argument base
+must be existing directories. Resolution rejects absolute paths, traversal,
+whitespace/control syntax, symlinks escaping the admitted boundary, unsupported
+suffixes/selectors, option-like translated arguments and ambiguous profiles.
+Exactly one matching profile is required; there is no first-match preference.
+
+The target is translated relative to `argument_base`, with its permitted pytest
+selector retained, and appended as exactly one argument. A profile's fixed
+arguments are never replaced by reviewer text. `all` selects exactly one
+designated aggregate profile and appends no target; it never launches a union
+of profiles.
+
+The controller checks declared runtime executables before launching the runner.
+For example, an unavailable `docker` produces
+`dynamic_check_capability_unavailable` with no process launch. Invalid runner
+configuration produces `dynamic_check_configuration_error`. These are
+nonpassing validator capability diagnostics, without fabricated findings,
+Requirement violations or test-oracle gaps.
+
+The admitted HEAD and bound review source are verified before and after local
+execution. Existing editable-review refusal and interruption behavior is
+preserved. The default script receives `INSIDE_TARGET_EXECUTION=true` so its
+ordinary target-container routing cannot substitute another checkout.
+
+Existing canonical/focused CI reuse remains available for the implicit default
+profile configuration only. Explicit profiles always require their selected
+local command: the current CI producer facts do not identify those configured
+profiles or argument arrays, even when a reported target path matches.
+
+## Reviewer protocol and observed evidence
+
+Initial and target-correction prompts include effective profiles, roots, suffixes,
+selectors, aggregate designation, declared/missing runtime commands and timeout
+semantics. Pure pytest unknown-node/zero-selection and Vitest no-test-selection
+results share the existing single correction budget with prelaunch protocol
+errors. Collection/import failures and native summaries identifying selected
+passing or failing tests are not relabeled as zero selection. A corrected target
+can run locally without requiring unrelated CI evidence; a correction that
+abandons execution and claims PASS still requires current equivalent CI evidence.
+
+`DynamicCheckExecution` identifies the requested target, selected profile,
+argument array, admitted execution revision and observed final revision. It also
+carries `started`, `completed`, actual process `returncode`, `execution_outcome`
+and the failing stage. `completed` means that direct process termination was
+observed, including a killed and reaped process; it does not assert successful
+verification or termination of every descendant. A timeout can therefore have
+`started = true`, `completed = true`, a negative actual return code and
+`execution_outcome = "timed_out"`.
+
+`CommandExecutor` records these facts at actual launch, polling, timeout and
+cleanup boundaries. Its existing synthetic error return code remains separate.
+An uninstrumented producer or a supervisor result lacking sufficient facts keeps
+unknown values. A supervisor's unavailable label alone does not prove that no
+process was launched. Normal nonzero process exit is execution evidence for
+semantic adjudication, not automatically an implementation defect.
+
+Post-execution source/revision rejection preserves the observed process facts.
+Existing source-fence and intentional interruption exceptions carry the receipt
+for their controller consumer. Follow-up prompts receive a metadata-only
+projection and the existing raw-output evidence separately.
+
+## Verification and observability impact
+
+`tests/test_validation_runners.py` exercises the production review entry point
+with a real temporary committed repository and its fixed native runner script,
+including exact argument translation, revision, capability refusal, explicit
+profile/CI separation and the bounded correction flow. It also runs real pytest
+node selection, source/HEAD mutation, timeout and launch-failure regressions.
+Controlled supervisor-result tests distinguish positive process observations
+from unavailable/unknown producer facts. Run the bounded native-runner regressions
+with `bash scripts/test.sh tests/test_validation_runners.py`; related existing
+boundaries are `tests/test_adversarial_ci_evidence.py`,
+`tests/test_adversarial_dynamic_followup.py` and
+`tests/test_utils_command_executor.py`.
+
+This change uses existing validation verdict and diagnostic presentation paths;
+it adds no processing stage, business-effect event or dashboard rendering branch.
+The runner receipt also reaches ordinary saved results, review summaries,
+native audit records, attempt-bound evidence and existing production trace/detail
+rows. It preserves actual execution when a later adjudicator fails and does not
+assert publication or merge. See the
+[outcome mapping](adversarial-verification-outcomes.md) and
+[dashboard observability](../dashboard-observability.md) for the diagnostic path.

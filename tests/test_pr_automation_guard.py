@@ -420,6 +420,7 @@ def test_stopped_pr_settles_prior_merge_receipt_without_new_effect(tmp_path, mon
     api.pulls.get.return_value = {"merged": True, "head": {"sha": current.head_sha}, "merge_commit_sha": "merged-commit"}
     monkeypatch.setattr(merge_operation_state, "get_merge_operation_store", lambda: store)
     monkeypatch.setattr(merge_operation_adapter, "get_ghapi_client", lambda _token: api)
+    monkeypatch.setattr("auto_coder.util.gh_cache.get_ghapi_client", lambda _token: api)
     disposition = pr_processor.MergeRouteDisposition()
     assert not pr_processor._merge_pr("owner/repo", 42, {}, AutomationConfig(), github_client=client, route_disposition=disposition)
     assert disposition.outcome is PRProcessingOutcome.BLOCKED

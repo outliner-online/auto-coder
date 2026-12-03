@@ -1,5 +1,18 @@
 # Mandatory production-to-view dashboard observability regressions
 
+Repository-native adversarial test profiles use the existing validation result
+and generic diagnostic projection. `dynamic_check_configuration_error` and
+`dynamic_check_capability_unavailable` are nonpassing controller diagnostics;
+unsupported/ambiguous targets retain `dynamic_check_target_protocol_error`.
+This stage adds no event kind, processing stage, dashboard row or business-effect
+completion claim. The identified runner/process receipt is internal evidence
+and reviewer-prompt metadata; it is not a new published-report or trace schema.
+`tests/test_validation_runners.py` exercises production configuration/capability
+refusal and proves no process, finding or test-oracle gap is fabricated. Existing
+trace emission and generic result rendering remain unchanged. The native-runner
+contract and bounded test command are documented in
+`docs/client-features/adversarial-native-test-runners.md`.
+
 Local CI/conflict repair admission emits `pr.repair-delegation` with
 `effect=local-pr-repair-admission`. A healthy first-use namespace can produce a
 durable job even when ordinary Issue dispatch is cloud-only; the facts retain the

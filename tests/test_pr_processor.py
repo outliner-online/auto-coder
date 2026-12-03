@@ -4,8 +4,10 @@ This module contains tests to verify that backend switching occurs correctly
 during PR processing, specifically in the _fix_pr_issues_with_testing function.
 """
 
+from contextlib import contextmanager
 from unittest.mock import ANY, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 from src.auto_coder.automation_config import AutomationConfig
@@ -607,7 +609,7 @@ class TestPRProcessorMerge:
         mock_pr_info = {"number": 123, "user": {"login": "dependabot[bot]"}, "head": {"ref": "dependabot/npm_and_yarn/some-package-1.0.0", "sha": head_sha}}
         mock_api.pulls.get.return_value = mock_pr_info
         mock_api.pulls.list_reviews.return_value = []
-        mock_api.pulls.create_review.return_value = {"id": 1, "state": "APPROVED", "commit_id": head_sha, "user": {"login": "auto-coder-bot"}}
+        mock_api.pulls.create_review.return_value = {"id": 1, "state": "APPROVED", "commit_id": head_sha, "user": {"login": "auto-coder-reviewer[bot]"}}
 
         # Mock successful merge
         mock_api.pulls.merge.return_value = {"merged": True, "sha": "mergedsha"}
@@ -617,7 +619,8 @@ class TestPRProcessorMerge:
             patch("src.auto_coder.pr_processor.resolve_reviewer_app_identity") as mock_reviewer_identity,
             patch("src.auto_coder.pr_processor._close_linked_issues") as mock_close,
         ):
-            mock_reviewer_identity.return_value.login = "auto-coder-bot"
+            mock_reviewer_identity.return_value.login = "auto-coder-reviewer[bot]"
+            mock_reviewer_identity.return_value.app_id = 1
 
             result = _merge_pr("owner/repo", 123, {}, config)
 
@@ -628,6 +631,577 @@ class TestPRProcessorMerge:
             # Verify merge was called for the expected head
             mock_api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=head_sha)
             mock_close.assert_called_once_with("owner/repo", 123, mock_instance)
+
+    @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
+    @patch("auto_coder.util.gh_cache.get_ghapi_client")
+    @patch("src.auto_coder.pr_processor.GitHubClient")
+    @patch("src.auto_coder.pr_processor._get_allowed_merge_methods")
+    def test_legacy_not_needed_requires_current_approval_before_merge(
+        self,
+        mock_get_allowed_methods,
+        mock_github_client_class,
+        mock_get_ghapi_client,
+        mock_get_ghapi_client_adapter,
+        tmp_path,
+    ):
+        from src.auto_coder.automation_config import AutomationConfig
+        from src.auto_coder.merge_operation_state import (
+            EffectName,
+            EffectState,
+            MergeOperationIdentity,
+            MergeOperationStore,
+        )
+        from src.auto_coder.pr_processor import _merge_pr
+
+        config = AutomationConfig()
+        config.MERGE_METHOD = "--squash"
+        client = MagicMock(token="personal-token")
+        mock_github_client_class.get_instance.return_value = client
+        head_sha = "c" * 40
+        install_pr_history(client, head_sha)
+        api = MagicMock()
+        api.pulls.get.return_value = {
+            "number": 123,
+            "user": {"login": "dependabot[bot]"},
+            "head": {"ref": "dependabot/pip/pkg-2", "sha": head_sha},
+        }
+        api.pulls.list_reviews.return_value = []
+        api.pulls.merge.return_value = {"merged": True, "sha": "merge-sha"}
+        mock_get_ghapi_client.return_value = api
+        mock_get_ghapi_client_adapter.return_value = api
+
+        store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
+        identity = MergeOperationIdentity("https://api.github.com", "owner/repo", 123)
+        legacy = store.get_or_create(
+            identity,
+            expected_head_sha=head_sha,
+            merge_method="squash",
+            approval_credential_role="legacy",
+            reviewer_identity="auto-coder-reviewer[bot]",
+            needs_approval=False,
+        )
+        assert legacy.effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED
+
+        with (
+            patch(
+                "src.auto_coder.merge_operation_state.get_merge_operation_store",
+                return_value=store,
+            ),
+            patch(
+                "src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled",
+                return_value=False,
+            ),
+            patch("src.auto_coder.pr_processor._close_linked_issues"),
+        ):
+            # A retained legacy settlement cannot be treated as currently
+            # inapplicable when the authoritative author evidence is absent.
+            api.pulls.get.return_value = {
+                "number": 123,
+                "user": {},
+                "head": {"ref": "dependabot/pip/pkg-2", "sha": head_sha},
+            }
+            assert _merge_pr("owner/repo", 123, {}, config) is False
+            api.pulls.merge.assert_not_called()
+
+            api.pulls.get.return_value["user"] = {"login": "dependabot[bot]"}
+            assert _merge_pr("owner/repo", 123, {}, config) is False
+            api.pulls.create_review.assert_not_called()
+            api.pulls.merge.assert_not_called()
+            assert store.get(identity).effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED
+
+            api.pulls.list_reviews.return_value = [
+                {
+                    "id": 77,
+                    "state": "APPROVED",
+                    "commit_id": head_sha,
+                    "user": {"login": "auto-coder-reviewer[bot]"},
+                }
+            ]
+            assert _merge_pr("owner/repo", 123, {}, config) is True
+
+        api.pulls.create_review.assert_not_called()
+        api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=head_sha)
+        assert store.get(identity).effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED
+
+    @pytest.mark.parametrize("late_effect", ["approval", "merge"])
+    @patch("src.auto_coder.pr_processor.GitHubClient")
+    def test_production_merge_coordinator_rejects_late_old_head_completion(
+        self,
+        mock_github_client_class,
+        late_effect,
+        tmp_path,
+    ):
+        from src.auto_coder.automation_config import AutomationConfig
+        from src.auto_coder.merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
+        from src.auto_coder.pr_processor import _merge_pr
+        from tests.test_merge_operation_adapter import routing_handler
+
+        config = AutomationConfig()
+        config.MERGE_METHOD = "--squash"
+        client = MagicMock(token="personal-token")
+        mock_github_client_class.get_instance.return_value = client
+        old_head, new_head = "a" * 40, "b" * 40
+        author = "dependabot[bot]" if late_effect == "approval" else "human"
+        pr = {"number": 123, "user": {"login": author}, "head": {"ref": "topic", "sha": old_head}}
+        install_pr_history(client, old_head)
+        store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
+        identity = MergeOperationIdentity("https://api.github.com", "owner/repo", 123)
+        stale_correlation = {}
+
+        def advance_head(request):
+            effect_name = EffectName.APPROVAL if late_effect == "approval" else EffectName.MERGE
+            reserved = store.get(identity).effect(effect_name)
+            stale_correlation.update(attempt_id=reserved.attempt_id, generation=reserved.generation)
+            current = store.get_or_create(
+                identity,
+                expected_head_sha=new_head,
+                merge_method="squash",
+                approval_credential_role="auto-coder-bot",
+                reviewer_identity="auto-coder-reviewer[bot]" if late_effect == "approval" else "",
+                needs_approval=late_effect == "approval",
+            )
+            assert current.expected_head_sha == new_head
+            stale_correlation["current_generation"] = current.generation
+            assert current.effect(effect_name).state is EffectState.NOT_ATTEMPTED
+            assert current.effect(effect_name).attempt_id == ""
+            assert current.effect(effect_name).receipt is None
+            if late_effect == "approval":
+                return httpx.Response(
+                    200,
+                    json={"id": 9, "state": "APPROVED", "commit_id": old_head, "user": {"login": "auto-coder-reviewer[bot]"}},
+                    request=request,
+                )
+            return httpx.Response(200, json={"merged": True, "sha": "old-merge"}, request=request)
+
+        @contextmanager
+        def production_wire(handler):
+            client_transport = httpx.Client(transport=httpx.MockTransport(handler))
+            with (
+                patch("auto_coder.util.gh_cache.get_caching_client", return_value=client_transport),
+                patch("src.auto_coder.util.gh_cache.get_caching_client", return_value=client_transport),
+            ):
+                yield
+
+        old_handler, old_calls = routing_handler(
+            on_list_reviews=lambda request, _page: httpx.Response(200, json=[], request=request),
+            on_create_review=advance_head,
+            on_merge=advance_head,
+            on_get_pr=lambda request: httpx.Response(200, json=pr, request=request),
+        )
+
+        with (
+            patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
+            patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
+            patch("src.auto_coder.pr_processor._close_linked_issues") as close_linked,
+        ):
+            with production_wire(old_handler):
+                assert _merge_pr("owner/repo", 123, {}, config) is False
+            close_linked.assert_not_called()
+            assert len(old_calls["merge"]) == (1 if late_effect == "merge" else 0)
+            effect_name = EffectName.APPROVAL if late_effect == "approval" else EffectName.MERGE
+            active = store.get(identity)
+            assert active.expected_head_sha == new_head
+            assert active.effect(effect_name).state is EffectState.NOT_ATTEMPTED
+            assert active.effect(effect_name).attempt_id == ""
+            assert active.effect(effect_name).receipt is None
+            with store._connect() as connection:
+                historical = connection.execute(
+                    "SELECT outcome FROM merge_operation_attempt_history " "WHERE op_key=? AND effect_name=? AND generation=? AND attempt_id=? " "ORDER BY history_id DESC LIMIT 1",
+                    (
+                        identity.key(),
+                        effect_name.value,
+                        stale_correlation["generation"],
+                        stale_correlation["attempt_id"],
+                    ),
+                ).fetchone()
+            assert historical is not None
+            assert historical[0] == "stale_confirmed_complete"
+
+            pr["head"]["sha"] = new_head
+            install_pr_history(client, new_head)
+            current_order = []
+            if late_effect == "approval":
+
+                def approve_new_head(request):
+                    current_order.append("approval")
+                    return httpx.Response(
+                        200,
+                        json={"id": 10, "state": "APPROVED", "commit_id": new_head, "user": {"login": "auto-coder-reviewer[bot]"}},
+                        request=request,
+                    )
+
+                def merge_after_approval(request):
+                    current_order.append("merge")
+                    return httpx.Response(200, json={"merged": True, "sha": "new-merge"}, request=request)
+
+                current_handler, current_calls = routing_handler(
+                    on_list_reviews=lambda request, _page: httpx.Response(200, json=[], request=request),
+                    on_create_review=approve_new_head,
+                    on_merge=merge_after_approval,
+                    on_get_pr=lambda request: httpx.Response(200, json=pr, request=request),
+                )
+            else:
+
+                def merge_current_head(request):
+                    current_order.append("merge")
+                    return httpx.Response(200, json={"merged": True, "sha": "new-merge"}, request=request)
+
+                current_handler, current_calls = routing_handler(
+                    on_merge=merge_current_head,
+                    on_get_pr=lambda request: httpx.Response(200, json=pr, request=request),
+                )
+            with production_wire(current_handler):
+                current_completed = _merge_pr("owner/repo", 123, {}, config)
+            if late_effect == "approval":
+                assert current_completed is True
+                assert len(current_calls["create_review"]) == 1
+                assert len(current_calls["merge"]) == 1
+                assert current_order == ["approval", "merge"]
+            else:
+                assert current_completed is True
+                assert current_order == ["merge"]
+            close_linked.assert_called_once()
+            assert len(current_calls["merge"]) == 1
+            settled = store.get(identity)
+            effect = settled.effect(effect_name)
+            assert effect.generation == stale_correlation["current_generation"]
+            assert effect.state is EffectState.CONFIRMED_COMPLETE
+            assert effect.attempt_id
+            assert effect.receipt is not None
+            assert effect.receipt.target_head_sha == new_head
+            with store._connect() as connection:
+                attempt_count = connection.execute(
+                    "SELECT COUNT(*) FROM merge_operation_effect_attempts " "WHERE op_key=? AND effect_name=? AND generation=?",
+                    (
+                        identity.key(),
+                        effect_name.value,
+                        stale_correlation["current_generation"],
+                    ),
+                ).fetchone()
+            assert attempt_count == (1,)
+            if late_effect == "approval":
+                assert effect.receipt.review_id == "10"
+                assert effect.receipt.reviewer_identity == "auto-coder-reviewer[bot]"
+                merge_effect = settled.effect(EffectName.MERGE)
+                assert merge_effect.state is EffectState.CONFIRMED_COMPLETE
+                assert merge_effect.receipt is not None
+                assert merge_effect.receipt.target_head_sha == new_head
+            else:
+                assert effect.receipt.merge_commit_sha == "new-merge"
+
+    @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
+    @patch("auto_coder.util.gh_cache.get_ghapi_client")
+    @patch("src.auto_coder.pr_processor.GitHubClient")
+    def test_stale_approval_reservation_cannot_finalize_newer_merge(
+        self,
+        mock_github_client_class,
+        mock_get_ghapi_client,
+        mock_get_ghapi_client_adapter,
+        tmp_path,
+    ):
+        from src.auto_coder.automation_config import AutomationConfig
+        from src.auto_coder.merge_operation_adapter import attempt_approval as real_attempt_approval
+        from src.auto_coder.merge_operation_state import ConfirmationSource, EffectName, EffectReceipt, MergeOperationIdentity, MergeOperationStore
+        from src.auto_coder.pr_processor import _merge_pr
+
+        config = AutomationConfig()
+        config.MERGE_METHOD = "--squash"
+        client = MagicMock(token="personal-token")
+        mock_github_client_class.get_instance.return_value = client
+        old_head, new_head = "a" * 40, "b" * 40
+        install_pr_history(client, old_head)
+        api = MagicMock()
+        pr = {
+            "number": 123,
+            "user": {"login": "dependabot[bot]"},
+            "head": {"ref": "dependabot/pip/pkg", "sha": old_head},
+        }
+        api.pulls.get.return_value = pr
+        mock_get_ghapi_client.return_value = api
+        mock_get_ghapi_client_adapter.return_value = api
+        store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
+        identity = MergeOperationIdentity("https://api.github.com", "owner/repo", 123)
+        transitioned = False
+
+        def settle_new_head_before_reservation(*args, **kwargs):
+            nonlocal transitioned
+            if transitioned:
+                return real_attempt_approval(*args, **kwargs)
+            transitioned = True
+            store.get_or_create(
+                identity,
+                expected_head_sha=new_head,
+                merge_method="squash",
+                approval_credential_role="auto-coder-bot",
+                reviewer_identity="auto-coder-reviewer[bot]",
+                needs_approval=True,
+            )
+            approval = store.reserve_attempt(identity, EffectName.APPROVAL)
+            assert approval.granted
+            assert store.record_confirmed_complete(
+                identity,
+                EffectName.APPROVAL,
+                approval.attempt_id,
+                approval.generation,
+                EffectReceipt(
+                    ConfirmationSource.STATE_OBSERVATION,
+                    review_id="new-review",
+                    reviewer_identity="auto-coder-reviewer[bot]",
+                    target_head_sha=new_head,
+                ),
+            )
+            merge = store.reserve_attempt(identity, EffectName.MERGE)
+            assert merge.granted
+            assert store.record_confirmed_complete(
+                identity,
+                EffectName.MERGE,
+                merge.attempt_id,
+                merge.generation,
+                EffectReceipt(
+                    ConfirmationSource.STATE_OBSERVATION,
+                    target_head_sha=new_head,
+                    merge_commit_sha="new-merge",
+                ),
+            )
+            return real_attempt_approval(*args, **kwargs)
+
+        with (
+            patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
+            patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
+            patch("src.auto_coder.merge_operation_adapter.attempt_approval", side_effect=settle_new_head_before_reservation),
+            patch("src.auto_coder.pr_processor._close_linked_issues") as close_linked,
+        ):
+            assert _merge_pr("owner/repo", 123, {}, config) is False
+            api.pulls.create_review.assert_not_called()
+            api.pulls.merge.assert_not_called()
+            close_linked.assert_not_called()
+
+            pr["head"]["sha"] = new_head
+            install_pr_history(client, new_head)
+            assert _merge_pr("owner/repo", 123, {}, config) is True
+
+        close_linked.assert_called_once_with("owner/repo", 123, client)
+        api.pulls.create_review.assert_not_called()
+        api.pulls.merge.assert_not_called()
+
+    @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
+    @patch("auto_coder.util.gh_cache.get_ghapi_client")
+    @patch("src.auto_coder.pr_processor.GitHubClient")
+    def test_stale_invocation_cannot_reserve_new_head_approval(
+        self,
+        mock_github_client_class,
+        mock_get_ghapi_client,
+        mock_get_ghapi_client_adapter,
+        tmp_path,
+    ):
+        from src.auto_coder.automation_config import AutomationConfig
+        from src.auto_coder.merge_operation_adapter import attempt_approval as real_attempt_approval
+        from src.auto_coder.merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
+        from src.auto_coder.pr_processor import _merge_pr
+
+        config = AutomationConfig()
+        config.MERGE_METHOD = "--squash"
+        client = MagicMock(token="personal-token")
+        mock_github_client_class.get_instance.return_value = client
+        old_head, new_head = "a" * 40, "b" * 40
+        install_pr_history(client, old_head)
+        api = MagicMock()
+        pr = {
+            "number": 123,
+            "user": {"login": "dependabot[bot]"},
+            "head": {"ref": "dependabot/pip/pkg", "sha": old_head},
+        }
+        api.pulls.get.return_value = pr
+        api.pulls.list_reviews.return_value = []
+        api.pulls.merge.return_value = {"merged": True, "sha": "new-merge"}
+        mock_get_ghapi_client.return_value = api
+        mock_get_ghapi_client_adapter.return_value = api
+        store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
+        identity = MergeOperationIdentity("https://api.github.com", "owner/repo", 123)
+        transitioned = False
+
+        def advance_head_before_approval_reservation(*args, **kwargs):
+            nonlocal transitioned
+            if not transitioned:
+                transitioned = True
+                store.get_or_create(
+                    identity,
+                    expected_head_sha=new_head,
+                    merge_method="squash",
+                    approval_credential_role="auto-coder-bot",
+                    reviewer_identity="auto-coder-reviewer[bot]",
+                    needs_approval=True,
+                )
+            return real_attempt_approval(*args, **kwargs)
+
+        with (
+            patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
+            patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
+            patch(
+                "src.auto_coder.merge_operation_adapter.attempt_approval",
+                side_effect=advance_head_before_approval_reservation,
+            ),
+            patch("src.auto_coder.pr_processor._close_linked_issues") as close_linked,
+        ):
+            assert _merge_pr("owner/repo", 123, {}, config) is False
+            active = store.get(identity)
+            assert active.expected_head_sha == new_head
+            assert active.effect(EffectName.APPROVAL).state is EffectState.NOT_ATTEMPTED
+            assert active.effect(EffectName.APPROVAL).attempt_id == ""
+            assert active.effect(EffectName.MERGE).state is EffectState.NOT_ATTEMPTED
+            api.pulls.create_review.assert_not_called()
+            api.pulls.merge.assert_not_called()
+            close_linked.assert_not_called()
+
+            pr["head"]["sha"] = new_head
+            install_pr_history(client, new_head)
+            api.pulls.list_reviews.return_value = [
+                {
+                    "id": 12,
+                    "state": "APPROVED",
+                    "commit_id": new_head,
+                    "user": {"login": "auto-coder-reviewer[bot]"},
+                }
+            ]
+            assert _merge_pr("owner/repo", 123, {}, config) is True
+
+        api.pulls.create_review.assert_not_called()
+        api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=new_head)
+        close_linked.assert_called_once_with("owner/repo", 123, client)
+
+    @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
+    @patch("auto_coder.util.gh_cache.get_ghapi_client")
+    @patch("src.auto_coder.pr_processor.GitHubClient")
+    def test_stale_approved_invocation_cannot_reserve_new_head_merge(
+        self,
+        mock_github_client_class,
+        mock_get_ghapi_client,
+        mock_get_ghapi_client_adapter,
+        tmp_path,
+    ):
+        from src.auto_coder.automation_config import AutomationConfig
+        from src.auto_coder.merge_operation_adapter import attempt_merge as real_attempt_merge
+        from src.auto_coder.merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
+        from src.auto_coder.pr_processor import _merge_pr
+
+        config = AutomationConfig()
+        config.MERGE_METHOD = "--squash"
+        client = MagicMock(token="personal-token")
+        mock_github_client_class.get_instance.return_value = client
+        old_head, new_head = "a" * 40, "b" * 40
+        install_pr_history(client, old_head)
+        api = MagicMock()
+        pr = {
+            "number": 123,
+            "user": {"login": "dependabot[bot]"},
+            "head": {"ref": "dependabot/pip/pkg", "sha": old_head},
+        }
+        api.pulls.get.return_value = pr
+        api.pulls.list_reviews.return_value = [
+            {
+                "id": 11,
+                "state": "APPROVED",
+                "commit_id": old_head,
+                "user": {"login": "auto-coder-reviewer[bot]"},
+            }
+        ]
+        api.pulls.merge.return_value = {"merged": True, "sha": "new-merge"}
+        mock_get_ghapi_client.return_value = api
+        mock_get_ghapi_client_adapter.return_value = api
+        store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
+        identity = MergeOperationIdentity("https://api.github.com", "owner/repo", 123)
+        store.get_or_create(
+            identity,
+            expected_head_sha=old_head,
+            merge_method="squash",
+            approval_credential_role="auto-coder-bot",
+            reviewer_identity="auto-coder-reviewer[bot]",
+            needs_approval=False,
+        )
+        transitioned = False
+
+        def advance_head_before_merge_reservation(*args, **kwargs):
+            nonlocal transitioned
+            if not transitioned:
+                transitioned = True
+                store.get_or_create(
+                    identity,
+                    expected_head_sha=new_head,
+                    merge_method="squash",
+                    approval_credential_role="auto-coder-bot",
+                    reviewer_identity="auto-coder-reviewer[bot]",
+                    needs_approval=True,
+                )
+            return real_attempt_merge(*args, **kwargs)
+
+        with (
+            patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
+            patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
+            patch(
+                "src.auto_coder.merge_operation_adapter.attempt_merge",
+                side_effect=advance_head_before_merge_reservation,
+            ),
+            patch("src.auto_coder.pr_processor._close_linked_issues") as close_linked,
+        ):
+            assert _merge_pr("owner/repo", 123, {}, config) is False
+            active = store.get(identity)
+            assert active.expected_head_sha == new_head
+            assert active.effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED
+            assert active.effect(EffectName.MERGE).state is EffectState.NOT_ATTEMPTED
+            assert active.effect(EffectName.MERGE).attempt_id == ""
+            api.pulls.create_review.assert_not_called()
+            api.pulls.merge.assert_not_called()
+            close_linked.assert_not_called()
+
+            pr["head"]["sha"] = new_head
+            install_pr_history(client, new_head)
+            api.pulls.list_reviews.return_value = [
+                {
+                    "id": 12,
+                    "state": "APPROVED",
+                    "commit_id": new_head,
+                    "user": {"login": "auto-coder-reviewer[bot]"},
+                }
+            ]
+            assert _merge_pr("owner/repo", 123, {}, config) is True
+
+        api.pulls.create_review.assert_not_called()
+        api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=new_head)
+        close_linked.assert_called_once_with("owner/repo", 123, client)
+
+    def test_ordinary_controller_merge_rejects_same_reviewer_app(self, tmp_path):
+        from src.auto_coder.automation_config import AutomationConfig
+        from src.auto_coder.github_controller_auth import ControllerIdentity
+        from src.auto_coder.pr_processor import _merge_pr
+        from src.auto_coder.util.gh_cache import GitHubClient
+
+        api = MagicMock()
+        head_sha = "d" * 40
+        api.pulls.get.return_value = {
+            "number": 123,
+            "user": {"login": "human"},
+            "head": {"ref": "topic", "sha": head_sha},
+        }
+        client = GitHubClient(auth_provider=MagicMock(), repository="owner/repo")
+        client.api_for = MagicMock(return_value=api)
+        client.get_authenticated_controller_identity = MagicMock(return_value=ControllerIdentity("controller[bot]", account_id=1, app_id=77))
+        install_pr_history(client, head_sha)
+
+        with (
+            self._patch_merge_operation_store(tmp_path),
+            patch("src.auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+            patch("src.auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
+            patch("src.auto_coder.pr_processor.resolve_reviewer_app_identity") as reviewer,
+        ):
+            reviewer.return_value.login = "reviewer[bot]"
+            reviewer.return_value.app_id = 77
+            assert _merge_pr("owner/repo", 123, {}, AutomationConfig(), github_client=client) is False
+
+        api.pulls.merge.assert_not_called()
 
     @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
@@ -770,6 +1344,13 @@ class TestPRProcessorMerge:
             "user": {"login": "dependabot[bot]"},
             "head": {"ref": "dependabot/pip/requests-2.32.0", "sha": head_sha},
             "mergeable": False,
+        }
+        mock_api.pulls.list_reviews.return_value = []
+        mock_api.pulls.create_review.return_value = {
+            "id": 1,
+            "state": "APPROVED",
+            "commit_id": head_sha,
+            "user": {"login": "auto-coder-reviewer[bot]"},
         }
 
         from src.auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance

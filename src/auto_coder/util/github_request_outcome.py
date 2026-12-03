@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
+from types import FrameType
 from typing import Iterator, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from ..github_api_log import emit_github_api_event
+from ..github_quota_identity import GitHubQuotaIdentity, observe_user_identity, quota_identity_for
 from ..logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -72,6 +77,10 @@ class GitHubRequestContext:
     item: str | None = None
     cache_mode: str = "normal"
     strict_read: bool = False
+    quota: GitHubQuotaIdentity = field(default_factory=GitHubQuotaIdentity)
+    started_at: str | None = None
+    graphql_operation: str | None = None
+    caller: str | None = None
 
 
 @dataclass(frozen=True)
@@ -377,6 +386,99 @@ def log_outcome(outcome: GitHubRequestOutcome, event: str) -> None:
     logger.bind(github_request=payload).debug("github_request_diagnostic {}", json.dumps(payload, default=str, sort_keys=True))
 
 
+def _api_caller() -> str | None:
+    """Locate the nearest application caller without retaining stack frames."""
+    frame: FrameType | None = sys._getframe(1)
+    try:
+        for _ in range(40):
+            if frame is None:
+                break
+            module = str(frame.f_globals.get("__name__", ""))
+            function = frame.f_code.co_name
+            if module.startswith(("auto_coder.", "src.auto_coder.")) and module != __name__ and function not in ("__call__", "_caching_request", "_strict_request"):
+                return f"{module}:{function}:{frame.f_lineno}"
+            frame = frame.f_back
+    finally:
+        del frame
+    return None
+
+
+def _access_context(context: GitHubRequestContext, request: httpx.Request, graphql_operation: str | None = None) -> GitHubRequestContext:
+    """Attribute the actual dispatched credential, after authority rebinding."""
+    try:
+        return replace(
+            context,
+            quota=quota_identity_for(request.headers.get("authorization", ""), context.api_origin),
+            started_at=datetime.now(timezone.utc).isoformat(),
+            graphql_operation=graphql_operation,
+            caller=_api_caller(),
+        )
+    except Exception:
+        # Observation failures must not change request admission or dispatch.
+        return context
+
+
+def _access_event(context: GitHubRequestContext, event: str, outcome: GitHubRequestOutcome | None = None) -> None:
+    """Emit only allowed metadata; no request/response bodies or error text."""
+    try:
+        payload: dict[str, object] = {
+            "event": event,
+            "operation_id": context.operation_id,
+            "attempt_id": context.attempt_id,
+            "subsystem": context.subsystem,
+            "api_origin": context.api_origin,
+            "method": context.method,
+            "kind": context.kind,
+            "endpoint_template": context.endpoint_template,
+            "repository": context.repository,
+            "item": context.item,
+            "cache_mode": context.cache_mode,
+            "strict_read": context.strict_read,
+            "started_at": context.started_at,
+            "graphql_operation": context.graphql_operation,
+            "caller": context.caller,
+            **asdict(context.quota),
+        }
+        if outcome is not None:
+            payload.update(
+                status=outcome.status,
+                classification=outcome.classification.value,
+                provenance=outcome.provenance.value,
+                delivery=outcome.delivery.value,
+                elapsed_ms=outcome.elapsed_ms,
+                **asdict(outcome.metadata),
+            )
+        emit_github_api_event(payload)
+    except Exception:
+        # The diagnostic sink is never a request gate or a retry trigger.
+        pass
+
+
+def _access_response_detail(response: httpx.Response, base: GitHubRequestOutcome, body: object, errors: object, raw_message: str) -> None:
+    """Enrich the matching wire receipt without counting another send."""
+    try:
+        if base.provenance is RequestProvenance.LOCAL_CACHE:
+            # Cached quota headers are historical, never fresh observations.
+            context = _access_context(base.context, response.request)
+            cached = replace(base, context=context, metadata=GitHubResponseMetadata())
+            _access_event(context, "local_cache_hit", cached)
+            return
+        context = base.context
+        if base.status == 200 and context.method == "GET" and response.request.url.path.rstrip("/") == "/user" and isinstance(body, dict):
+            account_id = body.get("id")
+            if type(account_id) is int and account_id > 0:
+                identity = observe_user_identity(response.request.headers.get("authorization", ""), context.api_origin, account_id)
+                context = replace(context, quota=identity)
+        classification = classify_response(base.status if base.status is not None else response.status_code, base.metadata, errors, raw_message)
+        if classification != base.classification or context.quota != base.context.quota:
+            # Preserve original status/metadata even when Hishel returns a 200
+            # assembled from a conditional 304 and a cached response body.
+            detail = replace(base, context=context, classification=classification)
+            _access_event(context, "wire_detail", detail)
+    except Exception:
+        pass
+
+
 class DiagnosticTransport(httpx.BaseTransport):
     """Instrument each actual send below hishel's caching controller."""
 
@@ -397,6 +499,7 @@ class DiagnosticTransport(httpx.BaseTransport):
         strict_read = "strict" in self._subsystem and request.method in ("GET", "HEAD")
         method = request.method.upper()
         kind = "read" if method in ("GET", "HEAD", "OPTIONS") else "mutation"
+        graphql_operation: str | None = None
         if request.url.path.rstrip("/").endswith("/graphql") and method == "POST":
             # Classification is entirely local and the document is never logged.
             try:
@@ -406,6 +509,8 @@ class DiagnosticTransport(httpx.BaseTransport):
                 document = payload.get("query", "") if isinstance(payload, dict) else ""
                 stripped = re.sub(r"(?s)^\s*(?:#[^\n]*\n\s*)*", "", document)
                 kind = "read" if re.match(r"(?i)^(?:query\b|\{)", stripped) else "mutation"
+                operation = re.match(r"(?:query|mutation)\s+([A-Za-z_][A-Za-z_0-9]*)", stripped)
+                graphql_operation = operation.group(1)[:128] if operation else "sha256:" + hashlib.sha256(document.encode()).hexdigest()[:16]
             except (TypeError, ValueError, UnicodeDecodeError):
                 kind = "mutation"
         guards = _mutation_authority_guards.get() if kind == "mutation" else ()
@@ -447,14 +552,18 @@ class DiagnosticTransport(httpx.BaseTransport):
             break
         header_credentials = tuple(value for key, value in request.headers.items() if key.lower() in ("authorization", "cookie"))
         credentials = header_credentials + tuple(part for value in header_credentials for part in value.split() if len(part) >= 4)
+        context = _access_context(context, request, graphql_operation)
         started = time.monotonic()
+        _access_event(context, "wire_start")
         logger.bind(github_request=asdict(context)).debug("github_request_diagnostic wire_attempt")
         try:
             response = self._transport.handle_request(request)
-        except GitHubRequestError:
+        except GitHubRequestError as exc:
+            _access_event(context, "wire_failure", replace(exc.outcome, context=context))
             raise
         except Exception as exc:
             outcome = GitHubRequestOutcome(context, None, GitHubApiOutcome.TRANSPORT_FAILURE, RequestProvenance.NETWORK, DeliveryCertainty.INDETERMINATE, GitHubResponseMetadata(), (time.monotonic() - started) * 1000, _redact_message(str(exc), credentials))
+            _access_event(context, "wire_failure", outcome)
             log_outcome(outcome, "transport_failure")
             # No httpx response is returned on this path, so no "response" event
             # hook will ever run to pop this outcome off the pending-observation
@@ -463,8 +572,16 @@ class DiagnosticTransport(httpx.BaseTransport):
             if self._observation_hook:
                 self._observation_hook(outcome)
             raise GitHubRequestError(outcome) from exc
+        except BaseException:
+            # Cancellation leaves delivery uncertain; keep its original semantics.
+            cancelled = GitHubRequestOutcome(context, None, GitHubApiOutcome.TRANSPORT_FAILURE, RequestProvenance.NETWORK, DeliveryCertainty.INDETERMINATE, GitHubResponseMetadata(), (time.monotonic() - started) * 1000)
+            _access_event(context, "wire_failure", cancelled)
+            raise
         metadata = response_metadata(response.headers)
         outcome = GitHubRequestOutcome(context, response.status_code, classify_response(response.status_code, metadata), RequestProvenance.NETWORK, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, metadata, (time.monotonic() - started) * 1000)
+        # Record every raw response here, before redirects, cache reconstruction
+        # or body handling can drop an intermediate attempt or change its status.
+        _access_event(context, "wire_response", outcome)
         _wire_outcomes().append(outcome)
         return response
 
@@ -591,6 +708,7 @@ def finalize_response(
         pass
     errors = body.get("errors") if isinstance(body, dict) else None
     raw_message = body.get("message", "") if isinstance(body, dict) else ""
+    _access_response_detail(response, base, body, errors, str(raw_message))
     header_credentials = tuple(value for key, value in response.request.headers.items() if key.lower() in ("authorization", "cookie")) if isinstance(response, httpx.Response) else ()
     credentials = header_credentials + tuple(part for value in header_credentials for part in value.split() if len(part) >= 4)
     message, documentation = safe_error_details(response, credentials) if response.status_code >= 400 or errors else (None, None)

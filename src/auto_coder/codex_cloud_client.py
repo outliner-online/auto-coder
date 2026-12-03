@@ -57,6 +57,40 @@ class CodexReviewFeedbackReadiness(str, Enum):
     CURRENT_TASK_SETTLED = "current_task_settled"
 
 
+@dataclass(frozen=True)
+class CodexCIRepairContinuation:
+    """Separate a retained receipt from an accepted execution-recovery request."""
+
+    delivered: bool = False
+    logical_identity: str = ""
+    recovery_of: str = ""
+    failed_turn_id: str = ""
+    new_request_sent: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class CodexFailedCIExecutionProof:
+    """Exact native failure observed before a new CI request replaces its branch."""
+
+    source_identity: str
+    source_baseline: str
+    source_fingerprint: str
+    user_turn_id: str
+    failed_turn_id: str
+    failed_status: str
+
+    def __post_init__(self) -> None:
+        if re.fullmatch(r"ci-repair:[0-9a-f]{64}(?::failed-execution-recovery)?", self.source_identity) is None or re.fullmatch(r"[0-9a-f]{64}", self.source_fingerprint) is None or self.failed_status not in {"failed", "error"}:
+            raise ValueError("Malformed failed CI execution proof")
+        identities = (self.source_baseline, self.user_turn_id, self.failed_turn_id)
+        if any(not isinstance(value, str) or "~" not in value for value in identities) or len(set(identities)) != 3:
+            raise ValueError("Failed CI execution proof has invalid native identities")
+        task_ids = {value.split("~", 1)[0] for value in identities}
+        if len(task_ids) != 1 or not is_valid_codex_cloud_task_id(next(iter(task_ids))):
+            raise ValueError("Failed CI execution proof spans task identities")
+
+
 @dataclass
 class PendingCodexFollowUp:
     """Durable evidence needed to reconcile an ambiguous WHAM POST."""
@@ -75,6 +109,13 @@ class PendingCodexFollowUp:
     repair_head_sha: str = ""
     repair_head_branch: str = ""
     repair_base_branch: str = ""
+    failed_ci_execution: Optional[CodexFailedCIExecutionProof] = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.failed_ci_execution, dict):
+            self.failed_ci_execution = CodexFailedCIExecutionProof(**self.failed_ci_execution)
+        elif self.failed_ci_execution is not None and not isinstance(self.failed_ci_execution, CodexFailedCIExecutionProof):
+            raise ValueError("Malformed retained failed CI execution proof")
 
 
 def _codex_followup_state_path(repo_name: Optional[str]) -> Path:
@@ -96,7 +137,11 @@ def _load_pending_followups(path: Path, *, required_key: Optional[str] = None) -
 def _save_pending_followups(path: Path, records: dict[str, PendingCodexFollowUp]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps({key: asdict(value) for key, value in records.items()}, indent=2, sort_keys=True), encoding="utf-8")
+    encoded = {key: asdict(value) for key, value in records.items()}
+    for value in encoded.values():
+        if value.get("failed_ci_execution") is None:
+            value.pop("failed_ci_execution", None)
+    temporary.write_text(json.dumps(encoded, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(temporary, path)
 
 
@@ -713,7 +758,19 @@ class CodexCloudClient(CloudTaskClientBase):
             logger.warning(f"Failed to apply changes for Codex Cloud task {task_id}: {e}")
             return False
 
-    def continue_if_paused(self, task_id: str, prompt: Optional[str] = None, force: bool = False, *, logical_identities: tuple[str, ...] = (), repair_target: Optional[ExistingPrRepairTarget] = None, new_effect_authorizer: Optional[Callable[[], bool]] = None) -> bool:
+    def continue_if_paused(
+        self,
+        task_id: str,
+        prompt: Optional[str] = None,
+        force: bool = False,
+        *,
+        logical_identities: tuple[str, ...] = (),
+        repair_target: Optional[ExistingPrRepairTarget] = None,
+        new_effect_authorizer: Optional[Callable[[], bool]] = None,
+        final_authority_check: Optional[Callable[[], bool]] = None,
+        expected_pre_send_turn_id: Optional[str] = None,
+        failed_ci_execution: Optional[CodexFailedCIExecutionProof] = None,
+    ) -> bool:
         """Attempt to continue a paused or waiting Codex Cloud task via WHAM follow-up.
 
         Resolves the latest usable assistant turn ID and sends a continuation prompt
@@ -753,6 +810,9 @@ class CodexCloudClient(CloudTaskClientBase):
             force=force,
             repair_target=repair_target,
             new_effect_authorizer=new_effect_authorizer,
+            final_authority_check=final_authority_check,
+            expected_pre_send_turn_id=expected_pre_send_turn_id,
+            failed_ci_execution=failed_ci_execution,
         )
         if sent:
             self.last_continued_at[task_id] = now
@@ -761,6 +821,279 @@ class CodexCloudClient(CloudTaskClientBase):
 
         logger.warning(f"Failed to send continuation follow-up to Codex Cloud task '{task_id}'")
         return False
+
+    def _ci_failure_receipt_is_current(self, task_id: str, receipt: PendingCodexFollowUp, repair_target: ExistingPrRepairTarget, *, require_same_head: bool) -> bool:
+        """Bind a historical failed source without borrowing the new request's head."""
+        from .cloud_run import CloudRunRepository
+        from .codex_work_accounting import CodexWorkAccounting
+        from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotSnapshot
+
+        key = hashlib.sha256(f"{task_id}\0{receipt.logical_identity}".encode()).hexdigest()
+        with _followup_state_lock:
+            current = _load_pending_followups(_codex_followup_state_path(self.repo_name), required_key=key)
+        if current.get(key) != receipt:
+            return False
+        if (
+            receipt.task_id != task_id
+            or re.fullmatch(r"ci-repair:[0-9a-f]{64}(?::failed-execution-recovery)?", receipt.logical_identity) is None
+            or receipt.status != FollowUpDeliveryOutcome.DELIVERED.value
+            or receipt.repair_repository != repair_target.repo_name
+            or type(receipt.repair_pr_number) is not int
+            or receipt.repair_pr_number != repair_target.pr_number
+            or re.fullmatch(r"[0-9a-f]{40}", receipt.repair_head_sha) is None
+            or (require_same_head and receipt.repair_head_sha != repair_target.head_sha)
+            or receipt.repair_head_branch != repair_target.head_branch
+            or receipt.repair_base_branch != repair_target.base_branch
+            or type(receipt.repair_issue_number) is not int
+            or receipt.repair_issue_number <= 0
+            or not receipt.repair_owner_incarnation
+        ):
+            return False
+        runs = [run for run in CloudRunRepository(repair_target.repo_name).list_all() if run.provider == "codex-cloud" and run.task_id == task_id]
+        if len(runs) != 1 or runs[0].issue_number != receipt.repair_issue_number or runs[0].repo_name != repair_target.repo_name:
+            return False
+        slots = ImplementationSlotRepository(repair_target.repo_name, 1)
+        snapshot = slots.snapshot()
+        owner = ImplementationOwner("issue", receipt.repair_issue_number)
+        bound = next((item for item in snapshot.owners if item.owner == owner), None) if isinstance(snapshot, ImplementationSlotSnapshot) else None
+        # A launch can predate PR discovery. Current slot membership and verified
+        # publication attribution own this binding, not the run's cached PR list.
+        if bound is None or bound.incarnation != receipt.repair_owner_incarnation or repair_target.pr_number not in bound.implementation_prs:
+            return False
+        operations = [operation for operation in CodexWorkAccounting(slots).snapshot(owner, receipt.repair_owner_incarnation).operations if operation.source_request_id == receipt.logical_identity]
+        if len(operations) != 1:
+            return False
+        operation = operations[0]
+        if not operation.accepted or operation.kind != "follow-up" or operation.task_id != task_id or operation.causal_baseline != receipt.pre_send_turn_id or operation.request_fingerprint != receipt.message_fingerprint:
+            return False
+        provenance = operation.send_provenance
+        return provenance is None or (
+            provenance.fingerprint == receipt.message_fingerprint
+            and provenance.logical_identities == (receipt.logical_identity,)
+            and (provenance.pr_number, provenance.head_sha, provenance.head_branch, provenance.base_branch) == (receipt.repair_pr_number, receipt.repair_head_sha, receipt.repair_head_branch, receipt.repair_base_branch)
+        )
+
+    def _observe_failed_ci_predecessor(
+        self,
+        task_id: str,
+        repair_target: Optional[ExistingPrRepairTarget],
+        *,
+        expected_source: Optional[PendingCodexFollowUp] = None,
+        require_same_head: bool = False,
+    ) -> Optional[tuple[CodexFailedCIExecutionProof, PendingCodexFollowUp]]:
+        """Observe one direct failed predecessor; uncertainty cannot discard it."""
+        from .codex_followup_causality import failed_current_task, followup_completion
+        from .codex_observation import current_execution_evidence
+
+        with _followup_state_lock:
+            records = _load_pending_followups(_codex_followup_state_path(self.repo_name))
+        delivered = [record for record in records.values() if record.task_id == task_id and record.status == FollowUpDeliveryOutcome.DELIVERED.value]
+        if not any(re.fullmatch(r"ci-repair:[0-9a-f]{64}(?::failed-execution-recovery)?", record.logical_identity) for record in delivered):
+            return None
+        wham = self.wham_client or CodexWhamClient()
+        current = wham.get_task(task_id)
+        if current is None or current.current_assistant_turn is None or not isinstance(current.current_assistant_turn.status, str) or not current.current_assistant_turn.status.strip():
+            raise ValueError("Current CI predecessor execution is unavailable")
+        execution = current_execution_evidence(current, task_id)
+        if execution.state is CloudTaskState.UNKNOWN:
+            raise ValueError("Current CI predecessor execution is contradictory")
+        if execution.state is not CloudTaskState.FAILED:
+            return None
+        turns = wham.get_task_turns(task_id, require_complete=True)
+        failed = failed_current_task(task_id, current, turns)
+        if failed is None or current.current_user_turn is None:
+            raise ValueError("Current failed CI predecessor is contradictory")
+        matching = [record for record in delivered if followup_completion(task_id, record.pre_send_turn_id, record.message_fingerprint, turns) == (current.current_user_turn.id, failed.id)]
+        if len(matching) != 1:
+            raise ValueError("Current failed CI predecessor receipt is missing or ambiguous")
+        source = matching[0]
+        if expected_source is not None and source != expected_source:
+            return None
+        # A positively identified non-CI request keeps its existing policy.
+        if re.fullmatch(r"ci-repair:[0-9a-f]{64}(?::failed-execution-recovery)?", source.logical_identity) is None:
+            return None
+        if repair_target is None or repair_target.repo_name != self.repo_name or not self._ci_failure_receipt_is_current(task_id, source, repair_target, require_same_head=require_same_head):
+            raise ValueError("Current failed CI predecessor ownership is unavailable")
+        baseline = next((turn for turn in turns if turn.id == source.pre_send_turn_id), None)
+        if baseline is None or baseline.status.lower() != "completed" or wham.resolve_latest_assistant_turn(task_id) != baseline.id:
+            raise ValueError("Current failed CI predecessor has no matching usable baseline")
+        if failed_current_task(task_id, wham.get_task(task_id), turns) != failed:
+            raise ValueError("Current failed CI predecessor changed during observation")
+        return CodexFailedCIExecutionProof(source.logical_identity, baseline.id, source.message_fingerprint, current.current_user_turn.id, failed.id, failed.status.lower()), source
+
+    def continue_ci_repair(
+        self,
+        task_id: str,
+        *,
+        prompt: str,
+        logical_identities: tuple[str, ...],
+        repair_target: Optional[ExistingPrRepairTarget] = None,
+        new_effect_authorizer: Optional[Callable[[], bool]] = None,
+        recovery_effect_authorizer: Optional[Callable[[], bool]] = None,
+        force: bool = False,
+    ) -> CodexCIRepairContinuation:
+        """Recover one proven failed execution without replaying its consumed send.
+
+        The recovery identity is stable for the canonical CI request, not for
+        each failed descendant. Its actual native baseline is the completed
+        ancestor selected by the provider adapter; the failed response is retained
+        separately before the provider can prune it. Accepted and ambiguous receipts remain
+        consumed across restarts and later provider failures.
+        """
+        self._last_followup_new_delivery = False
+        canonical = logical_identities[0] if len(logical_identities) == 1 else ""
+        canonical_valid = bool(canonical and re.fullmatch(r"ci-repair:[0-9a-f]{64}", canonical))
+        delivery = self.get_followup_delivery(task_id, canonical) if canonical_valid else FollowUpDeliveryOutcome.NOT_DELIVERED
+
+        def authorize_ci_effect() -> bool:
+            if new_effect_authorizer is not None and new_effect_authorizer() is not True:
+                return False
+            return recovery_effect_authorizer is None or recovery_effect_authorizer() is True
+
+        if not canonical_valid or delivery is not FollowUpDeliveryOutcome.DELIVERED:
+            try:
+                guard_predecessor = False
+                if canonical_valid and delivery is FollowUpDeliveryOutcome.NOT_DELIVERED:
+                    with _followup_state_lock:
+                        records = _load_pending_followups(_codex_followup_state_path(self.repo_name))
+                    guard_predecessor = any(record.task_id == task_id and record.status == FollowUpDeliveryOutcome.DELIVERED.value and re.fullmatch(r"ci-repair:[0-9a-f]{64}(?::failed-execution-recovery)?", record.logical_identity) for record in records.values())
+                predecessor = self._observe_failed_ci_predecessor(task_id, repair_target) if guard_predecessor else None
+                if predecessor is not None:
+                    predecessor_proof, source = predecessor
+
+                    def preserve_predecessor_authority() -> bool:
+                        return self._observe_failed_ci_predecessor(task_id, repair_target, expected_source=source) == predecessor and authorize_ci_effect()
+
+                    delivered = self.continue_if_paused(
+                        task_id,
+                        prompt=prompt,
+                        force=force,
+                        logical_identities=logical_identities,
+                        repair_target=repair_target,
+                        new_effect_authorizer=authorize_ci_effect,
+                        final_authority_check=preserve_predecessor_authority,
+                        expected_pre_send_turn_id=predecessor_proof.source_baseline,
+                        failed_ci_execution=predecessor_proof,
+                    )
+                    return CodexCIRepairContinuation(delivered, canonical, failed_turn_id=predecessor_proof.failed_turn_id, new_request_sent=self._last_followup_new_delivery)
+                if guard_predecessor:
+
+                    def no_failed_predecessor_authority() -> bool:
+                        # A completed or running execution may fail between the
+                        # first read and native reservation. Reobserve; the next
+                        # cycle can preserve that failure before another send.
+                        return self._observe_failed_ci_predecessor(task_id, repair_target) is None and authorize_ci_effect()
+
+                    delivered = self.continue_if_paused(
+                        task_id,
+                        prompt=prompt,
+                        force=force,
+                        logical_identities=logical_identities,
+                        repair_target=repair_target,
+                        new_effect_authorizer=authorize_ci_effect,
+                        final_authority_check=no_failed_predecessor_authority,
+                    )
+                    return CodexCIRepairContinuation(delivered, canonical, new_request_sent=self._last_followup_new_delivery)
+                if force:
+                    delivered = self.continue_if_paused(task_id, prompt=prompt, force=True, logical_identities=logical_identities, repair_target=repair_target, new_effect_authorizer=new_effect_authorizer)
+                else:
+                    delivered = self.continue_if_paused(task_id, prompt=prompt, logical_identities=logical_identities, repair_target=repair_target, new_effect_authorizer=new_effect_authorizer)
+                return CodexCIRepairContinuation(delivered, canonical, new_request_sent=self._last_followup_new_delivery)
+            except Exception as exc:
+                logger.warning("New CI request cannot preserve its failed predecessor for task {}: {}", task_id, type(exc).__name__)
+                return CodexCIRepairContinuation(False, canonical, reason="New CI request deferred: failed predecessor evidence is unavailable")
+        retained = CodexCIRepairContinuation(True, canonical, reason="Retained accepted CI request; no current failed execution recovery was admitted")
+        if repair_target is None or repair_target.repo_name != self.repo_name:
+            return retained
+        recovery = canonical + ":failed-execution-recovery"
+        state_path = _codex_followup_state_path(self.repo_name)
+        original_key = hashlib.sha256(f"{task_id}\0{canonical}".encode()).hexdigest()
+        recovery_key = hashlib.sha256(f"{task_id}\0{recovery}".encode()).hexdigest()
+        failed_turn_id = ""
+        try:
+            with _followup_state_lock:
+                records = _load_pending_followups(state_path, required_key=original_key)
+            original = records.get(original_key)
+            if original is None:
+                return retained
+
+            def original_is_current() -> bool:
+                return original is not None and self._ci_failure_receipt_is_current(task_id, original, repair_target, require_same_head=True)
+
+            if not original_is_current():
+                return retained
+            # Checking the durable recovery before native execution also keeps
+            # a failed recovery from granting another automatic attempt.
+            recovery_delivery = self.get_followup_delivery(task_id, recovery)
+            if recovery_delivery is not FollowUpDeliveryOutcome.NOT_DELIVERED:
+                prior = records.get(recovery_key)
+                return CodexCIRepairContinuation(
+                    recovery_delivery is FollowUpDeliveryOutcome.DELIVERED,
+                    recovery,
+                    canonical,
+                    prior.failed_ci_execution.failed_turn_id if prior and prior.failed_ci_execution else "",
+                    reason="Retained CI execution-recovery receipt; its automatic attempt is consumed" if recovery_delivery is FollowUpDeliveryOutcome.DELIVERED else "CI execution-recovery delivery is uncertain; no duplicate request was sent",
+                )
+
+            def observe_failed_attempt() -> Optional[CodexFailedCIExecutionProof]:
+                if not original_is_current():
+                    return None
+                try:
+                    observed = self._observe_failed_ci_predecessor(task_id, repair_target, expected_source=original, require_same_head=True)
+                    return observed[0] if observed is not None else None
+                except ValueError:
+                    # A retained delivery remains true when no new recovery can
+                    # prove its execution source. No native request is sent.
+                    return None
+
+            failure_proof = observe_failed_attempt()
+            if failure_proof is None:
+                return retained
+            failed_turn_id = failure_proof.failed_turn_id
+
+            def final_recovery_authority() -> bool:
+                # This runs under the existing owner fence before reservation.
+                # A changing current request or owner never spends the recovery.
+                return observe_failed_attempt() == failure_proof and authorize_ci_effect()
+
+            provenance = render_prompt(
+                "codex_cloud.ci_failed_execution_recovery_provenance",
+                include_header=False,
+                canonical_request_identity=canonical,
+                failed_turn_id=failed_turn_id,
+                recovery_identity=recovery,
+            )
+            # Distinct native user text keeps both accepted executions causally
+            # settleable; repeating the old text makes its fingerprint ambiguous.
+            recovery_prompt = prompt.rstrip() + "\n\n" + provenance
+            delivered = self.continue_if_paused(
+                task_id,
+                recovery_prompt,
+                logical_identities=(recovery,),
+                repair_target=repair_target,
+                new_effect_authorizer=authorize_ci_effect,
+                final_authority_check=final_recovery_authority,
+                expected_pre_send_turn_id=failure_proof.source_baseline,
+                failed_ci_execution=failure_proof,
+            )
+            reason = "CI execution-recovery delivery was not newly confirmed"
+            if self._last_followup_new_delivery:
+                logger.info("Accepted bounded CI execution recovery for task {} after failed turn {}", task_id, failed_turn_id)
+                reason = "Accepted bounded CI execution-recovery request"
+            elif self.consume_followup_duplicate_guard(task_id, (recovery,)):
+                reason = "CI execution-recovery duplicate/overlap guard retained the prior attempt; no duplicate request was sent"
+            return CodexCIRepairContinuation(
+                delivered,
+                recovery,
+                canonical,
+                failed_turn_id,
+                self._last_followup_new_delivery,
+                reason,
+            )
+        except Exception as exc:
+            logger.warning("CI execution recovery could not be confirmed for task {}: {}", task_id, type(exc).__name__)
+            reason = "CI execution-recovery delivery was not newly confirmed" if failed_turn_id else "CI execution-recovery evidence is unavailable; no recovery delivery was confirmed"
+            return CodexCIRepairContinuation(False, recovery, canonical, failed_turn_id, reason=reason)
 
     def get_followup_delivery(self, task_id: str, logical_identity: str) -> FollowUpDeliveryOutcome:
         """Return durable delivery state, reconciling an ambiguous record."""
@@ -1043,8 +1376,11 @@ class CodexCloudClient(CloudTaskClientBase):
         strong_source: Optional[str] = None,
         strong_revision: Optional[str] = None,
         new_effect_authorizer: Optional[Callable[[], bool]] = None,
+        expected_pre_send_turn_id: Optional[str] = None,
+        failed_ci_execution: Optional[CodexFailedCIExecutionProof] = None,
     ) -> bool:
         """Send work once, reconciling any prior ambiguous POST before retrying."""
+        self._last_followup_new_delivery = False
         self._followup_rejection = None
         self._followup_duplicate_guard = None
         if not is_valid_codex_cloud_task_id(task_id) or not message:
@@ -1076,6 +1412,25 @@ class CodexCloudClient(CloudTaskClientBase):
         identities = logical_identities or (message_fingerprint,)
         keys = {hashlib.sha256(f"{task_id}\0{identity}".encode("utf-8")).hexdigest() for identity in identities}
         state_path = _codex_followup_state_path(self.repo_name)
+        if failed_ci_execution is not None:
+            carrier = identities[0] if len(identities) == 1 else ""
+            canonical_carrier = bool(re.fullmatch(r"ci-repair:[0-9a-f]{64}", carrier))
+            bounded_recovery = bool(re.fullmatch(r"ci-repair:[0-9a-f]{64}", failed_ci_execution.source_identity) and carrier == failed_ci_execution.source_identity + ":failed-execution-recovery")
+            if (
+                final_authority_check is None
+                or repair_target is None
+                or not (canonical_carrier or bounded_recovery)
+                or carrier == failed_ci_execution.source_identity
+                or expected_pre_send_turn_id != failed_ci_execution.source_baseline
+                or not failed_ci_execution.source_baseline.startswith(task_id + "~")
+            ):
+                logger.warning("Failed CI execution proof has no exact fenced continuation binding; request not sent")
+                return False
+            with _followup_state_lock:
+                prior_records = _load_pending_followups(state_path)
+            if any(record.task_id == task_id and record.message_fingerprint == message_fingerprint and record.logical_identity != carrier for record in prior_records.values()):
+                logger.warning("New CI continuation repeats historical request text; request not sent")
+                return False
         states = [self.get_followup_delivery(task_id, identity) for identity in identities]
         if not force:
             if states and all(state is FollowUpDeliveryOutcome.DELIVERED for state in states):
@@ -1088,6 +1443,9 @@ class CodexCloudClient(CloudTaskClientBase):
         turn_id = wham.resolve_latest_assistant_turn(task_id)
         if not turn_id:
             logger.warning(f"Codex Cloud task '{task_id}' has no usable assistant turn for follow-up")
+            return False
+        if expected_pre_send_turn_id is not None and turn_id != expected_pre_send_turn_id:
+            logger.warning("Codex recovery baseline changed before the native send fence; request not sent")
             return False
 
         # Resolve scope from durable task ownership rather than backend alias
@@ -1174,6 +1532,7 @@ class CodexCloudClient(CloudTaskClientBase):
                         message_fingerprint=message_fingerprint,
                         pre_send_turn_id=turn_id,
                         logical_identity=identity,
+                        failed_ci_execution=failed_ci_execution,
                         **repair_binding,
                     )
                 _save_pending_followups(state_path, pending)
@@ -1229,6 +1588,7 @@ class CodexCloudClient(CloudTaskClientBase):
                         repair_head_sha=pending[key].repair_head_sha,
                         repair_head_branch=pending[key].repair_head_branch,
                         repair_base_branch=pending[key].repair_base_branch,
+                        failed_ci_execution=pending[key].failed_ci_execution,
                     )
             elif result.outcome is FollowUpDeliveryOutcome.NOT_DELIVERED:
                 self._followup_rejection = (task_id, tuple(sorted(identities)))
@@ -1258,6 +1618,7 @@ class CodexCloudClient(CloudTaskClientBase):
                 evidence_id=f"wham:{result.status_code or result.outcome.value}",
             )
         if result.delivered:
+            self._last_followup_new_delivery = True
             self.active_tasks[task_id] = message
             logger.info(f"Assigned follow-up work to Codex Cloud task '{task_id}'")
             return True

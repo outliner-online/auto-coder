@@ -34,7 +34,9 @@ from ..review_audit import (
     ExecutionMode,
     ReviewAuditRecord,
     ReviewEffectRecord,
+    redact_sensitive_data,
 )
+from ..verification_reporting import verification_audit_fields
 from . import validation_evidence
 from .context import bind_review_context
 from .recorder import get_review_audit_store
@@ -110,7 +112,8 @@ def normalize_report_for_audit(result: Any) -> Dict[str, Any]:
     metadata is retained instead.
     """
     raw_response = str(getattr(result, "raw_response", "") or "")
-    truncated = len(raw_response) > _RAW_RESPONSE_PREVIEW_LIMIT
+    redacted_response = str(redact_sensitive_data(raw_response, validation_evidence.configured_credentials()))
+    truncated = len(redacted_response) > _RAW_RESPONSE_PREVIEW_LIMIT
     return {
         "result": getattr(result, "result", None),
         "summary": getattr(result, "summary", None),
@@ -127,9 +130,10 @@ def normalize_report_for_audit(result: Any) -> Dict[str, Any]:
         "diagnostic_reason": getattr(result, "diagnostic_reason", None),
         "attempt_id": getattr(result, "attempt_id", None),
         "attempt_sequence": getattr(result, "attempt_sequence", None),
-        "raw_response_preview": raw_response[:_RAW_RESPONSE_PREVIEW_LIMIT],
+        "raw_response_preview": redacted_response[:_RAW_RESPONSE_PREVIEW_LIMIT],
         "raw_response_length": len(raw_response),
         "raw_response_truncated": truncated,
+        **verification_audit_fields(result),
     }
 
 

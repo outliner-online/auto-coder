@@ -205,7 +205,12 @@ class DelayedStandardOutput:
 
 def configure(**kwargs):
     setup_logger(stream=DelayedStandardOutput(), log_file=logfile)
-    assert all(handler._enqueue for handler in cli.logger._core.handlers.values())
+    # Only sinks consuming ordinary diagnostics establish the asynchronous
+    # warning backlog. Dedicated API sinks reject these records entirely.
+    ordinary_record = {"extra": {}}
+    diagnostic_handlers = [handler for handler in cli.logger._core.handlers.values() if handler._filter is None or handler._filter(ordinary_record)]
+    assert len(diagnostic_handlers) == 2
+    assert all(handler._enqueue for handler in diagnostic_handlers)
 
 @dataclass
 class ComponentReport:

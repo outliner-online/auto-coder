@@ -13,7 +13,7 @@ import click
 
 from .automation_config import AutomationConfig
 from .automation_engine import AutomationEngine
-from .cli_commands_utils import get_github_token_or_fail, get_repo_or_detect
+from .cli_commands_utils import get_repo_or_detect
 from .cli_helpers import build_backend_manager_from_config, build_message_backend_manager, build_models_map, check_backend_prerequisites, check_github_sub_issue_or_setup, ensure_test_script_or_fail
 from .cli_ui import Spinner, create_terminal_link, print_completion_message, print_configuration_summary, sleep_with_countdown
 from .git_utils import extract_number_from_branch, get_current_branch
@@ -23,7 +23,7 @@ from .logger_config import get_logger, setup_logger
 from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_invocations, redacted_dict
 from .progress_footer import setup_progress_footer_logging
 from .security_utils import redact_data, redact_string
-from .util.gh_cache import GitHubClient
+from .util.gh_cache import GitHubClient, create_controller_client
 from .utils import VERBOSE_ENV_FLAG
 
 logger = get_logger(__name__)
@@ -250,7 +250,6 @@ def process_issues(
     start_health_monitoring()
 
     # Check prerequisites
-    github_token_final = get_github_token_or_fail(github_token)
     # Startup validates only the candidate that can be attempted first. Later
     # fallbacks validate their own prerequisites when selected, so an unused
     # local executable or workspace does not block an earlier remote handoff.
@@ -303,7 +302,7 @@ def process_issues(
     print_configuration_summary("Processing Configuration", summary)
 
     # Initialize clients
-    github_client = GitHubClient.get_instance(github_token_final, disable_labels=bool(disable_labels))
+    github_client = create_controller_client(repo_name, provided_token=github_token, disable_labels=bool(disable_labels))
 
     # The general and no-edit/message managers are synchronous prompt clients:
     # they are never the ordinary per-issue dispatcher (that reads the full
@@ -683,7 +682,6 @@ def create_feature_issues(
     setup_logger(log_level=effective_log_level, log_file=log_file)
 
     # Check prerequisites
-    github_token_final = get_github_token_or_fail(github_token)
     check_backend_prerequisites(selected_backends)
     check_github_sub_issue_or_setup()
 
@@ -711,7 +709,7 @@ def create_feature_issues(
     print_configuration_summary("Feature Analysis Configuration", summary)
 
     # Initialize clients
-    github_client = GitHubClient.get_instance(github_token_final, disable_labels=bool(disable_labels))
+    github_client = create_controller_client(repo_name, provided_token=github_token, disable_labels=bool(disable_labels))
     manager = build_backend_manager_from_config(
         cli_models=models,
         cli_backends=selected_backends,
@@ -1009,7 +1007,6 @@ def serve(
     start_health_monitoring()
 
     # Check prerequisites
-    github_token_final = get_github_token_or_fail(github_token)
     check_backend_prerequisites(selected_backends)
 
     # Ensure required test script is present (fail early)
@@ -1020,7 +1017,7 @@ def serve(
     logger.info(f"Using backends: {backend_list_str} (default: {primary_backend})")
 
     # Initialize clients
-    github_client = GitHubClient.get_instance(github_token_final, disable_labels=bool(disable_labels))
+    github_client = create_controller_client(repo_name, provided_token=github_token, disable_labels=bool(disable_labels))
     manager = build_backend_manager_from_config(
         cli_models=models,
         cli_backends=selected_backends,

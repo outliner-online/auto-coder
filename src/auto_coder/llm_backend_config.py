@@ -18,6 +18,8 @@ from .logger_config import get_logger
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .validation_runners import ValidationRunnerProfile
+    from .verification_probes import VerificationProbeConfiguration
 
 # Define implementation-required options for each backend type. Codex execution
 # policies are validated by mode in ``BackendConfig.validate_required_options``
@@ -1920,11 +1922,14 @@ def _normalize_feature_switches_dict(data: Dict[str, Any]) -> None:
 def load_app_config_data(
     config_path: Optional[str] = None,
     repo_name: Optional[str] = None,
+    *,
+    strict: bool = False,
 ) -> Dict[str, Any]:
     """Load configuration from config.toml, optionally merging a repository override.
 
     Args:
         config_path: Optional explicit path to base config.toml file.
+        strict: Reject a selected unreadable/malformed config instead of falling back.
         repo_name: Optional GitHub repository ('owner/repo'). If not provided,
                    checks get_active_repo_name().
 
@@ -1934,11 +1939,15 @@ def load_app_config_data(
     base_data: Dict[str, Any] = {}
 
     if config_path:
+        if strict and not os.path.exists(config_path):
+            raise ValueError(f"Application configuration file does not exist: {config_path}")
         if os.path.exists(config_path):
             try:
                 with open(config_path, "rb") as f:
                     base_data = tomllib.load(f)
             except Exception as e:
+                if strict:
+                    raise ValueError(f"Invalid application configuration at {config_path}: {e}") from e
                 logger = get_logger(__name__)
                 logger.warning(f"Failed to read config.toml from {config_path}: {e}")
     else:
@@ -1954,6 +1963,8 @@ def load_app_config_data(
                         base_data = tomllib.load(f)
                     break
                 except Exception as e:
+                    if strict:
+                        raise ValueError(f"Invalid application configuration at {path}: {e}") from e
                     logger = get_logger(__name__)
                     logger.warning(f"Failed to read config.toml from {path}: {e}")
                     continue
@@ -1965,7 +1976,12 @@ def load_app_config_data(
 
     effective_repo = repo_name if repo_name is not None else get_active_repo_name()
     if effective_repo:
-        inline_repo_override = base_data.get("repository", {}).get(effective_repo)
+        repositories = base_data.get("repository", {})
+        if strict and not isinstance(repositories, dict):
+            raise ValueError("[repository] must be a TOML table")
+        inline_repo_override = repositories.get(effective_repo)
+        if strict and inline_repo_override is not None and not isinstance(inline_repo_override, dict):
+            raise ValueError("Repository application configuration must be a TOML table")
         if isinstance(inline_repo_override, dict):
             _normalize_feature_switches_dict(inline_repo_override)
             base_data = deep_merge_config_dict(base_data, inline_repo_override)
@@ -2211,6 +2227,38 @@ def get_ci_cancellation_recovery_from_config(
         policies.append(RecoveryPolicy(path, tuple(roots), tuple(aggregates), multi_root_verified))
         seen_paths.add(path)
     return tuple(policies)
+
+
+def _adversarial_verification_section(config_path: Optional[str], repo_name: Optional[str]) -> dict[str, object]:
+    data = load_app_config_data(config_path=config_path, repo_name=repo_name, strict=True)
+    section = data.get("adversarial_validation", {})
+    if not isinstance(section, dict):
+        raise ValueError("[adversarial_validation] must be a TOML table")
+    if set(section) - {"runner_profiles", "verification_probes", "max_reviews", "max_validations", "max_attempts", "max_count"}:
+        raise ValueError("[adversarial_validation] contains unknown configuration fields")
+    return section
+
+
+def get_verification_probe_configuration_from_config(
+    config_path: Optional[str] = None,
+    repo_name: Optional[str] = None,
+) -> "VerificationProbeConfiguration":
+    from .verification_probes import parse_verification_probe_configuration
+
+    return parse_verification_probe_configuration(_adversarial_verification_section(config_path, repo_name).get("verification_probes"))
+
+
+def get_validation_runner_profiles_from_config(
+    config_path: Optional[str] = None,
+    repo_name: Optional[str] = None,
+) -> "tuple[ValidationRunnerProfile, ...] | None":
+    """Read strict native-runner profiles through application config precedence."""
+    from .validation_runners import parse_validation_runner_profiles
+
+    section = _adversarial_verification_section(config_path, repo_name)
+    if "runner_profiles" not in section:
+        return None
+    return parse_validation_runner_profiles(section["runner_profiles"])
 
 
 def get_github_action_log_max_length_from_config(

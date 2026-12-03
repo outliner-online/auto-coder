@@ -76,7 +76,7 @@ from .controller_git_identity import resolve_controller_git_identity
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
 from .deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStateError, DeferredPRValidationStore, deferred_validation_policy_identity
 from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
-from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, publish_review_changes, resume_pending_review_publication
+from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, publish_review_changes, published_review_correction_for_head, resume_pending_review_publication
 from .effective_decision_application import (
     HANDOFF_DISPATCHED,
     HANDOFF_PENDING,
@@ -117,7 +117,7 @@ from .fix_to_pass_tests_runner import run_local_tests
 from .git_branch import branch_context, git_checkout_branch, git_commit_with_retry
 from .git_commit import commit_and_push_changes, git_push, save_commit_failure_history
 from .git_info import get_commit_log
-from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity
+from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity, resolve_reviewer_mutation_credential, strip_review_attachment_note
 from .github_pending_work import WorkIdentity, get_pending_work_store
 from .github_request_governor import GitHubRequestDeferred
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -215,6 +215,9 @@ from .two_tier_pr_gate import TwoTierPrGate
 from .util.github_action import _create_github_action_log_summary
 from .util.github_request_outcome import GitHubRequestError
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, CommandResult, bind_command_execution_cwd, get_pr_author_login, is_same_github_login, log_action, reset_command_execution_cwd
+from .validation_runners import verification_metadata_from_exception
+from .verification_reporting import verification_trace_facts
+from .worktree_utils import WorkspaceHandoffError
 
 logger = get_logger(__name__)
 cmd = CommandExecutor()
@@ -2636,12 +2639,14 @@ class CloudReviewRepairResult(list[str]):
         acknowledged_no_actionable_feedback: bool = False,
         completed_no_actionable_feedback: bool = False,
         settled_no_actionable_feedback: bool = False,
+        no_pending_feedback: bool = False,
     ) -> None:
         super().__init__(values)
         self.diagnostic_reason = diagnostic_reason
         self.acknowledged_no_actionable_feedback = acknowledged_no_actionable_feedback
         self.completed_no_actionable_feedback = completed_no_actionable_feedback
         self.settled_no_actionable_feedback = settled_no_actionable_feedback
+        self.no_pending_feedback = no_pending_feedback
         self.wait_reason = wait_reason
         self.delivered = delivered
         self.deferred = deferred
@@ -6249,7 +6254,7 @@ def _dispatch_confirmed_effective_correction(
     return result, facts
 
 
-def _pin_retained_review_publisher(repo_name: str, pr_number: int, head_sha: str, result: Optional[AdversarialValidationResult] = None) -> Optional[ReviewerAppIdentity]:
+def _pin_retained_review_publisher(repo_name: str, pr_number: int, head_sha: str, result: Optional[AdversarialValidationResult] = None, *, bind: bool = True) -> Optional[ReviewerAppIdentity]:
     """Keep an ordinary pending review bound to its producing App."""
     store = EffectiveDecisionStore(repo_name)
     retained = store.load(pr_number)
@@ -6270,7 +6275,10 @@ def _pin_retained_review_publisher(repo_name: str, pr_number: int, head_sha: str
         raise DecisionRetentionError("Retained ordinary publisher identity is unavailable") from exc
     if type(identity.app_id) is not int or identity.app_id <= 0 or not isinstance(identity.login, str) or not identity.login.strip():
         raise DecisionRetentionError("Retained ordinary publisher identity is unavailable")
-    store.pin_publication_publisher(retained, identity.app_id)
+    if bind:
+        store.pin_publication_publisher(retained, identity.app_id)
+    elif type(retained.publication_publisher_app_id) is not int or retained.publication_publisher_app_id not in (0, identity.app_id):
+        raise DecisionRetentionError("Retained ordinary publisher identity changed")
     return identity
 
 
@@ -6280,26 +6288,43 @@ def _pr_automation_new_effect_refusal(github_client: Any, repo_name: str, pr_num
 
 
 def _publish_effective_review(repo_name: str, pr_number: int, head_sha: str, result: AdversarialValidationResult, authority: Optional[ApprovalAuthority], *, github_client: Any = None) -> Any:
-    """Publish the effective review; an approval carries its last pre-send authority check."""
+    """Publish the review and retain uncertainty only after a possible send."""
+    store = EffectiveDecisionStore(repo_name)
+    before = store.load(pr_number)
     publisher = _pin_retained_review_publisher(repo_name, pr_number, head_sha, result)
+    pinned = store.load(pr_number) if publisher is not None else None
+    fresh_binding = (
+        before is not None
+        and pinned is not None
+        and before.publication_producer == pinned.publication_producer
+        and type(before.publication_identity_version) is int
+        and before.publication_identity_version == 1
+        and type(before.publication_publisher_app_id) is int
+        and before.publication_publisher_app_id == 0
+    )
     client = github_client or _controller_feedback_client.get() or GitHubClient.get_instance()
 
     def new_effect_authorizer() -> str:
         return _pr_automation_new_effect_refusal(client, repo_name, pr_number)
 
-    if authority is None:
-        if publisher is None:
-            return publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=new_effect_authorizer)
-        return publish_adversarial_review(repo_name, pr_number, head_sha, result, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
     with contextlib.ExitStack() as ordering:
-        if result.allows_auto_merge:
-            # An APPROVE can be sent: hold the accepted-state lifecycle's transition fence from the
-            # authority check through transmission, so a newly accepted finding either precedes
-            # (and refuses) the approval or follows it.
+        if authority is not None and result.allows_auto_merge:
+            # Keep accepted-state transitions ordered with the final APPROVE check.
             ordering.enter_context(authority.transition_fence())
-        if publisher is None:
-            return publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, new_effect_authorizer=new_effect_authorizer)
-        return publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
+        if authority is None:
+            if publisher is None:
+                publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, new_effect_authorizer=new_effect_authorizer)
+            else:
+                publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
+        elif publisher is None:
+            publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, new_effect_authorizer=new_effect_authorizer)
+        else:
+            publication = publish_adversarial_review(repo_name, pr_number, head_sha, result, approval_authority=authority, expected_publisher=publisher, new_effect_authorizer=new_effect_authorizer)
+        if fresh_binding and publication.success is False and publication.definitely_not_sent is True:
+            assert pinned is not None
+            store.release_untransmitted_publisher(pinned)
+            logger.bind(repository=repo_name, target=str(pr_number), attempt_id=result.attempt_id, head_sha=head_sha).info("Released a fresh ordinary publisher binding after a confirmed pre-send failure")
+        return publication
 
 
 def _authentic_root_threads(repo_name: str, state: ClaimedReviewThreadGateState) -> Sequence[ClaimedReviewThread]:
@@ -6544,6 +6569,27 @@ def _reconcile_deferred_validation_publication(
     return False
 
 
+def _published_reviewer_correction_applies(github_client: Any, repo_name: str, pr_data: dict) -> bool:
+    """Bind a confirmed correction to this live candidate for review admission only."""
+    pr_number = int(pr_data["number"])
+    expected_head = pr_data.get("head") or {}
+    expected_base = pr_data.get("base") or {}
+    # Ordinary receipt waits without our own publication need no additional
+    # GitHub observation and must preserve their existing routing diagnostics.
+    record = published_review_correction_for_head(
+        repository=repo_name,
+        pr_number=pr_number,
+        head_ref=expected_head.get("ref", ""),
+        head_sha=expected_head.get("sha", ""),
+        root=lambda: _pr_validation_repository_cwd(repo_name),
+    )
+    if record is None:
+        return False
+    current = _strict_pull_request_target(github_client, repo_name, pr_number)
+    head = current["head"]
+    return current.get("number") == pr_number and (head.get("repo") or {}).get("full_name") == repo_name and (head.get("sha"), head.get("ref"), current["base"].get("sha")) == (expected_head.get("sha"), expected_head.get("ref"), expected_base.get("sha"))
+
+
 def _coordinate_pr_review(
     github_client: Any,
     repo_name: str,
@@ -6660,6 +6706,7 @@ def _coordinate_pr_review(
     acknowledged_repair_threads: Tuple[ReviewThread, ...] = ()
     completed_repair_threads: Tuple[ReviewThread, ...] = ()
     settled_repair_threads: Tuple[ReviewThread, ...] = ()
+    published_reviewer_repair_threads: Tuple[ReviewThread, ...] = ()
     current_head_unreviewed = False
     reviewer_login = ""
     claimed_review_threads: Sequence[Any] = ()
@@ -6820,6 +6867,23 @@ def _coordinate_pr_review(
                         # Current native task settlement permits examination of this
                         # head without claiming discarded historical work completed.
                         settled_repair_threads = repair_threads
+                    if (
+                        current_head_unreviewed
+                        and not force_admission_eligible
+                        and not pending_provenance
+                        and not (acknowledged_repair_threads or completed_repair_threads or settled_repair_threads)
+                        and repair_result.deferred
+                        and not repair_result.delivered
+                        and not repair_result.wait_reason
+                        and repair_result.no_pending_feedback
+                        and all(not thread.is_resolved and not thread.comments_truncated and thread.comments for thread in repair_threads)
+                    ):
+                        try:
+                            if _published_reviewer_correction_applies(github_client, repo_name, pr_data):
+                                published_reviewer_repair_threads = repair_threads
+                        except Exception as exc:
+                            _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, f"published reviewer correction evidence is unavailable: {exc}")
+                            return actions
                     if repair_result.deferred and processing_status is not None:
                         processing_status.error = None
                         processing_status.outcome = PRProcessingOutcome.DEFERRED
@@ -6836,7 +6900,7 @@ def _coordinate_pr_review(
                     if repair_result.local_phase in {"completed_no_change", "awaiting_validation"} and adv_enabled:
                         _verify_pending_local_correction(github_client, repo_name, pr_data, config, actions, processing_status, retry_failed=force_adversarial_validation)
                         return actions
-            if not force_admission_eligible and not acknowledged_repair_threads and not completed_repair_threads and not settled_repair_threads:
+            if not force_admission_eligible and not acknowledged_repair_threads and not completed_repair_threads and not settled_repair_threads and not published_reviewer_repair_threads:
                 return actions
             if completed_repair_threads:
                 actions.append(f"Continuing to first current-head adversarial validation for PR #{pr_number} after completed cloud review repairs; ordinary unresolved threads remain merge blockers")
@@ -6862,6 +6926,19 @@ def _coordinate_pr_review(
                         "effect": "settled-cloud-task-reassessment",
                         "examined_head": head_sha_for_gate,
                         "blocking_thread_ids": [thread.id for thread in settled_repair_threads],
+                    },
+                )
+            elif published_reviewer_repair_threads:
+                actions.append(f"Continuing to independent current-head validation for PR #{pr_number} after a published reviewer correction; ordinary unresolved threads remain merge blockers")
+                _record_pr_stage(
+                    pr_number,
+                    "pr.review-thread-gate",
+                    f"pr#{pr_number} review-thread gate",
+                    Outcome.DEFERRED,
+                    {
+                        "effect": "published-reviewer-correction-reassessment",
+                        "examined_head": head_sha_for_gate,
+                        "blocking_thread_ids": [thread.id for thread in published_reviewer_repair_threads],
                     },
                 )
             elif acknowledged_repair_threads:
@@ -7083,6 +7160,8 @@ def _coordinate_pr_review(
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged completed repairs; ordinary unresolved threads remain merge blockers")
                     elif settled_repair_threads and post_codex_thread_state.blocking_unresolved == settled_repair_threads:
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged retained historical feedback; ordinary unresolved threads remain merge blockers")
+                    elif published_reviewer_repair_threads and post_codex_thread_state.blocking_unresolved == published_reviewer_repair_threads:
+                        actions.append(f"Continuing to independent current-head validation for PR #{pr_number} after Codex review confirmed unchanged discussion of a published reviewer correction; ordinary unresolved threads remain merge blockers")
                     elif acknowledged_repair_threads and post_codex_thread_state.blocking_unresolved == acknowledged_repair_threads:
                         actions.append(f"Continuing to current-head adversarial validation for PR #{pr_number} after Codex review confirmed unchanged acknowledged repairs; ordinary unresolved threads remain merge blockers")
                     else:
@@ -7412,6 +7491,7 @@ def _coordinate_pr_review(
                 review_policy_identity = _pr_adversarial_policy_identity(config, thread_gate_enabled)
                 review_related_issue_membership = _pr_adversarial_linked_issue_membership(repo_name, pr_data, adversarial_eligibility.issue_numbers)
                 active_review_id: Optional[str] = None
+                observed_validation_result: Optional[AdversarialValidationResult] = None
                 closure_input: Optional[ReviewExecutionInput] = None
                 closure_inputs: Optional[TwoTierGateInputs] = None
                 closure_gate: Optional[TwoTierPrGate] = None
@@ -7440,7 +7520,13 @@ def _coordinate_pr_review(
                         fresh_ordinary_result = True
                         proposal_context_identity = deferred_result.context_identity
                         actions.append(f"Resuming retained adversarial-validation attempt {attempt.sequence} for PR #{pr_number} without another reviewer")
-                        _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.DEFERRED, {"effect": "validation-result-resumed", "attempt_id": attempt.attempt_id, "attempt_sequence": attempt.sequence, "examined_head": head_sha})
+                        _record_pr_stage(
+                            pr_number,
+                            "pr.adversarial-validation",
+                            f"pr#{pr_number} adversarial validation",
+                            Outcome.DEFERRED,
+                            {"effect": "validation-result-resumed", "attempt_id": attempt.attempt_id, "attempt_sequence": attempt.sequence, "examined_head": head_sha, **verification_trace_facts(val_result)},
+                        )
                     elif retained_reuse is not None:
                         # The accepted closure's own ordinary result is consumed without a reviewer.
                         val_result = restore_ordinary_result(retained_reuse)
@@ -7499,6 +7585,7 @@ def _coordinate_pr_review(
                                             refresh_ci_status=lambda: _refresh_adversarial_ci_status(repo_name, pr_data, config, github_client),
                                             closure_input=closure_input,
                                         )
+                                        observed_validation_result = val_result
                                         assert_review_workspace_unchanged()
                                 except ReviewChangesProduced as changes:
                                     # The editing invocation cannot approve its output.
@@ -7506,16 +7593,28 @@ def _coordinate_pr_review(
                                     # a candidate for fresh independent validation.
                                     ReviewerSessionRegistry().invalidate_transport_for_pr(repo_name, pr_number)
                                     runtime.active_attempt_status = "INCONCLUSIVE"
+                                    receipt = verification_metadata_from_exception(changes)
+                                    if receipt is None and observed_validation_result is not None:
+                                        receipt = observed_validation_result.verification_execution
+                                    source_change_result = AdversarialValidationResult(
+                                        result="INCONCLUSIVE",
+                                        attempt_id=attempt.attempt_id,
+                                        attempt_sequence=attempt.sequence,
+                                        summary=changes.refusal_reason or "Reviewer produced source changes requiring independent validation",
+                                        diagnostic_category="reviewer_correction_refused" if changes.correction_basis is None else "reviewer_source_changes",
+                                        verification_execution=replace(receipt, verification_phase="evidence_verification") if receipt is not None else None,
+                                        ci_review_evidence_history=getattr(changes, "ci_review_evidence_history", ()) or (observed_validation_result.ci_review_evidence_history if observed_validation_result is not None else ()),
+                                    )
+                                    observed_validation_result = source_change_result
                                     if active_review_id:
-                                        finish_executed_review(
-                                            active_review_id,
-                                            review_target,
-                                            AdversarialValidationResult(
-                                                result="INCONCLUSIVE",
-                                                summary=changes.refusal_reason or "Reviewer produced source changes requiring independent validation",
-                                                diagnostic_category="reviewer_correction_refused" if changes.correction_basis is None else "reviewer_source_changes",
-                                            ),
-                                        )
+                                        finish_executed_review(active_review_id, review_target, source_change_result)
+                                    _record_pr_stage(
+                                        pr_number,
+                                        "pr.adversarial-validation",
+                                        f"pr#{pr_number} adversarial validation",
+                                        Outcome.BLOCKED,
+                                        {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "phase": "source-verification", "diagnostic_category": source_change_result.diagnostic_category, **verification_trace_facts(source_change_result)},
+                                    )
                                     correction = publish_review_changes(
                                         source_snapshot,
                                         repository=repo_name,
@@ -7541,11 +7640,18 @@ def _coordinate_pr_review(
                     if processing_status is not None:
                         processing_status.error = str(e)
                         processing_status.outcome = PRProcessingOutcome.FAILED
+                    receipt = verification_metadata_from_exception(e)
+                    if receipt is None and observed_validation_result is not None:
+                        receipt = observed_validation_result.verification_execution
+                        if receipt is not None:
+                            receipt = replace(receipt, verification_phase="evidence_verification" if isinstance(e, (WorkspaceHandoffError, ReviewChangesProduced)) else "controller")
                     val_result = AdversarialValidationResult(
                         result="ERROR",
-                        summary="Adversarial validation execution failed; see the structured interaction log for details",
-                        diagnostic_category="validation_execution_error",
+                        summary="Adversarial validation failed after verification; observed process facts are retained" if receipt is not None else "Adversarial validation execution failed; see the structured interaction log for details",
+                        diagnostic_category="verification_evidence_rejected" if receipt is not None and receipt.verification_phase == "evidence_verification" else "validation_execution_error",
                         diagnostic_reason=type(e).__name__,
+                        verification_execution=receipt,
+                        ci_review_evidence_history=getattr(e, "ci_review_evidence_history", ()) or (observed_validation_result.ci_review_evidence_history if observed_validation_result is not None else ()),
                     )
 
                 val_result.attempt_id = attempt.attempt_id
@@ -7895,7 +8001,7 @@ def _coordinate_pr_review(
                         # lost; record it as pending until reconciliation (below)
                         # observes the actual durable outcome, rather than
                         # asserting a confirmed publication that may not exist.
-                        record_effect(review_target, active_review_id, "pending", {"phase": "publication", "reason": publication.reason})
+                        record_effect(review_target, active_review_id, "pending", {"phase": "publication", "reason": publication.reason, "definitely_not_sent": publication.definitely_not_sent is True})
                         publication_confirmed, reconciliation_error = _reconcile_failed_adversarial_publication(
                             github_client,
                             repo_name,
@@ -7928,14 +8034,20 @@ def _coordinate_pr_review(
                             reconciliation_suffix = f"; reconciliation failed: {reconciliation_error}" if reconciliation_error else ""
                             actions.append(f"Adversarial review publication blocked PR #{pr_number}: {publication.reason}{reconciliation_suffix}")
                             logger.warning(f"Adversarial review publication blocked PR #{pr_number}: {publication.reason}{reconciliation_suffix}")
-                            _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.FAILED, {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "reason": publication.reason, "phase": "publication"})
+                            _record_pr_stage(
+                                pr_number,
+                                "pr.adversarial-validation",
+                                f"pr#{pr_number} adversarial validation",
+                                Outcome.FAILED,
+                                {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "reason": publication.reason, "phase": "publication", "definitely_not_sent": publication.definitely_not_sent is True, **verification_trace_facts(val_result)},
+                            )
                             # An ordinary publication failure must not erase the
                             # already-retained semantic review report (REQ-006).
                             record_effect(
                                 review_target,
                                 active_review_id,
                                 "unknown" if reconciliation_error else "failed",
-                                {"phase": "reconciliation", "reason": publication.reason, "reconciliation_error": reconciliation_error},
+                                {"phase": "reconciliation", "reason": publication.reason, "reconciliation_error": reconciliation_error, "definitely_not_sent": publication.definitely_not_sent is True},
                             )
                             return actions
                     else:
@@ -7974,7 +8086,7 @@ def _coordinate_pr_review(
             elif val_result.needs_fix:
                 actions.append(f"Adversarial validation failed for PR #{pr_number}: {len(val_result.findings)} specification violation(s) found")
                 logger.warning(f"PR #{pr_number} failed adversarial validation: {val_result.summary}")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "findings": len(val_result.findings), "reason": "needs_fix"})
+                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "findings": len(val_result.findings), "reason": "needs_fix", **verification_trace_facts(val_result)})
                 if not new_work_allowed():
                     actions.append(f"Deferred adversarial correction feedback for PR #{pr_number}: graceful shutdown is draining")
                     _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.DEFERRED, {"effect": "adversarial-fix-feedback", "reason": "graceful shutdown is draining"})
@@ -8009,7 +8121,7 @@ def _coordinate_pr_review(
             elif val_result.needs_tests:
                 actions.append(f"Adversarial validation requested focused regression protection for PR #{pr_number}: {len(val_result.open_test_oracle_gaps)} material test-oracle gap(s)")
                 logger.warning(f"PR #{pr_number} has material test-oracle gaps: {val_result.summary}")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "test_oracle_gaps": len(val_result.open_test_oracle_gaps), "reason": "needs_tests"})
+                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "test_oracle_gaps": len(val_result.open_test_oracle_gaps), "reason": "needs_tests", **verification_trace_facts(val_result)})
                 if not new_work_allowed():
                     actions.append(f"Deferred adversarial test feedback for PR #{pr_number}: graceful shutdown is draining")
                     _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.DEFERRED, {"effect": "adversarial-test-feedback", "reason": "graceful shutdown is draining"})
@@ -8067,16 +8179,23 @@ def _coordinate_pr_review(
                         "diagnostic_reason": val_result.diagnostic_reason,
                         "review_disposition": (ReviewDisposition.RECONCILIATION_WAIT if effective_application is not None and effective_application.decision.next_action in {EffectiveNextAction.RECONCILIATION, EffectiveNextAction.CLOSURE_ACCEPTANCE} else ReviewDisposition.OPERATIONAL_FAILURE).value,
                         **({"retry_not_before_epoch": val_result.retry_not_before_epoch} if is_exhausted else {}),
+                        **verification_trace_facts(val_result),
                     },
                 )
                 return actions
             elif not val_result.allows_auto_merge:
                 actions.append(f"Automatic merge disabled for PR #{pr_number}: {len(val_result.specification_gaps)} unresolved specification gap(s) require human policy review")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"examined_head": head_sha, "reason": "unresolved specification gaps require human policy review", "specification_gaps": len(val_result.specification_gaps)})
+                _record_pr_stage(
+                    pr_number,
+                    "pr.adversarial-validation",
+                    f"pr#{pr_number} adversarial validation",
+                    Outcome.BLOCKED,
+                    {"examined_head": head_sha, "reason": "unresolved specification gaps require human policy review", "specification_gaps": len(val_result.specification_gaps), **verification_trace_facts(val_result)},
+                )
                 return actions
             else:
                 actions.append(f"Adversarial validation passed for PR #{pr_number}: {val_result.summary}")
-                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"examined_head": head_sha, "result": val_result.result, "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value})
+                _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"examined_head": head_sha, "result": val_result.result, "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value, **verification_trace_facts(val_result)})
                 actions.disposition = ReviewDisposition.REVIEW_VERIFIED
 
     # An ordinary PASS is convergence, not merge authority, when the
@@ -10255,7 +10374,7 @@ def _adversarial_feedback_belongs_to_report(body: str, validation_report: str, t
 def _adversarial_feedback_matches_request(body: str, requested_bodies: Set[str]) -> bool:
     """Match exact feedback before or after the reviewer appends its canonical identity."""
     original_body = re.sub(r"\n\nBlocker identity: `blk_[a-zA-Z0-9_-]+`$", "", body)
-    return body in requested_bodies or original_body in requested_bodies
+    return body in requested_bodies or original_body in requested_bodies or strip_review_attachment_note(original_body) in requested_bodies
 
 
 def _load_delivered_review_feedback(state_path: Path) -> set[str]:
@@ -11174,6 +11293,7 @@ def _deliver_cloud_review_thread_feedback(
             acknowledged_no_actionable_feedback=acknowledged_no_actionable_feedback,
             completed_no_actionable_feedback=completed_no_actionable_feedback,
             settled_no_actionable_feedback=settled_no_actionable_feedback,
+            no_pending_feedback=bool(unresolved_threads) and all(not thread.is_resolved and not thread.comments_truncated and thread.comments for thread in unresolved_threads) and not any(identity.startswith(prefix) for identity in indeterminate),
         )
 
     blocked = [(thread, comment, identity) for thread, comment, identity in pending if identity in indeterminate]
@@ -12130,8 +12250,27 @@ def _send_codex_cloud_error_feedback(
             if not guard.allowed:
                 actions.append(guard.reason)
                 return CodexCloudFeedbackResult(retryable=not guard.stopped, actions=tuple(actions), deferred=True)
+            continuation = None
             with _new_pr_correction_request(repo_name, pr_number, github_client):
-                resumed = client.continue_if_paused(task_id, **kwargs)
+                if callable(getattr(type(client), "continue_ci_repair", None)):
+
+                    def authorize_ci_recovery() -> bool:
+                        decision = _pr_automation_decision(github_client, repo_name, pr_number)
+                        if not decision.allowed or decision.head_sha != expected_head or target is None or github_client is None:
+                            return False
+                        current_pr = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+                        if not isinstance(current_pr, dict) or current_pr.get("state") != "open" or current_pr.get("merged") is True or current_pr.get("merged_at") is not None:
+                            return False
+                        if resolve_existing_pr_repair_target(repo_name, current_pr) != target:
+                            return False
+                        return not _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
+
+                    continuation = client.continue_ci_repair(task_id, recovery_effect_authorizer=authorize_ci_recovery, **kwargs)
+                    resumed = continuation.delivered
+                else:
+                    resumed = client.continue_if_paused(task_id, **kwargs)
+            if continuation is not None and continuation.reason:
+                actions.append(continuation.reason)
 
         if resumed:
             delivery_facts = {
@@ -12143,7 +12282,18 @@ def _send_codex_cloud_error_feedback(
                 "attempt_started": None,
                 "ci_success": False,
             }
-            _record_pr_stage(pr_number, "pr.ci-repair-request", f"pr#{pr_number} CI repair delivery", Outcome.ACCEPTED_HANDOFF, delivery_facts)
+            label = "CI repair delivery"
+            if continuation is not None:
+                delivery_facts.update(
+                    native_request_identity=continuation.logical_identity,
+                    new_request_sent=continuation.new_request_sent,
+                    recovery_of=continuation.recovery_of,
+                    failed_turn_id=continuation.failed_turn_id,
+                )
+                if continuation.recovery_of:
+                    delivery_facts["effect"] = "failed-execution-recovery"
+                    label = "CI failed-execution recovery"
+            _record_pr_stage(pr_number, "pr.ci-repair-request", f"pr#{pr_number} {label}", Outcome.ACCEPTED_HANDOFF, delivery_facts)
             get_trace_logger().log(
                 "Codex Cloud Feedback",
                 f"Confirmed continuation delivery to Codex Cloud task '{task_id}' for PR #{pr_number}",
@@ -12640,14 +12790,28 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
 def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> None:
     """Settle already-sent receipts without authorizing another mutation."""
     from .merge_operation_adapter import reconcile_approval, reconcile_merge
-    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .util.gh_cache import GitHubClient as SharedGitHubClient
+    from .util.gh_cache import get_ghapi_client
 
     store = get_merge_operation_store()
     identity = MergeOperationIdentity("https://api.github.com", repo_name, pr_number)
-    for effect_name, reconcile in ((EffectName.APPROVAL, reconcile_approval), (EffectName.MERGE, reconcile_merge)):
-        current = store.get(identity)
-        if current is not None and current.effect(effect_name).state is EffectState.DELIVERY_UNKNOWN:
-            reconcile(store, client.token, identity)
+    operational_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}) if isinstance(client, SharedGitHubClient) else get_ghapi_client(client.token)
+    current = store.get(identity)
+    if current is None:
+        return
+    if current.effect(EffectName.APPROVAL).state is EffectState.DELIVERY_UNKNOWN:
+        credential = resolve_reviewer_mutation_credential(repo_name)
+        reconcile_approval(
+            store,
+            credential.token,
+            identity,
+            reviewer_identity=credential.bot_login,
+            observation_api=operational_api,
+        )
+    current = store.get(identity)
+    if current is not None and current.effect(EffectName.MERGE).state is EffectState.DELIVERY_UNKNOWN:
+        reconcile_merge(store, client.token, identity, observation_api=operational_api)
 
 
 def _merge_pr(
@@ -12679,8 +12843,8 @@ def _merge_pr(
     the PR body using GitHub's linking keywords (closes, fixes, resolves,
     etc.). Historical provider sessions remain unchanged.
     """
-    from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, reconcile_approval, reconcile_merge
-    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, observe_required_approval, reconcile_approval, reconcile_merge
+    from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
 
     try:
         from auto_coder.util.gh_cache import GitHubClient as SharedGitHubClient
@@ -12776,33 +12940,104 @@ def _merge_pr(
         controller_identity = None
         if getattr(client, "_auth_provider", None) is not None:
             controller_identity = client.get_authenticated_controller_identity(repo_name)
-        needs_approval = _is_dependabot_pr(pr_info, controller_identity)
+        author_login = get_pr_author_login(pr_info)
+        approval_applicability = None if not author_login else _is_dependabot_pr(pr_info, controller_identity)
+        needs_approval = approval_applicability is True
         reviewer_identity = ""
-        if needs_approval:
+        reviewer_app_identity = None
+        if needs_approval or (controller_identity is not None and controller_identity.app_id is not None):
             try:
-                reviewer_identity = resolve_reviewer_app_identity(repo_name).login
+                reviewer_app_identity = resolve_reviewer_app_identity(repo_name)
+                reviewer_identity = reviewer_app_identity.login
             except Exception as e:
-                logger.warning(f"Could not resolve reviewer identity for auto-approval of PR #{pr_number}: {e}")
-            needs_approval = bool(reviewer_identity)
+                logger.warning(f"Could not resolve reviewer App identity before processing merge for PR #{pr_number}: {e}")
+                return False
+        if controller_identity is not None and reviewer_app_identity is not None and controller_identity.app_id == reviewer_app_identity.app_id:
+            logger.warning(f"Controller and reviewer roles use the same GitHub App for PR #{pr_number}; refusing merge")
+            return False
 
         def _authorize_new_merge_effect() -> None:
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
 
-        def _advance(effect_name: EffectName, attempt_fn, reconcile_fn) -> AdapterResult:
+        def _advance(
+            effect_name: EffectName,
+            attempt_fn,
+            reconcile_fn,
+            *,
+            expected_operation=None,
+            require_approval_complete: bool = False,
+        ) -> AdapterResult:
             current = store.get(identity)
             effect = current.effect(effect_name) if current is not None else None
-            if effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
-                return reconcile_fn(store, token, identity)
+            mutation_token = token
+            sender_binding = None
+            if effect_name is EffectName.APPROVAL:
+                reviewer_credential = resolve_reviewer_mutation_credential(repo_name)
+                if controller_identity is not None and controller_identity.app_id == reviewer_credential.app_id:
+                    raise RuntimeError("Controller and reviewer roles must use distinct GitHub Apps")
+                mutation_token = reviewer_credential.token
+                sender_binding = EffectSenderBinding(
+                    "reviewer",
+                    reviewer_credential.api_origin,
+                    reviewer_credential.repository,
+                    reviewer_credential.app_id,
+                    reviewer_credential.installation_id,
+                    reviewer_credential.bot_login,
+                )
+                if effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
+                    return reconcile_fn(
+                        store,
+                        mutation_token,
+                        identity,
+                        reviewer_identity=reviewer_credential.bot_login,
+                        observation_api=api,
+                    )
+            elif effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
+                return reconcile_fn(store, mutation_token, identity, observation_api=api)
             _authorize_new_merge_effect()
-            return attempt_fn(store, token, identity, new_effect_authorizer=_authorize_new_merge_effect)
+            if effect_name is EffectName.MERGE and isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
+                controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
+                mutation_token = controller_credential.token
+                if controller_credential.mode == "app":
+                    controller = client.get_authenticated_controller_identity(repo_name)
+                    if controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:
+                        raise RuntimeError("Controller App mutation identity is unavailable")
+                    sender_binding = EffectSenderBinding(
+                        "controller",
+                        controller_credential.api_origin,
+                        repo_name,
+                        controller_credential.app_id,
+                        controller_credential.installation_id,
+                        controller.login,
+                    )
+                elif controller_credential.mode != "personal":
+                    raise RuntimeError("Controller mutation credential mode is unavailable")
+            correlation = {}
+            if expected_operation is not None:
+                correlation = {
+                    "expected_generation": expected_operation.generation,
+                    "expected_head_sha": expected_operation.expected_head_sha,
+                }
+                if effect_name is EffectName.MERGE:
+                    correlation["require_approval_complete"] = require_approval_complete
+            return attempt_fn(
+                store,
+                mutation_token,
+                identity,
+                sender_binding=sender_binding,
+                **({"observation_api": api} if effect_name is EffectName.APPROVAL else {}),
+                new_effect_authorizer=_authorize_new_merge_effect,
+                **correlation,
+            )
 
         def _try_merge(method: str, target_head_sha: str) -> AdapterResult:
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
-            store.get_or_create(
+            retained_operation = store.get(identity)
+            operation = store.get_or_create(
                 identity,
                 expected_head_sha=target_head_sha,
                 merge_method=method,
@@ -12810,16 +13045,70 @@ def _merge_pr(
                 reviewer_identity=reviewer_identity,
                 needs_approval=needs_approval,
             )
+
+            def _confirms_invocation_effect(result: AdapterResult, effect_name: EffectName) -> bool:
+                """Accept completion only when it belongs to this invocation generation."""
+                if result.kind not in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED):
+                    return False
+                resolved = result.operation
+                if resolved.generation != operation.generation or resolved.expected_head_sha != operation.expected_head_sha:
+                    return False
+                effect = resolved.effect(effect_name)
+                if effect_name is EffectName.APPROVAL and effect.state is EffectState.NOT_NEEDED:
+                    return result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE and result.reason == "current_approval_observed"
+                receipt = effect.receipt
+                return effect.state is EffectState.CONFIRMED_COMPLETE and effect.generation == operation.generation and receipt is not None and receipt.target_head_sha == operation.expected_head_sha
+
+            if approval_applicability is None and retained_operation is not None and retained_operation.effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED and retained_operation.effect(EffectName.MERGE).state is not EffectState.CONFIRMED_COMPLETE:
+                return AdapterResult(
+                    AdapterOutcomeKind.INDETERMINATE,
+                    operation,
+                    reason="approval applicability is unavailable for retained legacy NOT_NEEDED state",
+                )
             if needs_approval:
-                approval_result = _advance(EffectName.APPROVAL, attempt_approval, reconcile_approval)
-                approval_state = approval_result.operation.effect(EffectName.APPROVAL).state
-                if approval_state not in (EffectState.NOT_NEEDED, EffectState.CONFIRMED_COMPLETE):
+                approval_effect = operation.effect(EffectName.APPROVAL)
+                if approval_effect.state is EffectState.NOT_NEEDED:
+                    reviewer_credential = resolve_reviewer_mutation_credential(repo_name)
+                    approval_result = observe_required_approval(
+                        store,
+                        reviewer_credential.token,
+                        identity,
+                        reviewer_credential.bot_login,
+                        observation_api=api,
+                    )
+                else:
+                    approval_result = _advance(
+                        EffectName.APPROVAL,
+                        attempt_approval,
+                        reconcile_approval,
+                        expected_operation=operation,
+                    )
+                if not _confirms_invocation_effect(approval_result, EffectName.APPROVAL):
+                    if approval_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED):
+                        return AdapterResult(
+                            AdapterOutcomeKind.SUPERSEDED,
+                            approval_result.operation,
+                            reason="uncorrelated_approval_completion",
+                        )
                     return approval_result
-            return _advance(EffectName.MERGE, attempt_merge, reconcile_merge)
+            merge_result = _advance(
+                EffectName.MERGE,
+                attempt_merge,
+                reconcile_merge,
+                expected_operation=operation,
+                require_approval_complete=needs_approval,
+            )
+            if merge_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and not _confirms_invocation_effect(merge_result, EffectName.MERGE):
+                return AdapterResult(
+                    AdapterOutcomeKind.SUPERSEDED,
+                    merge_result.operation,
+                    reason="uncorrelated_merge_completion",
+                )
+            return merge_result
 
         result = _try_merge(config.MERGE_METHOD.replace("--", ""), head_sha)
 
-        if result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
+        if result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
             return _finalize_merge_success(repo_name, pr_number, config.MERGE_METHOD, client)
 
         approval_effect = result.operation.effect(EffectName.APPROVAL)
@@ -12926,7 +13215,7 @@ def _handle_definitive_merge_rejection(
             for alt in [m for m in ["--squash", "--merge", "--rebase"] if m != selected and m in allowed]:
                 store.manual_reset_effect(identity, EffectName.MERGE)
                 alt_result = try_merge(alt.replace("--", ""), head_sha)
-                if alt_result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
+                if alt_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and alt_result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
                     return _finalize_merge_success(repo_name, pr_number, alt, client)
             log_action(f"Failed to merge PR #{pr_number} with any currently allowed merge method", False, "Merge API failed")
             _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.FAILED, {"examined_head": head_sha, "reason": "no allowed alternate merge method succeeded"})

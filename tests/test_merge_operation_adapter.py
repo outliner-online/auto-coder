@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -27,6 +27,7 @@ from auto_coder.merge_operation_state import (
     ConfirmationSource,
     EffectName,
     EffectReceipt,
+    EffectSenderBinding,
     EffectState,
     MergeOperationIdentity,
     MergeOperationStore,
@@ -103,6 +104,69 @@ def create_operation(store: MergeOperationStore, identity: MergeOperationIdentit
         reviewer_identity=reviewer_identity,
         needs_approval=needs_approval,
     )
+
+
+def reviewer_binding(identity: MergeOperationIdentity) -> EffectSenderBinding:
+    return EffectSenderBinding("reviewer", identity.api_origin, identity.repository, 101, 202, "auto-coder[bot]")
+
+
+@pytest.mark.parametrize("login", ["", "another-app[bot]"])
+def test_app_bound_approval_requires_exact_response_author(tmp_path, login):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+    response = approval_review(10, login, "APPROVED", "deadbeef")
+    handler, calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(200, json=[], request=request),
+        on_create_review=lambda request: httpx.Response(200, json=response, request=request),
+    )
+
+    with wired(governor, handler):
+        result = attempt_approval(store, "reviewer-token", identity, sender_binding=reviewer_binding(identity))
+
+    assert result.kind is AdapterOutcomeKind.INDETERMINATE
+    effect = store.get(identity).effect(EffectName.APPROVAL)
+    assert effect.state is EffectState.DELIVERY_UNKNOWN
+    assert effect.receipt is None
+    assert effect.sender_binding == reviewer_binding(identity).canonical()
+    assert len(calls["create_review"]) == 1
+
+
+def test_approval_reads_use_operational_api_while_mutation_uses_reviewer_token(tmp_path):
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+    operational_api = MagicMock()
+    operational_api.pulls.list_reviews.return_value = []
+    reviewer_api = MagicMock()
+    reviewer_api.pulls.create_review.return_value = approval_review(
+        10,
+        "auto-coder[bot]",
+        "APPROVED",
+        "deadbeef",
+    )
+
+    with patch.object(
+        merge_operation_adapter,
+        "get_ghapi_client",
+        return_value=reviewer_api,
+    ) as mutation_client:
+        result = attempt_approval(
+            store,
+            "reviewer-token",
+            identity,
+            sender_binding=reviewer_binding(identity),
+            observation_api=operational_api,
+        )
+
+    assert result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    operational_api.pulls.list_reviews.assert_called_once()
+    operational_api.pulls.create_review.assert_not_called()
+    mutation_client.assert_called_once_with("reviewer-token")
+    reviewer_api.pulls.list_reviews.assert_not_called()
+    reviewer_api.pulls.create_review.assert_called_once()
 
 
 def routing_handler(*, on_list_reviews=None, on_create_review=None, on_merge=None, on_get_pr=None):
@@ -326,6 +390,51 @@ def test_as003_lost_approval_response_is_reconciled_without_reposting(tmp_path):
         after_dismiss = attempt_approval(reopened, "token", identity)
     assert after_dismiss.kind is AdapterOutcomeKind.ALREADY_SATISFIED
     assert len(calls_ok["create_review"]) == 0
+
+
+def test_approval_reconciliation_uses_current_authenticated_reviewer(tmp_path):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+
+    def failing_create_review(request):
+        raise httpx.RemoteProtocolError("peer closed connection")
+
+    initial, _calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(200, json=[], request=request),
+        on_create_review=failing_create_review,
+    )
+    with wired(governor, initial):
+        attempt_approval(store, "old-token", identity)
+
+    visible, calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(
+            200,
+            json=[approval_review(9, "current-reviewer[bot]", "APPROVED", "deadbeef")],
+            request=request,
+        )
+    )
+    with wired(governor, visible):
+        unresolved = reconcile_approval(
+            store,
+            "current-reviewer-token",
+            identity,
+            reviewer_identity="different-reviewer[bot]",
+        )
+    assert unresolved.kind is AdapterOutcomeKind.INDETERMINATE
+    assert store.get(identity).effect(EffectName.APPROVAL).state is EffectState.DELIVERY_UNKNOWN
+
+    with wired(governor, visible):
+        resolved = reconcile_approval(
+            store,
+            "current-reviewer-token",
+            identity,
+            reviewer_identity="current-reviewer[bot]",
+        )
+    assert resolved.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    assert len(calls["create_review"]) == 0
 
 
 # --------------------------------------------------------------------------
@@ -562,6 +671,112 @@ def test_as006_duplicate_terminal_result_does_not_corrupt_state(tmp_path):
     assert stale_result is False
     assert store.get(identity).effect(EffectName.MERGE).state is EffectState.NOT_ATTEMPTED
     assert store.get(identity).expected_head_sha == "newhead"
+
+
+@pytest.mark.parametrize("effect_name", [EffectName.APPROVAL, EffectName.MERGE])
+def test_late_http_success_is_historical_only_after_head_advance(tmp_path, effect_name):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity, needs_approval=effect_name is EffectName.APPROVAL)
+
+    def advance_head(request):
+        store.get_or_create(
+            identity,
+            expected_head_sha="newhead",
+            merge_method="squash",
+            approval_credential_role="bot-credential",
+            reviewer_identity=REVIEWER,
+            needs_approval=effect_name is EffectName.APPROVAL,
+        )
+        if effect_name is EffectName.APPROVAL:
+            return httpx.Response(
+                200,
+                json=approval_review(41, REVIEWER, "APPROVED", "deadbeef"),
+                request=request,
+            )
+        return httpx.Response(200, json={"merged": True, "sha": "old-merge"}, request=request)
+
+    handler, calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(200, json=[], request=request),
+        on_create_review=advance_head,
+        on_merge=advance_head,
+    )
+    with wired(governor, handler):
+        result = attempt_approval(store, "token", identity) if effect_name is EffectName.APPROVAL else attempt_merge(store, "token", identity)
+
+    assert result.kind is AdapterOutcomeKind.SUPERSEDED
+    active = store.get(identity)
+    assert active.expected_head_sha == "newhead"
+    assert active.effect(effect_name).state is EffectState.NOT_ATTEMPTED
+    assert len(calls["create_review"] if effect_name is EffectName.APPROVAL else calls["merge"]) == 1
+    clock.advance(2)
+
+    current_handler, _current_calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(
+            200,
+            json=[approval_review(43, REVIEWER, "APPROVED", "newhead")] if effect_name is EffectName.APPROVAL else [],
+            request=request,
+        ),
+        on_merge=lambda request: httpx.Response(200, json={"merged": True, "sha": "new-merge"}, request=request),
+    )
+    with wired(governor, current_handler):
+        current_result = attempt_approval(store, "token", identity) if effect_name is EffectName.APPROVAL else attempt_merge(store, "token", identity)
+    assert current_result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    assert store.get(identity).effect(effect_name).state is EffectState.CONFIRMED_COMPLETE
+
+
+def test_late_reconciliation_observation_is_historical_only(tmp_path):
+    clock = Clock()
+    governor = make_governor(tmp_path, clock)
+    store = make_store(tmp_path)
+    identity = make_identity()
+    create_operation(store, identity)
+    reservation = store.reserve_attempt(identity, EffectName.APPROVAL)
+    store.record_delivery_unknown(
+        identity,
+        EffectName.APPROVAL,
+        reservation.attempt_id,
+        reservation.generation,
+        detail="lost response",
+    )
+
+    def advance_during_read(request, page):
+        store.get_or_create(
+            identity,
+            expected_head_sha="newhead",
+            merge_method="squash",
+            approval_credential_role="bot-credential",
+            reviewer_identity=REVIEWER,
+            needs_approval=True,
+        )
+        return httpx.Response(
+            200,
+            json=[approval_review(42, REVIEWER, "APPROVED", "deadbeef")],
+            request=request,
+        )
+
+    handler, _calls = routing_handler(on_list_reviews=advance_during_read)
+    with wired(governor, handler):
+        result = reconcile_approval(store, "token", identity)
+
+    assert result.kind is AdapterOutcomeKind.SUPERSEDED
+    active = store.get(identity)
+    assert active.expected_head_sha == "newhead"
+    assert active.effect(EffectName.APPROVAL).state is EffectState.NOT_ATTEMPTED
+
+    current_handler, _current_calls = routing_handler(
+        on_list_reviews=lambda request, page: httpx.Response(
+            200,
+            json=[approval_review(44, REVIEWER, "APPROVED", "newhead")],
+            request=request,
+        )
+    )
+    with wired(governor, current_handler):
+        current_result = attempt_approval(store, "token", identity)
+    assert current_result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE
+    assert store.get(identity).effect(EffectName.APPROVAL).state is EffectState.CONFIRMED_COMPLETE
 
 
 def test_review_list_page_size_constant_matches_default(tmp_path):

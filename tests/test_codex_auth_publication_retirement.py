@@ -60,17 +60,16 @@ def test_legacy_config_cannot_read_or_publish_codex_auth_during_startup(monkeypa
     monkeypatch.setattr("auto_coder.cli_commands_main.setup_logger", lambda **kwargs: None)
     monkeypatch.setattr("auto_coder.cli_commands_main.setup_progress_footer_logging", lambda: None)
     monkeypatch.setattr("auto_coder.cli_commands_main.start_health_monitoring", lambda: None)
-    monkeypatch.setattr("auto_coder.cli_commands_main.get_github_token_or_fail", lambda _token: "ordinary-token")
     monkeypatch.setattr("auto_coder.cli_commands_main.check_backend_prerequisites", lambda _backends: None)
     monkeypatch.setattr("auto_coder.cli_commands_main.ensure_test_script_or_fail", lambda: None)
     monkeypatch.setattr("auto_coder.cli_commands_main.print_configuration_summary", lambda *args: None)
-    monkeypatch.setattr("auto_coder.cli_commands_main.GitHubClient.get_instance", stop_after_github_initialization)
+    monkeypatch.setattr("auto_coder.cli_commands_main.create_controller_client", stop_after_github_initialization)
 
     result = CliRunner().invoke(process_issues, ["--repo", "owner/name"])
 
     assert isinstance(result.exception, RuntimeError)
     assert str(result.exception) == "ordinary-github-initialized"
-    assert initialized == [(("ordinary-token",), {"disable_labels": False})]
+    assert initialized == [(("owner/name",), {"provided_token": None, "disable_labels": False})]
     assert auth_reads == []
     assert sent == []
     assert read_bytes(auth_path) == original
