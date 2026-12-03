@@ -10,3 +10,11 @@ An operator must explicitly configure `AUTO_CODER_ENABLE_MCP_ISSUE_GUIDANCE_CORR
 4. Only `SAVED` with a verified GitHub body hash is publication. Read the saved Issue back and perform a fresh independent re-review. A proposal, connection receipt, successful model call, or attempted PATCH is not completion.
 
 Identical submission keys are scoped to the same principal, MCP client and fixed worker target. Conflicting requests, stale snapshots, mismatched digests, and unscoped status reads are rejected. If the PATCH may have been sent but cannot be verified, the worker reports `UNKNOWN` and will not issue a second PATCH or accept a competing write for that Issue. Read GitHub and reconcile before any manual correction. Neither the model response nor the incoming Markdown is executed as code. The worker uses a fresh configured read-only Issue-model invocation, not the review's conversation or a resumed coding session.
+
+An explicitly authorized [Release maintenance worker](release-maintenance-startup.md)
+can serve one pinned correction while all normal automation is suspended. Only
+the guidance request/publish readiness check accepts its distinct maintenance
+READY observation; ordinary reevaluation still requires daemon-serving readiness.
+The operation ID, Issue/body version, findings digest and authorization expiry
+must match the local operator grant, in addition to the existing authenticated
+principal, target, worker and publication checks. No legacy queue is polled.

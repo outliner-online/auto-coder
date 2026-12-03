@@ -25,16 +25,19 @@ class WorkerIssueGuidance:
     def __init__(self, bridge: WorkerManagementBridge) -> None:
         self.bridge = bridge
         self.repository = bridge.identity.repository
+        self.authorization = getattr(bridge, "guidance_authorization", None)
         self.enabled = os.environ.get("AUTO_CODER_ENABLE_MCP_ISSUE_GUIDANCE_CORRECTION") == "1"
         self.stopping = False
         self.task: asyncio.Task[None] | None = None
-        self.queue = CorrectionQueue(bridge.identity.runtime_root, self._read, self._write, self._generate, self._can_write)
+        self.queue = CorrectionQueue(getattr(bridge, "guidance_root", bridge.identity.runtime_root), self._read, self._write, self._generate, self._can_write)
         self._register()
 
     def _can_write(self) -> bool:
-        return self.enabled and not self.stopping and not self.bridge.engine.is_draining
+        return self.enabled and not self.stopping and not self.bridge.engine.is_draining and (self.authorization is None or self.authorization.permits({"operation_id": self.authorization.operation_id}))
 
     def _read(self, number: int) -> IssueSnapshot:
+        if self.authorization is not None and number != self.authorization.issue_number:
+            raise ValueError("outside maintenance authorization")
         owner, repo = self.repository.split("/")
         # Force a GitHub read, including when status is read back after an
         # ambiguous PATCH. A cached body is never a publication receipt.
@@ -50,6 +53,8 @@ class WorkerIssueGuidance:
         return IssueSnapshot(number, body, updated, allowed and standalone)
 
     def _write(self, number: int, body: str) -> None:
+        if self.authorization is not None and (number != self.authorization.issue_number or not self._can_write()):
+            raise ValueError("outside maintenance authorization")
         owner, repo = self.repository.split("/")
         github = self.bridge.engine.github
         api = github.api_for(self.repository, required_permissions={"issues": "write"}, subsystem="issue-guidance-correction")
@@ -70,7 +75,8 @@ class WorkerIssueGuidance:
 
     def _target_matches(self, data: dict[str, object]) -> bool:
         return (
-            data["repository"] == self.repository
+            (self.authorization is None or self.authorization.permits(data))
+            and data["repository"] == self.repository
             and data["channel"] == self.bridge.identity.channel
             and bool(self.bridge.artifact.process_run_id)
             and data["expected_process_run_id"] == self.bridge.artifact.process_run_id
@@ -129,6 +135,8 @@ class WorkerIssueGuidance:
         async def read(operation_id: str, request: Request) -> JSONResponse:
             if not self.enabled:
                 return self.bridge._error("disabled", "Issue guidance correction is disabled.", 503)
+            if self.authorization is not None and operation_id != self.authorization.operation_id:
+                return self.bridge._error("not_found", "No authorized correction receipt exists.", 404)
             if request.query_params or not HEX.fullmatch(operation_id):
                 return self.bridge._error("invalid_request", "Request is invalid.", 422)
             try:
