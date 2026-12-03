@@ -107,6 +107,23 @@ def _load_controller_config(repo_name: str, config_path: Optional[Path], home: P
     return ControllerAppConfig(app_id, key_path)
 
 
+def require_distinct_reviewer_app(
+    repo_name: str,
+    reviewer_app_id: int,
+    *,
+    controller_app_id: Optional[int] = None,
+    config_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> None:
+    """Refuse controller/reviewer role composition with one GitHub App."""
+    effective_controller_id = controller_app_id
+    if effective_controller_id is None:
+        config = _load_controller_config(repo_name, config_path, home or Path.home())
+        effective_controller_id = config.app_id if config is not None else None
+    if effective_controller_id is not None and effective_controller_id == reviewer_app_id:
+        raise ControllerAuthError("role_composition", "same_app_id")
+
+
 class PersonalControllerAuth:
     def __init__(self, repository: str, token: str, client: httpx.Client, api_origin: str) -> None:
         self.repository, self._token, self._client, self.api_origin = repository, token, client, api_origin

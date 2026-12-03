@@ -16,7 +16,7 @@ class TestProcessIssuesE2E:
 
         # Mock dependencies to prevent real API calls and infinite loops
         with (
-            patch("src.auto_coder.cli_commands_main.GitHubClient") as MockGitHubClient,
+            patch("src.auto_coder.cli_commands_main.create_controller_client") as mock_create_controller_client,
             patch("src.auto_coder.cli_commands_main.AutomationEngine") as MockAutomationEngine,
             patch("src.auto_coder.cli_commands_main.get_llm_config") as mock_get_llm_config,
             patch("src.auto_coder.cli_commands_main.build_message_backend_manager"),
@@ -41,7 +41,7 @@ class TestProcessIssuesE2E:
 
             # Setup mock GitHub client
             mock_gh_instance = MagicMock()
-            MockGitHubClient.get_instance.return_value = mock_gh_instance
+            mock_create_controller_client.return_value = mock_gh_instance
 
             # Setup mock Automation Engine with async start_automation
             mock_engine_instance = MagicMock()
@@ -66,6 +66,6 @@ class TestProcessIssuesE2E:
                 runner.invoke(process_issues, ["--repo", target_repo, "--github-token", "dummy_token"], catch_exceptions=False)
 
             # Verifications
-            MockGitHubClient.get_instance.assert_called()
+            mock_create_controller_client.assert_called()
             MockAutomationEngine.assert_called()
             mock_start_automation.assert_called_once_with(target_repo)

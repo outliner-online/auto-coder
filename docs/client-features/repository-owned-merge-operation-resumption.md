@@ -28,6 +28,12 @@ does not classify unknown exceptions into permanent effect failures, invent
 receipts, or create a new automatic retry budget. Explicit effect reconciliation
 and existing terminal-state policy remain authoritative.
 
+Controller-App merge mutations and dedicated reviewer-App approval mutations bind
+their verified repository, App, installation, and bot identities atomically with
+the durable attempt reservation. Tokens may renew without changing that binding;
+a conflicting configured principal refuses a new send, while positive read-only
+goal reconciliation remains available. Legacy personal merges remain unbound.
+
 Run `bash scripts/test.sh tests/test_merge_operation_resumption_isolation.py
  tests/test_merge_operation_scheduler.py tests/test_merge_operation_state.py
  tests/test_merge_operation_adapter.py tests/test_dashboard_observability.py`

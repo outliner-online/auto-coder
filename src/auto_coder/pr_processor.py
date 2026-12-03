@@ -117,7 +117,7 @@ from .fix_to_pass_tests_runner import run_local_tests
 from .git_branch import branch_context, git_checkout_branch, git_commit_with_retry
 from .git_commit import commit_and_push_changes, git_push, save_commit_failure_history
 from .git_info import get_commit_log
-from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity, strip_review_attachment_note
+from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity, resolve_reviewer_mutation_credential, strip_review_attachment_note
 from .github_pending_work import WorkIdentity, get_pending_work_store
 from .github_request_governor import GitHubRequestDeferred
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -12791,14 +12791,28 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
 def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> None:
     """Settle already-sent receipts without authorizing another mutation."""
     from .merge_operation_adapter import reconcile_approval, reconcile_merge
-    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .util.gh_cache import GitHubClient as SharedGitHubClient
+    from .util.gh_cache import get_ghapi_client
 
     store = get_merge_operation_store()
     identity = MergeOperationIdentity("https://api.github.com", repo_name, pr_number)
-    for effect_name, reconcile in ((EffectName.APPROVAL, reconcile_approval), (EffectName.MERGE, reconcile_merge)):
-        current = store.get(identity)
-        if current is not None and current.effect(effect_name).state is EffectState.DELIVERY_UNKNOWN:
-            reconcile(store, client.token, identity)
+    operational_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}) if isinstance(client, SharedGitHubClient) else get_ghapi_client(client.token)
+    current = store.get(identity)
+    if current is None:
+        return
+    if current.effect(EffectName.APPROVAL).state is EffectState.DELIVERY_UNKNOWN:
+        credential = resolve_reviewer_mutation_credential(repo_name)
+        reconcile_approval(
+            store,
+            credential.token,
+            identity,
+            reviewer_identity=credential.bot_login,
+            observation_api=operational_api,
+        )
+    current = store.get(identity)
+    if current is not None and current.effect(EffectName.MERGE).state is EffectState.DELIVERY_UNKNOWN:
+        reconcile_merge(store, client.token, identity, observation_api=operational_api)
 
 
 def _merge_pr(
@@ -12830,8 +12844,8 @@ def _merge_pr(
     the PR body using GitHub's linking keywords (closes, fixes, resolves,
     etc.). Historical provider sessions remain unchanged.
     """
-    from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, reconcile_approval, reconcile_merge
-    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, observe_required_approval, reconcile_approval, reconcile_merge
+    from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
 
     try:
         from auto_coder.util.gh_cache import GitHubClient as SharedGitHubClient
@@ -12927,33 +12941,104 @@ def _merge_pr(
         controller_identity = None
         if getattr(client, "_auth_provider", None) is not None:
             controller_identity = client.get_authenticated_controller_identity(repo_name)
-        needs_approval = _is_dependabot_pr(pr_info, controller_identity)
+        author_login = get_pr_author_login(pr_info)
+        approval_applicability = None if not author_login else _is_dependabot_pr(pr_info, controller_identity)
+        needs_approval = approval_applicability is True
         reviewer_identity = ""
-        if needs_approval:
+        reviewer_app_identity = None
+        if needs_approval or (controller_identity is not None and controller_identity.app_id is not None):
             try:
-                reviewer_identity = resolve_reviewer_app_identity(repo_name).login
+                reviewer_app_identity = resolve_reviewer_app_identity(repo_name)
+                reviewer_identity = reviewer_app_identity.login
             except Exception as e:
-                logger.warning(f"Could not resolve reviewer identity for auto-approval of PR #{pr_number}: {e}")
-            needs_approval = bool(reviewer_identity)
+                logger.warning(f"Could not resolve reviewer App identity before processing merge for PR #{pr_number}: {e}")
+                return False
+        if controller_identity is not None and reviewer_app_identity is not None and controller_identity.app_id == reviewer_app_identity.app_id:
+            logger.warning(f"Controller and reviewer roles use the same GitHub App for PR #{pr_number}; refusing merge")
+            return False
 
         def _authorize_new_merge_effect() -> None:
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
 
-        def _advance(effect_name: EffectName, attempt_fn, reconcile_fn) -> AdapterResult:
+        def _advance(
+            effect_name: EffectName,
+            attempt_fn,
+            reconcile_fn,
+            *,
+            expected_operation=None,
+            require_approval_complete: bool = False,
+        ) -> AdapterResult:
             current = store.get(identity)
             effect = current.effect(effect_name) if current is not None else None
-            if effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
-                return reconcile_fn(store, token, identity)
+            mutation_token = token
+            sender_binding = None
+            if effect_name is EffectName.APPROVAL:
+                reviewer_credential = resolve_reviewer_mutation_credential(repo_name)
+                if controller_identity is not None and controller_identity.app_id == reviewer_credential.app_id:
+                    raise RuntimeError("Controller and reviewer roles must use distinct GitHub Apps")
+                mutation_token = reviewer_credential.token
+                sender_binding = EffectSenderBinding(
+                    "reviewer",
+                    reviewer_credential.api_origin,
+                    reviewer_credential.repository,
+                    reviewer_credential.app_id,
+                    reviewer_credential.installation_id,
+                    reviewer_credential.bot_login,
+                )
+                if effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
+                    return reconcile_fn(
+                        store,
+                        mutation_token,
+                        identity,
+                        reviewer_identity=reviewer_credential.bot_login,
+                        observation_api=api,
+                    )
+            elif effect is not None and effect.state is EffectState.DELIVERY_UNKNOWN:
+                return reconcile_fn(store, mutation_token, identity, observation_api=api)
             _authorize_new_merge_effect()
-            return attempt_fn(store, token, identity, new_effect_authorizer=_authorize_new_merge_effect)
+            if effect_name is EffectName.MERGE and isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
+                controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
+                mutation_token = controller_credential.token
+                if controller_credential.mode == "app":
+                    controller = client.get_authenticated_controller_identity(repo_name)
+                    if controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:
+                        raise RuntimeError("Controller App mutation identity is unavailable")
+                    sender_binding = EffectSenderBinding(
+                        "controller",
+                        controller_credential.api_origin,
+                        repo_name,
+                        controller_credential.app_id,
+                        controller_credential.installation_id,
+                        controller.login,
+                    )
+                elif controller_credential.mode != "personal":
+                    raise RuntimeError("Controller mutation credential mode is unavailable")
+            correlation = {}
+            if expected_operation is not None:
+                correlation = {
+                    "expected_generation": expected_operation.generation,
+                    "expected_head_sha": expected_operation.expected_head_sha,
+                }
+                if effect_name is EffectName.MERGE:
+                    correlation["require_approval_complete"] = require_approval_complete
+            return attempt_fn(
+                store,
+                mutation_token,
+                identity,
+                sender_binding=sender_binding,
+                **({"observation_api": api} if effect_name is EffectName.APPROVAL else {}),
+                new_effect_authorizer=_authorize_new_merge_effect,
+                **correlation,
+            )
 
         def _try_merge(method: str, target_head_sha: str) -> AdapterResult:
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
-            store.get_or_create(
+            retained_operation = store.get(identity)
+            operation = store.get_or_create(
                 identity,
                 expected_head_sha=target_head_sha,
                 merge_method=method,
@@ -12961,16 +13046,70 @@ def _merge_pr(
                 reviewer_identity=reviewer_identity,
                 needs_approval=needs_approval,
             )
+
+            def _confirms_invocation_effect(result: AdapterResult, effect_name: EffectName) -> bool:
+                """Accept completion only when it belongs to this invocation generation."""
+                if result.kind not in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED):
+                    return False
+                resolved = result.operation
+                if resolved.generation != operation.generation or resolved.expected_head_sha != operation.expected_head_sha:
+                    return False
+                effect = resolved.effect(effect_name)
+                if effect_name is EffectName.APPROVAL and effect.state is EffectState.NOT_NEEDED:
+                    return result.kind is AdapterOutcomeKind.CONFIRMED_COMPLETE and result.reason == "current_approval_observed"
+                receipt = effect.receipt
+                return effect.state is EffectState.CONFIRMED_COMPLETE and effect.generation == operation.generation and receipt is not None and receipt.target_head_sha == operation.expected_head_sha
+
+            if approval_applicability is None and retained_operation is not None and retained_operation.effect(EffectName.APPROVAL).state is EffectState.NOT_NEEDED and retained_operation.effect(EffectName.MERGE).state is not EffectState.CONFIRMED_COMPLETE:
+                return AdapterResult(
+                    AdapterOutcomeKind.INDETERMINATE,
+                    operation,
+                    reason="approval applicability is unavailable for retained legacy NOT_NEEDED state",
+                )
             if needs_approval:
-                approval_result = _advance(EffectName.APPROVAL, attempt_approval, reconcile_approval)
-                approval_state = approval_result.operation.effect(EffectName.APPROVAL).state
-                if approval_state not in (EffectState.NOT_NEEDED, EffectState.CONFIRMED_COMPLETE):
+                approval_effect = operation.effect(EffectName.APPROVAL)
+                if approval_effect.state is EffectState.NOT_NEEDED:
+                    reviewer_credential = resolve_reviewer_mutation_credential(repo_name)
+                    approval_result = observe_required_approval(
+                        store,
+                        reviewer_credential.token,
+                        identity,
+                        reviewer_credential.bot_login,
+                        observation_api=api,
+                    )
+                else:
+                    approval_result = _advance(
+                        EffectName.APPROVAL,
+                        attempt_approval,
+                        reconcile_approval,
+                        expected_operation=operation,
+                    )
+                if not _confirms_invocation_effect(approval_result, EffectName.APPROVAL):
+                    if approval_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED):
+                        return AdapterResult(
+                            AdapterOutcomeKind.SUPERSEDED,
+                            approval_result.operation,
+                            reason="uncorrelated_approval_completion",
+                        )
                     return approval_result
-            return _advance(EffectName.MERGE, attempt_merge, reconcile_merge)
+            merge_result = _advance(
+                EffectName.MERGE,
+                attempt_merge,
+                reconcile_merge,
+                expected_operation=operation,
+                require_approval_complete=needs_approval,
+            )
+            if merge_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and not _confirms_invocation_effect(merge_result, EffectName.MERGE):
+                return AdapterResult(
+                    AdapterOutcomeKind.SUPERSEDED,
+                    merge_result.operation,
+                    reason="uncorrelated_merge_completion",
+                )
+            return merge_result
 
         result = _try_merge(config.MERGE_METHOD.replace("--", ""), head_sha)
 
-        if result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
+        if result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
             return _finalize_merge_success(repo_name, pr_number, config.MERGE_METHOD, client)
 
         approval_effect = result.operation.effect(EffectName.APPROVAL)
@@ -13077,7 +13216,7 @@ def _handle_definitive_merge_rejection(
             for alt in [m for m in ["--squash", "--merge", "--rebase"] if m != selected and m in allowed]:
                 store.manual_reset_effect(identity, EffectName.MERGE)
                 alt_result = try_merge(alt.replace("--", ""), head_sha)
-                if alt_result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
+                if alt_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and alt_result.operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
                     return _finalize_merge_success(repo_name, pr_number, alt, client)
             log_action(f"Failed to merge PR #{pr_number} with any currently allowed merge method", False, "Merge API failed")
             _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.FAILED, {"examined_head": head_sha, "reason": "no allowed alternate merge method succeeded"})

@@ -63,7 +63,7 @@ class TestJulesPlanApproval(unittest.TestCase):
         assert result is False
 
     @patch("src.auto_coder.jules_engine.JulesClient")
-    @patch("src.auto_coder.jules_engine.GitHubClient")
+    @patch("src.auto_coder.jules_engine.create_controller_client")
     @patch("src.auto_coder.jules_engine._load_state")
     @patch("src.auto_coder.jules_engine._save_state")
     def test_engine_approves_plan(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):
@@ -89,7 +89,7 @@ class TestJulesPlanApproval(unittest.TestCase):
         mock_save_state.assert_called_once()
 
     @patch("src.auto_coder.jules_engine.JulesClient")
-    @patch("src.auto_coder.jules_engine.GitHubClient")
+    @patch("src.auto_coder.jules_engine.create_controller_client")
     @patch("src.auto_coder.jules_engine._load_state")
     @patch("src.auto_coder.jules_engine._save_state")
     def test_engine_handles_approve_plan_failure(self, mock_save_state, mock_load_state, mock_github_client_cls, mock_jules_client_cls):

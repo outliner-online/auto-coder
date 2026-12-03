@@ -11,14 +11,13 @@ import click
 
 from .automation_config import AutomationConfig
 from .automation_engine import AutomationEngine
-from .cli_commands_utils import get_github_token_or_fail
 from .issue_review_rerun_scope import IssueReviewRerunScopeResolver, RerunScope
 from .llm_backend_config import (
     get_issue_decomposition_validation_from_config,
     get_issue_specification_validation_from_config,
 )
 from .lock_manager import LockManager
-from .util.gh_cache import GitHubClient, is_implementation_ready
+from .util.gh_cache import create_controller_client, is_implementation_ready
 
 
 @click.group(name="review")
@@ -89,8 +88,7 @@ def review_rerun(repo: str, issue: Optional[int], family: Optional[int], all_: b
     """
     if sum((issue is not None, family is not None, all_)) != 1:
         raise click.UsageError("exactly one of --issue, --family, or --all is required")
-    token = get_github_token_or_fail(github_token)
-    github = GitHubClient.get_instance(token)
+    github = create_controller_client(repo, provided_token=github_token)
     resolver = IssueReviewRerunScopeResolver(github, repo)
     try:
         scope = resolver.issue(issue) if issue is not None else resolver.family(family) if family is not None else resolver.all()

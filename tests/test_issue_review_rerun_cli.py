@@ -102,9 +102,8 @@ def test_cli_dry_run_and_acceptance_use_resolved_exact_subjects(monkeypatch) -> 
             accepted.append((request_id, tuple(subjects)))
             return tuple(SubjectRerunStatus(subject, request_id, 1, "deferred", "missing readiness") for subject in subjects)
 
-    monkeypatch.setattr("auto_coder.cli_commands_review.GitHubClient.get_instance", lambda _token: github)
+    monkeypatch.setattr("auto_coder.cli_commands_review.create_controller_client", lambda _repo, provided_token=None: github)
     monkeypatch.setattr("auto_coder.cli_commands_review.AutomationEngine", Engine)
-    monkeypatch.setattr("auto_coder.cli_commands_review.get_github_token_or_fail", lambda _token: "token")
     monkeypatch.setattr("auto_coder.cli_commands_review.LockManager.is_locked", lambda _self: False)
     runner = CliRunner()
     dry = runner.invoke(main, ["review", "rerun", "--repo", REPO, "--issue", "1", "--dry-run"])
@@ -132,9 +131,8 @@ def test_root_invocation_preserves_live_controller_lock_with_force(monkeypatch, 
             accepted.append((request_id, selected))
             return tuple(SubjectRerunStatus(subject, request_id, 1, "pending") for subject in selected)
 
-    monkeypatch.setattr("auto_coder.cli_commands_review.GitHubClient.get_instance", lambda _token: github)
+    monkeypatch.setattr("auto_coder.cli_commands_review.create_controller_client", lambda _repo, provided_token=None: github)
     monkeypatch.setattr("auto_coder.cli_commands_review.AutomationEngine", Engine)
-    monkeypatch.setattr("auto_coder.cli_commands_review.get_github_token_or_fail", lambda _token: "token")
     monkeypatch.setattr("auto_coder.cli_commands_review.get_issue_specification_validation_from_config", lambda **_kwargs: True)
     monkeypatch.setattr("auto_coder.cli_commands_review.get_issue_decomposition_validation_from_config", lambda **_kwargs: True)
     lock_path = tmp_path / "controller.lock"

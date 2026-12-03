@@ -341,13 +341,13 @@ def test_as003_failed_session_replacement_recovers_original_and_rebuilds_with_cu
 
     with (
         patch("auto_coder.jules_engine.JulesClient") as jules_client_cls,
-        patch("auto_coder.jules_engine.GitHubClient") as github_client_cls,
+        patch("auto_coder.jules_engine.create_controller_client") as github_client_factory,
     ):
         instance = jules_client_cls.return_value
         instance.list_sessions.return_value = [error_session]
         instance.get_session.side_effect = fake_get_session
         instance.start_session.return_value = "jules-replacement"
-        github_client_cls.get_instance.return_value = MagicMock(get_issue_comments=lambda *a, **k: [])
+        github_client_factory.return_value = MagicMock(get_issue_comments=lambda *a, **k: [])
 
         check_and_resume_or_archive_sessions(repo_name="owner/repo")
 
@@ -375,12 +375,12 @@ def test_as003_missing_metadata_with_managed_marker_refuses_ambiguous_replacemen
 
     with (
         patch("auto_coder.jules_engine.JulesClient") as jules_client_cls,
-        patch("auto_coder.jules_engine.GitHubClient") as github_client_cls,
+        patch("auto_coder.jules_engine.create_controller_client") as github_client_factory,
     ):
         instance = jules_client_cls.return_value
         instance.list_sessions.return_value = [error_session]
         instance.get_session.return_value = error_session
-        github_client_cls.get_instance.return_value = MagicMock()
+        github_client_factory.return_value = MagicMock()
 
         check_and_resume_or_archive_sessions(repo_name="owner/repo")
 

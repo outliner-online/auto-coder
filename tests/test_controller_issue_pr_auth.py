@@ -16,7 +16,7 @@ from auto_coder.pr_processor import (
     evaluate_dependency_bot_admission,
 )
 from auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
-from auto_coder.util.gh_cache import GitHubClient
+from auto_coder.util.gh_cache import GitHubClient, create_controller_client
 from tests.pr_automation_fakes import install_pr_history
 
 
@@ -588,6 +588,49 @@ def test_issue_pr_publication_retains_server_author_observation():
     }
 
 
+def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
+    tmp_path,
+    monkeypatch,
+):
+    config_dir = tmp_path / ".auto-coder"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[github-app-auto-coder-controller]\n" "app_id = 7\n" 'private_key_path = "~/.auto-coder/controller.pem"\n' "[github-app-auto-coder-reviewer]\n" 'app_id = "7"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    client = create_controller_client("owner/repo")
+    config = AutomationConfig()
+    config.PR_LABEL_COPYING_ENABLED = False
+
+    with (
+        patch("auto_coder.issue_processor.validate_issue_references"),
+        patch("auto_coder.issue_processor.get_commit_log", return_value="commit"),
+        patch(
+            "auto_coder.issue_processor.run_llm_noedit_prompt",
+            return_value='{"title":"Controller PR","body":"Publication body"}',
+        ),
+        patch(
+            "auto_coder.issue_processor.parse_llm_output_as_json",
+            return_value={"title": "Controller PR", "body": "Publication body"},
+        ),
+        patch.object(client, "find_pr_by_head_branch", return_value=None),
+        patch.object(client, "api_for") as api_for,
+    ):
+        result = _create_pr_for_issue(
+            "owner/repo",
+            {"number": 42, "title": "Route controller auth", "body": "Body"},
+            "issue-42",
+            "main",
+            "Implemented",
+            client,
+            config,
+        )
+
+    assert result == "Failed to create PR for issue #42: Controller authentication failed (role_composition/same_app_id)"
+    api_for.assert_not_called()
+
+
 def test_issue_authority_read_renews_repository_credential_on_each_page():
     provider = RenewableProvider()
     client = GitHubClient(auth_provider=provider, repository="owner/repo")
@@ -820,7 +863,11 @@ def test_merge_entry_and_rejection_recheck_use_installation_pr_reads(tmp_path):
         assert _merge_pr("owner/repo", 7, {}, AutomationConfig(), github_client=client) is False
 
     assert [call.kwargs["headers"]["Authorization"] for call in transport.request.call_args_list] == ["Bearer installation-one", "Bearer installation-two"]
-    assert provider.requests == [("owner/repo", {"pull_requests": "read"})] * 2
+    assert provider.requests == [
+        ("owner/repo", {"pull_requests": "read"}),
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "read"}),
+    ]
 
 
 def test_mergeability_refresh_uses_injected_installation_pr_read():
@@ -885,6 +932,39 @@ def test_controller_local_merge_does_not_enter_dependency_approval(tmp_path):
 
     terminal_api.pulls.create_review.assert_not_called()
     terminal_api.pulls.merge.assert_called_once_with("owner", "repo", 7, merge_method="squash", sha=head_sha)
+
+
+def test_personal_provider_merge_uses_legacy_token_without_reviewer_auth(tmp_path):
+    from auto_coder.github_controller_auth import PersonalControllerAuth
+    from auto_coder.merge_operation_state import EffectName, MergeOperationIdentity, MergeOperationStore
+    from auto_coder.pr_processor import _merge_pr
+
+    head_sha = "c" * 40
+    provider = PersonalControllerAuth("owner/repo", "personal-token", httpx.Client(), "https://api.github.com")
+    provider._identity = ControllerIdentity("person", account_id=42)
+    client = GitHubClient(auth_provider=provider, repository="owner/repo")
+    install_pr_history(client, head_sha)
+    request = httpx.Request("GET", "https://api.github.com/repos/owner/repo/pulls/7")
+    transport = Mock()
+    transport.request.return_value = httpx.Response(200, json={"number": 7, "user": {"login": "human"}, "head": {"ref": "topic", "sha": head_sha}}, request=request)
+    terminal_api = Mock()
+    terminal_api.pulls.merge.return_value = {"merged": True, "sha": "merged"}
+    store = MergeOperationStore(db_path=tmp_path / "merge-operations.db")
+
+    with (
+        patch("auto_coder.util.gh_cache.get_caching_client", return_value=transport),
+        patch("auto_coder.merge_operation_adapter.get_ghapi_client", return_value=terminal_api) as mutation_client,
+        patch("auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
+        patch("auto_coder.pr_processor._is_pr_review_thread_gate_enabled", return_value=False),
+        patch("auto_coder.pr_processor.get_speculative_jules_lifecycle", return_value=None),
+        patch("auto_coder.pr_processor.resolve_reviewer_app_identity", side_effect=AssertionError("reviewer not needed")),
+        patch("auto_coder.pr_processor._close_linked_issues"),
+    ):
+        assert _merge_pr("owner/repo", 7, {}, AutomationConfig(), github_client=client) is True
+
+    mutation_client.assert_called_once_with("personal-token")
+    terminal_api.pulls.merge.assert_called_once_with("owner", "repo", 7, merge_method="squash", sha=head_sha)
+    assert store.get(MergeOperationIdentity("https://api.github.com", "owner/repo", 7)).effect(EffectName.MERGE).sender_binding is None
 
 
 def test_strict_open_pr_discovery_renews_credentials_on_each_page():

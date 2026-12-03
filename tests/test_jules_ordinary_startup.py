@@ -164,7 +164,7 @@ def test_process_issues_only_bootstraps_mixed_pool_using_only_local_synchronous_
 
     with (
         patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
-        patch("auto_coder.cli_commands_main.GitHubClient.get_instance", return_value=MagicMock()),
+        patch("auto_coder.cli_commands_main.create_controller_client", return_value=MagicMock()),
         patch("auto_coder.cli_commands_main.AutomationEngine", return_value=engine),
         patch("auto_coder.cli_commands_main.get_current_branch", return_value="main"),
         patch("auto_coder.cli_commands_main.build_backend_manager_from_config", spy_build_backend_manager_from_config),
@@ -233,7 +233,7 @@ def test_cli_startup_reaches_supported_cloud_dispatch_without_jules(
 
     with (
         patch("auto_coder.cli_commands_main.get_repo_or_detect", return_value="owner/repo"),
-        patch("auto_coder.cli_commands_main.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.cli_commands_main.create_controller_client", return_value=github),
         patch("auto_coder.automation_engine.AutomationEngine._check_and_handle_closed_branch", return_value=True),
         patch("auto_coder.automation_engine.get_current_branch", return_value="main"),
         patch("auto_coder.cli_commands_main.get_current_branch", return_value="main"),

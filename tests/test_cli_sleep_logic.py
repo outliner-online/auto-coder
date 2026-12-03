@@ -22,7 +22,7 @@ class StopLoop(Exception):
     ],
 )
 @patch("src.auto_coder.cli_commands_main.get_llm_config")
-@patch("src.auto_coder.cli_commands_main.GitHubClient")
+@patch("src.auto_coder.cli_commands_main.create_controller_client")
 @patch("src.auto_coder.cli_commands_main.AutomationEngine")
 @patch("src.auto_coder.cli_commands_main.sleep_with_countdown")
 @patch("src.auto_coder.llm_backend_config.get_process_issues_empty_sleep_time_from_config")
@@ -46,7 +46,7 @@ def test_process_issues_sleep_logic(
     mock_get_empty_sleep,
     mock_sleep_countdown,
     mock_engine_cls,
-    mock_gh_cls,
+    mock_create_controller_client,
     mock_config,
     open_issues_count,
     open_prs_count,
@@ -65,7 +65,7 @@ def test_process_issues_sleep_logic(
 
     # Setup mocks
     mock_gh_instance = MagicMock()
-    mock_gh_cls.get_instance.return_value = mock_gh_instance
+    mock_create_controller_client.return_value = mock_gh_instance
 
     # Mock open issues/prs return values
     # get_open_issues returns a list. logic checks len() > 0
@@ -95,9 +95,9 @@ def test_process_issues_sleep_logic(
     import sys
 
     # Mock webhook server components to avoid dependency issues
-    with patch.dict(sys.modules, {"src.auto_coder.webhook_server": MagicMock(), "fastapi": MagicMock(), "uvicorn": MagicMock()}):
+    with patch.dict(sys.modules, {"src.auto_coder.webhook_server": MagicMock(), "fastapi": MagicMock(), "fastapi.responses": MagicMock(), "uvicorn": MagicMock()}):
         runner = CliRunner()
-        result = runner.invoke(process_issues, ["--repo", "owner/repo", "--github-token", "dummy"])
+        result = runner.invoke(process_issues, ["--repo", "owner/repo", "--github-token", "dummy", "--disable-webhook"])
 
     # Verify that start_automation was called (the new architecture entry point)
     mock_start_automation.assert_called_once_with("owner/repo")

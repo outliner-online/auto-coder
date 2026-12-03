@@ -183,6 +183,18 @@ class _CachedToken:
     installation_id: int | None = None
 
 
+@dataclass(frozen=True)
+class ReviewerMutationCredential:
+    """Transient reviewer token paired with its verified durable principal."""
+
+    token: str
+    api_origin: str
+    repository: str
+    app_id: int
+    installation_id: int
+    bot_login: str
+
+
 def load_reviewer_app_config(
     config_path: Optional[Path] = None,
     home: Optional[Path] = None,
@@ -316,6 +328,18 @@ class GitHubAppReviewer:
             register_app_quota_identity(token, self._config.app_id, "reviewer", self._api_url, installation_id)
             self._tokens[cache_key] = _CachedToken(token, expiry, installation_id)
             return token
+
+    def terminal_mutation_credential(self, repo_name: str) -> ReviewerMutationCredential:
+        """Resolve a fresh approval credential without invoking semantic publication."""
+        permissions = frozenset({("pull_requests", "write")})
+        identity = self.get_identity()
+        token = self._installation_token(repo_name, permissions)
+        with self._lock:
+            cached = self._tokens.get((repo_name, permissions))
+            installation_id = cached.installation_id if cached is not None else None
+        if installation_id is None or installation_id <= 0:
+            raise RuntimeError("Reviewer GitHub App installation identity is unavailable")
+        return ReviewerMutationCredential(token, self._api_url, repo_name, identity.app_id, installation_id, identity.login)
 
     def publish_exact_pr_review(
         self,
@@ -642,6 +666,12 @@ class GitHubAppReviewer:
         stage = "installation_token"
         effect_entered = False
         try:
+            if event == "APPROVE":
+                from .github_controller_auth import require_distinct_reviewer_app
+
+                stage = "role_composition"
+                require_distinct_reviewer_app(repo_name, int(self._config.app_id))
+                stage = "installation_token"
             token = self._installation_token(repo_name, frozenset([("pull_requests", "write")]))
             stage = "head_confirmation"
             current_pr = self._request("GET", f"/repos/{repo_name}/pulls/{pr_number}", token).json()
@@ -1346,3 +1376,8 @@ def resolve_reviewer_app_identity(repo_name: Optional[str] = None) -> ReviewerAp
     """
     reviewer = GitHubAppReviewer(load_reviewer_app_config(repo_name=repo_name))
     return reviewer.get_identity()
+
+
+def resolve_reviewer_mutation_credential(repo_name: str) -> ReviewerMutationCredential:
+    """Resolve the dedicated reviewer App credential for one terminal send."""
+    return GitHubAppReviewer(load_reviewer_app_config(repo_name=repo_name)).terminal_mutation_credential(repo_name)

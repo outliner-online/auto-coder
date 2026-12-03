@@ -4,9 +4,8 @@ import sys
 
 import click
 
-from .auth_utils import get_github_token
 from .logger_config import setup_logger
-from .util.gh_cache import GitHubClient
+from .util.gh_cache import create_controller_client
 from .util.github_action import _get_playwright_artifact_logs
 
 
@@ -18,15 +17,6 @@ def debug(github_action_log_summary: str) -> None:
     setup_logger(stream=sys.stderr)
 
     if github_action_log_summary:
-        # Ensure GitHub token is available and client is initialized
-        token = get_github_token()
-        if not token:
-            click.echo("Error: GitHub token not found. Please set GITHUB_TOKEN or run 'gh auth login'.", err=True)
-            sys.exit(1)
-
-        # Initialize GitHubClient
-        GitHubClient.get_instance(token=token)
-
         url = github_action_log_summary
         # Parse URL
         # Pattern: github.com/{owner}/{repo}/actions/runs/{run_id}
@@ -37,6 +27,7 @@ def debug(github_action_log_summary: str) -> None:
 
         owner, repo, run_id = match.groups()
         repo_name = f"{owner}/{repo}"
+        github_client = create_controller_client(repo_name)
 
         click.echo(f"Fetching logs for Run ID: {run_id} in {repo_name}...", err=True)
 
@@ -48,7 +39,7 @@ def debug(github_action_log_summary: str) -> None:
             config = AutomationConfig()  # Default config
             failed_checks = [{"details_url": url}]
 
-            logs, artifacts = _create_github_action_log_summary(repo_name, config, failed_checks)
+            logs, artifacts = _create_github_action_log_summary(repo_name, config, failed_checks, github_client=github_client)
 
             if logs and logs != "No detailed logs available":
                 click.echo("--- LLM Summary Start ---")
