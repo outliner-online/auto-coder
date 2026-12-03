@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -22,13 +22,17 @@ from auto_coder.local_job_handoff import (
 )
 from auto_coder.local_job_runner import LocalJobExecutionResult, LocalJobRunner
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters
-from auto_coder.pr_processor import _offer_selected_local_pr_repair, local_pr_repair_context
+from auto_coder.pr_processor import (
+    _offer_selected_local_pr_repair,
+    evaluate_dependency_bot_admission,
+    local_pr_repair_context,
+)
 from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
 from auto_coder.pr_repair_workspace import PRRepairWorkspaceProducer
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_local_pr_repair_engine_entry import _dependabot_pr
-from tests.test_z_local_ci_repair_job import Harness, wait_until
+from tests.test_z_local_ci_repair_job import Harness, snapshot, wait_until
 
 
 def _participation(head: str) -> DependabotRepairParticipation:
@@ -108,19 +112,23 @@ def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters
 def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path: Path, _use_real_commands) -> None:
     """The supported handler, runtime adapter, workspace and result stay joined."""
     harness = Harness.create(tmp_path)
-    harness.store.record_dependabot_repair_participation(
-        DependabotRepairParticipation(
-            repository="owner/repo",
-            pr_number=17,
-            head_repository="owner/repo",
-            head_ref="feature",
-            admitted_head_sha=harness.head,
-            base_repository="owner/repo",
-            base_ref="main",
-            admitted_base_identity=harness.base,
-            source_evidence_identity="workflow:101:run:202:attempt:1",
-        )
-    )
+    pr = harness.github.get_pull_request_metadata_strict("owner/repo", 17)
+    pr["body"] = ""
+    pr["mergeable"] = True
+    pr["user"] = {"login": "dependabot[bot]"}
+    harness.github.get_pull_request_metadata_strict.side_effect = lambda *_args: pr
+    authority = CIRepairAuthority(True, "current exact-head CI failure", harness.head, snapshot(harness.head))
+    ci_read = authoritative_ci_status(success=False, ids=[1])
+    with (
+        patch("auto_coder.pr_processor._check_github_actions_status", side_effect=ci_read),
+        patch("auto_coder.ci_repair_authority.current_ci_failure_authority", return_value=nullcontext(authority)),
+    ):
+        admission = evaluate_dependency_bot_admission(harness.github, "owner/repo", pr, AutomationConfig(), harness.store)
+
+    assert admission.allowed is True
+    participation = harness.store.get_dependabot_repair_participation_strict("owner/repo", 17)
+    assert participation is not None
+    assert participation.source_evidence_identity == "workflow:101:run:202:attempt:1"
     job_id = harness.offer_from_pr_handler(participating_dependabot=True)
 
     with (
