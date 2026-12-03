@@ -315,6 +315,83 @@ def test_start_uses_fixed_configuration_and_fences_second_start(tmp_path: Path) 
     assert spawn.call_args.kwargs["env"]["AUTO_CODER_DEPLOYMENT_GENERATION"]
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing-operations",
+        "invalid-operations",
+        "missing-record",
+        "invalid-record",
+        "missing-effect",
+        "invalid-effect",
+        "missing-request",
+        "invalid-request",
+        "wrong-operation",
+        "unknown-request-field",
+        "wrong-id",
+        "wrong-digest",
+        "missing-runtime",
+        "wrong-runtime",
+        "missing-result",
+        "invalid-result",
+        "terminal-result",
+        "ambiguous-start",
+    ],
+)
+def test_start_requires_accepted_pending_launch_record(tmp_path: Path, damage: str) -> None:
+    supervisor = WorkerSupervisor(config(tmp_path))
+    state = supervisor.store.read()
+    runtime = {"runtime_id": "bootstrap", "interpreter_path": sys.executable, "ready": None}
+    request = {"operation_id": "launch", "operation": "START"}
+    record = {"digest": supervisor._digest(request), "request": request, "runtime": runtime, "effect_generation": "a" * 32, "result": {"status": "IN_PROGRESS"}}
+    state["operations"]["launch"] = record
+    if damage == "missing-operations":
+        state.pop("operations")
+    elif damage == "invalid-operations":
+        state["operations"] = []
+    elif damage == "missing-record":
+        state["operations"].clear()
+    elif damage == "invalid-record":
+        state["operations"]["launch"] = []
+    elif damage == "missing-effect":
+        record.pop("effect_generation")
+    elif damage == "invalid-effect":
+        record["effect_generation"] = "not-an-effect-generation"
+    elif damage == "missing-request":
+        record.pop("request")
+    elif damage == "invalid-request":
+        record["request"] = []
+    elif damage == "wrong-operation":
+        request["operation"] = "REQUEST_GRACEFUL_STOP"
+        record["digest"] = supervisor._digest(request)
+    elif damage == "unknown-request-field":
+        request["unrecognized"] = "value"
+    elif damage == "wrong-id":
+        request["operation_id"] = "another-launch"
+    elif damage == "wrong-digest":
+        record["digest"] = "0" * 64
+    elif damage == "missing-runtime":
+        record.pop("runtime")
+    elif damage == "wrong-runtime":
+        record["runtime"] = {"runtime_id": "anotherRuntime"}
+    elif damage == "missing-result":
+        record.pop("result")
+    elif damage == "invalid-result":
+        record["result"] = []
+    elif damage == "terminal-result":
+        record["result"]["status"] = "RUNNING"
+    elif damage == "ambiguous-start":
+        record["result"]["status"] = "UNKNOWN"
+    before = json.dumps(state, sort_keys=True)
+    with patch.object(supervisor, "_verify_runtime") as verify, patch.object(supervisor.store, "write") as write, patch("auto_coder.worker_supervisor.subprocess.Popen") as spawn:
+        assert supervisor._start(state, runtime, "launch") == {"status": "NEEDS_ATTENTION", "reason": "accepted pending launch record unavailable"}
+        verify.assert_not_called()
+        write.assert_not_called()
+        spawn.assert_not_called()
+    assert json.dumps(state, sort_keys=True) == before
+    assert supervisor.child is None
+
+
 def test_stale_worker_fences_do_not_signal_current_real_child(tmp_path: Path) -> None:
     supervisor = WorkerSupervisor(config(tmp_path, (sys.executable, "-c", "import time; time.sleep(60)")))
     started = supervisor.apply({"operation_id": "start", "operation": "START"})
@@ -1291,10 +1368,11 @@ def test_candidate_launch_captures_prior_proof_without_nested_worker_history(tmp
     prior = state["last_worker"]["recovery_parent"]
     prior["recovery_parent"] = {"irrelevant": "older-history"}
     state.update(last_worker=prior, selected_runtime_id="priorRuntime")
+    supervisor.store.write(state)
     candidate = {**prior_runtime, "runtime_id": "candidateRuntime"}
     try:
-        with patch.object(supervisor, "_verify_runtime", return_value=candidate):
-            launched = supervisor._start(state, candidate, "candidate-start")
+        with patch.object(supervisor, "_resolve_runtime", return_value=candidate), patch.object(supervisor, "_verify_runtime", return_value=candidate):
+            launched = supervisor.apply({"operation_id": "candidate-start", "operation": "START", "runtime_id": "candidateRuntime"})
             assert launched["status"] == "RUNNING"
             captured = supervisor.store.read()["worker"]["recovery_parent"]
             assert captured["runtime_id"] == "priorRuntime"

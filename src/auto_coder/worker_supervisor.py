@@ -1125,6 +1125,24 @@ class WorkerSupervisor:
     def _start(self, state: dict[str, Any], runtime: dict[str, Any] | None, operation_id: str) -> dict[str, Any]:
         if runtime is None or state.get("worker") is not None:
             return {"status": "CONFLICT"}
+        operations = state.get("operations")
+        record = operations.get(operation_id) if isinstance(operations, dict) else None
+        request = record.get("request") if isinstance(record, dict) else None
+        result = record.get("result") if isinstance(record, dict) else None
+        if (
+            not isinstance(record, dict)
+            or not isinstance(request, dict)
+            or not isinstance(result, dict)
+            or not request.keys() <= self._REQUEST_FIELDS
+            or request.get("operation_id") != operation_id
+            or request.get("operation") not in ("START", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT")
+            or not valid_token(record.get("effect_generation"))
+            or not isinstance(record.get("runtime"), dict)
+            or record["runtime"] != runtime
+            or record.get("digest") != self._digest(request)
+            or not (result.get("status") == "IN_PROGRESS" or (request["operation"] == "RESTART_WORKER" and result.get("status") in ("DRAINING", "UNKNOWN")) or (request["operation"] == "RECOVER_PREVIOUS_REBOOT" and result.get("status") == "RESTARTING"))
+        ):
+            return {"status": "NEEDS_ATTENTION", "reason": "accepted pending launch record unavailable"}
         if self._verify_runtime(runtime) is None:
             return {"status": "UNAVAILABLE"}
         generation = uuid.uuid4().hex
@@ -1144,7 +1162,7 @@ class WorkerSupervisor:
             environment.pop("PYTHONHOME", None)
             environment["VIRTUAL_ENV"] = runtime["ready"]["environment_path"]
             environment["PATH"] = str(Path(runtime["ready"]["environment_path"]) / "bin") + os.pathsep + environment.get("PATH", "")
-        binding = asdict(StartupLaunchBinding(operation_id, state["operations"][operation_id]["effect_generation"], self.config.repository, self.config.channel, generation, runtime["runtime_id"]))
+        binding = asdict(StartupLaunchBinding(operation_id, record["effect_generation"], self.config.repository, self.config.channel, generation, runtime["runtime_id"]))
         environment["AUTO_CODER_STARTUP_BINDING"] = json.dumps(binding)
         command = list(self.config.child_command) if self.config.child_command else [runtime["interpreter_path"], "-m", "auto_coder.cli", "process-issues", "--repo", self.config.repository, "--log-file", str(self.config.runtime_root / "logs" / "auto-coder.log")]
         state["operations"][operation_id]["startup_binding"] = binding
