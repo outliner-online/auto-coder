@@ -134,3 +134,20 @@ def test_unreadable_later_conversation_page_never_dispatches_provider(feedback_f
     assert f.provider_sends == []
     assert f.publications == []
     assert any("unavailable" in action for action in result)
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "adversarial"])
+@pytest.mark.parametrize("exact", [True, False])
+def test_unknown_controller_history_blocks_only_matching_receipt(feedback_fixture: FeedbackFixture, mode: str, exact: bool):
+    f = feedback_fixture
+    f.declare(None)
+    f.pages[1] = [f.receipt(identity=None if exact else "another-operation")]
+
+    result = f.invoke(mode)
+
+    if exact:
+        assert f.provider_sends == []
+        assert f.publications == []
+        assert any("historical" in action for action in result)
+    else:
+        assert len(f.provider_sends) == 1
