@@ -1,16 +1,28 @@
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+from auto_coder.automation_config import AutomationConfig, Candidate
+from auto_coder.automation_engine import AutomationEngine
+from auto_coder.ci_repair_authority import CIRepairAuthority
+from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.local_job_handoff import (
     DependabotRepairParticipation,
+    InvocationOutcome,
     LocalJobKind,
+    LocalJobState,
     LocalJobStore,
     LocalJobStoreUnavailable,
 )
+from auto_coder.local_job_runner import LocalJobExecutionResult
 from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters
+from auto_coder.pr_repair_dispatch import RepairKind
+from tests.ci_observation_fakes import authoritative_ci_status
+from tests.pr_automation_fakes import install_pr_history
+from tests.test_local_pr_repair_engine_entry import _dependabot_pr, _install_real_offer, _production_scope
 
 
 def _participation(head: str) -> DependabotRepairParticipation:
@@ -85,3 +97,100 @@ def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters
         adapters = build_pr_local_job_adapters(github, config, store, repository_path=tmp_path)
         assert adapters[LocalJobKind.PR_CI_FAILURE]._ports.local_route(job, metadata) is True
         assert adapters[LocalJobKind.PR_MERGE_CONFLICT]._route_authority(job, metadata) is True
+
+
+def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_offer(tmp_path: Path) -> None:
+    """A pre-reservation interruption retains adoption without inventing a job."""
+    jobs_path = tmp_path / "jobs.sqlite3"
+    slots_path = tmp_path / "slots.json"
+    github = MagicMock()
+    pr = _dependabot_pr(23)
+    github.get_authenticated_controller_identity.return_value = None
+    github.get_pull_request_metadata_strict.return_value = pr
+    install_pr_history(github, lambda _repo, _number: pr["head"]["sha"])
+    config = AutomationConfig()
+
+    def build_engine() -> AutomationEngine:
+        engine = AutomationEngine(github, config)
+        engine.local_job_store = LocalJobStore(jobs_path)
+        engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, slots_path)
+        engine.implementation_slots.resolve_owner = MagicMock(return_value=ImplementationOwner("pr", 23))  # type: ignore[method-assign]
+        engine.refresh_review_adjudications = MagicMock()
+        engine._is_pr_author_allowed = MagicMock(return_value=True)
+        return engine
+
+    first = build_engine()
+    occupying = ImplementationOwner("issue", 99)
+    assert first.implementation_slots.reserve_new(occupying)
+    ci_read = authoritative_ci_status(success=False, ids=[23])
+    observed = ci_read("owner/repo", pr).observation
+    assert observed is not None
+    authority = CIRepairAuthority(True, "terminal failure", pr["head"]["sha"], observed)
+
+    with (
+        patch("auto_coder.pr_processor._reject_unsafe_codex_cloud_pr", return_value=MagicMock(closed=False, metadata_error=None, actions=[], authoritative_pr_data=pr)),
+        patch("auto_coder.pr_processor._close_empty_pr", return_value=MagicMock(closed=False, actions=[], issue_numbers=[])),
+        patch("auto_coder.automation_engine.LabelManager") as label,
+        patch("auto_coder.pr_processor._check_github_actions_status", side_effect=ci_read),
+        patch("auto_coder.ci_repair_authority.current_ci_failure_authority") as authority_read,
+        patch("auto_coder.automation_engine.process_pull_request") as process,
+    ):
+        authority_read.return_value.__enter__.return_value = authority
+        label.return_value.__enter__.return_value = True
+        deferred = first._process_single_candidate_unified("owner/repo", Candidate("pr", pr, 1), config, origin="worker")
+
+    assert deferred.capacity_deferred is True
+    process.assert_not_called()
+    participation = LocalJobStore(jobs_path).get_dependabot_repair_participation_strict("owner/repo", 23)
+    assert participation is not None and participation.source_evidence_identity == "check:1:23"
+    assert LocalJobStore(jobs_path).discover_unsettled() == ()
+    assert first.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23)) == ()
+
+    # Reconstruct the controller from disk, release ordinary capacity, and
+    # re-enter through the same production origin.  The retained record must
+    # select ordinary ownership and offer exactly one durable job without a
+    # second external event or a synthetic local-origin marker.
+    restarted = build_engine()
+    restarted.implementation_slots.release(occupying)
+    with _production_scope(restarted), _install_real_offer(restarted, github, RepairKind.CI_FAILURE, ci_authority=authority):
+        resumed = restarted._process_single_candidate_unified("owner/repo", Candidate("pr", pr, 1), config, origin="capacity-release")
+
+    assert resumed.repair_result is not None and resumed.repair_result.local_handoff is not None
+    jobs = LocalJobStore(jobs_path).discover_unsettled()
+    assert len(jobs) == 1
+    assert jobs[0].target_number == 23
+    assert jobs[0].implementation_execution_id == resumed.repair_result.local_handoff.implementation_execution_id
+
+    # A second reconstruction must attach to that exact retained job instead
+    # of re-offering the repair.  Drive the normal runner boundary through a
+    # provider result and settlement to prove the participation-to-finalizer
+    # lifecycle, not merely persistence plus a successful offer.
+    recovered = build_engine()
+    recovered._check_and_handle_closed_branch = MagicMock(return_value=True)
+    recovered._create_candidate_from_single = MagicMock(return_value=Candidate("pr", pr, 1))
+    invoked: list[str] = []
+
+    class Adapter:
+        def authorize_provider_entry(self, job):  # type: ignore[no-untyped-def]
+            assert LocalJobStore(jobs_path).get_dependabot_repair_participation_strict("owner/repo", 23) is not None
+            assert recovered.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23)) == (job.implementation_execution_id,)
+            return True
+
+        def invoke(self, job):  # type: ignore[no-untyped-def]
+            invoked.append(job.job_id)
+            return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
+
+    with (
+        _production_scope(recovered),
+        patch("auto_coder.automation_engine.process_pull_request", side_effect=AssertionError("retained job must not be offered again")) as process,
+        patch("auto_coder.pr_local_job_runtime.build_pr_local_job_adapters", return_value={LocalJobKind.PR_CI_FAILURE: Adapter()}),
+    ):
+        completed = recovered.process_single("owner/repo", "pr", 23, explicit_only=True)
+
+    process.assert_not_called()
+    assert completed["errors"] == []
+    assert invoked == [jobs[0].job_id]
+    settled = LocalJobStore(jobs_path).get(jobs[0].job_id)
+    assert settled is not None and settled.state is LocalJobState.SETTLED
+    assert settled.invocation_outcome is InvocationOutcome.CANNOT_FIX
+    assert recovered.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23)) == ()
