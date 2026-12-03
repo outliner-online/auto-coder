@@ -1651,6 +1651,45 @@ def test_controller_branch_origin_reaches_definitive_merge_conflict_route():
     local_offer.assert_called_once()
 
 
+def test_participating_dependabot_reaches_definitive_merge_conflict_handoff(tmp_path):
+    from src.auto_coder.github_controller_auth import ControllerIdentity
+    from src.auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobStore
+    from src.auto_coder.pr_processor import (
+        LocalPRRepairContext,
+        PRRepairResult,
+        RepairDisposition,
+        _handle_definitive_merge_rejection,
+        local_pr_repair_context,
+    )
+
+    repository = "owner/repo"
+    pr_number = 129
+    head = "e" * 40
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    store.record_dependabot_repair_participation(DependabotRepairParticipation(repository, pr_number, repository, "dependabot/pip/pkg-2", head, repository, "main", "base", "check:9"))
+    client = MagicMock()
+    client.get_authenticated_controller_identity.return_value = ControllerIdentity("auto-coder[bot]", account_id=101, app_id=7)
+    api = MagicMock()
+    api.pulls.get.return_value = {
+        "number": pr_number,
+        "user": {"login": "dependabot[bot]"},
+        "body": "",
+        "head": {"ref": "dependabot/pip/pkg-2", "sha": head, "repo": {"full_name": repository}},
+        "base": {"ref": "main", "sha": "base", "repo": {"full_name": repository}},
+        "mergeable": False,
+    }
+    admitted = PRRepairResult(RepairDisposition.ACCEPTED_OR_UNCERTAIN, reason="queued")
+    with (
+        local_pr_repair_context(LocalPRRepairContext(store, "execution-1")),
+        patch("src.auto_coder.pr_processor._dispatch_cloud_conflict_repair", return_value=PRRepairResult(RepairDisposition.REFUSED, reason="not cloud")),
+        patch("src.auto_coder.pr_processor._offer_selected_local_pr_repair", return_value=admitted) as local_offer,
+    ):
+        assert _handle_definitive_merge_rejection(repository, pr_number, AutomationConfig(), client, api, "owner", "repo", MagicMock(), MagicMock(), MagicMock(), head) is False
+
+    local_offer.assert_called_once()
+    assert local_offer.call_args.args[2].value == "merge_conflict"
+
+
 def test_controller_branch_origin_reaches_durable_mergeability_remediation():
     from src.auto_coder.github_controller_auth import ControllerIdentity
     from src.auto_coder.pr_processor import (

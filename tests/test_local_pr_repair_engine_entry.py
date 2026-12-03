@@ -19,6 +19,7 @@ from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJ
 from auto_coder.local_job_runner import LocalJobExecutionResult, LocalJobRunner
 from auto_coder.pr_processor import DependencyBotAdmissionDecision, _offer_selected_local_pr_repair, local_pr_repair_context
 from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
+from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 
 
@@ -34,6 +35,61 @@ def _pr(number: int) -> dict:
         "head": {"repo": {"full_name": "owner/repo"}, "ref": f"feature-{number}", "sha": f"H{number}"},
         "base": {"repo": {"full_name": "owner/repo"}, "ref": "main", "sha": "B1"},
     }
+
+
+def _dependabot_pr(number: int) -> dict:
+    pr = _pr(number)
+    pr["body"] = ""
+    pr["user"] = {"login": "dependabot[bot]"}
+    pr["author"] = "dependabot[bot]"
+    pr["head"]["ref"] = "dependabot/pip/example-2"
+    pr["mergeable"] = True
+    return pr
+
+
+@pytest.mark.parametrize("auto_merge", [True, False])
+def test_unified_entry_persists_dependabot_participation_before_owner_resolution(tmp_path: Path, auto_merge: bool) -> None:
+    """The supported engine origin creates adoption before capacity/ownership."""
+    jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
+    github = MagicMock()
+    pr = _dependabot_pr(17)
+    github.get_authenticated_controller_identity.return_value = None
+    github.get_pull_request_metadata_strict.return_value = pr
+    install_pr_history(github, lambda _repo, _number: pr["head"]["sha"])
+    config = AutomationConfig()
+    config.AUTO_MERGE_DEPENDABOT_PRS = auto_merge
+    engine = AutomationEngine(github, config)
+    engine.local_job_store = jobs
+    engine.implementation_slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json")
+
+    def resolve_owner(kind, data, client):  # type: ignore[no-untyped-def]
+        assert jobs.get_dependabot_repair_participation_strict("owner/repo", 17) is not None
+        return ImplementationOwner("pr", 17)
+
+    engine.implementation_slots.resolve_owner = MagicMock(side_effect=resolve_owner)  # type: ignore[method-assign]
+    stack = ExitStack()
+    engine.refresh_review_adjudications = MagicMock()
+    engine._is_pr_author_allowed = MagicMock(return_value=True)
+    unsafe = stack.enter_context(patch("auto_coder.pr_processor._reject_unsafe_codex_cloud_pr"))
+    unsafe.return_value = MagicMock(closed=False, metadata_error=None, actions=[], authoritative_pr_data=pr)
+    stack.enter_context(patch("auto_coder.pr_processor._close_empty_pr", return_value=MagicMock(closed=False, actions=[], issue_numbers=[])))
+    label = stack.enter_context(patch("auto_coder.automation_engine.LabelManager"))
+    label.return_value.__enter__.return_value = True
+    stack.enter_context(patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=False, ids=[7])))
+    authority = MagicMock(allowed=True, failure_identities=("check:7",), reason="terminal failure")
+    authority.__enter__.return_value = authority
+    authority.__exit__.return_value = False
+    stack.enter_context(patch("auto_coder.ci_repair_authority.current_ci_failure_authority", return_value=authority))
+    process = stack.enter_context(patch("auto_coder.automation_engine.process_pull_request"))
+    process.return_value = ProcessedPRResult(pr, ["observed"], outcome=PRProcessingOutcome.DEFERRED)
+
+    with stack:
+        result = engine._process_single_candidate_unified("owner/repo", Candidate("pr", pr, 1), config, origin="worker")
+
+    assert result.outcome is PRProcessingOutcome.DEFERRED
+    record = LocalJobStore(tmp_path / "jobs.sqlite3").get_dependabot_repair_participation_strict("owner/repo", 17)
+    assert record is not None and record.source_evidence_identity == "check:7"
+    process.assert_called_once()
 
 
 def _production_scope(engine: AutomationEngine):

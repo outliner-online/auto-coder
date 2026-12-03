@@ -4206,7 +4206,10 @@ def evaluate_dependency_bot_admission(
             return DependencyBotAdmissionDecision(False, ExplicitTargetOutcome.DEFERRED, str(exc))
         if participation is not None:
             return DependencyBotAdmissionDecision(allowed=True, reason="Dependabot compatibility-repair participation recorded")
-    if flag_decision is not None:
+    # Actual Dependabot PRs still need the serialized participation decision
+    # when auto-merge is disabled: that flag selects ordinary processing, but
+    # must not bypass adoption of an authoritative terminal failure.
+    if flag_decision is not None and (not is_actual_dependabot or not flag_decision.allowed):
         return flag_decision
 
     pr_number = pr_data.get("number")
