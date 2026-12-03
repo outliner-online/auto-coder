@@ -365,7 +365,7 @@ class ManagementRuntime:
             supervisor = supervisor_result.data
             if supervisor_result.result_code != "OK" or not isinstance(supervisor, dict) or supervisor.get("supervisor_incarnation") != supervisor_result.supervisor_generation:
                 return self._response("UNAVAILABLE", "supervisor_observation_unavailable", target_id=resolved.target_id, instance_id=client.config.instance_id, repository=client.config.repository, channel=client.config.channel)
-            if supervisor.get("alive") is not True or supervisor.get("status") != "RUNNING":
+            if supervisor.get("alive") is not True or supervisor.get("status") not in {"RUNNING", "MAINTENANCE_READY"}:
                 return self._response("UNAVAILABLE", "worker_not_running", target_id=resolved.target_id, instance_id=client.config.instance_id, repository=client.config.repository, channel=client.config.channel, supervisor_status=supervisor.get("status"))
             observation_result = client.observe_worker(uuid.uuid4().hex)
             data = observation_result.data
@@ -1060,6 +1060,35 @@ class ManagementRuntime:
             operation_id=operation_id,
         )
 
+    @classmethod
+    def _ready_for_guidance(cls, observed: dict[str, object], expected_run: str, expected_generation: str, operation_id: str, correction: Correction | None = None) -> bool:
+        if cls._ready_to_reevaluate(observed, expected_run, expected_generation):
+            return True
+        from auto_coder.release_maintenance import GuidanceAuthorization
+
+        observation = observed.get("observation")
+        if observed.get("status") != "OK" or observed.get("binding_status") != "VERIFIED" or not isinstance(observation, dict) or observation.get("process_run_id") != expected_run or observation.get("deployment_generation") != expected_generation:
+            return False
+        lifecycle, maintenance = observation.get("lifecycle"), observation.get("maintenance")
+        if (
+            not isinstance(lifecycle, dict)
+            or lifecycle.get("state") != "maintenance_ready"
+            or lifecycle.get("daemon_serving") is not False
+            or lifecycle.get("startup_reconciled") is not False
+            or not isinstance(maintenance, dict)
+            or maintenance.get("status") != "READY"
+            or maintenance.get("all_automation_suspended") is not True
+        ):
+            return False
+        try:
+            authorization = GuidanceAuthorization.parse({key: value for key, value in maintenance.items() if key not in {"status", "all_automation_suspended"}})
+        except (TypeError, ValueError):
+            return False
+        document: dict[str, object] = {"operation_id": operation_id}
+        if correction is not None:
+            document.update(number=correction.number, expected_body_sha256=correction.expected_body_sha256, findings=correction.findings)
+        return authorization.permits(document)
+
     async def request_issue_guidance_correction(self, target_id: str, issue_number: StrictInt, expected_body_sha256: str, findings: str, idempotency_key: str) -> dict[str, object]:
         """Enqueue only an existing review-ready Issue's non-normative implementation guidance."""
         grant = self._grant((READ_SCOPE, OPERATE_SCOPE))
@@ -1076,7 +1105,7 @@ class ManagementRuntime:
         observed = await asyncio.to_thread(self._observe, resolved)
         run_id = resolved.client.worker_process_run_id or ""
         generation = resolved.client.worker_deployment_generation or ""
-        if not self._ready_to_reevaluate(observed, run_id, generation):
+        if not self._ready_for_guidance(observed, run_id, generation, operation_id, correction):
             return self._response("UNAVAILABLE", "worker_not_ready", operation_id=operation_id)
         # Resolve the policy again after establishing the worker identity.
         current = self._resolve(target_id, ActionClass.WORKER_CONTROL)
@@ -1109,7 +1138,7 @@ class ManagementRuntime:
         observed = await asyncio.to_thread(self._observe, resolved)
         run_id = resolved.client.worker_process_run_id or ""
         generation = resolved.client.worker_deployment_generation or ""
-        if not self._ready_to_reevaluate(observed, run_id, generation):
+        if not self._ready_for_guidance(observed, run_id, generation, operation_id):
             return self._response("UNAVAILABLE", "worker_not_ready", operation_id=operation_id)
         current = self._resolve(target_id, ActionClass.WORKER_CONTROL)
         if not isinstance(current, ResolvedWorker) or current != resolved or time.time() >= grant.expires_at:

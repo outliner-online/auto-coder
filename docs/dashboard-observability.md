@@ -4605,3 +4605,31 @@ These changes refine Supervisor proof admission only; they create no worker
 execution or Issue/PR trace and require no dashboard event schema or rendering
 change. The same proof and subprocess test files above cover these boundaries,
 including retained history and the absence of a successor on readback alone.
+
+Offline legacy Release preparation is observability-neutral: it writes a local
+retained-byte evidence bundle while leaving the journal, processing admission,
+UNKNOWN outcomes, worker/provider dispatch and trace schemas unchanged. It does
+not emit a successful recovery or dashboard worker outcome. The prepared-only
+hold and its limitations are documented in
+[`client-features/legacy-release-worker-recovery.md`](client-features/legacy-release-worker-recovery.md).
+Run `bash scripts/test.sh --ci-tests-only tests/test_legacy_release_recovery.py`
+for local command and production lifecycle hold checks; these are not evidence
+of an activated recovery or new processing origin.
+
+Release maintenance adds explicit management-only local ownership and process
+receipts: local predecessor retirement leaves old UNKNOWN labels unchanged, and
+maintenance process startup logs its new generation with automation suspended.
+Supervisor observation distinguishes MAINTENANCE_AUTHORIZED, STARTING, READY,
+SUSPENDED and STOPPED from normal RUNNING; the worker always reports
+`daemon_serving=false`, `startup_reconciled=false` and unresolved suspended legacy
+work. No Issue/PR processing origin, ordinary provider dispatch or successful
+legacy stop/recovery trace is emitted. The existing dashboard's Issue/PR event
+schema is unchanged because that automation never starts; these are private
+management observations rather than fabricated dashboard job completions.
+`bash scripts/test.sh --ci-tests-only tests/test_release_maintenance.py` exercises
+production observations, native version binding, local lifecycle receipts and the
+ordinary admission hold. The ASGI guidance test checks one authorized job and
+UNKNOWN publication across reconstructed storage; the real local-control test
+checks warm startup and fresh maintenance generations. The owning behavior and
+operator procedure are in
+[`release-maintenance-startup.md`](client-features/release-maintenance-startup.md).

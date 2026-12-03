@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import http.client
 import json
@@ -27,7 +26,7 @@ from loguru import logger
 
 from .worker_network_protocol import valid_token
 from .worker_startup_failure import StartupLaunchBinding, observed_startup_failure, startup_failure_fact
-from .worker_supervisor_store import SupervisorStore
+from .worker_supervisor_store import SupervisorStore, exclusive_runtime_owner
 from .worker_versions import PrepareIntent, WorkerVersionConfig, WorkerVersionError, WorkerVersionPreparer
 
 _FULL_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -106,6 +105,7 @@ class WorkerSupervisor:
         self.child: subprocess.Popen[bytes] | None = None
         self.incarnation = uuid.uuid4().hex
         self._lock = threading.RLock()
+        self._owns_runtime = False
         self._shutdown_requested = False
         self._reboot_recovery_requested_at: float | None = None
         self._active_preparations: set[str] = set()
@@ -150,6 +150,8 @@ class WorkerSupervisor:
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def _receipt(self, worker: dict[str, Any]) -> bool:
+        if worker.get("mode") == "release_maintenance":
+            return False
         if not worker.get("stop_requested") or not worker.get("process_run_id"):
             return False
         try:
@@ -242,6 +244,7 @@ class WorkerSupervisor:
         # the last successful observation.  Invalidate it before any liveness
         # branch so a crashed/replaced child cannot retain VERIFIED state.
         worker.pop("runtime_binding", None)
+        worker.pop("maintenance_ready", None)
         if not alive:
             worker["binding_status"] = "UNAVAILABLE"
             self.store.write(state)
@@ -253,6 +256,18 @@ class WorkerSupervisor:
                     self.store.write(state)
                     return
                 worker["process_run_id"] = observation["process_run_id"]
+                if worker.get("mode") == "release_maintenance":
+                    maintenance_observation = observation.get("maintenance")
+                    lifecycle_observation = observation.get("lifecycle")
+                    accepted = state["legacy_maintenance"]["authorization"]
+                    worker["maintenance_ready"] = (
+                        isinstance(maintenance_observation, dict)
+                        and maintenance_observation == {**accepted, "status": "READY", "all_automation_suspended": True}
+                        and isinstance(lifecycle_observation, dict)
+                        and lifecycle_observation.get("state") == "maintenance_ready"
+                        and lifecycle_observation.get("daemon_serving") is False
+                        and lifecycle_observation.get("startup_reconciled") is False
+                    )
                 worker["binding_observed_at"] = time.time()
                 worker["observed_artifact"] = observation.get("artifact")
                 if worker["runtime_id"] == "bootstrap":
@@ -310,6 +325,27 @@ class WorkerSupervisor:
                 return {"status": "NEEDS_ATTENTION", "supervisor_incarnation": self.incarnation, "worker": None, "alive": False}
             self._reconcile_worker(state)
             worker, alive = state.get("worker"), self._is_alive(state.get("worker"))
+            if state.get("legacy_maintenance") is not None:
+                from .release_maintenance import reconcile
+
+                reconcile(self, state)
+                worker, alive = state.get("worker"), self._is_alive(state.get("worker"))
+                maintenance = state["legacy_maintenance"]
+                if alive:
+                    if isinstance(worker, dict) and worker.get("stop_requested"):
+                        status = "MAINTENANCE_DRAINING"
+                    elif time.time() >= maintenance["authorization"]["expires_at"]:
+                        status = "MAINTENANCE_SUSPENDED"
+                    else:
+                        ready = isinstance(worker, dict) and worker.get("maintenance_ready") and worker.get("binding_status") == "VERIFIED"
+                        status = "MAINTENANCE_READY" if ready else "MAINTENANCE_STARTING"
+                elif maintenance.get("closed_generation"):
+                    status = "MAINTENANCE_STOPPED"
+                elif not maintenance["records"] and maintenance.get("pending_launch") is None:
+                    status = "MAINTENANCE_AUTHORIZED"
+                else:
+                    status = "NEEDS_ATTENTION"
+                return {"status": status, "supervisor_incarnation": self.incarnation, "selected_runtime_id": state.get("selected_runtime_id"), "worker": worker, "alive": alive, "automation_suspended": True}
             status = "DRAINING" if alive and isinstance(worker, dict) and worker.get("stop_requested") else "RUNNING" if alive else "UNKNOWN" if worker is not None else "STOPPED" if state.get("stopped") else "UNKNOWN"
             return {"status": status, "supervisor_incarnation": self.incarnation, "selected_runtime_id": state.get("selected_runtime_id"), "worker": worker, "alive": alive}
 
@@ -318,12 +354,12 @@ class WorkerSupervisor:
         """Expose identity and genuine READY binding, never local installation paths."""
         if not isinstance(worker, dict):
             return None
-        allowed = ("process_run_id", "deployment_generation", "runtime_id", "binding_status", "runtime_binding", "stop_requested")
+        allowed = ("mode", "maintenance_ready", "process_run_id", "deployment_generation", "runtime_id", "binding_status", "runtime_binding", "stop_requested")
         return {key: worker[key] for key in allowed if key in worker}
 
     @classmethod
     def project_result(cls, result: dict[str, Any]) -> dict[str, Any]:
-        projected: dict[str, Any] = {key: result[key] for key in ("status", "supervisor_incarnation", "selected_runtime_id", "alive", "reason") if key in result}
+        projected: dict[str, Any] = {key: result[key] for key in ("status", "supervisor_incarnation", "selected_runtime_id", "alive", "reason", "automation_suspended") if key in result}
         if "worker" in result:
             projected["worker"] = cls.project_worker(result["worker"])
         return projected
@@ -419,6 +455,8 @@ class WorkerSupervisor:
                 state = self.store.read()
             except (OSError, ValueError):
                 return {"status": "UNKNOWN"}
+            if state.get("legacy_maintenance") is not None:
+                return {"status": "NEEDS_ATTENTION", "reason": "legacy_automation_suspended"}
             if operation_id in state["operations"]:
                 return {"status": "CONFLICT"}
             preparations = state.setdefault("preparations", {})
@@ -549,6 +587,8 @@ class WorkerSupervisor:
             except (OSError, ValueError) as error:
                 logger.error("Supervisor state unavailable for operation: {}", type(error).__name__)
                 return {"status": "NEEDS_ATTENTION"}
+            if state.get("legacy_maintenance") is not None and operation != "INSPECT":
+                return {"status": "NEEDS_ATTENTION", "reason": "legacy_automation_suspended"}
             if operation_id in state.get("preparations", {}):
                 return {"status": "CONFLICT"}
             prior = state["operations"].get(operation_id)
@@ -1040,6 +1080,9 @@ class WorkerSupervisor:
 
     def _reconcile_operation(self, operation_id: str, state: dict[str, Any]) -> dict[str, Any]:
         record, result = state["operations"][operation_id], state["operations"][operation_id]["result"]
+        retirement = state.get("legacy_maintenance")
+        if isinstance(retirement, dict) and operation_id in retirement.get("retained_operations", {}):
+            return result
         if record.get("startup_reconciled_by"):
             return result
         if result.get("status") not in {"IN_PROGRESS", "DRAINING", "RESTARTING", "UNKNOWN"}:
@@ -1231,7 +1274,12 @@ class WorkerSupervisor:
             stream = connection.makefile("rwb")
             try:
                 request = json.loads(stream.readline(256 * 1024))
-                response = self.apply(request) if isinstance(request, dict) else {"status": "UNSUPPORTED"}
+                if isinstance(request, dict) and request.get("operation") in {"START_RELEASE_MAINTENANCE", "STOP_RELEASE_MAINTENANCE", "GET_RELEASE_MAINTENANCE"}:
+                    from .release_maintenance import control
+
+                    response = control(self, request)
+                else:
+                    response = self.apply(request) if isinstance(request, dict) else {"status": "UNSUPPORTED"}
             except (OSError, ValueError, json.JSONDecodeError):
                 response = {"status": "UNSUPPORTED"}
             except Exception as error:
@@ -1248,16 +1296,12 @@ class WorkerSupervisor:
     def run(self) -> None:
         """Hold one exclusive runtime owner for the lifetime of the server."""
         self.control_socket.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock_path = self.control_socket.parent / "owner.lock"
-        owner_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-        try:
+        with exclusive_runtime_owner(self.control_socket.parent):
+            self._owns_runtime = True
             try:
-                fcntl.flock(owner_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise RuntimeError("Supervisor runtime is already owned") from error
-            self._run_exclusive()
-        finally:
-            os.close(owner_fd)
+                self._run_exclusive()
+            finally:
+                self._owns_runtime = False
 
     def _run_exclusive(self) -> None:
         """Serve requests without letting a contender replace our socket."""
@@ -1297,7 +1341,23 @@ class WorkerSupervisor:
                 if self._reboot_recovery_requested_at is not None and time.monotonic() - self._reboot_recovery_requested_at >= 0.5:
                     self._exit_for_reboot_if_eligible()
                 if self._shutdown_requested:
-                    result = self.apply(shutdown_operation)
+                    if self.store.read().get("legacy_maintenance") is not None:
+                        from .release_maintenance import control
+
+                        worker = self.store.read().get("worker") or {}
+                        result = control(
+                            self,
+                            {
+                                "operation_id": shutdown_operation["operation_id"],
+                                "operation": "STOP_RELEASE_MAINTENANCE",
+                                "expected_supervisor_incarnation": self.incarnation,
+                                "expected_generation": worker.get("deployment_generation"),
+                                "expected_process_run_id": worker.get("process_run_id"),
+                                "expected_runtime_id": self.store.read().get("selected_runtime_id"),
+                            },
+                        )
+                    else:
+                        result = self.apply(shutdown_operation)
                     state = self.store.read()
                     if state.get("worker") is None or not self._is_alive(state.get("worker")):
                         logger.info("Supervisor container shutdown; worker status: {}", result.get("status"))
