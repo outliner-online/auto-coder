@@ -157,6 +157,40 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
     assert jobs[0].target_number == 23
     assert jobs[0].implementation_execution_id == resumed.repair_result.local_handoff.implementation_execution_id
 
+    # A second reconstruction must attach to that exact retained job instead
+    # of re-offering the repair.  Drive the normal runner boundary through a
+    # provider result and settlement to prove the participation-to-finalizer
+    # lifecycle, not merely persistence plus a successful offer.
+    recovered = build_engine()
+    recovered._check_and_handle_closed_branch = MagicMock(return_value=True)
+    recovered._create_candidate_from_single = MagicMock(return_value=Candidate("pr", pr, 1))
+    invoked: list[str] = []
+
+    class Adapter:
+        def authorize_provider_entry(self, job):  # type: ignore[no-untyped-def]
+            assert LocalJobStore(jobs_path).get_dependabot_repair_participation_strict("owner/repo", 23) is not None
+            assert recovered.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23)) == (job.implementation_execution_id,)
+            return True
+
+        def invoke(self, job):  # type: ignore[no-untyped-def]
+            invoked.append(job.job_id)
+            return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
+
+    with (
+        _production_scope(recovered),
+        patch("auto_coder.automation_engine.process_pull_request", side_effect=AssertionError("retained job must not be offered again")) as process,
+        patch("auto_coder.pr_local_job_runtime.build_pr_local_job_adapters", return_value={LocalJobKind.PR_CI_FAILURE: Adapter()}),
+    ):
+        completed = recovered.process_single("owner/repo", "pr", 23, explicit_only=True)
+
+    process.assert_not_called()
+    assert completed["errors"] == []
+    assert invoked == [jobs[0].job_id]
+    settled = LocalJobStore(jobs_path).get(jobs[0].job_id)
+    assert settled is not None and settled.state is LocalJobState.SETTLED
+    assert settled.invocation_outcome is InvocationOutcome.CANNOT_FIX
+    assert recovered.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23)) == ()
+
 
 def _production_scope(engine: AutomationEngine):
     stack = ExitStack()
