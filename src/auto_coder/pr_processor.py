@@ -10744,7 +10744,7 @@ def _select_review_repair_route(
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"authoritative PR routing evidence is unavailable: {exc}")
     context = _local_pr_repair_context.get()
     participation_store = local_job_store or (context.store if context is not None else None)
-    participating = participation_store is not None and participation_store.get_dependabot_repair_participation_strict(repo_name, pr_number) is not None
+    participating = _is_feature_slotless_dependabot_pr(pr_data) and participation_store is not None and participation_store.get_dependabot_repair_participation_strict(repo_name, pr_number) is not None
     explicit_local = evidence is not None and any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS)
     if evidence is None or (not explicit_local and not participating):
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CLOUD, "no authoritative explicit local declaration", evidence)

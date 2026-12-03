@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
 from auto_coder.cloud_run import CloudRunRepository
 from auto_coder.codex_pr_attribution import AttributionDisposition, AttributionResult, CodexPrAttributionRepository
-from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobStore
+from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobStore, LocalJobStoreUnavailable
 from auto_coder.pr_processor import (
     ReviewRepairRouteDisposition,
     _delegate_cloud_review_thread_repair,
@@ -122,11 +122,25 @@ def test_participating_dependabot_without_local_marker_uses_local_review_route(_
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
     store.record_dependabot_repair_participation(DependabotRepairParticipation("owner/repo", 42, "owner/repo", "dependabot/pip/pkg-2", "live-sha", "owner/repo", "main", "base", "check:1"))
     metadata = replace(_metadata(""), head_ref="dependabot/pip/pkg-2")
-    decision = _select_review_repair_route("owner/repo", _pr(""), _client(metadata), store)
+    pr = _pr("")
+    pr["user"] = {"login": "dependabot[bot]"}
+    decision = _select_review_repair_route("owner/repo", pr, _client(metadata), store)
 
     assert decision.disposition is ReviewRepairRouteDisposition.LOCAL_REQUIRED
     assert "participating Dependabot review repair" in decision.reason
     assert decision.evidence == metadata
+
+
+@patch("auto_coder.pr_processor.resolve_codex_pr_origin", return_value=AttributionResult(AttributionDisposition.UNRESOLVED))
+@patch("auto_coder.pr_processor.CloudManager.read_bindings_strict", return_value={})
+def test_human_review_route_does_not_read_dependabot_participation(_binding, _attribution) -> None:
+    store = MagicMock()
+    store.get_dependabot_repair_participation_strict.side_effect = LocalJobStoreUnavailable("unavailable")
+
+    decision = _select_review_repair_route("owner/repo", _pr(), _client(_metadata()), store)
+
+    assert decision.disposition is ReviewRepairRouteDisposition.LOCAL_REQUIRED
+    store.get_dependabot_repair_participation_strict.assert_not_called()
 
 
 @patch("auto_coder.pr_processor.resolve_codex_pr_origin", return_value=AttributionResult(AttributionDisposition.UNRESOLVED))
