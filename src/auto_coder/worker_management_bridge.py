@@ -25,6 +25,7 @@ from .health_monitor import get_health_monitor
 from .logger_config import get_logger
 from .pr_diagnostics import project_pr_diagnostics
 from .public_api import init_public_api, sanitize_text
+from .worker_issue_guidance import WorkerIssueGuidance
 
 logger = get_logger(__name__)
 
@@ -103,6 +104,7 @@ class WorkerManagementBridge:
         self._listener: Optional[socket.socket] = None
         self._owned_endpoint: Optional[tuple[int, int]] = None
         self._register_routes()
+        self.issue_guidance = WorkerIssueGuidance(self)
 
     @property
     def receipt_path(self) -> Path:
@@ -373,9 +375,11 @@ class WorkerManagementBridge:
                 await self.task
                 raise ManagementBridgeConfigurationError("management bridge failed to start")
             await asyncio.sleep(0.01)
+        self.issue_guidance.start()
         logger.info("Private worker management bridge started")
 
     async def close(self) -> None:
+        await self.issue_guidance.close()
         if self.server is not None:
             self.server.should_exit = True
         if self.task is not None:
