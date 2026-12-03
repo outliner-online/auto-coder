@@ -65,6 +65,7 @@ def build_pr_local_job_adapters(
         _has_retired_provider_bot_origin,
         _is_codex_or_claude_pr,
         _is_dependabot_pr,
+        _is_feature_slotless_dependabot_pr,
         _is_local_llm_pr,
         build_durable_ci_correction,
     )
@@ -77,8 +78,12 @@ def build_pr_local_job_adapters(
             return False
         return isinstance(payload, dict) and payload.get("explicit_local_checkout") is True
 
-    def conflict_route(_job: object, metadata: dict[str, Any]) -> bool:
-        return not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
+    def conflict_route(job: Any, metadata: dict[str, Any]) -> bool:
+        participating = _is_feature_slotless_dependabot_pr(metadata) and store.get_dependabot_repair_participation_strict(job.repository, job.target_number) is not None
+        return participating or not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
+
+    def participating_dependabot(job: Any, metadata: dict[str, Any]) -> bool:
+        return _is_feature_slotless_dependabot_pr(metadata) and store.get_dependabot_repair_participation_strict(job.repository, job.target_number) is not None
 
     def conflict_authority(job: Any, _metadata: dict[str, Any]) -> bool:
         """Refresh every revocable execution-time conflict authority."""
@@ -113,7 +118,7 @@ def build_pr_local_job_adapters(
         source=lambda _job: PRRepairSource(repository_path or Path.cwd()),
         github_client=lambda _job: github_client,
         authority=lambda client, repository, number, head: current_ci_failure_authority(client, repository, number, head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())),
-        local_route=lambda job, metadata: assess_pr_automation(github_client, job.repository, job.target_number).allowed and (explicit_local_checkout(job) or _is_local_llm_pr(metadata)),
+        local_route=lambda job, metadata: assess_pr_automation(github_client, job.repository, job.target_number).allowed and (explicit_local_checkout(job) or _is_local_llm_pr(metadata) or participating_dependabot(job, metadata)),
         correction=lambda job, prepared: build_durable_ci_correction(job, prepared, github_client, config),
     )
     return {

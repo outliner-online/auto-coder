@@ -120,3 +120,25 @@ def test_github_actions_enhanced_integration_passes_structured_context():
     assert captured.get("structured_errors") == tr.extraction_context
     assert captured.get("framework_type") == "playwright"
     assert "Applied GitHub Actions fix" in actions[0]
+
+
+def test_dependabot_compatibility_prompt_preserves_update_and_checks():
+    config = AutomationConfig()
+    pr_data = {"number": 123, "title": "Bump pkg", "_dependabot_compatibility_repair": True}
+    rendered = []
+
+    def capture(key, **kwargs):
+        if key == "pr.dependabot_compatibility_context":
+            return "PRESERVE UPDATE; DO NOT SUPPRESS CHECKS"
+        rendered.append((key, kwargs))
+        return "PROMPT"
+
+    with (
+        patch("src.auto_coder.pr_processor.render_prompt", side_effect=capture),
+        patch("src.auto_coder.pr_processor.run_llm_prompt", return_value="OK"),
+        patch("src.auto_coder.pr_processor.get_commit_log", return_value="commit log"),
+    ):
+        _apply_github_actions_fix("owner/repo", pr_data, config, "patch failed")
+
+    assert rendered[0][0] == "pr.github_actions_fix"
+    assert rendered[0][1]["compatibility_repair_context"] == "PRESERVE UPDATE; DO NOT SUPPRESS CHECKS"

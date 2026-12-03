@@ -141,6 +141,13 @@ opencode:
 
 
 pr:
+  dependabot_compatibility_context: |
+    This is an adopted Dependabot compatibility repair. Preserve the intended dependency
+    version update and all required repository behavior, including versioned patches.
+    Reverting the dependency update, deleting required patches, suppressing required checks,
+    or performing an unrelated rewrite is not a successful repair. If compatibility cannot
+    be repaired within scope, report that it cannot be fixed.
+
   no_commit_checkpoint: |-
     Continue the implementation already requested on this existing PR and branch.
     After the relevant focused checks pass, publish one coherent, independently
@@ -276,6 +283,8 @@ pr:
     Repository: $repo_name
     PR Title: $pr_title
 
+    $compatibility_repair_context
+
     Commit History Since Branch Creation:
     $commit_log
 
@@ -359,6 +368,8 @@ pr:
 
     Repository: $repo_name
     PR Title: $pr_title
+
+    $compatibility_repair_context
 
     Commit History Since Branch Creation:
     $commit_log

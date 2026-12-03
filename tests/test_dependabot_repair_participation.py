@@ -1,12 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
 from auto_coder.local_job_handoff import (
     DependabotRepairParticipation,
+    LocalJobKind,
     LocalJobStore,
     LocalJobStoreUnavailable,
 )
+from auto_coder.pr_local_job_runtime import build_pr_local_job_adapters
 
 
 def _participation(head: str) -> DependabotRepairParticipation:
@@ -62,3 +66,22 @@ def test_malformed_persisted_participation_is_unavailable_not_absent(tmp_path):
 
     with pytest.raises(LocalJobStoreUnavailable, match="unavailable"):
         store.get_dependabot_repair_participation_strict("owner/repo", 42)
+
+
+def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters(tmp_path):
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    store.record_dependabot_repair_participation(_participation("head"))
+    metadata = {
+        "number": 42,
+        "user": {"login": "dependabot[bot]"},
+        "head": {"ref": "dependabot/pip/example-2", "sha": "head"},
+        "base": {"ref": "main", "sha": "base-sha"},
+    }
+    github = Mock()
+    config = SimpleNamespace(CI_CANCELLATION_RECOVERY=(), ENABLE_MERGEABILITY_REMEDIATION=True)
+    job = SimpleNamespace(repository="owner/repo", target_number=42, invocation_input="{}")
+
+    with patch("auto_coder.pr_local_job_runtime.assess_pr_automation", return_value=SimpleNamespace(allowed=True)):
+        adapters = build_pr_local_job_adapters(github, config, store, repository_path=tmp_path)
+        assert adapters[LocalJobKind.PR_CI_FAILURE]._ports.local_route(job, metadata) is True
+        assert adapters[LocalJobKind.PR_MERGE_CONFLICT]._route_authority(job, metadata) is True

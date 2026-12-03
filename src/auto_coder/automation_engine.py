@@ -6091,7 +6091,9 @@ class AutomationEngine:
             _close_empty_pr,
             _dependency_bot_flag_decision,
             _dependency_bot_readiness_decision,
+            _is_automatic_test_fix_enabled,
             _is_dependabot_pr,
+            _is_feature_slotless_dependabot_pr,
             _reject_unsafe_codex_cloud_pr,
             evaluate_retired_jules_ingress,
             is_current_head_adversarial_review_blocked,
@@ -6262,8 +6264,12 @@ class AutomationEngine:
                 else:
                     dependency_bot_decision = dependency_bot_flag_decision
                 if not dependency_bot_decision.allowed:
-                    logger.debug(f"Skipping dependency-bot PR #{pr_number} at collector prefilter: {dependency_bot_decision.reason}")
-                    continue
+                    repair_candidate = _is_feature_slotless_dependabot_pr(pr_data) and not self.config.IGNORE_DEPENDABOT_PRS and _is_automatic_test_fix_enabled(self.config, repo_name) and not checks.success and not checks.in_progress and checks.error is None
+                    if repair_candidate:
+                        logger.debug(f"Retaining actual Dependabot PR #{pr_number} for serialized compatibility-repair admission")
+                    else:
+                        logger.debug(f"Skipping dependency-bot PR #{pr_number} at collector prefilter: {dependency_bot_decision.reason}")
+                        continue
 
                 # Calculate priority
                 # Enhanced priority logic to distinguish unmergeable PRs
@@ -6289,7 +6295,13 @@ class AutomationEngine:
                     pr_priority = 2  # Unmergeable PRs (elevated from priority 1)
                 elif not checks.success:
                     pr_priority = 1  # Fix-required but mergeable PRs
-                elif self._is_pr_adversarial_validation_enabled(repo_name, self.config) and is_current_head_adversarial_review_blocked(self.github, repo_name, pr_data, self.config):
+                elif self._is_pr_adversarial_validation_enabled(repo_name, self.config) and is_current_head_adversarial_review_blocked(
+                    self.github,
+                    repo_name,
+                    pr_data,
+                    self.config,
+                    self._get_local_job_store(),
+                ):
                     # Auto-Coder's own adversarial review already found material
                     # violations at this exact HEAD and has no further normal
                     # action until the PR author/backend supplies a new commit

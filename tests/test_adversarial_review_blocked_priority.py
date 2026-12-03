@@ -17,6 +17,7 @@ from auto_coder.adversarial_validator import adversarial_validation_comment_mark
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.github_controller_auth import ControllerIdentity
+from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobStore
 from auto_coder.pr_processor import is_current_head_adversarial_review_blocked
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from tests.ci_observation_fakes import authoritative_ci_status
@@ -125,14 +126,18 @@ class TestAdversarialReviewBlockedUnit:
 
         assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig()) is False
 
-    def test_dependabot_pr_is_never_blocked(self, mock_github_client, test_repo_name):
+    def test_only_unmanaged_dependabot_pr_is_exempt(self, mock_github_client, test_repo_name, tmp_path):
         head_sha = "4" * 40
         pr_data = _pr_data(1, head_sha)
-        pr_data["author"] = "dependabot[bot]"
+        pr_data["user"] = {"login": "dependabot[bot]"}
         mock_github_client.get_pr_reviews_strict.return_value = [_adversarial_review(head_sha, "NEEDS_FIX")]
         mock_github_client.get_issue.return_value = {"number": 42, "title": "Spec", "body": ""}
 
         assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig()) is False
+
+        store = LocalJobStore(tmp_path / "jobs.sqlite3")
+        store.record_dependabot_repair_participation(DependabotRepairParticipation(test_repo_name, 1, test_repo_name, "dependabot/pip/pkg-2", head_sha, test_repo_name, "main", "base", "check:1"))
+        assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig(), store) is True
 
     def test_disabled_adversarial_validation_is_never_blocked(self, mock_github_client, test_repo_name):
         head_sha = "5" * 40

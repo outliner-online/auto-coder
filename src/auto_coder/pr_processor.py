@@ -2489,7 +2489,15 @@ def _offer_selected_local_pr_repair(
         upstream_attempt=operation_identity,
         upstream_incarnation=evidence_identity,
         source_evidence_identity=evidence_identity,
-        invocation_input=json.dumps({"failed_check_identities": failed, "failed_checks": list(failed_checks)}, sort_keys=True, default=str),
+        invocation_input=json.dumps(
+            {
+                "failed_check_identities": failed,
+                "failed_checks": list(failed_checks),
+                "dependabot_compatibility_repair": _has_dependabot_repair_participation(repo_name, pr_data),
+            },
+            sort_keys=True,
+            default=str,
+        ),
         implementation_execution_id=context.implementation_execution_id,
         explicit_local_checkout=explicit_local_checkout,
     )
@@ -5601,6 +5609,7 @@ def is_current_head_adversarial_review_blocked(
     repo_name: str,
     pr_data: Dict[str, Any],
     config: AutomationConfig,
+    local_job_store: Optional[LocalJobStore] = None,
 ) -> bool:
     """Return whether Auto-Coder's own adversarial review blocks the current HEAD.
 
@@ -5623,7 +5632,14 @@ def is_current_head_adversarial_review_blocked(
     if not _is_pr_adversarial_validation_enabled(config, repo_name):
         return False
     controller_identity = github_client.get_authenticated_controller_identity(repo_name)
-    if _is_dependabot_pr(pr_data, controller_identity):
+    context = _local_pr_repair_context.get()
+    participation_store = local_job_store or (context.store if context is not None else None)
+    participating_dependabot = False
+    if _is_feature_slotless_dependabot_pr(pr_data) and participation_store is not None:
+        number = pr_data.get("number")
+        if isinstance(number, int) and not isinstance(number, bool):
+            participating_dependabot = participation_store.get_dependabot_repair_participation_strict(repo_name, number) is not None
+    if _is_dependabot_pr(pr_data, controller_identity) and not participating_dependabot:
         return False
     pr_number = pr_data.get("number")
     if not isinstance(pr_number, int):
@@ -13316,7 +13332,7 @@ def _handle_definitive_merge_rejection(
         controller_identity = client.get_authenticated_controller_identity(repo_name)
     except Exception:
         controller_identity = None
-    if _is_dependabot_pr(pr_info, controller_identity):
+    if _is_dependabot_pr(pr_info, controller_identity) and not _has_dependabot_repair_participation(repo_name, pr_info):
         logger.info(f"PR #{pr_number} is a dependency-bot PR with merge conflicts. Skipping conflict resolution.")
         log_action(f"Skipped merge conflict resolution for dependency-bot PR #{pr_number}")
         _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.SKIPPED, {"effect": "merge-conflict", "reason": "dependency-bot PR"})
@@ -13563,6 +13579,7 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
         if not isinstance(failed_checks, list) or not failed_checks:
             return None
         pr_data = github_client.get_pull_request_metadata_strict(job.repository, job.target_number)
+        pr_data["_dependabot_compatibility_repair"] = captured.get("dependabot_compatibility_repair") is True
         with active_repo_context(job.repository):
             backend_config = get_llm_config(repo_name=job.repository)
             manager = build_backend_manager(
@@ -13649,6 +13666,7 @@ def _apply_github_actions_fix(
     """
     actions: List[str] = []
     pr_number = pr_data["number"]
+    compatibility_repair_context = render_prompt("pr.dependabot_compatibility_context") if pr_data.get("_dependabot_compatibility_repair") is True else ""
 
     if not _is_automatic_test_fix_enabled(config, repo_name):
         return [f"Automatic test fix is disabled for PR #{pr_number}; skipping GitHub Actions fix"]
@@ -13675,6 +13693,7 @@ def _apply_github_actions_fix(
             structured_errors=(test_result.extraction_context if test_result else {}),
             framework_type=(test_result.framework_type if test_result else None),
             focused_targets="\n".join(f"- {t}" for t in dedupe_targets(focused_targets)),
+            compatibility_repair_context=compatibility_repair_context,
         )
         logger.debug(
             "Prepared GitHub Actions fix prompt for PR #%s (preview: %s)",
@@ -13794,6 +13813,7 @@ def _apply_local_test_fix(
                 commit_log=commit_log or "(No commit history)",
                 attempt_history=history_text,
                 linked_issues_context=linked_issues_context,
+                compatibility_repair_context=(render_prompt("pr.dependabot_compatibility_context") if pr_data.get("_dependabot_compatibility_repair") is True else ""),
             )
             logger.debug(
                 "Prepared local test fix prompt for PR #%s (preview: %s)",
