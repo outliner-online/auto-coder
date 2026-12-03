@@ -4,7 +4,7 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -359,6 +359,9 @@ def test_capacity_release_wakes_participating_dependabot_without_new_invalidatio
 
     restarted = build_engine()
     restarted.implementation_slots.release(occupying)
+    restarted._get_implementation_slots = MagicMock(return_value=restarted.implementation_slots)
+    restarted._run_due_reclamation_checks = AsyncMock(return_value=0)
+    restarted._refill_normal_implementation_slots = AsyncMock(return_value=True)
 
     def offer_repair(_github, _config, repository, data, **kwargs):  # type: ignore[no-untyped-def]
         with local_pr_repair_context(kwargs["local_repair_context"]):
@@ -370,15 +373,19 @@ def test_capacity_release_wakes_participating_dependabot_without_new_invalidatio
         with (
             _participating_production_scope(restarted, pr),
             patch("auto_coder.automation_engine.process_pull_request", side_effect=offer_repair),
+            patch("auto_coder.automation_engine.CAPACITY_STATE_CHECK_INTERVAL_SECONDS", 0.01),
         ):
-            assert await restarted._wake_pr_capacity_waiters("owner/repo") == 1
-            await restarted._enqueue_pending_invalidations("owner/repo")
+            invalidator = asyncio.create_task(restarted._invalidation_loop("owner/repo"))
             worker = asyncio.create_task(restarted._worker_loop("owner/repo", 0))
+            await wait_for(lambda: restarted._invalidation_wake_event is not None, "invalidation consumer did not start")
+            observer = asyncio.create_task(restarted._capacity_refill_loop("owner/repo"))
             try:
                 await wait_for(lambda: len(LocalJobStore(jobs_path).discover_unsettled()) == 1, "retained target did not produce one job")
             finally:
+                observer.cancel()
+                invalidator.cancel()
                 worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+                await asyncio.gather(observer, invalidator, worker, return_exceptions=True)
             assert await restarted._wake_pr_capacity_waiters("owner/repo") == 0
 
     asyncio.run(resume_from_retained_wait())
