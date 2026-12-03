@@ -48,11 +48,13 @@ def _dependabot_pr(number: int) -> dict:
 
 
 @pytest.mark.parametrize("auto_merge", [True, False])
-def test_unified_entry_persists_dependabot_participation_before_owner_resolution(tmp_path: Path, auto_merge: bool) -> None:
+@pytest.mark.parametrize("mergeable", [True, False])
+def test_unified_entry_persists_dependabot_participation_before_owner_resolution(tmp_path: Path, auto_merge: bool, mergeable: bool) -> None:
     """The supported engine origin creates adoption before capacity/ownership."""
     jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
     github = MagicMock()
     pr = _dependabot_pr(17)
+    pr["mergeable"] = mergeable
     github.get_authenticated_controller_identity.return_value = None
     github.get_pull_request_metadata_strict.return_value = pr
     install_pr_history(github, lambda _repo, _number: pr["head"]["sha"])

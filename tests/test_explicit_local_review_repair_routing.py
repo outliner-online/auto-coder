@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
 from auto_coder.cloud_run import CloudRunRepository
 from auto_coder.codex_pr_attribution import AttributionDisposition, AttributionResult, CodexPrAttributionRepository
+from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobStore
 from auto_coder.pr_processor import (
     ReviewRepairRouteDisposition,
     _delegate_cloud_review_thread_repair,
@@ -113,6 +114,19 @@ def test_genuine_cloud_pr_with_empty_authoritative_body_keeps_cloud_route() -> N
     assert decision.disposition is ReviewRepairRouteDisposition.CLOUD
     assert decision.reason == "no authoritative explicit local declaration"
     assert decision.evidence == _metadata("")
+
+
+@patch("auto_coder.pr_processor.resolve_codex_pr_origin", return_value=AttributionResult(AttributionDisposition.UNRESOLVED))
+@patch("auto_coder.pr_processor.CloudManager.read_bindings_strict", return_value={})
+def test_participating_dependabot_without_local_marker_uses_local_review_route(_binding, _attribution, tmp_path) -> None:
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    store.record_dependabot_repair_participation(DependabotRepairParticipation("owner/repo", 42, "owner/repo", "dependabot/pip/pkg-2", "live-sha", "owner/repo", "main", "base", "check:1"))
+    metadata = replace(_metadata(""), head_ref="dependabot/pip/pkg-2")
+    decision = _select_review_repair_route("owner/repo", _pr(""), _client(metadata), store)
+
+    assert decision.disposition is ReviewRepairRouteDisposition.LOCAL_REQUIRED
+    assert "participating Dependabot review repair" in decision.reason
+    assert decision.evidence == metadata
 
 
 @patch("auto_coder.pr_processor.resolve_codex_pr_origin", return_value=AttributionResult(AttributionDisposition.UNRESOLVED))

@@ -4242,7 +4242,10 @@ def evaluate_dependency_bot_admission(
         ci_pending=False,
         ci_success=True,
     )
-    if not pre_ci_decision.allowed:
+    # A known unmergeable state may coexist with an actionable CI failure.
+    # It cannot establish participation by itself, but it must not prevent the
+    # current CI authority from deciding whether compatibility repair applies.
+    if not pre_ci_decision.allowed and refreshed.get("mergeable") is not False:
         return pre_ci_decision
 
     head = refreshed.get("head")
@@ -10727,14 +10730,23 @@ def _read_review_repair_routing_metadata(repo_name: str, pr_number: int, pr_data
     return metadata
 
 
-def _select_review_repair_route(repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any]) -> ReviewRepairRouteDecision:
+def _select_review_repair_route(
+    repo_name: str,
+    pr_data: Dict[str, Any],
+    github_client: Optional[Any],
+    local_job_store: Optional[LocalJobStore] = None,
+) -> ReviewRepairRouteDecision:
     """Select explicit-local routing without consulting linked-Issue history."""
     pr_number = int(pr_data["number"])
     try:
         evidence = _read_review_repair_routing_metadata(repo_name, pr_number, pr_data, github_client)
     except Exception as exc:
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"authoritative PR routing evidence is unavailable: {exc}")
-    if evidence is None or not any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS):
+    context = _local_pr_repair_context.get()
+    participation_store = local_job_store or (context.store if context is not None else None)
+    participating = participation_store is not None and participation_store.get_dependabot_repair_participation_strict(repo_name, pr_number) is not None
+    explicit_local = evidence is not None and any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS)
+    if evidence is None or (not explicit_local and not participating):
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CLOUD, "no authoritative explicit local declaration", evidence)
     if evidence.repository != repo_name or evidence.number != pr_number or evidence.state.lower() != "open":
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, "authoritative PR routing evidence does not identify the open target PR", evidence)
@@ -10759,16 +10771,22 @@ def _select_review_repair_route(repo_name: str, pr_data: Dict[str, Any], github_
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition(attribution.disposition.value), f"exact-PR Codex attribution is {attribution.disposition.value}: {attribution.boundary}", evidence)
     return ReviewRepairRouteDecision(
         ReviewRepairRouteDisposition.LOCAL_REQUIRED,
-        f"explicit local review repair is required for {evidence.api_origin} {evidence.repository} PR #{evidence.number} at {evidence.head_repository}:{evidence.head_ref}@{evidence.head_sha}",
+        f"{'participating Dependabot' if participating else 'explicit local'} review repair is required for {evidence.api_origin} {evidence.repository} PR #{evidence.number} at {evidence.head_repository}:{evidence.head_ref}@{evidence.head_sha}",
         evidence,
     )
 
 
-def _revalidate_local_review_repair_route(decision: ReviewRepairRouteDecision, repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any]) -> ReviewRepairRouteDecision:
+def _revalidate_local_review_repair_route(
+    decision: ReviewRepairRouteDecision,
+    repo_name: str,
+    pr_data: Dict[str, Any],
+    github_client: Optional[Any],
+    local_job_store: Optional[LocalJobStore] = None,
+) -> ReviewRepairRouteDecision:
     """Invalidate a selected local route when its target evidence has changed."""
     if decision.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
         return decision
-    current = _select_review_repair_route(repo_name, pr_data, github_client)
+    current = _select_review_repair_route(repo_name, pr_data, github_client, local_job_store)
     if current.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
         if current.disposition is ReviewRepairRouteDisposition.CLOUD:
             return ReviewRepairRouteDecision(
