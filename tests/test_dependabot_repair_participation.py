@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ from auto_coder.pr_processor import _offer_selected_local_pr_repair, local_pr_re
 from auto_coder.pr_repair_dispatch import RepairDisposition, RepairKind
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
-from tests.test_local_pr_repair_engine_entry import _dependabot_pr, _install_real_offer, _production_scope
+from tests.test_local_pr_repair_engine_entry import _dependabot_pr
 
 
 def _participation(head: str) -> DependabotRepairParticipation:
@@ -101,6 +102,21 @@ def test_production_runtime_routes_participating_bot_to_ci_and_conflict_adapters
         assert adapters[LocalJobKind.PR_MERGE_CONFLICT]._route_authority(job, metadata) is True
 
 
+def _participating_production_scope(engine: AutomationEngine, pr: dict) -> ExitStack:
+    """Control external boundaries without replacing dependency admission."""
+    stack = ExitStack()
+    engine.refresh_review_adjudications = MagicMock()
+    engine._is_pr_author_allowed = MagicMock(return_value=True)
+    unsafe = stack.enter_context(patch("auto_coder.pr_processor._reject_unsafe_codex_cloud_pr"))
+    unsafe.return_value = MagicMock(closed=False, metadata_error=None, actions=[], authoritative_pr_data=pr)
+    stack.enter_context(patch("auto_coder.pr_processor._close_empty_pr", return_value=MagicMock(closed=False, actions=[], issue_numbers=[])))
+    label = stack.enter_context(patch("auto_coder.automation_engine.LabelManager"))
+    label.return_value.__enter__.return_value = True
+    stack.enter_context(patch("auto_coder.pr_processor._selected_local_backend_name", return_value="codex"))
+    stack.enter_context(patch("auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None))
+    return stack
+
+
 def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_offer(tmp_path: Path) -> None:
     """A pre-reservation interruption retains adoption without inventing a job."""
     jobs_path = tmp_path / "jobs.sqlite3"
@@ -166,7 +182,7 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
         assert repair is not None
         return ProcessedPRResult(data, [repair.reason], outcome=PRProcessingOutcome.DEFERRED, repair_result=repair)
 
-    with _production_scope(restarted), patch("auto_coder.automation_engine.process_pull_request", side_effect=contested_process):
+    with _participating_production_scope(restarted, pr), patch("auto_coder.automation_engine.process_pull_request", side_effect=contested_process):
         with ThreadPoolExecutor(max_workers=2) as pool:
             winner = pool.submit(restarted._process_single_candidate_unified, "owner/repo", Candidate("pr", pr, 1), config, origin="capacity-release")
             assert entered.wait(2)
@@ -208,7 +224,7 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
             return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
 
     with (
-        _production_scope(recovered),
+        _participating_production_scope(recovered, pr),
         patch("auto_coder.automation_engine.process_pull_request", side_effect=AssertionError("retained job must not be offered again")) as process,
         patch("auto_coder.pr_local_job_runtime.build_pr_local_job_adapters", return_value={LocalJobKind.PR_CI_FAILURE: Adapter()}),
     ):
