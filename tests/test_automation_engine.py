@@ -3719,7 +3719,7 @@ class TestGetCandidates:
         mock_gemini_client,
         test_repo_name,
     ):
-        """When AUTO_MERGE_DEPENDABOT_PRS is True, only green/mergeable Dependabot PRs are included."""
+        """Green updates and actionable failures both reach their serialized routes."""
         config = AutomationConfig()
         config.IGNORE_DEPENDABOT_PRS = False
         config.AUTO_MERGE_DEPENDABOT_PRS = True
@@ -3783,9 +3783,11 @@ class TestGetCandidates:
 
         candidates = engine._get_candidates(test_repo_name, max_items=10)
 
-        # Only the green, mergeable dependency-bot PR should be included
-        assert [c.data["number"] for c in candidates] == [1]
+        # The green update retains its slotless fast path while the terminal
+        # failure reaches serialized participation admission.
+        assert [c.data["number"] for c in candidates] == [1, 2]
         assert candidates[0].priority == 2  # Mergeable with successful checks
+        assert candidates[1].priority == 2  # Unmergeable compatibility repair
         assert candidates[0].data["author"] == "dependabot[bot]"
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
@@ -3853,7 +3855,7 @@ class TestGetCandidates:
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
     @patch("auto_coder.issue_context.extract_linked_issues_from_pr_body")
-    def test_get_candidates_auto_merge_dependabot_true_excludes_failing(
+    def test_get_candidates_auto_merge_dependabot_true_includes_actionable_failure(
         self,
         mock_extract_issues,
         mock_check_actions,
@@ -3861,7 +3863,7 @@ class TestGetCandidates:
         mock_gemini_client,
         test_repo_name,
     ):
-        """When AUTO_MERGE_DEPENDABOT_PRS is True, failing/non-mergeable Dependabot PRs are excluded."""
+        """Default auto-merge still admits terminal failures for repair adoption."""
         config = AutomationConfig()
         config.IGNORE_DEPENDABOT_PRS = False
         config.AUTO_MERGE_DEPENDABOT_PRS = True
@@ -3910,8 +3912,8 @@ class TestGetCandidates:
 
         candidates = engine._get_candidates(test_repo_name, max_items=10)
 
-        # Failing/non-mergeable Dependabot PR should be excluded
-        assert [c.data["number"] for c in candidates] == []
+        assert [c.data["number"] for c in candidates] == [1]
+        assert candidates[0].priority == 2
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
     @patch("auto_coder.issue_context.extract_linked_issues_from_pr_body")
