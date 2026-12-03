@@ -4209,7 +4209,7 @@ def evaluate_dependency_bot_admission(
     # Actual Dependabot PRs still need the serialized participation decision
     # when auto-merge is disabled: that flag selects ordinary processing, but
     # must not bypass adoption of an authoritative terminal failure.
-    if flag_decision is not None and (not is_actual_dependabot or not flag_decision.allowed):
+    if flag_decision is not None and (not is_actual_dependabot or not flag_decision.allowed or local_job_store is None):
         return flag_decision
 
     pr_number = pr_data.get("number")
