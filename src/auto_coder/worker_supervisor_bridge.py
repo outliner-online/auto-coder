@@ -386,13 +386,13 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return self._typed_result(supervisor.read_preparation(operation_id))
 
         if method == "POST" and path == "/v1/worker-operations" and not pairs:
-            value = self._parse_json(body, {"operation_id", "operation", "expected_process_run_id", "expected_deployment_generation", "expected_runtime_id"}, {"runtime_id"})
-            if value is None or not isinstance(value["operation_id"], str) or not _OPERATION.fullmatch(value["operation_id"]) or value["operation"] not in {"START", "REQUEST_GRACEFUL_STOP", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT"}:
+            value = self._parse_json(body, {"operation_id", "operation", "expected_process_run_id", "expected_deployment_generation", "expected_runtime_id"}, {"runtime_id", "launch_operation_id"})
+            if value is None or not isinstance(value["operation_id"], str) or not _OPERATION.fullmatch(value["operation_id"]) or value["operation"] not in {"START", "REQUEST_GRACEFUL_STOP", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT", "RECONCILE_STARTUP_FAILURE"}:
                 return 422, "UNSUPPORTED", None
             run, generation, runtime = (value[key] for key in ("expected_process_run_id", "expected_deployment_generation", "expected_runtime_id"))
             if value["operation"] == "RECOVER_PREVIOUS_REBOOT" and self.server.bridge_config.channel != "release":
                 return 409, "CONFLICT", None
-            if not self._current_worker_matches(run, generation, allow_stopped=True, allow_crashed=value["operation"] == "RECOVER_PREVIOUS", allow_unready=value["operation"] == "RECOVER_PREVIOUS_REBOOT", expected_runtime_id=runtime):
+            if not self._current_worker_matches(run, generation, allow_stopped=True, allow_crashed=value["operation"] in {"RECOVER_PREVIOUS", "RECONCILE_STARTUP_FAILURE"}, allow_unready=value["operation"] == "RECOVER_PREVIOUS_REBOOT", expected_runtime_id=runtime):
                 return 409, "CONFLICT", None
             if value["operation"] == "REQUEST_GRACEFUL_STOP" and "runtime_id" in value:
                 return 422, "UNSUPPORTED", None
@@ -408,6 +408,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             }
             if "runtime_id" in value:
                 operation["runtime_id"] = value["runtime_id"]
+            if "launch_operation_id" in value:
+                operation["launch_operation_id"] = value["launch_operation_id"]
             return self._typed_result(supervisor.project_result(supervisor.apply(operation)))
 
         if method == "GET" and path.startswith("/v1/worker-operations/") and not pairs:

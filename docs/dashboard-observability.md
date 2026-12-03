@@ -4577,3 +4577,31 @@ is unchanged. The generic dashboard detail renderer and stage schema therefore
 need no new success state. Run `bash scripts/test.sh --ci-tests-only
 tests/test_ci_cancelled_timeout_evidence.py tests/test_ci_repair_feedback.py`
 for exact evidence, refusal races and native continuation/durable-journal proof.
+
+### Pre-dispatch worker access failure reconciliation
+
+The Supervisor's `startup_access_failed` outcome precedes worker-management and
+Issue/PR dispatch. It therefore has no worker-owned process run or execution
+trace to synthesize. Production observability is the durable launch-bound
+startup outcome, the authenticated `RECONCILED` operation readback and the
+Supervisor's generation-bound reconciliation log. Existing failed operation
+receipts remain unchanged; a reconciliation is not a successful worker drain
+or successful job. Dashboard Issue/PR origins, event schemas and aggregates are
+unchanged because no processing execution was admitted. Operator behavior and
+proof boundaries are documented in `client-features/in-container-worker-supervisor.md`
+and `client-features/management-worker-private-network.md`.
+Run `bash scripts/test.sh --ci-tests-only tests/test_supervisor_startup_proof.py`
+for closed proof and CLI boundary regressions and
+`bash scripts/test.sh --ci-tests-only tests/test_supervisor_startup_access.py`
+for the local HTTP/authenticated bridge/real subprocess event oracle. The latter
+requires permission to create local TCP and Unix sockets; a denied socket is not
+passing lifecycle evidence.
+
+Startup proof scope is now corroborated against the Supervisor's pre-spawn
+journal binding; missing historical scope stays unavailable. Reconciliation
+readback after a lost response still uses the existing authenticated operation
+receipt, and excludes separate restart/successor effects from resolved links.
+These changes refine Supervisor proof admission only; they create no worker
+execution or Issue/PR trace and require no dashboard event schema or rendering
+change. The same proof and subprocess test files above cover these boundaries,
+including retained history and the absence of a successor on readback alone.

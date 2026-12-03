@@ -25,7 +25,8 @@ from urllib.parse import urlencode
 
 from loguru import logger
 
-from .worker_startup_failure import observed_startup_failure, startup_failure_fact
+from .worker_network_protocol import valid_token
+from .worker_startup_failure import StartupLaunchBinding, observed_startup_failure, startup_failure_fact
 from .worker_supervisor_store import SupervisorStore
 from .worker_versions import PrepareIntent, WorkerVersionConfig, WorkerVersionError, WorkerVersionPreparer
 
@@ -95,6 +96,7 @@ class WorkerSupervisor:
             "expected_generation",
             "expected_runtime_id",
             "runtime_id",
+            "launch_operation_id",
         }
     )
 
@@ -142,7 +144,10 @@ class WorkerSupervisor:
     @staticmethod
     def _digest(request: dict[str, Any]) -> str:
         keys = ("operation", "expected_supervisor_incarnation", "expected_process_run_id", "expected_generation", "expected_runtime_id", "runtime_id")
-        return hashlib.sha256(json.dumps({key: request.get(key) for key in keys}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        payload = {key: request.get(key) for key in keys}
+        if "launch_operation_id" in request:
+            payload["launch_operation_id"] = request["launch_operation_id"]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def _receipt(self, worker: dict[str, Any]) -> bool:
         if not worker.get("stop_requested") or not worker.get("process_run_id"):
@@ -514,15 +519,21 @@ class WorkerSupervisor:
     @staticmethod
     def _unresolved(state: dict[str, Any], excluding: str) -> bool:
         statuses = {"IN_PROGRESS", "DRAINING", "RESTARTING", "UNKNOWN", "NEEDS_ATTENTION"}
-        return any(key != excluding and record.get("result", {}).get("status") in statuses for key, record in state["operations"].items())
+        return any(key != excluding and not record.get("startup_reconciled_by") and record.get("result", {}).get("status") in statuses for key, record in state["operations"].items())
 
     def apply(self, request: dict[str, Any]) -> dict[str, Any]:
         operation_id, operation = request.get("operation_id"), request.get("operation")
-        if not isinstance(operation_id, str) or not 1 <= len(operation_id) <= 128 or operation not in {"INSPECT", "START", "REQUEST_GRACEFUL_STOP", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT"}:
+        if not isinstance(operation_id, str) or not 1 <= len(operation_id) <= 128 or operation not in {"INSPECT", "START", "REQUEST_GRACEFUL_STOP", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT", "RECONCILE_STARTUP_FAILURE"}:
             return {"status": "UNSUPPORTED"}
         if not request.keys() <= self._REQUEST_FIELDS:
             # A caller may supply identity fences and a runtime ID, but not
             # executable arguments, users, paths, networks, or new targets.
+            return {"status": "UNSUPPORTED"}
+        launch_id = request.get("launch_operation_id")
+        if operation == "RECONCILE_STARTUP_FAILURE":
+            if not isinstance(launch_id, str) or _OPERATION_ID.fullmatch(launch_id) is None or "runtime_id" in request:
+                return {"status": "UNSUPPORTED"}
+        elif "launch_operation_id" in request:
             return {"status": "UNSUPPORTED"}
         for name in ("expected_supervisor_incarnation", "expected_process_run_id", "expected_generation", "expected_runtime_id"):
             value = request.get(name)
@@ -548,6 +559,8 @@ class WorkerSupervisor:
             self._reconcile_worker(state)
             if not self._fences_match(request, state):
                 return {"status": "CONFLICT"}
+            if operation == "RECONCILE_STARTUP_FAILURE":
+                return self._reconcile_startup_failure(request, state)
             if self._unresolved(state, operation_id):
                 return {"status": "NEEDS_ATTENTION"}
 
@@ -585,6 +598,101 @@ class WorkerSupervisor:
             if operation == "RESTART_WORKER" and result["status"] == "STOPPED":
                 result = self._start(state, runtime, operation_id)
             return self._finish(operation_id, state, result)
+
+    def _reconcile_startup_failure(self, request: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Resolve only an attributable pre-dispatch lifetime; never launch here."""
+        worker = state.get("worker")
+        launch_id = request.get("launch_operation_id")
+        launch = state["operations"].get(launch_id) if isinstance(launch_id, str) else None
+        binding = StartupLaunchBinding.from_value(launch.get("startup_binding")) if isinstance(launch, dict) else None
+        if (
+            not isinstance(worker, dict)
+            or not isinstance(launch, dict)
+            or binding is None
+            or not binding.matches_launch(state)
+            or binding.repository != self.config.repository
+            or binding.channel != self.config.channel
+            or binding.deployment_generation != worker.get("deployment_generation")
+            or binding.runtime_id != worker.get("runtime_id")
+            or state.get("launch_intent") is not None
+            or worker.get("launch_operation_id") != launch_id
+            or worker.get("process_run_id") is not None
+            or request.get("expected_generation") != worker.get("deployment_generation")
+            or request.get("expected_runtime_id") != worker.get("runtime_id")
+            or state.get("selected_runtime_id") != worker.get("runtime_id")
+            or launch.get("request", {}).get("operation") not in {"START", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT"}
+            or not isinstance(launch.get("runtime"), dict)
+            or launch["runtime"].get("runtime_id") != worker.get("runtime_id")
+            or launch["runtime"].get("ready") != worker.get("ready")
+            or launch["runtime"].get("ready_path") != worker.get("ready_path")
+        ):
+            return {"status": "NEEDS_ATTENTION"}
+        try:
+            path = self.config.runtime_root / "supervisor" / "startup-outcomes" / (worker["deployment_generation"] + ".json")
+            outcome = json.loads(path.read_text())
+            expected = {
+                "schema_version": 1,
+                "outcome": "startup_access_failed",
+                "dispatch_state": "not_entered",
+                "launch_operation_id": launch_id,
+                "effect_generation": launch["effect_generation"],
+                "repository": self.config.repository,
+                "channel": self.config.channel,
+                **{key: worker[key] for key in ("pid", "start_token", "deployment_generation", "runtime_id")},
+            }
+            if outcome != expected:
+                return {"status": "NEEDS_ATTENTION"}
+            # Absence or a reused PID proves exit only when /proc is readable.
+            try:
+                if self._start_token(worker["pid"]) == worker["start_token"]:
+                    return {"status": "NEEDS_ATTENTION"}
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            # A reachable socket, including a different worker, is a conflict.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.settimeout(1)
+                try:
+                    peer.connect(str(self.worker_socket))
+                    return {"status": "NEEDS_ATTENTION"}
+                except (FileNotFoundError, ConnectionRefusedError):
+                    pass
+        except (OSError, ValueError, KeyError, TypeError):
+            return {"status": "NEEDS_ATTENTION"}
+        resolved = []
+        for key, record in state["operations"].items():
+            bound = record.get("result", {}).get("worker")
+            stop_request = record.get("request", {})
+            # A separate RESTART also owns a successor launch, so a matching
+            # failed worker snapshot cannot resolve that operation's effects.
+            exclusive_stop = (
+                stop_request.get("operation") == "REQUEST_GRACEFUL_STOP"
+                and stop_request.get("operation_id") == key
+                and stop_request.keys() <= self._REQUEST_FIELDS
+                and "runtime_id" not in stop_request
+                and "launch_operation_id" not in stop_request
+                and record.get("digest") == self._digest(stop_request)
+                and valid_token(record.get("effect_generation"))
+                and record.get("runtime") is None
+                and record.get("result", {}).get("status") in {"UNKNOWN", "DRAINING"}
+                and isinstance(bound, dict)
+                and all(field in bound and bound[field] == worker.get(field) for field in ("pid", "start_token", "deployment_generation", "launch_operation_id", "runtime_id", "process_run_id"))
+                and all(field not in stop_request or stop_request[field] == value for field, value in (("expected_process_run_id", None), ("expected_generation", binding.deployment_generation), ("expected_runtime_id", binding.runtime_id)))
+            )
+            if key == launch_id or exclusive_stop:
+                record["startup_reconciled_by"] = request["operation_id"]
+                resolved.append(key)
+        state["operations"][request["operation_id"]] = {
+            "digest": self._digest(request),
+            "request": dict(request),
+            "outcome": outcome,
+            "resolved_operations": resolved,
+            "result": {"status": "RECONCILED"},
+        }
+        state.setdefault("startup_failure_history", []).append({"worker": worker, "outcome": outcome, "reconciliation_operation_id": request["operation_id"]})
+        state.update(worker=None, stopped=True, stop_verified=False)
+        self.store.write(state)
+        logger.info("Supervisor pre-dispatch startup reconciled generation={}", worker["deployment_generation"])
+        return {"status": "RECONCILED"}
 
     def _recover_previous(self, state: dict[str, Any], runtime: dict[str, Any] | None, operation_id: str) -> dict[str, Any]:
         """One separately journaled prior-READY recovery after actual child exit."""
@@ -932,6 +1040,8 @@ class WorkerSupervisor:
 
     def _reconcile_operation(self, operation_id: str, state: dict[str, Any]) -> dict[str, Any]:
         record, result = state["operations"][operation_id], state["operations"][operation_id]["result"]
+        if record.get("startup_reconciled_by"):
+            return result
         if result.get("status") not in {"IN_PROGRESS", "DRAINING", "RESTARTING", "UNKNOWN"}:
             return result
         if record["request"]["operation"] == "RECOVER_PREVIOUS_REBOOT" and result.get("status") == "RESTARTING":
@@ -1034,8 +1144,11 @@ class WorkerSupervisor:
             environment.pop("PYTHONHOME", None)
             environment["VIRTUAL_ENV"] = runtime["ready"]["environment_path"]
             environment["PATH"] = str(Path(runtime["ready"]["environment_path"]) / "bin") + os.pathsep + environment.get("PATH", "")
+        binding = asdict(StartupLaunchBinding(operation_id, state["operations"][operation_id]["effect_generation"], self.config.repository, self.config.channel, generation, runtime["runtime_id"]))
+        environment["AUTO_CODER_STARTUP_BINDING"] = json.dumps(binding)
         command = list(self.config.child_command) if self.config.child_command else [runtime["interpreter_path"], "-m", "auto_coder.cli", "process-issues", "--repo", self.config.repository, "--log-file", str(self.config.runtime_root / "logs" / "auto-coder.log")]
-        state.update(selected_runtime_id=runtime["runtime_id"], stop_verified=False, launch_intent={"generation": generation, "runtime": runtime, "at": time.time()})
+        state["operations"][operation_id]["startup_binding"] = binding
+        state.update(selected_runtime_id=runtime["runtime_id"], stop_verified=False, launch_intent={"generation": generation, "runtime": runtime, "startup_binding": binding, "at": time.time()})
         self.store.write(state)
         try:
             self.child = subprocess.Popen(command, cwd=self.config.workspace_root, env=environment, start_new_session=False)
