@@ -1,3 +1,4 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
@@ -176,6 +177,7 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
     pr = _dependabot_pr(23)
     github.get_authenticated_controller_identity.return_value = None
     github.get_pull_request_metadata_strict.return_value = pr
+    github.get_pr_details.side_effect = lambda metadata: metadata
     install_pr_history(github, lambda _repo, _number: pr["head"]["sha"])
     config = AutomationConfig()
 
@@ -288,3 +290,98 @@ def test_dependabot_participation_survives_capacity_wait_and_restart_before_job_
     assert settled is not None and settled.state is LocalJobState.SETTLED
     assert settled.invocation_outcome is InvocationOutcome.CANNOT_FIX
     assert recovered.implementation_slots.active_execution_ids(ImplementationOwner("pr", 23)) == ()
+
+
+def test_capacity_release_wakes_participating_dependabot_without_new_invalidation(tmp_path: Path, monkeypatch) -> None:
+    """The durable invalidation worker resumes retained participation itself."""
+    jobs_path = tmp_path / "jobs.sqlite3"
+    slots_path = tmp_path / "slots.json"
+    invalidations_path = tmp_path / "invalidations.sqlite3"
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(invalidations_path))
+    monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(tmp_path / "runtime"))
+    github = MagicMock()
+    pr = _dependabot_pr(31)
+    github.get_authenticated_controller_identity.return_value = None
+    github.get_pull_request_metadata_strict.return_value = pr
+    github.get_pr_details.side_effect = lambda metadata: metadata
+    install_pr_history(github, lambda _repo, _number: pr["head"]["sha"])
+    config = AutomationConfig()
+    ci_read = authoritative_ci_status(success=False, ids=[31])
+    observed = ci_read("owner/repo", pr).observation
+    assert observed is not None
+    authority = CIRepairAuthority(True, "terminal failure", pr["head"]["sha"], observed)
+
+    def build_engine() -> AutomationEngine:
+        engine = AutomationEngine(github, config)
+        engine.local_job_store = LocalJobStore(jobs_path)
+        engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, slots_path)
+        engine.refresh_review_adjudications = MagicMock()
+        engine._is_pr_author_allowed = MagicMock(return_value=True)
+        return engine
+
+    async def wait_for(predicate, message: str) -> None:  # type: ignore[no-untyped-def]
+        for _ in range(400):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(message)
+
+    first = build_engine()
+    occupying = ImplementationOwner("issue", 88)
+    assert first.implementation_slots.reserve_new(occupying)
+
+    async def retain_while_full() -> None:
+        with (
+            _participating_production_scope(first, pr),
+            patch("auto_coder.pr_processor._check_github_actions_status", side_effect=ci_read),
+            patch("auto_coder.ci_repair_authority.current_ci_failure_authority", return_value=nullcontext(authority)),
+            patch("auto_coder.automation_engine.process_pull_request", side_effect=AssertionError("full capacity must defer before processing")),
+        ):
+            await first.invalidate_entity("owner/repo", "pr", 31)
+            worker = asyncio.create_task(first._worker_loop("owner/repo", 0))
+            try:
+                await wait_for(
+                    lambda: first.invalidations._connection.execute(
+                        "SELECT capacity_waiting FROM entity_invalidations WHERE repository = ? AND entity_number = ?",
+                        ("owner/repo", 31),
+                    ).fetchone()
+                    == (1,),
+                    "worker did not retain the capacity wait",
+                )
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(retain_while_full())
+    participation = LocalJobStore(jobs_path).get_dependabot_repair_participation_strict("owner/repo", 31)
+    assert participation is not None
+    assert LocalJobStore(jobs_path).discover_unsettled() == ()
+
+    restarted = build_engine()
+    restarted.implementation_slots.release(occupying)
+
+    def offer_repair(_github, _config, repository, data, **kwargs):  # type: ignore[no-untyped-def]
+        with local_pr_repair_context(kwargs["local_repair_context"]):
+            repair = _offer_selected_local_pr_repair(repository, data, RepairKind.CI_FAILURE, github, ci_authority=authority)
+        assert repair is not None
+        return ProcessedPRResult(data, [repair.reason], outcome=PRProcessingOutcome.DEFERRED, repair_result=repair)
+
+    async def resume_from_retained_wait() -> None:
+        with (
+            _participating_production_scope(restarted, pr),
+            patch("auto_coder.automation_engine.process_pull_request", side_effect=offer_repair),
+        ):
+            assert await restarted._wake_pr_capacity_waiters("owner/repo") == 1
+            await restarted._enqueue_pending_invalidations("owner/repo")
+            worker = asyncio.create_task(restarted._worker_loop("owner/repo", 0))
+            try:
+                await wait_for(lambda: len(LocalJobStore(jobs_path).discover_unsettled()) == 1, "retained target did not produce one job")
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            assert await restarted._wake_pr_capacity_waiters("owner/repo") == 0
+
+    asyncio.run(resume_from_retained_wait())
+    jobs = LocalJobStore(jobs_path).discover_unsettled()
+    assert len(jobs) == 1
+    assert jobs[0].target_number == 31
