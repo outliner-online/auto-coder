@@ -6818,7 +6818,7 @@ class AutomationEngine:
             # cannot bypass the policy that `_get_candidates()` also applies.
             from .pr_processor import _is_feature_slotless_dependabot_pr, evaluate_dependency_bot_admission
 
-            dependency_bot_decision = evaluate_dependency_bot_admission(self.github, repo_name, candidate.data, config)
+            dependency_bot_decision = evaluate_dependency_bot_admission(self.github, repo_name, candidate.data, config, self._get_local_job_store())
             if not dependency_bot_decision.allowed:
                 logger.info(f"Refusing PR #{item_number} at dependency-bot admission gate: {dependency_bot_decision.reason}")
                 result.target_outcome = dependency_bot_decision.outcome
@@ -7683,7 +7683,16 @@ class AutomationEngine:
             from .pr_processor import _is_feature_slotless_dependabot_pr
 
             if _is_feature_slotless_dependabot_pr(candidate.data):
-                return self._process_slotless_dependabot(repo_name, candidate, config, jules_mode, explicit_only, force, advance_issue_attempt)
+                try:
+                    participation = self._get_local_job_store().get_dependabot_repair_participation_strict(repo_name, item_number)
+                except Exception as exc:
+                    result.outcome = PRProcessingOutcome.DEFERRED
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.target_reason = str(exc)
+                    result.retry_not_before = time.time() + 60
+                    return result
+                if participation is None:
+                    return self._process_slotless_dependabot(repo_name, candidate, config, jules_mode, explicit_only, force, advance_issue_attempt)
         try:
             owner = slots.resolve_owner(candidate.type, candidate.data, self.github)
         except ImplementationOwnerResolutionError as exc:

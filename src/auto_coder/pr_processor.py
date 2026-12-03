@@ -127,7 +127,7 @@ from .issue_stage_routing import IMPLEMENTATION_STAGE, ImplementationRetryReques
 from .label_manager import LabelManager, LabelOperationError, filter_legacy_auto_coder_label
 from .llm_backend_config import get_pr_review_allowlist_from_config, get_review_adjudicator_allowlist_from_config
 from .local_ci_repair_execution import CorrectionPorts, LocalCIRepairPorts, LocalCIRepairRequest, LocalCIRepairResult, execute_correction, execute_local_ci_repair
-from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore
+from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore, LocalJobStoreUnavailable
 from .local_review_repair import LocalReviewRepairOutcome
 from .logger_config import get_gh_logger, get_logger
 from .ordinary_closure_evidence import ApplicationStatus, ClosureEvidenceRecord, EvidenceState, ObservedTarget, restore_ordinary_result
@@ -276,6 +276,19 @@ def local_pr_repair_context(context: Optional[LocalPRRepairContext]):
 
 
 _local_pr_repair_scope = local_pr_repair_context
+
+
+def _has_dependabot_repair_participation(repo_name: str, pr_data: Dict[str, Any]) -> bool:
+    """Read the durable route fact for an actual Dependabot PR."""
+    if not _is_feature_slotless_dependabot_pr(pr_data):
+        return False
+    context = _local_pr_repair_context.get()
+    if context is None:
+        return False
+    number = pr_data.get("number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise LocalJobStoreUnavailable("Dependabot repair participation target is malformed")
+    return context.store.get_dependabot_repair_participation_strict(repo_name, number) is not None
 
 
 # Pending-work stage for a PR evaluation interrupted by a GitHub operational
@@ -2491,9 +2504,9 @@ def _offer_selected_local_pr_repair(
         # for exact H/B admission. Cloud and dependency-bot ownership cannot be
         # converted into local ownership merely because H/B stayed unchanged.
         if kind is RepairKind.CI_FAILURE:
-            local_route = explicit_local_checkout or _is_local_llm_pr(final_metadata, controller_identity)
+            local_route = explicit_local_checkout or _is_local_llm_pr(final_metadata, controller_identity) or _has_dependabot_repair_participation(repo_name, final_metadata)
         else:
-            local_route = explicit_local_checkout or not (_has_retired_provider_bot_origin(final_metadata) or _is_codex_or_claude_pr(final_metadata) or _is_dependabot_pr(final_metadata, controller_identity))
+            local_route = explicit_local_checkout or _has_dependabot_repair_participation(repo_name, final_metadata) or not (_has_retired_provider_bot_origin(final_metadata) or _is_codex_or_claude_pr(final_metadata) or _is_dependabot_pr(final_metadata, controller_identity))
         if not local_route:
             return False
         exhaustion = check_pr_repair_exhaustion(
@@ -4157,6 +4170,7 @@ def evaluate_dependency_bot_admission(
     repo_name: str,
     pr_data: Dict[str, Any],
     config: AutomationConfig,
+    local_job_store: Optional[LocalJobStore] = None,
 ) -> DependencyBotAdmissionDecision:
     """Common dependency-bot processing-policy gate.
 
@@ -4172,7 +4186,18 @@ def evaluate_dependency_bot_admission(
         controller_identity = client.get_authenticated_controller_identity(repo_name)
     except Exception:
         controller_identity = None
+    is_actual_dependabot = _is_feature_slotless_dependabot_pr(pr_data)
     flag_decision = _dependency_bot_flag_decision(_is_dependabot_pr(pr_data, controller_identity), config.IGNORE_DEPENDABOT_PRS, config.AUTO_MERGE_DEPENDABOT_PRS)
+    if is_actual_dependabot and config.IGNORE_DEPENDABOT_PRS:
+        return flag_decision or DependencyBotAdmissionDecision(False, ExplicitTargetOutcome.SKIPPED, "dependency-bot PR excluded by IGNORE_DEPENDABOT_PRS")
+    participation = None
+    if is_actual_dependabot and local_job_store is not None:
+        try:
+            participation = local_job_store.get_dependabot_repair_participation_strict(repo_name, int(pr_data.get("number") or 0))
+        except (LocalJobStoreUnavailable, ValueError) as exc:
+            return DependencyBotAdmissionDecision(False, ExplicitTargetOutcome.DEFERRED, str(exc))
+        if participation is not None:
+            return DependencyBotAdmissionDecision(allowed=True, reason="Dependabot compatibility-repair participation recorded")
     if flag_decision is not None:
         return flag_decision
 
@@ -4228,6 +4253,49 @@ def evaluate_dependency_bot_admission(
         ci_success=ci_result.success,
     )
     if not readiness_decision.allowed:
+        # A current terminal failure is the only state that can establish the
+        # durable ordinary-repair route. Pending/empty/unavailable evidence
+        # retains the dependency-only decision.
+        if is_actual_dependabot and local_job_store is not None and readiness_decision.outcome is ExplicitTargetOutcome.SKIPPED and _is_automatic_test_fix_enabled(config, repo_name):
+            from .ci_repair_authority import current_ci_failure_authority
+            from .local_job_handoff import DependabotRepairParticipation
+
+            with current_ci_failure_authority(client, repo_name, pr_number, head_sha) as authority:
+                if authority.allowed:
+                    head = refreshed.get("head") or {}
+                    base = refreshed.get("base") or {}
+                    head_repo = head.get("repo") or {}
+                    base_repo = base.get("repo") or {}
+                    if str(head_repo.get("full_name") or "") != repo_name:
+                        return DependencyBotAdmissionDecision(
+                            False,
+                            ExplicitTargetOutcome.SKIPPED,
+                            "Dependabot compatibility repair requires a same-repository head",
+                        )
+                    try:
+                        local_job_store.record_dependabot_repair_participation(
+                            DependabotRepairParticipation(
+                                repository=repo_name,
+                                pr_number=pr_number,
+                                head_repository=str(head_repo.get("full_name") or repo_name),
+                                head_ref=str(head.get("ref") or ""),
+                                admitted_head_sha=head_sha,
+                                base_repository=str(base_repo.get("full_name") or repo_name),
+                                base_ref=str(base.get("ref") or ""),
+                                admitted_base_identity=str(base.get("sha") or base.get("ref") or ""),
+                                source_evidence_identity="|".join(authority.failure_identities),
+                            )
+                        )
+                    except (LocalJobStoreUnavailable, ValueError) as exc:
+                        return DependencyBotAdmissionDecision(False, ExplicitTargetOutcome.DEFERRED, str(exc))
+                    _record_pr_stage(
+                        pr_number,
+                        "pr.dependabot-repair-participation",
+                        f"pr#{pr_number} Dependabot compatibility repair participation",
+                        Outcome.COMPLETED,
+                        {"repository": repo_name, "head_sha": head_sha, "reason": authority.reason},
+                    )
+                    return DependencyBotAdmissionDecision(True, reason="Dependabot compatibility-repair participation recorded")
         return readiness_decision
 
     # Re-confirm the same-HEAD open/mergeable facts after the CI read
@@ -6740,7 +6808,9 @@ def _coordinate_pr_review(
             return actions
         force_admission_eligible = False
         if adv_enabled:
-            if (claimed_thread_state.has_blocking_unresolved or any(not thread.is_change_provenance for thread in claimed_thread_state.claimed) or any(not is_change_provenance_thread(thread) for thread in claimed_thread_state.unresolved)) and not _is_dependabot_pr(pr_data, controller_identity):
+            if (claimed_thread_state.has_blocking_unresolved or any(not thread.is_change_provenance for thread in claimed_thread_state.claimed) or any(not is_change_provenance_thread(thread) for thread in claimed_thread_state.unresolved)) and (
+                not _is_dependabot_pr(pr_data, controller_identity) or _has_dependabot_repair_participation(repo_name, pr_data)
+            ):
                 # An authentic validator finding remains a merge blocker, but it
                 # must not prevent validation of a newer head, nor prevent an
                 # explicit --force run from reaching a fresh current-head
@@ -6969,7 +7039,7 @@ def _coordinate_pr_review(
     # independent specification oracle, so validation is not applicable.
     # Dependabot PRs have automated provenance and are not subject to
     # adversarial validation.
-    adversarial_validation_enabled = adv_enabled and not _is_dependabot_pr(pr_data, controller_identity)
+    adversarial_validation_enabled = adv_enabled and (not _is_dependabot_pr(pr_data, controller_identity) or _has_dependabot_repair_participation(repo_name, pr_data))
     adversarial_validation_applicable = False
     if not adversarial_validation_enabled:
         _record_pr_stage(
@@ -7145,7 +7215,7 @@ def _coordinate_pr_review(
                     # gate, so an explicit --force run must not be blocked here
                     # either, even for a thread that only became visible after
                     # the Codex review completed.
-                    if thread_gate_enabled and force_adversarial_validation and post_codex_thread_state.has_blocking_unresolved and not _is_dependabot_pr(pr_data, controller_identity):
+                    if thread_gate_enabled and force_adversarial_validation and post_codex_thread_state.has_blocking_unresolved and (not _is_dependabot_pr(pr_data, controller_identity) or _has_dependabot_repair_participation(repo_name, pr_data)):
                         try:
                             post_codex_reviewer_login = reviewer_login or resolve_reviewer_app_identity(repo_name).login
                         except Exception as exc:
@@ -9120,13 +9190,13 @@ def _handle_pr_merge(
             controller_identity = github_client.get_authenticated_controller_identity(repo_name)
         except Exception:
             controller_identity = None
-        if _is_dependabot_pr(pr_data, controller_identity):
+        if _is_dependabot_pr(pr_data, controller_identity) and not _has_dependabot_repair_participation(repo_name, pr_data):
             actions.append(f"PR #{pr_number} is a dependabot PR, skipping fixes")
             _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.SKIPPED, {"effect": "ci-failure-repair", "reason": "dependabot PR"})
             return actions
 
         # Step 6: Only PRs created by local LLM execution (or explicit local checkout) are fixed by local LLM
-        if not _is_local_llm_pr(pr_data, controller_identity) and not already_on_pr_branch:
+        if not _is_local_llm_pr(pr_data, controller_identity) and not already_on_pr_branch and not _has_dependabot_repair_participation(repo_name, pr_data):
             actions.append(f"PR #{pr_number} was not created by local LLM, skipping local LLM fixes")
             _record_pr_stage(pr_number, "pr.repair-delegation", f"pr#{pr_number} repair delegation", Outcome.SKIPPED, {"effect": "ci-failure-repair", "reason": "not created by local LLM"})
             return actions
