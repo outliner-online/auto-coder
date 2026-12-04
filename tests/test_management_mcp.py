@@ -432,6 +432,9 @@ def test_real_discovery_firebase_exchange_and_whoami(real_boundary) -> None:
             "auto_coder_pr_diagnostics",
             "auto_coder_operation_get",
             "auto_coder_reevaluate_target",
+            "auto_coder_request_issue_guidance_correction",
+            "auto_coder_issue_guidance_correction_get",
+            "auto_coder_publish_issue_guidance_correction",
             "auto_coder_update_management_service",
             "auto_coder_deployment_status",
             "auto_coder_beta_source_readback",
@@ -444,15 +447,28 @@ def test_real_discovery_firebase_exchange_and_whoami(real_boundary) -> None:
             "auto_coder_beta_acceptance_get",
             "auto_coder_promote_accepted_source_release",
         ]
-        assert listed[0]["annotations"]["readOnlyHint"] and listed[0]["annotations"]["idempotentHint"]
-        assert all(tool["annotations"]["readOnlyHint"] for tool in listed[1:8])
-        assert listed[8]["annotations"]["readOnlyHint"] is False
-        assert listed[9]["annotations"]["readOnlyHint"] is False and listed[9]["annotations"]["destructiveHint"] is True
-        assert listed[10]["annotations"]["readOnlyHint"] is True
-        assert listed[11]["annotations"]["readOnlyHint"] is True
-        assert all(tool["annotations"]["readOnlyHint"] is False for tool in listed[12:18])
-        assert listed[18]["annotations"]["readOnlyHint"] is True
-        assert listed[19]["annotations"]["readOnlyHint"] is False
+        annotations = {tool["name"]: tool["annotations"] for tool in listed}
+        read_tools = {
+            "auto_coder_whoami",
+            "auto_coder_targets",
+            "auto_coder_consumer_identity",
+            "auto_coder_status",
+            "auto_coder_logs",
+            "auto_coder_validation_attempt",
+            "auto_coder_pr_diagnostics",
+            "auto_coder_operation_get",
+            "auto_coder_issue_guidance_correction_get",
+            "auto_coder_deployment_status",
+            "auto_coder_beta_source_readback",
+            "auto_coder_beta_acceptance_get",
+        }
+        assert all(values["readOnlyHint"] is (name in read_tools) for name, values in annotations.items())
+        assert annotations["auto_coder_whoami"]["idempotentHint"] is True
+        assert annotations["auto_coder_update_management_service"]["destructiveHint"] is True
+        for name in ("auto_coder_request_issue_guidance_correction", "auto_coder_publish_issue_guidance_correction"):
+            assert annotations[name]["idempotentHint"] is True
+            assert annotations[name]["openWorldHint"] is True
+        assert annotations["auto_coder_publish_issue_guidance_correction"]["destructiveHint"] is True
         identity = _mcp(client, token, "tools/call", 3, {"name": "auto_coder_whoami", "arguments": {}}).json()["result"]["structuredContent"]
         assert identity == {"project_id": "mcp-test-project", "uid": "alice", "client_id": "alice-client", "scopes": ["auto-coder.read"], "resource": settings.oauth.resource}
 

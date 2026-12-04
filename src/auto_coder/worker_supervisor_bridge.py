@@ -21,6 +21,10 @@ from urllib.parse import parse_qsl, urlsplit
 
 from loguru import logger
 
+from .issue_guidance_correction import FIELDS as GUIDANCE_FIELDS
+from .issue_guidance_correction import HEX as GUIDANCE_ID
+from .issue_guidance_correction import PATH as GUIDANCE_PATH
+from .issue_guidance_correction import PUBLISH_FIELDS as GUIDANCE_PUBLISH_FIELDS
 from .worker_network_protocol import (
     MAX_CLOCK_SKEW,
     MAX_NONCES,
@@ -242,7 +246,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             self._send(401, "UNAUTHORIZED")
             return None, ""
         path = urlsplit(self.path).path
-        worker_request = path == "/v1/worker-observation" or path.startswith("/v1/diagnostics/") or path == "/v1/reevaluations" or path.startswith("/v1/reevaluations/")
+        worker_request = path == "/v1/worker-observation" or path.startswith("/v1/diagnostics/") or path == "/v1/reevaluations" or path.startswith("/v1/reevaluations/") or path == GUIDANCE_PATH or path.startswith(GUIDANCE_PATH + "/")
         if worker_request and (not worker_run or not worker_generation or len(worker_run) > 128 or len(worker_generation) > 128 or not self._current_worker_matches(worker_run, worker_generation)):
             self._send(409, "CONFLICT", request_id=request_id, generation=self.server.supervisor.incarnation)
             return None, ""
@@ -335,6 +339,21 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 return 409, "CONFLICT", None
             return self._translate_upstream(upstream)
 
+        if method == "POST" and path in {GUIDANCE_PATH, GUIDANCE_PATH + "/publish"} and not pairs:
+            value = self._parse_json(body, GUIDANCE_FIELDS if path == GUIDANCE_PATH else GUIDANCE_PUBLISH_FIELDS)
+            if value is None or not isinstance(value["operation_id"], str) or not GUIDANCE_ID.fullmatch(value["operation_id"]):
+                return 422, "UNSUPPORTED", None
+            if value["repository"] != self.server.bridge_config.repository or value["channel"] != self.server.bridge_config.channel:
+                return 409, "CONFLICT", None
+            if value["expected_process_run_id"] != self._expected_worker_run or value["expected_deployment_generation"] != self._expected_worker_generation:
+                return 409, "CONFLICT", None
+            return self._translate_upstream(self._worker_request("POST", path, body))
+
+        if method == "GET" and path.startswith(GUIDANCE_PATH + "/") and not pairs:
+            if not GUIDANCE_ID.fullmatch(path.removeprefix(GUIDANCE_PATH + "/")):
+                return 422, "UNSUPPORTED", None
+            return self._translate_upstream(self._worker_request("GET", path))
+
         if method == "POST" and path == "/v1/reevaluations" and not pairs:
             value = self._parse_json(body, {"operation_id", "repository", "channel", "expected_process_run_id", "expected_deployment_generation", "target"})
             if value is None or not isinstance(value["operation_id"], str) or not _REEVALUATION_OPERATION.fullmatch(value["operation_id"]):
@@ -367,13 +386,13 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return self._typed_result(supervisor.read_preparation(operation_id))
 
         if method == "POST" and path == "/v1/worker-operations" and not pairs:
-            value = self._parse_json(body, {"operation_id", "operation", "expected_process_run_id", "expected_deployment_generation", "expected_runtime_id"}, {"runtime_id"})
-            if value is None or not isinstance(value["operation_id"], str) or not _OPERATION.fullmatch(value["operation_id"]) or value["operation"] not in {"START", "REQUEST_GRACEFUL_STOP", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT"}:
+            value = self._parse_json(body, {"operation_id", "operation", "expected_process_run_id", "expected_deployment_generation", "expected_runtime_id"}, {"runtime_id", "launch_operation_id"})
+            if value is None or not isinstance(value["operation_id"], str) or not _OPERATION.fullmatch(value["operation_id"]) or value["operation"] not in {"START", "REQUEST_GRACEFUL_STOP", "RESTART_WORKER", "RECOVER_PREVIOUS", "RECOVER_PREVIOUS_REBOOT", "RECONCILE_STARTUP_FAILURE"}:
                 return 422, "UNSUPPORTED", None
             run, generation, runtime = (value[key] for key in ("expected_process_run_id", "expected_deployment_generation", "expected_runtime_id"))
             if value["operation"] == "RECOVER_PREVIOUS_REBOOT" and self.server.bridge_config.channel != "release":
                 return 409, "CONFLICT", None
-            if not self._current_worker_matches(run, generation, allow_stopped=True, allow_crashed=value["operation"] == "RECOVER_PREVIOUS", allow_unready=value["operation"] == "RECOVER_PREVIOUS_REBOOT", expected_runtime_id=runtime):
+            if not self._current_worker_matches(run, generation, allow_stopped=True, allow_crashed=value["operation"] in {"RECOVER_PREVIOUS", "RECONCILE_STARTUP_FAILURE"}, allow_unready=value["operation"] == "RECOVER_PREVIOUS_REBOOT", expected_runtime_id=runtime):
                 return 409, "CONFLICT", None
             if value["operation"] == "REQUEST_GRACEFUL_STOP" and "runtime_id" in value:
                 return 422, "UNSUPPORTED", None
@@ -389,6 +408,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             }
             if "runtime_id" in value:
                 operation["runtime_id"] = value["runtime_id"]
+            if "launch_operation_id" in value:
+                operation["launch_operation_id"] = value["launch_operation_id"]
             return self._typed_result(supervisor.project_result(supervisor.apply(operation)))
 
         if method == "GET" and path.startswith("/v1/worker-operations/") and not pairs:

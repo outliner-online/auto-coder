@@ -4590,3 +4590,76 @@ publication and current-head CI continue to use the existing
 so the generic detail projection does not infer completion from adoption.
 Storage tests in `tests/test_dependabot_repair_participation.py` cover durable
 reopen, idempotent contention, and malformed-state deferral.
+### Pre-dispatch worker access failure reconciliation
+
+The Supervisor's `startup_access_failed` outcome precedes worker-management and
+Issue/PR dispatch. It therefore has no worker-owned process run or execution
+trace to synthesize. Production observability is the durable launch-bound
+startup outcome, the authenticated `RECONCILED` operation readback and the
+Supervisor's generation-bound reconciliation log. Existing failed operation
+receipts remain unchanged; a reconciliation is not a successful worker drain
+or successful job. Dashboard Issue/PR origins, event schemas and aggregates are
+unchanged because no processing execution was admitted. Operator behavior and
+proof boundaries are documented in `client-features/in-container-worker-supervisor.md`
+and `client-features/management-worker-private-network.md`.
+Run `bash scripts/test.sh --ci-tests-only tests/test_supervisor_startup_proof.py`
+for closed proof and CLI boundary regressions and
+`bash scripts/test.sh --ci-tests-only tests/test_supervisor_startup_access.py`
+for the local HTTP/authenticated bridge/real subprocess event oracle. The latter
+requires permission to create local TCP and Unix sockets; a denied socket is not
+passing lifecycle evidence.
+
+Startup proof scope is now corroborated against the Supervisor's pre-spawn
+journal binding; missing historical scope stays unavailable. Reconciliation
+readback after a lost response still uses the existing authenticated operation
+receipt, and excludes separate restart/successor effects from resolved links.
+These changes refine Supervisor proof admission only; they create no worker
+execution or Issue/PR trace and require no dashboard event schema or rendering
+change. The same proof and subprocess test files above cover these boundaries,
+including retained history and the absence of a successor on readback alone.
+
+Offline legacy Release preparation is observability-neutral: it writes a local
+retained-byte evidence bundle while leaving the journal, processing admission,
+UNKNOWN outcomes, worker/provider dispatch and trace schemas unchanged. It does
+not emit a successful recovery or dashboard worker outcome. The prepared-only
+hold and its limitations are documented in
+[`client-features/legacy-release-worker-recovery.md`](client-features/legacy-release-worker-recovery.md).
+Run `bash scripts/test.sh --ci-tests-only tests/test_legacy_release_recovery.py`
+for local command and production lifecycle hold checks; these are not evidence
+of an activated recovery or new processing origin.
+
+Release maintenance adds explicit management-only local ownership and process
+receipts: local predecessor retirement leaves old UNKNOWN labels unchanged, and
+maintenance process startup logs its new generation with automation suspended.
+Supervisor observation distinguishes MAINTENANCE_AUTHORIZED, STARTING, READY,
+SUSPENDED and STOPPED from normal RUNNING; the worker always reports
+`daemon_serving=false`, `startup_reconciled=false` and unresolved suspended legacy
+work. No Issue/PR processing origin, ordinary provider dispatch or successful
+legacy stop/recovery trace is emitted. The existing dashboard's Issue/PR event
+schema is unchanged because that automation never starts; these are private
+management observations rather than fabricated dashboard job completions.
+`bash scripts/test.sh --ci-tests-only tests/test_release_maintenance.py` exercises
+production observations, native version binding, local lifecycle receipts and the
+ordinary admission hold. The ASGI guidance test checks one authorized job and
+UNKNOWN publication across reconstructed storage; the real local-control test
+checks warm startup and fresh maintenance generations. The owning behavior and
+operator procedure are in
+[`release-maintenance-startup.md`](client-features/release-maintenance-startup.md).
+
+Management Issue guidance generation can select its own single local adapter via
+`backend_issue_guidance_correction.backend`. The existing backend manager emits
+the selected backend in its `Running LLM` Loguru diagnostic; the private queue
+retains PROPOSED/FAILED/SAVED/UNKNOWN receipts and the management journal retains
+its existing authenticated operation identity. This route does not enter the
+ordinary Issue/PR implementation queue or emit dashboard job completion events.
+No new trace stage or renderer is needed: model success is still only a proposal,
+and only guarded publication readback is SAVED. Missing/invalid explicit adapter
+selection cannot fabricate successful dashboard work or enable suspended
+automation. Run `bash scripts/test.sh --ci-tests-only
+tests/test_issue_guidance_backend.py tests/test_issue_guidance_correction.py
+tests/test_release_maintenance.py tests/test_management_runtime_mcp.py` to verify
+both private worker modes, real repository config loading, provider failure,
+unchanged ordinary selectors and authenticated publication fences with doubles.
+Live provider enforcement/availability is not established by these tests. See
+[`management-issue-guidance-correction.md`](client-features/management-issue-guidance-correction.md)
+for configuration and activation prerequisites.

@@ -2894,6 +2894,10 @@ class AutomationEngine:
 
     async def start_automation(self, repo_name: str, concurrency: Optional[int] = None) -> None:
         """Start independent Issue and PR pools with ``concurrency`` workers each."""
+        from .release_maintenance import automation_suspended
+
+        if automation_suspended():
+            raise RuntimeError("Release automation is suspended for authorized maintenance")
         self._get_local_job_store()
         self._bind_pending_work_scheduler(repo_name)
         if concurrency is None:

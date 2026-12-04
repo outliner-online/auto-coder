@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 class SupervisorStore:
@@ -52,3 +55,24 @@ class SupervisorStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+
+@contextmanager
+def exclusive_runtime_owner(directory: Path) -> Iterator[None]:
+    """Share canonical lifetime and transition exclusion with offline operations."""
+    descriptors: list[int] = []
+    try:
+        for name in ("owner.lock", "worker-transition.lock"):
+            descriptor = os.open(directory / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            descriptors.append(descriptor)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise RuntimeError("untrusted Supervisor exclusion file")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("Supervisor runtime is already owned") from error
+        yield
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)

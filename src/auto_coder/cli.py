@@ -126,6 +126,12 @@ def main(ctx: click.Context, force: bool) -> None:
         # Determine which command is being invoked
         invoked_cmd = ctx.invoked_subcommand if hasattr(ctx, "invoked_subcommand") else None
 
+        if invoked_cmd != "management":
+            from .release_maintenance import automation_suspended
+
+            if automation_suspended():
+                raise click.ClickException("Release automation is suspended for authorized maintenance.")
+
         # Skip lock check for read-only commands
         management_commands = ["config", "auth-status", "unlock", "get-actions-logs", "mcp-pdb", "management", "health", "usage-amount", "deployment", "pending-work", "pr-repair", "pr-safety", "review"]
         is_unlock = invoked_cmd == "unlock" or "unlock" in sys.argv
@@ -164,13 +170,23 @@ def main(ctx: click.Context, force: bool) -> None:
                 if "--github-token" in sys.argv:
                     pass
                 elif not verify_github_access():
-                    # Error is logged inside verify_github_access
+                    from .worker_startup_failure import persist_startup_access_failure
+
+                    if invoked_cmd == "process-issues":
+                        persist_startup_access_failure(os.environ.get("AUTO_CODER_REPOSITORY"))
                     sys.exit(1)
             except Exception as e:
                 # The exception might have been logged already, but let's ensure visibility
                 if "401" not in str(e):
                     click.echo(f"Error: GitHub access verification failed: {e}", err=True)
+                from .worker_startup_failure import persist_startup_access_failure
+
+                if invoked_cmd == "process-issues":
+                    persist_startup_access_failure(os.environ.get("AUTO_CODER_REPOSITORY"))
                 sys.exit(1)
+
+            # The terminal access-failure capability ends before any command work.
+            os.environ.pop("AUTO_CODER_STARTUP_BINDING", None)
 
             # Use LockManager as a context manager with force flag
             # Store in ctx.with_resource to keep it alive for the entire command execution

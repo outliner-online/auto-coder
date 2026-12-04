@@ -25,6 +25,7 @@ from .health_monitor import get_health_monitor
 from .logger_config import get_logger
 from .pr_diagnostics import project_pr_diagnostics
 from .public_api import init_public_api, sanitize_text
+from .worker_issue_guidance import WorkerIssueGuidance
 
 logger = get_logger(__name__)
 
@@ -103,6 +104,7 @@ class WorkerManagementBridge:
         self._listener: Optional[socket.socket] = None
         self._owned_endpoint: Optional[tuple[int, int]] = None
         self._register_routes()
+        self.issue_guidance = WorkerIssueGuidance(self)
 
     @property
     def receipt_path(self) -> Path:
@@ -115,7 +117,7 @@ class WorkerManagementBridge:
             "Auto-Coder-Deployment-Generation": self.identity.deployment_generation,
         }
 
-    def _register_routes(self) -> None:
+    def _register_observation_routes(self) -> None:
         @self.app.middleware("http")
         async def incarnation_headers(request: Request, call_next: Any) -> Response:
             response = await call_next(request)
@@ -142,6 +144,9 @@ class WorkerManagementBridge:
             if request.query_params:
                 return self._error("invalid_request", "Request is invalid.", 422)
             return JSONResponse(await asyncio.to_thread(self.consumer_identity.observe))
+
+    def _register_routes(self) -> None:
+        self._register_observation_routes()
 
         @self.app.get("/v1/pr-diagnostics", include_in_schema=False)
         async def pr_diagnostics(request: Request) -> Response:
@@ -298,6 +303,18 @@ class WorkerManagementBridge:
             "outcome": receipt.outcome,
         }
 
+    def _observation_identity(self, nonce: str) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "repository": self.identity.repository,
+            "channel": self.identity.channel,
+            "deployment_generation": self.identity.deployment_generation,
+            "process_run_id": self.artifact.process_run_id,
+            "observation_time": datetime.now(timezone.utc).isoformat(),
+            "nonce": nonce,
+            "artifact": {"distribution_version": asdict(self.artifact.distribution_version), "source_revision": asdict(self.artifact.source_revision), "declared_artifact_digest": {"value": self.identity.declared_artifact_digest, "origin": "declared_configuration"}},
+        }
+
     def _observation(self, nonce: str) -> dict[str, object]:
         gate = self.engine.invocation_admission_snapshot()
         unsettled = gate.unsettled
@@ -313,18 +330,7 @@ class WorkerManagementBridge:
             for item in unsettled[:MAX_UNSETTLED]
         ]
         return {
-            "schema_version": 1,
-            "repository": self.identity.repository,
-            "channel": self.identity.channel,
-            "deployment_generation": self.identity.deployment_generation,
-            "process_run_id": self.artifact.process_run_id,
-            "observation_time": datetime.now(timezone.utc).isoformat(),
-            "nonce": nonce,
-            "artifact": {
-                "distribution_version": asdict(self.artifact.distribution_version),
-                "source_revision": asdict(self.artifact.source_revision),
-                "declared_artifact_digest": {"value": self.identity.declared_artifact_digest, "origin": "declared_configuration"},
-            },
+            **self._observation_identity(nonce),
             "lifecycle": {
                 "state": self.engine.lifecycle.value,
                 "startup_reconciled": bool(self.engine.startup_reconciled),
@@ -373,9 +379,11 @@ class WorkerManagementBridge:
                 await self.task
                 raise ManagementBridgeConfigurationError("management bridge failed to start")
             await asyncio.sleep(0.01)
+        self.issue_guidance.start()
         logger.info("Private worker management bridge started")
 
     async def close(self) -> None:
+        await self.issue_guidance.close()
         if self.server is not None:
             self.server.should_exit = True
         if self.task is not None:
