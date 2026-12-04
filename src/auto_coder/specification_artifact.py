@@ -1,0 +1,129 @@
+"""Read an Issue requirement contract from an exact Git object."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from .requirement_contract import NormativeIssueManifest, build_normative_issue_manifest
+
+_FULL_COMMIT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_REQUIREMENTS_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+Requirements\s*#*\s*$")
+
+
+@dataclass(frozen=True)
+class SpecificationArtifactReference:
+    """Immutable identity of one Issue contract artifact."""
+
+    repository: str
+    issue_number: int
+    commit: str
+    path: str
+
+
+@dataclass(frozen=True)
+class SpecificationArtifactSuccess:
+    """A verified artifact and its all-or-nothing normative manifest."""
+
+    reference: SpecificationArtifactReference
+    text: str
+    manifest: NormativeIssueManifest
+
+
+SpecificationArtifactFailureCause = Literal[
+    "invalid_reference",
+    "repository_mismatch",
+    "repository_unavailable",
+    "commit_unavailable",
+    "artifact_missing",
+    "artifact_not_document",
+    "read_failed",
+    "invalid_contract",
+]
+
+
+@dataclass(frozen=True)
+class SpecificationArtifactFailure:
+    """An explicit unsuccessful lookup that never carries a partial contract."""
+
+    reference: SpecificationArtifactReference
+    cause: SpecificationArtifactFailureCause
+    detail: str
+
+
+SpecificationArtifactResult = SpecificationArtifactSuccess | SpecificationArtifactFailure
+
+
+def canonical_specification_path(issue_number: int) -> str:
+    """Return the only artifact path admitted for a positive Issue number."""
+    if isinstance(issue_number, bool) or issue_number <= 0:
+        raise ValueError("issue number must be a positive integer")
+    return f"specs/{issue_number}.md"
+
+
+def _failure(reference: SpecificationArtifactReference, cause: SpecificationArtifactFailureCause, detail: str) -> SpecificationArtifactFailure:
+    return SpecificationArtifactFailure(reference=reference, cause=cause, detail=detail)
+
+
+def _git(repository_path: Path, *arguments: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", *arguments], cwd=repository_path, capture_output=True, check=False)
+
+
+def read_specification_artifact(repository_path: Path, target_repository: str, reference: SpecificationArtifactReference) -> SpecificationArtifactResult:
+    """Read and validate ``reference`` without consulting the checkout or another revision."""
+    try:
+        expected_path = canonical_specification_path(reference.issue_number)
+    except (TypeError, ValueError):
+        return _failure(reference, "invalid_reference", "issue number must be a positive integer")
+    if reference.repository != target_repository:
+        return _failure(reference, "repository_mismatch", "artifact repository does not match the target repository")
+    if reference.path != expected_path:
+        return _failure(reference, "invalid_reference", f"artifact path must be {expected_path}")
+    if not _FULL_COMMIT_ID.fullmatch(reference.commit):
+        return _failure(reference, "invalid_reference", "commit must be a lowercase full object identity")
+
+    repository_path = repository_path.resolve()
+    try:
+        available = _git(repository_path, "rev-parse", "--is-inside-work-tree")
+    except OSError as exc:
+        return _failure(reference, "repository_unavailable", str(exc))
+    if available.returncode != 0 or available.stdout.strip() != b"true":
+        detail = available.stderr.decode(errors="replace").strip() or "path is not an available Git repository"
+        return _failure(reference, "repository_unavailable", detail)
+
+    commit = _git(repository_path, "rev-parse", "--verify", f"{reference.commit}^{{commit}}")
+    if commit.returncode != 0 or commit.stdout.decode("ascii", errors="replace").strip() != reference.commit:
+        return _failure(reference, "commit_unavailable", commit.stderr.decode(errors="replace").strip() or "commit is unavailable")
+
+    entry = _git(repository_path, "ls-tree", "-z", reference.commit, "--", reference.path)
+    if entry.returncode != 0:
+        return _failure(reference, "read_failed", entry.stderr.decode(errors="replace").strip() or "Git tree read failed")
+    if not entry.stdout:
+        return _failure(reference, "artifact_missing", "artifact does not exist at the requested commit")
+    try:
+        metadata, observed_path = entry.stdout.rstrip(b"\0").split(b"\t", 1)
+        mode, object_type, object_id = metadata.decode("ascii").split()
+    except (UnicodeDecodeError, ValueError):
+        return _failure(reference, "read_failed", "Git returned an invalid tree entry")
+    if observed_path.decode("utf-8", errors="surrogateescape") != reference.path or object_type != "blob" or mode not in {"100644", "100755"}:
+        return _failure(reference, "artifact_not_document", "artifact is not a regular file blob")
+
+    contents = _git(repository_path, "cat-file", "blob", object_id)
+    if contents.returncode != 0:
+        return _failure(reference, "read_failed", contents.stderr.decode(errors="replace").strip() or "artifact blob read failed")
+    try:
+        text = contents.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return _failure(reference, "artifact_not_document", "artifact is not UTF-8 text")
+    if "\0" in text:
+        return _failure(reference, "artifact_not_document", "artifact contains non-text bytes")
+
+    if sum(1 for line in text.splitlines() if _REQUIREMENTS_HEADING.fullmatch(line)) != 1:
+        return _failure(reference, "invalid_contract", "artifact must contain exactly one explicit Requirements section")
+    manifest = build_normative_issue_manifest(reference.issue_number, "", text)
+    if not manifest.explicit_contract_valid:
+        return _failure(reference, "invalid_contract", manifest.error or "artifact has no usable requirements")
+    return SpecificationArtifactSuccess(reference=reference, text=text, manifest=manifest)

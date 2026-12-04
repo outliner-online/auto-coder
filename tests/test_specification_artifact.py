@@ -1,0 +1,103 @@
+"""Integration tests for revision-bound specification artifacts."""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from auto_coder.specification_artifact import SpecificationArtifactFailure, SpecificationArtifactReference, SpecificationArtifactSuccess, read_specification_artifact
+
+pytestmark = pytest.mark.usefixtures("_use_real_commands")
+
+
+def git(repository: Path, *arguments: str) -> str:
+    result = subprocess.run(["git", *arguments], cwd=repository, check=True, capture_output=True, text=True)
+    return result.stdout.strip()
+
+
+def commit_spec(repository: Path, text: str, message: str) -> str:
+    artifact = repository / "specs" / "17.md"
+    artifact.parent.mkdir(exist_ok=True)
+    artifact.write_text(text)
+    git(repository, "add", "specs/17.md")
+    git(repository, "commit", "-m", message)
+    return git(repository, "rev-parse", "HEAD")
+
+
+def make_repository(path: Path) -> Path:
+    path.mkdir()
+    git(path, "init", "-q")
+    git(path, "config", "user.email", "tests@example.com")
+    git(path, "config", "user.name", "Tests")
+    return path
+
+
+def reference(commit: str, *, repository: str = "owner/project", issue_number: int = 17, path: str = "specs/17.md") -> SpecificationArtifactReference:
+    return SpecificationArtifactReference(repository, issue_number, commit, path)
+
+
+def test_reads_exact_old_revision_after_dirty_change_and_deletion(tmp_path: Path):
+    repository = make_repository(tmp_path / "one")
+    first = commit_spec(repository, "## Requirements\nREQ-001: Value is 3.\n\n## Context\nREQ-999: Not normative.\n", "first")
+    commit_spec(repository, "## Requirements\nREQ-001: Value is 5.\n", "second")
+    (repository / "specs" / "17.md").write_text("dirty working copy")
+
+    old = read_specification_artifact(repository, "owner/project", reference(first))
+    assert isinstance(old, SpecificationArtifactSuccess)
+    assert old.reference == reference(first)
+    assert old.text == "## Requirements\nREQ-001: Value is 3.\n\n## Context\nREQ-999: Not normative.\n"
+    assert [(item.requirement_id, item.text) for item in old.manifest.requirements] == [("REQ-001", "Value is 3.")]
+
+    git(repository, "restore", "specs/17.md")
+    git(repository, "rm", "specs/17.md")
+    git(repository, "commit", "-m", "delete")
+    deleted = read_specification_artifact(repository, "owner/project", reference(git(repository, "rev-parse", "HEAD")))
+    assert isinstance(deleted, SpecificationArtifactFailure)
+    assert deleted.cause == "artifact_missing"
+
+
+def test_rejects_cross_repository_path_floating_and_unknown_references(tmp_path: Path):
+    repository = make_repository(tmp_path / "one")
+    commit = commit_spec(repository, "## Requirements\nREQ-001: Exact.\n", "contract")
+    other = make_repository(tmp_path / "two")
+    other_commit = commit_spec(other, "## Requirements\nREQ-001: Other.\n", "other")
+
+    cases = [
+        (repository, reference(commit, repository="someone/else"), "repository_mismatch"),
+        (repository, reference(commit, issue_number=18), "invalid_reference"),
+        (repository, reference("main"), "invalid_reference"),
+        (repository, reference("0" * 40), "commit_unavailable"),
+        (other, reference(other_commit, repository="someone/else"), "repository_mismatch"),
+    ]
+    for local, artifact_reference, cause in cases:
+        result = read_specification_artifact(local, "owner/project", artifact_reference)
+        assert isinstance(result, SpecificationArtifactFailure)
+        assert result.cause == cause
+
+
+def test_invalid_contracts_expose_no_success_or_partial_manifest(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    bodies = [
+        "## Context\nREQ-001: Prose only.\n",
+        "## Requirements\nREQ-001: One.\nREQ-001: Duplicate.\n",
+        "## Requirements\n\n## Context\nNothing.\n",
+        "## Requirements\nREQ-001: One.\n## Requirements\nREQ-002: Two.\n",
+    ]
+    for index, body in enumerate(bodies):
+        commit = commit_spec(repository, body, f"invalid {index}")
+        result = read_specification_artifact(repository, "owner/project", reference(commit))
+        assert isinstance(result, SpecificationArtifactFailure)
+        assert result.cause == "invalid_contract"
+
+
+def test_non_document_tree_entry_is_rejected(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    (repository / "specs").mkdir()
+    (repository / "target").write_text("## Requirements\nREQ-001: Elsewhere.\n")
+    (repository / "specs" / "17.md").symlink_to("../target")
+    git(repository, "add", "specs/17.md", "target")
+    git(repository, "commit", "-m", "symlink")
+
+    result = read_specification_artifact(repository, "owner/project", reference(git(repository, "rev-parse", "HEAD")))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "artifact_not_document"
