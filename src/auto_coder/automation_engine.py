@@ -132,6 +132,7 @@ from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
+from .objective_evidence import submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
@@ -2326,6 +2327,23 @@ class AutomationEngine:
             },
         )
         return decision
+
+    def capture_confirmed_issue_objective(
+        self,
+        repo_name: str,
+        snapshot: Dict[str, Any],
+        submission_identity: str,
+    ) -> None:
+        """Capture the identified owner-approved revision at readiness intake."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        source = submission_source_identity(snapshot, submission_identity)
+        self._get_specification_validator(repo_name).objective_store.capture_submission(
+            number,
+            str(snapshot.get("body") or ""),
+            source,
+        )
 
     def _schedule_parent_validations(
         self,
@@ -7342,9 +7360,31 @@ class AutomationEngine:
                 _record_issue_stage_result(item_number, "issue.readiness-admission", f"issue#{item_number} readiness admission", Outcome.SKIPPED, {"reason": result.actions[0]})
                 return result
 
+            if independently_ready and current_issue.get("id") is not None and current_issue.get("updated_at"):
+                try:
+                    self.capture_confirmed_issue_objective(
+                        repo_name,
+                        current_issue,
+                        f"implementation-ready-issue-{item_number}",
+                    )
+                except (OSError, ValueError) as exc:
+                    result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                    result.refill_retry_required = True
+                    return result
+
             if inherited_ready:
                 assert authoritative_set is not None
-                parent_snapshot, child_snapshots = authoritative_set
+        parent_snapshot, child_snapshots = authoritative_set
+        # A strict snapshot with GitHub revision metadata is an identified
+        # owner-approved readiness submission.  Capture every member before a
+        # validation job can draft, summarize, or correct its text.
+        if parent_snapshot.get("id") is not None and parent_snapshot.get("updated_at"):
+            parent_number = int(parent_snapshot["number"])
+            submission = f"implementation-ready-parent-{parent_number}"
+            for member in (parent_snapshot, *child_snapshots):
+                self.capture_confirmed_issue_objective(repo_name, member, submission)
                 if self._defer_initial_issue_stabilization(repo_name, parent_snapshot):
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.actions = ["Deferred - readiness submission is in its initial stabilization window"]

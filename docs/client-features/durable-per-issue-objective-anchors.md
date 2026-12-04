@@ -9,6 +9,14 @@ Requirements contract; the set as a whole reaches Objective-evidence capture onl
 once every member, parent included, passes its own role-aware structural check.
 The first valid individual baseline takes precedence for legacy migration;
 otherwise the first admitted current snapshot wins atomically.
+New readiness submissions with an identified GitHub revision are captured at
+intake, before validation work is scheduled. The durable record includes the
+repository-scoped store, Issue number, exact Objective text, and attributable
+submission/revision identity, so a later body edit or process restart cannot
+be mistaken for the submitted purpose. Replaying the same submission is
+idempotent. Conflicting attributable submissions stop before drafting and ask
+for the exact owner decision; a confirmed replacement also records its fresh
+preflight, user-decision identity, and complete predecessor anchor.
 Anchored text and explicit legacy absence survive edits, relationship changes,
 concurrent review work, and restart. Individual and decomposition prompts receive
 the immutable original state separately from the current structural extraction,

@@ -31,6 +31,19 @@ class ObjectiveAnchor:
     current: ObjectiveExtraction
 
 
+class ObjectiveEvidenceConflict(ValueError):
+    """Two attributable submissions disagree about one work identity."""
+
+
+def submission_source_identity(snapshot: dict[str, object], submission_identity: str) -> str:
+    """Bind an attributable submission to the identified GitHub revision."""
+    issue_id = snapshot.get("id")
+    updated_at = snapshot.get("updated_at")
+    if not submission_identity.strip() or issue_id is None or not isinstance(updated_at, str) or not updated_at:
+        raise ValueError("Attributable Objective submission requires an identity, Issue id, and updated_at revision")
+    return f"{submission_identity}:issue-id={issue_id}:updated-at={updated_at}"
+
+
 def extract_objective(body: str) -> ObjectiveExtraction:
     """Structurally extract an Objective without interpreting its prose."""
     lines = body.replace("\r\n", "\n").split("\n")
@@ -138,6 +151,8 @@ class ObjectiveAnchorStore:
                 if extracted.status == "INVALID":
                     raise ValueError(f"Invalid Objective evidence for Issue #{issue_number}")
                 saved = {
+                    "repository": self.repository,
+                    "issue_number": issue_number,
                     "state": "ANCHORED" if extracted.status == "PRESENT" else "UNANCHORED",
                     "original_text": extracted.text,
                     "source_identity": effective_source,
@@ -148,6 +163,11 @@ class ObjectiveAnchorStore:
                 self._write(state)
             if not isinstance(saved, dict) or saved.get("state") not in {"ANCHORED", "UNANCHORED"} or saved.get("policy") != OBJECTIVE_EVIDENCE_POLICY:
                 raise ValueError(f"Invalid Objective anchor for Issue #{issue_number}")
+            conflicts = saved.get("conflicting_submissions", [])
+            if not isinstance(conflicts, list):
+                raise ValueError(f"Invalid Objective submission conflicts for Issue #{issue_number}")
+            if conflicts:
+                raise ObjectiveEvidenceConflict(f"Objective sources conflict for Issue #{issue_number}; owner confirmation of the exact text is required")
             original = saved.get("original_text")
             if (saved["state"] == "ANCHORED" and not isinstance(original, str)) or (saved["state"] == "UNANCHORED" and original is not None):
                 raise ValueError(f"Invalid Objective anchor for Issue #{issue_number}")
@@ -155,6 +175,116 @@ class ObjectiveAnchorStore:
             if not isinstance(source, str) or not source:
                 raise ValueError(f"Invalid Objective anchor source for Issue #{issue_number}")
             return ObjectiveAnchor(issue_number, str(saved["state"]), original, source, current)
+
+    def capture_submission(self, issue_number: int, submitted_body: str, source_identity: str) -> ObjectiveAnchor:
+        """Persist an explicit, attributable submission before drafting starts.
+
+        Replaying the same submission is idempotent.  A different attributable
+        source may corroborate the exact text, but conflicting text is retained
+        as pending owner input rather than silently replacing the anchor.
+        """
+        if not source_identity.strip():
+            raise ValueError("Objective submission source identity is required")
+        submitted = extract_objective(submitted_body)
+        if submitted.status != "PRESENT" or submitted.text is None:
+            raise ValueError("A submitted Issue requires exactly one non-empty Objective")
+        key = str(issue_number)
+        with self._locked():
+            state = self._read()
+            raw = state.get(key)
+            if raw is not None and not isinstance(raw, dict):
+                raise ValueError(f"Invalid individual-review history for Issue #{issue_number}")
+            record = raw if isinstance(raw, dict) else {}
+            saved = record.get("objective_anchor")
+            if saved is None:
+                saved = {
+                    "repository": self.repository,
+                    "issue_number": issue_number,
+                    "state": "ANCHORED",
+                    "original_text": submitted.text,
+                    "source_identity": source_identity,
+                    "policy": OBJECTIVE_EVIDENCE_POLICY,
+                    "submission_sources": [source_identity],
+                }
+                record["objective_anchor"] = saved
+                state[key] = record
+                self._write(state)
+            elif not isinstance(saved, dict):
+                raise ValueError(f"Invalid Objective anchor for Issue #{issue_number}")
+            else:
+                original = saved.get("original_text")
+                if original != submitted.text:
+                    conflicts = saved.setdefault("conflicting_submissions", [])
+                    if not isinstance(conflicts, list):
+                        raise ValueError(f"Invalid Objective submission conflicts for Issue #{issue_number}")
+                    conflict = {"text": submitted.text, "source_identity": source_identity}
+                    if conflict not in conflicts:
+                        conflicts.append(conflict)
+                        record["objective_anchor"] = saved
+                        state[key] = record
+                        self._write(state)
+                    raise ObjectiveEvidenceConflict(f"Objective sources conflict for Issue #{issue_number}; owner confirmation of the exact text is required")
+                sources = saved.setdefault("submission_sources", [saved.get("source_identity")])
+                if not isinstance(sources, list):
+                    raise ValueError(f"Invalid Objective submission sources for Issue #{issue_number}")
+                if source_identity not in sources:
+                    sources.append(source_identity)
+                    record["objective_anchor"] = saved
+                    state[key] = record
+                    self._write(state)
+        return self.capture(issue_number, submitted_body, source_identity)
+
+    def confirm_replacement(
+        self,
+        issue_number: int,
+        submitted_body: str,
+        source_identity: str,
+        *,
+        decision_identity: str,
+        preflight_identity: str,
+    ) -> ObjectiveAnchor:
+        """Record a user-confirmed replacement after a fresh scope preflight."""
+        if not decision_identity.strip() or not preflight_identity.strip():
+            raise ValueError("Objective replacement requires user decision and fresh preflight identities")
+        submitted = extract_objective(submitted_body)
+        if submitted.status != "PRESENT" or submitted.text is None:
+            raise ValueError("A replacement requires exactly one non-empty Objective")
+        key = str(issue_number)
+        with self._locked():
+            state = self._read()
+            raw = state.get(key)
+            if not isinstance(raw, dict) or not isinstance(raw.get("objective_anchor"), dict):
+                raise ValueError(f"Objective replacement requires an existing confirmed anchor for Issue #{issue_number}")
+            replacements = raw.setdefault("objective_replacements", [])
+            if not isinstance(replacements, list):
+                raise ValueError(f"Invalid Objective replacement history for Issue #{issue_number}")
+            for existing in replacements:
+                if isinstance(existing, dict) and existing.get("decision_identity") == decision_identity:
+                    if existing.get("original_text") != submitted.text or existing.get("source_identity") != source_identity or existing.get("preflight_identity") != preflight_identity:
+                        raise ObjectiveEvidenceConflict("A user decision identity cannot authorize two Objective replacements")
+                    raw["objective_anchor"] = existing
+                    state[key] = raw
+                    self._write(state)
+                    break
+            else:
+                previous = raw["objective_anchor"]
+                replacement = {
+                    "repository": self.repository,
+                    "issue_number": issue_number,
+                    "state": "ANCHORED",
+                    "original_text": submitted.text,
+                    "source_identity": source_identity,
+                    "policy": OBJECTIVE_EVIDENCE_POLICY,
+                    "decision_identity": decision_identity,
+                    "preflight_identity": preflight_identity,
+                    "predecessor": previous,
+                    "submission_sources": [source_identity],
+                }
+                replacements.append(replacement)
+                raw["objective_anchor"] = replacement
+                state[key] = raw
+                self._write(state)
+        return self.capture(issue_number, submitted_body, source_identity)
 
 
 def objective_evidence_json(anchor: ObjectiveAnchor) -> str:

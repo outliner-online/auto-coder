@@ -4,9 +4,11 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+import pytest
+
 from auto_coder.decomposition_analyzer import DecompositionAnalysisResult, DecompositionIssue
 from auto_coder.decomposition_validation_lifecycle import DecompositionValidationLifecycle
-from auto_coder.objective_evidence import ObjectiveAnchorStore, extract_objective
+from auto_coder.objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, extract_objective, submission_source_identity
 from auto_coder.requirement_contract import build_normative_issue_manifest
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, analyze_issue_specification
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
@@ -175,3 +177,54 @@ def test_unanchored_production_issue_remains_reviewable_and_never_adopts_later_o
     assert gate.decide(build_normative_issue_manifest(12, "Legacy", later), "Legacy", later).verdict == "READY"
     assert gate.objective_store.capture(12, later, "current:v1").state == "UNANCHORED"
     assert calls == ["model", "model"]
+
+
+def test_confirmed_submission_survives_edit_redelivery_and_restart(tmp_path):
+    path = tmp_path / "anchors.json"
+    source = submission_source_identity(
+        {"id": 7001, "updated_at": "2026-12-04T10:00:00Z"},
+        "implementation-ready-issue-70",
+    )
+    store = ObjectiveAnchorStore("owner/repo", path)
+    confirmed = store.capture_submission(70, body("Owner-confirmed purpose"), source)
+
+    assert confirmed.original_text == "Owner-confirmed purpose"
+    assert confirmed.source_identity == source
+    reopened = ObjectiveAnchorStore("owner/repo", path)
+    observed = reopened.capture(70, body("Later editable wording"), "individual-current-snapshot:v1")
+    assert observed.original_text == "Owner-confirmed purpose"
+    assert observed.current.text == "Later editable wording"
+    assert reopened.capture_submission(70, body("Owner-confirmed purpose"), source) == confirmed
+
+
+def test_conflicting_submission_waits_for_owner_and_replacement_keeps_linkage(tmp_path):
+    path = tmp_path / "anchors.json"
+    store = ObjectiveAnchorStore("owner/repo", path)
+    store.capture_submission(71, body("First purpose"), "submission:one")
+
+    with pytest.raises(ObjectiveEvidenceConflict, match="owner confirmation"):
+        store.capture_submission(71, body("Conflicting purpose"), "submission:two")
+    with pytest.raises(ObjectiveEvidenceConflict, match="owner confirmation"):
+        ObjectiveAnchorStore("owner/repo", path).capture(71, body("First purpose"), "review")
+
+    replacement = store.confirm_replacement(
+        71,
+        body("Confirmed replacement"),
+        "owner-reply:42",
+        decision_identity="decision:new-scope",
+        preflight_identity="preflight:current-revision",
+    )
+    assert replacement.original_text == "Confirmed replacement"
+    persisted = json.loads(path.read_text())["71"]
+    assert persisted["objective_anchor"]["predecessor"]["original_text"] == "First purpose"
+    assert persisted["objective_anchor"]["decision_identity"] == "decision:new-scope"
+    assert (
+        ObjectiveAnchorStore("owner/repo", path).confirm_replacement(
+            71,
+            body("Confirmed replacement"),
+            "owner-reply:42",
+            decision_identity="decision:new-scope",
+            preflight_identity="preflight:current-revision",
+        )
+        == replacement
+    )
