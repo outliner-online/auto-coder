@@ -33,7 +33,8 @@ from auto_coder.pr_repair_workspace import PRRepairWorkspaceProducer
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_local_pr_repair_engine_entry import _dependabot_pr
-from tests.test_z_local_ci_repair_job import Harness, snapshot, wait_until
+from tests.test_pr_repair_finalizer import observer
+from tests.test_z_local_ci_repair_job import Harness, git, snapshot, wait_until
 
 
 def _participation(head: str) -> DependabotRepairParticipation:
@@ -152,6 +153,34 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
     assert Path(verified.manifest.workspace, "feature.txt").read_text(encoding="utf-8") == "repaired\n"
     assert harness.editor_calls == 1
     runner.close()
+
+    # Stop at the durable publication receipt, before settlement, then reopen
+    # the same job and verify that recovery neither invokes nor publishes again.
+    from auto_coder.git_commit import git_push as real_push
+    from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition
+
+    with (
+        patch("auto_coder.pr_repair_finalizer.git_push", wraps=real_push) as push,
+        patch.object(harness.store, "settle", return_value=False),
+    ):
+        interrupted = PRRepairJobFinalizer(harness.store, observer(harness.remote, harness.base), lambda *_: True).finalize(job_id)
+        published = git(harness.remote, "rev-parse", "refs/heads/feature")
+        receipt = harness.store.get_effect_strict(job_id, completed.execution_incarnation, "push")
+        assert interrupted.disposition is PRRepairPublicationDisposition.PENDING
+        assert receipt is not None and receipt.state == "completed" and published in receipt.evidence
+        assert published != harness.head
+        assert harness.store.get(job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
+
+        reopened = LocalJobStore(harness.store.path)
+        recovery_runner = LocalJobRunner(reopened, InvocationAdmissionGate(), repository="owner/repo", capacity=1, adapters=adapters)
+        recovery_runner.recover_unsettled()
+        recovery_runner.close()
+        recovered = PRRepairJobFinalizer(reopened, observer(harness.remote, harness.base), lambda *_: True).finalize(job_id)
+        assert recovered.disposition is PRRepairPublicationDisposition.PUBLISHED
+        assert reopened.get(job_id).state is LocalJobState.SETTLED
+        assert git(harness.remote, "rev-parse", "refs/heads/feature") == published
+        assert push.call_count == 1
+        assert harness.editor_calls == 1
 
 
 def _participating_production_scope(engine: AutomationEngine, pr: dict) -> ExitStack:
