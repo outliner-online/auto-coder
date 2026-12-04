@@ -2360,6 +2360,10 @@ class AutomationEngine:
         """
         parent, children = authoritative_set
         parent_number = int(parent["number"])
+        if parent.get("id") is not None and parent.get("updated_at"):
+            submission = f"implementation-ready-parent-{parent_number}"
+            for member in (parent, *children):
+                self.capture_confirmed_issue_objective(repo_name, member, submission)
         if isinstance(self.github, GitHubClient):
             waiting = False
             for member in [parent, *children]:
@@ -7376,15 +7380,21 @@ class AutomationEngine:
 
             if inherited_ready:
                 assert authoritative_set is not None
-        parent_snapshot, child_snapshots = authoritative_set
-        # A strict snapshot with GitHub revision metadata is an identified
-        # owner-approved readiness submission.  Capture every member before a
-        # validation job can draft, summarize, or correct its text.
-        if parent_snapshot.get("id") is not None and parent_snapshot.get("updated_at"):
-            parent_number = int(parent_snapshot["number"])
-            submission = f"implementation-ready-parent-{parent_number}"
-            for member in (parent_snapshot, *child_snapshots):
-                self.capture_confirmed_issue_objective(repo_name, member, submission)
+                parent_snapshot, child_snapshots = authoritative_set
+                # Capture every member before a validation job can draft,
+                # summarize, or correct its text.
+                if parent_snapshot.get("id") is not None and parent_snapshot.get("updated_at"):
+                    parent_number = int(parent_snapshot["number"])
+                    submission = f"implementation-ready-parent-{parent_number}"
+                    try:
+                        for member in (parent_snapshot, *child_snapshots):
+                            self.capture_confirmed_issue_objective(repo_name, member, submission)
+                    except (OSError, ValueError) as exc:
+                        result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                        result.refill_retry_required = True
+                        return result
                 if self._defer_initial_issue_stabilization(repo_name, parent_snapshot):
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.actions = ["Deferred - readiness submission is in its initial stabilization window"]
