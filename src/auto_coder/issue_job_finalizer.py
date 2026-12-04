@@ -290,8 +290,23 @@ class IssueJobFinalizer:
         pr_number = self._attributable_pr(existing, record)
         if existing is not None and pr_number is None:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
+        prior_pr_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr")
+        confirmed_replay = reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding.pr_number == pr_number
+        if pr_number is not None and prior_pr_effect is None and not confirmed_replay:
+            return self._pending(
+                claim,
+                "pr_candidate",
+                f"PR #{pr_number} predates durable publication-attempt evidence and cannot be claimed",
+                "indeterminate",
+            )
+        if pr_number is not None and prior_pr_effect is not None and prior_pr_effect.state == "failed" and not confirmed_replay:
+            return self._pending(
+                claim,
+                "pr_candidate",
+                f"PR #{pr_number} cannot be attributed to a definitively unsent publication attempt",
+                "indeterminate",
+            )
         if pr_number is None:
-            prior_pr_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr")
             if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
             self._store.record_effect(claim, "pr", "pending", "create requested")

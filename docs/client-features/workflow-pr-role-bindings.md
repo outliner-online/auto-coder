@@ -15,6 +15,9 @@ the same attempt are idempotent, while member collisions, an unavailable
 ledger, a failed lookup, or contradictory PR evidence fail closed.  Thus an
 unknown create outcome is reconciled against the retained reservation instead
 of authorizing a second creation or an unrelated workflow binding.
+An otherwise matching PR found before the attempt has durable create evidence
+is not claimed; visible coordinates and Issue text alone cannot attribute a
+pre-existing contributor PR to the controller's publication attempt.
 
 Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late

@@ -64,8 +64,13 @@ def _pr_snapshot(number: int, branch: str, issue: int, *, base: str = "main") ->
 
 def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp_path: Path, _use_real_commands) -> None:
     source, remote, store, slots, checkpoint = _completed_job(tmp_path, 46, tracked_ignored=True)
-    existing = _pr_snapshot(93, checkpoint.work_branch, 46)
-    result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = _pr_snapshot(93, checkpoint.work_branch, 46)
+
+    result = IssueJobFinalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "published", result.diagnostic
     assert git(remote, "show", "issue-46:.auto-coder/context.md") == "updated tracked context"
@@ -105,6 +110,30 @@ def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path,
     assert replay.disposition == "published"
     assert replay.pr_number == 91
     assert creates == 1
+
+
+def test_matching_preexisting_pr_without_create_evidence_is_not_claimed(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 53)
+    existing = _pr_snapshot(153, checkpoint.work_branch, 53)
+    creates = 0
+
+    def create(*_args) -> None:
+        nonlocal creates
+        creates += 1
+
+    finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, create)
+    result = finalizer.finalize(checkpoint.job_id)
+
+    assert result.disposition == "pending"
+    assert "predates durable publication-attempt evidence" in result.diagnostic
+    assert creates == 0
+    binding = finalizer._binding_store("owner/repo").get_by_pr(153)
+    assert binding.binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 53))  # type: ignore[union-attr]
+    assert owner.implementation_prs == ()
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr") is None
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "association") is None
 
 
 def test_unfinished_publication_reopens_stores_without_repeating_push(tmp_path: Path, monkeypatch, _use_real_commands) -> None:
@@ -342,10 +371,15 @@ def test_restart_recovers_commit_created_before_its_checkpoint(tmp_path: Path, m
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 44)
     git(checkpoint.workspace, "add", "-A")
     git(checkpoint.workspace, "commit", "-m", "controller commit before crash")
-    existing = _pr_snapshot(92, checkpoint.work_branch, 44)
+    existing = None
+
+    def create(*_args) -> None:
+        nonlocal existing
+        existing = _pr_snapshot(92, checkpoint.work_branch, 44)
+
     monkeypatch.setattr("auto_coder.issue_job_finalizer.git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not recommit")))
 
-    result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: existing, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "published"
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit").evidence == git(checkpoint.workspace, "rev-parse", "HEAD")  # type: ignore[union-attr]
@@ -414,9 +448,13 @@ def test_unknown_pr_creation_is_reconciled_without_second_create(tmp_path: Path,
 
 def test_retargeted_pr_does_not_confirm_binding_or_ownership(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 51)
-    observed = _pr_snapshot(151, checkpoint.work_branch, 51, base="release")
+    observed = None
 
-    result = IssueJobFinalizer(store, slots, lambda *_: observed, lambda *_: None).finalize(checkpoint.job_id)
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = _pr_snapshot(151, checkpoint.work_branch, 51, base="release")
+
+    result = IssueJobFinalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "pending"
     assert "contradicts" in result.diagnostic
@@ -508,9 +546,13 @@ def test_post_checkpoint_generated_cache_does_not_enter_publication(tmp_path: Pa
     generated = checkpoint.workspace / "node_modules" / "runtime.txt"
     generated.parent.mkdir()
     generated.write_text("unconfirmed generated output\n")
-    existing = _pr_snapshot(94, checkpoint.work_branch, 48)
+    existing = None
 
-    result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    def create(*_args) -> None:
+        nonlocal existing
+        existing = _pr_snapshot(94, checkpoint.work_branch, 48)
+
+    result = IssueJobFinalizer(store, slots, lambda *_: existing, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "published"
     assert result.pr_number == 94
