@@ -134,6 +134,7 @@ from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
+from .pr_automation_guard import PRAutomationRefused
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
 from .pr_processor import _create_pr_analysis_prompt as _engine_pr_prompt
 from .pr_processor import _get_pr_diff as _pr_get_diff
@@ -591,12 +592,12 @@ class _MergeOperationResumeHandler:
 
         guard = _pr_automation_decision(engine.github, operation.identity.repository, pr_number)
         if not guard.allowed:
-            if guard.stopped:
+            if guard.blocked:
                 try:
                     _reconcile_guarded_merge(engine.github, operation.identity.repository, pr_number)
                 except Exception as exc:
                     logger.warning("Stopped PR merge receipt remains unresolved: {}", exc)
-            return Outcome.BLOCKED if guard.stopped else Outcome.DEFERRED
+            return Outcome.BLOCKED if guard.blocked else Outcome.DEFERRED
         current_head = str((pr_data.get("head") or {}).get("sha") or "")
         if current_head and current_head != operation.expected_head_sha:
             # A newer head invalidates this operation's own execution
@@ -6133,7 +6134,10 @@ class AutomationEngine:
 
                 from .pr_processor import _pr_automation_decision
 
-                if not _pr_automation_decision(self.github, repo_name, pr_number).allowed:
+                guard = _pr_automation_decision(self.github, repo_name, pr_number)
+                if not guard.allowed:
+                    if guard.blocked:
+                        self._schedule_pending_pr_capacity_check(repo_name, pr_data, guard.paused)
                     guarded_open_pr_numbers.add(pr_number)
                     continue
 
@@ -6147,7 +6151,13 @@ class AutomationEngine:
                 # processing decision. Reject unsafe Codex Cloud heads before
                 # even preloading CI, or author/label/CI gates can defer them
                 # indefinitely.
-                unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, pr_data, self.config, refresh_metadata=False)
+                try:
+                    unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, pr_data, self.config, refresh_metadata=False)
+                except PRAutomationRefused as exc:
+                    if exc.decision.blocked:
+                        self._schedule_pending_pr_capacity_check(repo_name, pr_data, exc.decision.paused)
+                    guarded_open_pr_numbers.add(pr_number)
+                    continue
                 if unsafe_branch_result.closed or unsafe_branch_result.metadata_error:
                     for action in unsafe_branch_result.actions:
                         logger.info(f"PR #{pr_number}: {action}")
@@ -6172,7 +6182,13 @@ class AutomationEngine:
                 # Close PRs that have zero effective diff.
                 # Runs before label and stale checks so empty PRs are cleaned up and retried immediately.
                 end_ci_read_phase("empty-pr-policy")
-                empty_pr_result = _close_empty_pr(self.github, repo_name, pr_data, self.config)
+                try:
+                    empty_pr_result = _close_empty_pr(self.github, repo_name, pr_data, self.config)
+                except PRAutomationRefused as exc:
+                    if exc.decision.blocked:
+                        self._schedule_pending_pr_capacity_check(repo_name, pr_data, exc.decision.paused)
+                    guarded_open_pr_numbers.add(pr_number)
+                    continue
                 if empty_pr_result.closed:
                     for action in empty_pr_result.actions:
                         logger.info(f"PR #{pr_number}: {action}")
@@ -6786,11 +6802,13 @@ class AutomationEngine:
 
             guard = _pr_automation_decision(self.github, repo_name, item_number)
             if not guard.allowed:
-                result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.stopped else ExplicitTargetOutcome.DEFERRED
-                result.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
+                if guard.blocked:
+                    self._schedule_pending_pr_capacity_check(repo_name, candidate.data, guard.paused)
+                result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.blocked else ExplicitTargetOutcome.DEFERRED
+                result.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
                 result.target_reason = guard.reason
                 result.actions = [guard.reason]
-                if not guard.stopped:
+                if not guard.blocked:
                     result.retry_not_before = time.time() + 60
                 return result
 
@@ -8351,17 +8369,9 @@ class AutomationEngine:
                 previous_binding = CloudManager(repo_name).read_bindings_strict().get(str(item_number))
 
             if item_type == "pr":
-                from .pr_processor import _pr_automation_decision, _reject_unsafe_codex_cloud_pr, evaluate_retired_jules_ingress
+                from .pr_processor import _reject_unsafe_codex_cloud_pr, _require_pr_automation, evaluate_retired_jules_ingress
 
-                guard = _pr_automation_decision(self.github, repo_name, item_number)
-                if not guard.allowed:
-                    result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.stopped else ExplicitTargetOutcome.DEFERRED
-                    result.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
-                    result.target_reason = guard.reason
-                    result.actions = [guard.reason]
-                    if not guard.stopped:
-                        result.retry_not_before = time.time() + 60
-                    return result
+                _require_pr_automation(self.github, repo_name, item_number)
 
                 authority = evaluate_retired_jules_ingress(self.github, repo_name, candidate.data)
                 if not authority.allow_ordinary_processing:
@@ -8575,6 +8585,16 @@ class AutomationEngine:
                         PRProcessingOutcome.FAILED: ExplicitTargetOutcome.FAILED,
                     }[pr_result.outcome]
 
+        except PRAutomationRefused as exc:
+            guard = exc.decision
+            if guard.blocked:
+                self._schedule_pending_pr_capacity_check(repo_name, candidate.data, guard.paused)
+            result.target_outcome = ExplicitTargetOutcome.BLOCKED if guard.blocked else ExplicitTargetOutcome.DEFERRED
+            result.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
+            result.target_reason = guard.reason
+            result.actions = [guard.reason]
+            if not guard.blocked:
+                result.retry_not_before = time.time() + 60
         except CloudSubmissionNotStartedError as e:
             result.cloud_submission_not_started = True
             result.error = str(e)
@@ -8720,6 +8740,20 @@ class AutomationEngine:
         self._get_implementation_slots(repo_name).reconcile(self.github)
         self.notify_pr_merged_or_closed()
 
+    def _schedule_pending_pr_capacity_check(self, repo_name: str, pr_data: Dict[str, Any], observed_pause: bool) -> None:
+        """Wake capacity reconciliation without retiring PR checkpoints or starting work."""
+        from .pr_automation_guard import has_pending_pr_label
+
+        try:
+            # A latched intervention stop can precede label evaluation. Its list
+            # metadata is only a wake hint; the capacity producer reads GitHub fresh.
+            if not observed_pause and not has_pending_pr_label(pr_data.get("labels", [])):
+                return
+            slots = self._get_implementation_slots(repo_name)
+            schedule_reevaluation_for_pr_owner(pr_data, slots, self.github, reason="pending-label")
+        except Exception as exc:
+            logger.warning("Could not schedule pending PR capacity check in {}: {}", repo_name, exc)
+
     def _schedule_pr_owner_reclamation(self, repo_name: str, pr_data: Dict[str, Any], reason: str = "pr-closed") -> None:
         """Resolve a closed/merged PR's owner and schedule its reclamation check.
 
@@ -8740,6 +8774,9 @@ class AutomationEngine:
             logger.warning(f"Could not retire closed-PR checkpoint series in {repo_name}: {exc}")
         try:
             slots = self._get_implementation_slots(repo_name)
+            number = pr_data.get("number")
+            if type(number) is int and number > 0:
+                slots.reconcile_closed_parked_pr(number, self.github)
             schedule_reevaluation_for_pr_owner(pr_data, slots, self.github, reason=reason)
         except Exception as exc:
             logger.warning(f"Could not schedule reclamation reevaluation for PR reclamation in {repo_name}: {exc}")

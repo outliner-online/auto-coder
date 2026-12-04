@@ -1,4 +1,4 @@
-"""Durable operator-intervention latch for abnormal pull-request histories."""
+"""PR automation admission for live operator pauses and durable history stops."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import time
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -16,8 +16,22 @@ from .logger_config import get_logger
 
 logger = get_logger(__name__)
 DEFAULT_COMMIT_LIMIT = 30
+PENDING_LABEL_REASON = "Paused by user (pending label)"
 _REVERT_SUBJECT = re.compile(r"^Revert(?:\s|:)", re.IGNORECASE)
 _REVERT_BODY = re.compile(r"^This reverts commit [0-9a-f]{40,64}\.\s*$", re.MULTILINE | re.IGNORECASE)
+
+
+def has_pending_pr_label(labels: object) -> bool:
+    """Read the exact label name from a current PR label list."""
+    if not isinstance(labels, list):
+        raise ValueError("PR labels are unavailable")
+    pending = False
+    for label in labels:
+        name = label.get("name") if isinstance(label, dict) else label
+        if not isinstance(name, str) or not name:
+            raise ValueError("PR labels contain an invalid name")
+        pending = pending or name.casefold() == "pending"
+    return pending
 
 
 @dataclass(frozen=True)
@@ -37,6 +51,7 @@ class PRCommitHistory:
     commit_count: int
     commits: tuple[PRCommit, ...]
     complete: bool = True
+    pending: bool = False
 
     def validate(self) -> None:
         if not self.head_sha or type(self.commit_count) is not int or self.commit_count < 0:
@@ -64,16 +79,25 @@ class PRGuardDecision:
     revert_sha: str = ""
 
     def __post_init__(self) -> None:
-        if self.disposition not in {"allowed", "stopped", "deferred", "unobserved"}:
+        if self.disposition not in {"allowed", "stopped", "paused", "deferred", "unobserved"}:
             raise ValueError("unknown PR automation guard state")
         if type(self.observed_commits) is not int or self.observed_commits < 0 or self.commit_limit != DEFAULT_COMMIT_LIMIT:
             raise ValueError("invalid persisted PR commit budget")
-        if not all(isinstance(value, str) for value in (self.reason, self.head_sha, self.revert_sha)) or (self.stopped and not self.reason):
+        if not all(isinstance(value, str) for value in (self.reason, self.head_sha, self.revert_sha)) or (self.blocked and not self.reason):
             raise ValueError("invalid persisted PR automation stop")
 
     @property
     def allowed(self) -> bool:
         return self.disposition == "allowed"
+
+    @property
+    def paused(self) -> bool:
+        return self.disposition == "paused"
+
+    @property
+    def blocked(self) -> bool:
+        """Both operator-controlled states wait for an external change."""
+        return self.paused or self.stopped
 
     @property
     def stopped(self) -> bool:
@@ -265,6 +289,8 @@ def assess_pr_automation(client: object, repository: str, pr_number: int, *, sto
         decision = ledger.observe(repository, pr_number, history)
         if decision.stopped:
             logger.warning("Stopped PR automation for {}#{}: {}", repository, pr_number, decision.reason)
+        if decision.allowed and history.pending:
+            return replace(decision, disposition="paused", reason=PENDING_LABEL_REASON)
         return decision
     except Exception as exc:
         logger.warning("PR automation history unavailable for {}#{}: {}", repository, pr_number, exc)

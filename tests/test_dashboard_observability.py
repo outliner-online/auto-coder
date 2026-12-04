@@ -60,6 +60,51 @@ def _assert_required_stage_visible(diagram: str, display_text: str) -> None:
 
 
 @patch("auto_coder.dashboard.ui")
+def test_pending_label_worker_pause_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch, _use_real_sleep):
+    from dataclasses import replace
+
+    from auto_coder.trace_logger import get_trace_logger
+    from tests.pr_automation_fakes import single_commit_history
+
+    repo = "owner/repo"
+    number = 4120
+    head = "a" * 40
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "queue.sqlite3"))
+    github = MagicMock()
+    github.get_pr_automation_history_strict.return_value = replace(single_commit_history(head), pending=True)
+    engine = AutomationEngine(github, AutomationConfig())
+    candidate = Candidate("pr", {"number": number, "head": {"sha": head}, "state": "open"}, 0)
+    monkeypatch.setattr(engine, "_create_candidate_from_single", lambda *_args, **_kwargs: candidate)
+    monkeypatch.setattr(engine, "_check_if_pr_merged_or_closed", lambda *_args: False)
+    dispatch = Mock()
+    monkeypatch.setattr(engine, "_process_single_candidate_reserved", dispatch)
+
+    async def run_worker():
+        await engine.invalidate_entity(repo, "pr", number)
+        task = asyncio.create_task(engine._worker_loop(repo, 0))
+        try:
+            for _ in range(300):
+                events = get_trace_logger().get_logs(item_type="pr", item_number=number)
+                if any(event["details"].get("outcome") == "blocked" for event in events) and engine.invalidations.pending_count(repo) == 0:
+                    return
+                await asyncio.sleep(0.01)
+            pytest.fail("The worker did not acknowledge the pause")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run_worker())
+    dispatch.assert_not_called()
+    snapshot = get_trace_collector().get_snapshot(repository=repo, item_type="pr", item_number=number)
+    pause = next(event for event in snapshot.events if event.stage_id == "pr.automation-pause")
+    assert pause.outcome == Outcome.BLOCKED.value
+    assert pause.facts["head_sha"] == head
+    assert "pending label" in pause.facts["reason"]
+    assert not any(event.stage_id == "pr.automation-stop" for event in snapshot.events)
+    _assert_required_stage_visible(_mounted_detail(mock_ui, "pr", number), "Paused by user")
+
+
+@patch("auto_coder.dashboard.ui")
 def test_daemon_parent_child_handoff_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch):
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     parent = {"number": 5540, "title": "Tracking", "body": "## Objective\nCoordinate child work.", "state": "open", "labels": [{"name": "implementation-ready"}], "created_at": "2020-01-01T00:00:00Z"}

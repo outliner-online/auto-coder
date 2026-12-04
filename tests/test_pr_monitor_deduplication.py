@@ -3,7 +3,7 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import httpx
 
@@ -16,6 +16,7 @@ from src.auto_coder.pr_progress_policy import CIEvidenceState, ProgressRoute, PR
 from src.auto_coder.util.gh_cache import GitHubClient
 from src.auto_coder.util.github_action import WorkflowDispatchResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.pr_automation_fakes import install_pr_history
 
 
 def test_dispatch_creates_restart_safe_watch_and_claim():
@@ -66,7 +67,7 @@ def test_dispatch_admission_forwards_the_injected_controller_client():
         ):
             actions = _handle_pr_merge(controller, "owner/repo", pr, AutomationConfig(), {})
 
-        dispatch.assert_called_once_with("owner/repo", "ci.yml", "feature", controller)
+        dispatch.assert_called_once_with("owner/repo", "ci.yml", "feature", controller, new_effect_guard=ANY)
         assert any("Triggered ci.yml" in action for action in actions)
 
 
@@ -114,6 +115,8 @@ def test_production_dispatch_uses_controller_auth_and_suppresses_uncertain_retry
             PRProgressDecision(ProgressRoute.ADMIT_CANDIDATE, "mergeable", CIEvidenceState.MISSING),
             PRProgressDecision(ProgressRoute.DISPATCH_CI, "no CI", CIEvidenceState.MISSING),
         ] * 2
+        install_pr_history(controller, "uncertain-head")
+        install_pr_history(restarted_controller, "uncertain-head")
         sends = []
 
         def lose_dispatch_response(method, url, **kwargs):
@@ -201,6 +204,7 @@ def test_production_dispatch_422_repair_uses_controller_credentials_and_preserve
                 PRProgressDecision(ProgressRoute.ADMIT_CANDIDATE, "mergeable", CIEvidenceState.MISSING),
                 PRProgressDecision(ProgressRoute.DISPATCH_CI, "no CI", CIEvidenceState.MISSING),
             ]
+            install_pr_history(controller, "repair-head")
             sends = []
 
             def send(method, url, **kwargs):

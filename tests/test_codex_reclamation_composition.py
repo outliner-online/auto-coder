@@ -169,7 +169,7 @@ def test_due_codex_retention_reschedules_same_obligation(tmp_path: Path, monkeyp
     assert pending[0].last_reason == f"{status.value}|Codex task is active|task:active"
 
 
-@pytest.mark.parametrize("legacy_source", ["none", "slot", "cloud_manager", "retry", "retry_predecessor"])
+@pytest.mark.parametrize("legacy_source", ["none", "slot", "cloud_manager", "retry", "retry_predecessor", "pending"])
 def test_production_reconstruction_and_observation_retire_on_first_due_check(tmp_path: Path, monkeypatch, legacy_source: str) -> None:
     from auto_coder.codex_work_reconstruction import reconstruct_active_codex_work
 
@@ -232,6 +232,8 @@ def test_production_reconstruction_and_observation_retire_on_first_due_check(tmp
 
         def get_pull_request_metadata_strict(self, _repository, number):
             assert number == 91
+            if legacy_source == "pending":
+                return {"number": 91, "state": "open", "labels": [{"name": "pending"}]}
             return {"number": 91, "state": "closed", "merged": True}
 
     store = ReclamationObligationStore.for_slots(slots)
@@ -247,7 +249,16 @@ def test_production_reconstruction_and_observation_retire_on_first_due_check(tmp
         now=100.0,
     )
 
-    if legacy_source != "none":
+    if legacy_source == "pending":
+        assert released == 1
+        assert slots.available_normal_slots() == 1
+        assert slots.retired_records() == ()
+        parked = slots.snapshot().owners[0]
+        assert parked.capacity_parked and parked.provider_sessions == ("task_e_terminal",)
+        assert parked.implementation_prs == (91,)
+        assert slots.start_execution(owner) is not None
+        assert slots.owner_incarnation(owner) == parked.incarnation
+    elif legacy_source != "none":
         assert released == 0
         assert slots.owner_incarnation(owner) is not None
         assert slots.available_normal_slots() == 0

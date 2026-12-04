@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import rapidfuzz
@@ -32,6 +32,7 @@ from ..dispatch_claim_store import DispatchOutcome
 from ..execution_trace import EventKind, Outcome, get_trace_collector
 from ..github_ci_observer import approve_waiting_deployment, end_ci_read_phase, observe_ci
 from ..logger_config import get_logger
+from ..pr_automation_guard import PRGuardDecision, assess_pr_automation
 from ..security_utils import redact_string
 from ..test_log_utils import extract_all_failed_tests, generate_merged_playwright_report
 from ..utils import CommandExecutor, log_action
@@ -1054,12 +1055,13 @@ class WorkflowDispatchResult:
 
     outcome: DispatchOutcome
     error: Optional[str] = None
+    refusal: Optional[PRGuardDecision] = None
 
     def __bool__(self) -> bool:
         return self.outcome == DispatchOutcome.ACCEPTED
 
 
-def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github_client: GitHubClient) -> WorkflowDispatchResult:
+def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github_client: GitHubClient, *, new_effect_guard: Optional[Callable[[], PRGuardDecision]] = None) -> WorkflowDispatchResult:
     """Trigger a GitHub Actions workflow via workflow_dispatch.
 
     Args:
@@ -1071,6 +1073,14 @@ def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github
         A WorkflowDispatchResult carrying the observable outcome class
         (ACCEPTED, REJECTED, or INDETERMINATE). It is truthy iff ACCEPTED.
     """
+
+    def check_guard() -> Optional[WorkflowDispatchResult]:
+        if new_effect_guard is not None:
+            decision = new_effect_guard()
+            if not decision.allowed:
+                return WorkflowDispatchResult(DispatchOutcome.REJECTED, decision.reason, refusal=decision)
+        return None
+
     try:
         logger.info(f"Triggering workflow '{workflow_id}' on '{ref}' for {repo_name}")
 
@@ -1079,6 +1089,9 @@ def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github
 
         # API: api.actions.create_workflow_dispatch(owner, repo, workflow_id, ref)
         # Note: input parameters are not currently supported by this wrapper function
+        refusal = check_guard()
+        if refusal is not None:
+            return refusal
         api.actions.create_workflow_dispatch(owner, repo, workflow_id, ref=ref)
 
         logger.info(f"Successfully triggered workflow '{workflow_id}'")
@@ -1146,11 +1159,17 @@ def trigger_workflow_dispatch(repo_name: str, workflow_id: str, ref: str, github
                         # Let's use API commit to be safe and independent of local state
                         message = f"Auto-Coder: Add workflow_dispatch trigger to {workflow_id}"
 
+                        refusal = check_guard()
+                        if refusal is not None:
+                            return refusal
                         repair_api.repos.create_or_update_file_contents(owner=owner, repo=repo, path=file_path, message=message, content=base64.b64encode(new_content.encode("utf-8")).decode("utf-8"), sha=sha, branch=ref)
 
                         logger.info(f"Updated {workflow_id} on {ref}. Retrying trigger...")
                         time.sleep(2)  # Wait for propagation
                         try:
+                            refusal = check_guard()
+                            if refusal is not None:
+                                return refusal
                             api.actions.create_workflow_dispatch(owner, repo, workflow_id, ref=ref)
                         except Exception as retry_dispatch_e:
                             # This is itself a completed (or attempted) dispatch call, so
@@ -2120,7 +2139,7 @@ def check_github_actions_and_exit_if_in_progress(
             api = _ci_api_for(client, repo_name, required_permissions=permissions, extra_headers={"Cache-Control": "no-cache"}, subsystem="github-ci-observer")
             authority_key = _ci_authority_key(client, repo_name, required_permissions=permissions)
             for run_id, attempt, head_sha in github_checks.waiting_runs:
-                approve_waiting_deployment(api, authority_key, repo_name, run_id, attempt, head_sha)
+                approve_waiting_deployment(api, authority_key, repo_name, run_id, attempt, head_sha, new_effect_allowed=lambda: assess_pr_automation(client, repo_name, number).allowed)
 
         # If GitHub Actions are still in progress
         if github_checks.in_progress:

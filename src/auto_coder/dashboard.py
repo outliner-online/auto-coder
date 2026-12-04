@@ -154,6 +154,8 @@ def init_dashboard(app: FastAPI, engine: AutomationEngine, repo_name: str) -> No
                 ui.link(f"{row.kind.capitalize()} #{row.number}", row.detail_path).classes("text-blue-500 font-bold")
                 class_classes = "text-xs uppercase font-bold " + ("text-red-600" if row.class_label == "emergency" else "text-gray-500")
                 ui.label(row.class_label).classes(class_classes)
+                if row.capacity_parked:
+                    ui.label("Slot released while paused").classes("text-xs text-gray-600")
             if row.executions:
                 for execution in row.executions:
                     ui.label(f"Execution {execution.execution_id} (pid: {execution.pid_display}, started_at: {execution.started_at_display})").classes("text-xs font-mono text-gray-600")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -124,7 +125,7 @@ def _effect_authorizer(client, pr_number):
     return authorize
 
 
-@pytest.mark.parametrize("stop_reason", [None, "revert", "commit_limit"])
+@pytest.mark.parametrize("stop_reason", [None, "revert", "commit_limit", "pending"])
 def test_effective_review_rechecks_stop_after_head_lookup_before_approval(tmp_path, monkeypatch, stop_reason):
     store = PRGuardStore()
     github = _history_client("sha-a")
@@ -134,7 +135,10 @@ def test_effective_review_rechecks_stop_after_head_lookup_before_approval(tmp_pa
         def request(self, method, url, **kwargs):
             result = super().request(method, url, **kwargs)
             if method == "GET" and url.endswith("/pulls/42") and stop_reason:
-                _latch_stop(store, 42, stop_reason)
+                if stop_reason == "pending":
+                    github.get_pr_automation_history_strict.return_value = replace(github.get_pr_automation_history_strict.return_value, pending=True)
+                else:
+                    _latch_stop(store, 42, stop_reason)
             return result
 
     wire = Wire(auth_responses())
@@ -147,9 +151,9 @@ def test_effective_review_rechecks_stop_after_head_lookup_before_approval(tmp_pa
     reviews = [call for call in wire.calls if call[0] == "POST" and call[1].endswith("/reviews")]
     if stop_reason:
         assert not publication.success and publication.policy_refusal
-        assert "external intervention" in publication.reason
+        assert ("pending label" if stop_reason == "pending" else "external intervention") in publication.reason
         assert reviews == []
-        assert store.status(REPOSITORY, 42).stopped
+        assert store.status(REPOSITORY, 42).stopped is (stop_reason != "pending")
     else:
         assert publication.success and publication.event == "APPROVE"
         assert len(reviews) == 1
@@ -301,7 +305,8 @@ def test_two_tier_native_publication_rechecks_latch_before_post(tmp_path, monkey
     assert not any(method == "POST" and url.endswith("/reviews") for method, url, _kwargs in wire.calls)
 
 
-def test_stopped_two_tier_publication_reconciles_unknown_delivery_without_resend(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operator_pause", [False, True])
+def test_stopped_two_tier_publication_reconciles_unknown_delivery_without_resend(tmp_path, monkeypatch, operator_pause):
     cycle, inputs = _pending_strong_publication(tmp_path)
     github = _history_client("head-a")
     calls = []
@@ -319,7 +324,10 @@ def test_stopped_two_tier_publication_reconciles_unknown_delivery_without_resend
     monkeypatch.setattr(pr_processor, "load_reviewer_app_config", lambda **_kwargs: object())
     monkeypatch.setattr(pr_processor, "GitHubAppReviewer", lambda _config: Reviewer())
     assert not pr_processor._consume_pending_two_tier_publication(REPOSITORY, 42, inputs, github_client=github)[0]
-    _latch_stop(PRGuardStore(), 42, "revert")
+    if operator_pause:
+        github.get_pr_automation_history_strict.return_value = replace(github.get_pr_automation_history_strict.return_value, pending=True)
+    else:
+        _latch_stop(PRGuardStore(), 42, "revert")
 
     published, reason = pr_processor._consume_pending_two_tier_publication(REPOSITORY, 42, inputs, github_client=github)
 
@@ -327,4 +335,4 @@ def test_stopped_two_tier_publication_reconciles_unknown_delivery_without_resend
     assert calls == ["send", "readback"]
     assert "accepted-review-receipt" in reason
     assert cycle.snapshot(42).accepted_strong_round.publication_status == PUBLICATION_ACKNOWLEDGED
-    assert PRGuardStore().status(REPOSITORY, 42).stopped
+    assert PRGuardStore().status(REPOSITORY, 42).stopped is (not operator_pause)

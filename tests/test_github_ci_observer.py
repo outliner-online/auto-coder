@@ -101,6 +101,8 @@ def test_partial_source_never_becomes_complete_or_cached_success():
 
 def test_approval_is_explicit_fresh_and_confirmed_delivery_is_not_repeated():
     api = SimpleNamespace(actions=Actions(), checks=Checks())
+    assert approve_waiting_deployment(api, "approval-credential", "owner/repo", 20, 2, "head", new_effect_allowed=lambda: False) is False
+    assert api.actions.reviews == 0
     assert approve_waiting_deployment(api, "approval-credential", "owner/repo", 20, 2, "head") is True
     assert approve_waiting_deployment(api, "approval-credential", "owner/repo", 20, 2, "head") is True
     assert api.actions.reviews == 1

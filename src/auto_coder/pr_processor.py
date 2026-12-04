@@ -132,7 +132,7 @@ from .local_review_repair import LocalReviewRepairOutcome
 from .logger_config import get_gh_logger, get_logger
 from .ordinary_closure_evidence import ApplicationStatus, ClosureEvidenceRecord, EvidenceState, ObservedTarget, restore_ordinary_result
 from .ordinary_correction_references import build_correction_reference_context
-from .pr_automation_guard import PRAutomationRefused
+from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
 from .pr_blocker_closure import _BLOCKER_ID_RE, _GAP_ID_RE
 from .pr_processing_evidence import FinalGateEvidence
 from .pr_progress_policy import CIEvidenceState, ProgressPhase, ProgressRoute, PRProgressInputs, PRProgressScope, select_pr_progress
@@ -427,6 +427,7 @@ def _execute_pending_strong_audit(
     inputs: TwoTierGateInputs,
     *,
     allow_retry_override: bool = False,
+    admit_review: Optional[Callable[[], None]] = None,
     expected_version: Optional[int] = None,
     current_target: Optional[Callable[[], Tuple[TwoTierGateInputs, str]]] = None,
     expected_lifecycle_token: str = "",
@@ -461,6 +462,8 @@ def _execute_pending_strong_audit(
     except Exception as exc:
         return False, f"strong-audit target could not be confirmed before admission: {exc}"
 
+    if admit_review is not None:
+        admit_review()
     provenance = RoundProvenance(inputs.head_sha, inputs.base_sha)
     try:
         claim = inputs.gate.state.claim_strong_audit(
@@ -540,6 +543,8 @@ def _execute_pending_strong_audit(
                 pr_number=pr_number,
             )
             source_snapshot = capture_review_workspace(worktree, inputs.head_sha)
+            if admit_review is not None:
+                admit_review()
             try:
                 with bind_editable_review(source_snapshot), bind_pr_review_designation():
                     result = execute_review(review_input, availability.backend_manager, worktree)
@@ -578,6 +583,9 @@ def _execute_pending_strong_audit(
             list(result.findings),
         )
         return True, f"accepted {result.verdict} from {result.reviewer_provenance}; publication remains pending"
+    except PRAutomationRefused:
+        inputs.gate.state.reject_stale_claim(pr_number, claim.claim_id)
+        raise
     except Exception as exc:
         inputs.gate.state.abandon_claim(pr_number, claim.claim_id, str(exc))
         return False, f"strong audit execution failed: {exc}"
@@ -640,6 +648,7 @@ def _renew_stale_strong_round(github_client: Any, repo_name: str, pr_number: int
         pr_number,
         inputs,
         current_target=current_target,
+        admit_review=lambda: _require_pr_automation(github_client, repo_name, pr_number),
         publication_authority=lambda sha, ref: _review_publication_authorized(github_client, repo_name, pr_number, sha, ref),
         correction_basis_check=lambda basis: _review_correction_requirements_current(github_client, repo_name, pr_number, basis),
         on_source_correction=lambda correction: _record_reviewer_correction(repo_name, pr_number, inputs.head_sha, actions, processing_status, correction),
@@ -1431,7 +1440,7 @@ def _resume_closure_before_admission(
     if not guard.allowed:
         actions.append(guard.reason)
         if processing_status is not None:
-            processing_status.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
+            processing_status.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
             processing_status.target_reason = guard.reason
         return None, True
     try:
@@ -2730,9 +2739,7 @@ def _new_pr_correction_request(repository: str, pr_number: int, github_client: A
     from .pr_no_commit_recovery import NoCommitRecovery, pr_correction_lock
 
     client = github_client or _controller_feedback_client.get() or GitHubClient.get_instance()
-    guard = _pr_automation_decision(client, repository, pr_number)
-    if not guard.allowed:
-        raise PRAutomationRefused(guard)
+    _require_pr_automation(client, repository, pr_number)
     path = _cloud_review_repair_state_path(repository)
     with pr_correction_lock(path, pr_number):
         if path.exists():
@@ -3733,12 +3740,18 @@ def _pr_automation_decision(github_client: Any, repo_name: str, pr_number: int):
     if not decision.allowed:
         _record_pr_stage(
             pr_number,
-            "pr.automation-stop",
-            f"pr#{pr_number} automation stop",
-            Outcome.BLOCKED if decision.stopped else Outcome.DEFERRED,
+            "pr.automation-pause" if decision.paused else "pr.automation-stop",
+            f"pr#{pr_number} {decision.reason}" if decision.paused else f"pr#{pr_number} automation stop",
+            Outcome.BLOCKED if decision.blocked else Outcome.DEFERRED,
             {"reason": decision.reason, "head_sha": decision.head_sha, "observed_commits": decision.observed_commits, "commit_limit": decision.commit_limit, "revert_sha": decision.revert_sha},
         )
     return decision
+
+
+def _require_pr_automation(github_client: Any, repo_name: str, pr_number: int) -> None:
+    decision = _pr_automation_decision(github_client, repo_name, pr_number)
+    if not decision.allowed:
+        raise PRAutomationRefused(decision)
 
 
 def process_pull_request(
@@ -3783,13 +3796,7 @@ def _process_pull_request_impl(
         )
 
         pr_number = pr_data["number"]
-        guard = _pr_automation_decision(github_client, repo_name, pr_number)
-        if not guard.allowed:
-            processed_pr.priority = "blocked" if guard.stopped else "defer"
-            processed_pr.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
-            processed_pr.target_reason = guard.reason
-            processed_pr.actions_taken = [guard.reason]
-            return processed_pr
+        _require_pr_automation(github_client, repo_name, pr_number)
 
         # All public ingress origins use the same pre-effect authority.
         decision = evaluate_retired_jules_ingress(github_client, repo_name, pr_data)
@@ -3924,6 +3931,9 @@ def _process_pull_request_impl(
 
         return processed_pr
 
+    except PRAutomationRefused as exc:
+        refusal = exc.decision
+        return ProcessedPRResult(pr_data=pr_data, actions_taken=[refusal.reason], priority="blocked" if refusal.blocked else "defer", outcome=PRProcessingOutcome.BLOCKED if refusal.blocked else PRProcessingOutcome.DEFERRED, target_reason=refusal.reason)
     except GitHubRequestError as e:
         pr_number = pr_data.get("number", "unknown")
         revision = str(pr_data.get("head", {}).get("sha") or "")
@@ -4459,6 +4469,7 @@ def _reject_unsafe_codex_cloud_pr(
 
     issue_numbers = _resolve_pr_issue_numbers(repo_name, pr_data, github_client)
     client = github_client or GitHubClient.get_instance()
+    _require_pr_automation(client, repo_name, pr_number)
     client.close_pr(
         repo_name,
         pr_number,
@@ -4559,6 +4570,7 @@ def _close_empty_pr(
         if issue_numbers:
             close_comment += " Eligible linked issue(s) will be retried with an incremented attempt count."
         client = github_client or GitHubClient.get_instance()
+        _require_pr_automation(client, repo_name, pr_number)
         client.close_pr(repo_name, pr_number, close_comment)
         _remove_reviewer_sessions_for_closed_pr(repo_name, pr_number)
         result.closed = True
@@ -4609,6 +4621,8 @@ def _close_empty_pr(
 
             result.issue_numbers.append(issue_number)
 
+    except PRAutomationRefused:
+        raise
     except Exception as e:
         logger.error(f"Error handling empty PR #{pr_number}: {e}")
 
@@ -4884,6 +4898,7 @@ def _start_mergeability_remediation(
             # The _trigger_fallback_for_conflict_failure has already been called in conflict_resolver
             # The linked issues have been reopened and attempt incremented
             # Now we need to close the PR
+            _require_pr_automation(client, repo_name, pr_number)
             try:
                 get_trace_logger().log("Remediation", f"Degrading merge detected for PR #{pr_number}", item_type="pr", item_number=pr_number, details={"result": "degrading"})
                 _record_pr_stage(pr_number, "pr.mergeability-remediation", f"pr#{pr_number} mergeability remediation", Outcome.BLOCKED, {"result": "degrading", "state": state_text})
@@ -4935,6 +4950,8 @@ def _start_mergeability_remediation(
             get_trace_logger().log("Remediation", f"Remediation failed for PR #{pr_number}", item_type="pr", item_number=pr_number, details={"result": "failed"})
             _record_pr_stage(pr_number, "pr.mergeability-remediation", f"pr#{pr_number} mergeability remediation", Outcome.FAILED, {"result": "failed", "state": state_text})
 
+    except PRAutomationRefused:
+        raise
     except Exception as e:
         error_msg = f"Error during mergeability remediation for PR #{pr_number}: {str(e)}"
         logger.error(error_msg)
@@ -7420,6 +7437,7 @@ def _coordinate_pr_review(
                         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, f"canonical thread-closure scope is unavailable: {exc}")
                         return actions
                 claimed_review_threads_section = render_claimed_review_threads_section(claimed_review_threads, snapshot=closure_snapshot)
+                _require_pr_automation(github_client, repo_name, pr_number)
                 if adversarial_validation_scheduler is not None:
                     lease = validation_admission.enter_context(adversarial_validation_scheduler.admit(repo_name, pr_number))
                     if not lease.acquired:
@@ -7570,6 +7588,7 @@ def _coordinate_pr_review(
                                 proposal_policy_identity = deferred_validation_policy_identity(config, thread_gate_enabled, repo_name=repo_name)
                                 proposal_context_identity = _deferred_validation_context_identity(repo_name, pr_data, ordinary_opening_token, closure_inputs)
                                 source_snapshot = capture_review_workspace(validation_worktree, head_sha)
+                                _require_pr_automation(github_client, repo_name, pr_number)
                                 try:
                                     with bind_editable_review(source_snapshot), bind_pr_review_designation():
                                         val_result = run_adversarial_validation(
@@ -7631,6 +7650,11 @@ def _coordinate_pr_review(
                                     _record_reviewer_correction(repo_name, pr_number, head_sha, actions, processing_status, correction)
                                     return actions
                                 fresh_ordinary_result = True
+                except PRAutomationRefused as exc:
+                    runtime.active_attempt_status = "BLOCKED" if exc.decision.blocked else "DEFERRED"
+                    if active_review_id:
+                        finish_executed_review(active_review_id, review_target, AdversarialValidationResult(result="INCONCLUSIVE", summary=exc.decision.reason, diagnostic_category="review_admission_refused"))
+                    raise
                 except Exception as e:
                     if resuming_deferred and deferred_result is not None:
                         _defer_validation_result(deferred_store, deferred_result, actions, processing_status, runtime, e)
@@ -8395,6 +8419,7 @@ def _coordinate_pr_review(
                         allow_retry_override=force_adversarial_validation,
                         expected_version=pending_snapshot.transition_version,
                         current_target=current_strong_target,
+                        admit_review=lambda: _require_pr_automation(github_client, repo_name, pr_number),
                         expected_lifecycle_token=initial_lifecycle_token,
                         publication_authority=lambda sha, ref: _review_publication_authorized(github_client, repo_name, pr_number, sha, ref),
                         correction_basis_check=lambda basis: _review_correction_requirements_current(github_client, repo_name, pr_number, basis),
@@ -8784,6 +8809,14 @@ def _handle_pr_merge(
                 logger.warning(f"CI cancellation recovery deferred repository={repo_name} pr={pr_number} error={type(exc).__name__}")
                 cancellation_signal = False
                 recovery = RecoveryResult("deferred", "recovery_observation_unavailable")
+            if recovery.status == "paused":
+                reason = PENDING_LABEL_REASON
+                actions.append(reason)
+                if processing_status is not None:
+                    processing_status.outcome = PRProcessingOutcome.BLOCKED
+                    processing_status.target_reason = reason
+                _record_pr_stage(pr_number, "pr.automation-pause", f"pr#{pr_number} {reason}", Outcome.BLOCKED, {"reason": reason, "head_sha": watched_head})
+                return actions
             if recovery.status not in {"disabled", "no_candidate"}:
                 actions.append(f"CI cancellation recovery for PR #{pr_number}: {recovery.status} ({recovery.reason})")
                 _record_pr_stage(
@@ -8973,10 +9006,12 @@ def _handle_pr_merge(
                     actions.append(f"Blocked triggering {workflow_id} for PR #{pr_number}: durable CI watch unavailable")
                     _record_pr_stage(pr_number, "pr.manual-ci-dispatch", f"pr#{pr_number} manual CI dispatch", Outcome.DEFERRED, {"workflow": workflow_id, "reason": "invalid CI watch identity"})
                     return actions
-                dispatch_result = trigger_workflow_dispatch(repo_name, workflow_id, head_branch, github_client)
+                dispatch_result = trigger_workflow_dispatch(repo_name, workflow_id, head_branch, github_client, new_effect_guard=lambda: _pr_automation_decision(github_client, repo_name, pr_number))
                 recorded = claim_store.record_outcome(dispatch_identity, dispatch_result.outcome, holder_id=claim.holder_id)
                 if not recorded:
                     logger.error(f"Failed to durably record dispatch outcome {dispatch_result.outcome.value} for {dispatch_identity.key()}; claim remains suppressing")
+                if dispatch_result.refusal is not None:
+                    raise PRAutomationRefused(dispatch_result.refusal)
                 if dispatch_result:
                     actions.extend([f"Triggered {workflow_id} for PR #{pr_number}", f"Created durable CI watch for {workflow_id}"])
                     _record_pr_stage(pr_number, "pr.manual-ci-dispatch", f"pr#{pr_number} manual CI dispatch", Outcome.ACCEPTED_HANDOFF, {"workflow": workflow_id})
@@ -9197,6 +9232,7 @@ def _handle_pr_merge(
         actions.retry_not_before = repair_result.retry_not_before
 
         if repair_result.disposition is RepairDisposition.QUALITY_REFUSED:
+            _require_pr_automation(github_client, repo_name, pr_number)
             actions.append(f"LLM determined merge would degrade code quality for PR #{pr_number}, closing PR without merge")
             try:
                 client = GitHubClient.get_instance()
@@ -9217,6 +9253,15 @@ def _handle_pr_merge(
             processing_status.retry_not_before = repair_result.retry_not_before
         return actions
 
+    except PRAutomationRefused as exc:
+        decision = exc.decision
+        actions.append(decision.reason)
+        if not decision.blocked:
+            actions.retry_not_before = time.time() + 60
+        if processing_status is not None:
+            processing_status.outcome = PRProcessingOutcome.BLOCKED if decision.blocked else PRProcessingOutcome.DEFERRED
+            processing_status.target_reason = decision.reason
+            processing_status.retry_not_before = actions.retry_not_before
     except Exception as e:
         diagnostic = f"Error handling PR merge for PR #{pr_number}: {e}"
         actions.append(diagnostic)
@@ -12249,7 +12294,7 @@ def _send_codex_cloud_error_feedback(
             guard = _pr_automation_decision(github_client, repo_name, pr_number)
             if not guard.allowed:
                 actions.append(guard.reason)
-                return CodexCloudFeedbackResult(retryable=not guard.stopped, actions=tuple(actions), deferred=True)
+                return CodexCloudFeedbackResult(retryable=not guard.blocked, actions=tuple(actions), deferred=True)
             continuation = None
             with _new_pr_correction_request(repo_name, pr_number, github_client):
                 if callable(getattr(type(client), "continue_ci_repair", None)):
@@ -12321,13 +12366,13 @@ def _send_codex_cloud_error_feedback(
             guard = _pr_automation_decision(github_client, repo_name, pr_number)
             if not guard.allowed:
                 actions.append(guard.reason)
-                return CodexCloudFeedbackResult(retryable=not guard.stopped, actions=tuple(actions), deferred=True)
+                return CodexCloudFeedbackResult(retryable=not guard.blocked, actions=tuple(actions), deferred=True)
             actions.append(f"Codex Cloud task '{task_id}' could not be resumed for PR #{pr_number}")
             return CodexCloudFeedbackResult(retryable=True, actions=tuple(actions))
 
     except PRAutomationRefused as exc:
         actions.append(exc.decision.reason)
-        return CodexCloudFeedbackResult(retryable=not exc.decision.stopped, actions=tuple(actions), deferred=True)
+        return CodexCloudFeedbackResult(retryable=not exc.decision.blocked, actions=tuple(actions), deferred=True)
     except Exception as e:
         error_msg = f"Error resuming Codex Cloud task for PR #{pr_number}: {e}"
         logger.error(error_msg)
@@ -12854,9 +12899,9 @@ def _merge_pr(
         guard = _pr_automation_decision(client, repo_name, pr_number)
         if not guard.allowed:
             if route_disposition is not None:
-                route_disposition.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
+                route_disposition.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
                 route_disposition.reason = guard.reason
-            if guard.stopped:
+            if guard.blocked:
                 try:
                     _reconcile_guarded_merge(client, repo_name, pr_number)
                 except Exception as exc:
@@ -13149,9 +13194,9 @@ def _merge_pr(
 
     except PRAutomationRefused as exc:
         guard = exc.decision
-        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.BLOCKED if guard.stopped else Outcome.DEFERRED, {"reason": guard.reason})
+        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.BLOCKED if guard.blocked else Outcome.DEFERRED, {"reason": guard.reason})
         if route_disposition is not None:
-            route_disposition.outcome = PRProcessingOutcome.BLOCKED if guard.stopped else PRProcessingOutcome.DEFERRED
+            route_disposition.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
             route_disposition.reason = guard.reason
         return False
     except Exception as e:

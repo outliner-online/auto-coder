@@ -16,7 +16,9 @@ implementation PR numbers, provider-session identifiers, and
 `admission_pending`/`admission_established` (`false` distinguished from
 not recorded), all described as recorded evidence rather than a
 running/completed/free assertion. Normal usage counts each non-emergency
-owner once regardless of its membership size, emergency usage is reported
+owner currently using capacity once regardless of membership size. The panel
+marks a retained owner that yielded capacity during a PR pause as
+**Slot released while paused**. Emergency usage is reported
 separately, and usage above the configured limit is shown, not clamped.
 Owner and PR entries link to the existing repository-scoped detail view.
 Refreshing this panel never issues a GitHub/provider request, a liveness
