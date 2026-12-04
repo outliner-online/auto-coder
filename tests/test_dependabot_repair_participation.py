@@ -151,6 +151,8 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
     verified = PRRepairWorkspaceProducer(harness.store, harness.root / "workspaces").revalidate_result(completed, artifact)
     assert dict(verified.manifest.changed_files)["feature.txt"] is not None
     assert Path(verified.manifest.workspace, "feature.txt").read_text(encoding="utf-8") == "repaired\n"
+    git(Path(verified.manifest.workspace), "config", "user.email", "test@example.com")
+    git(Path(verified.manifest.workspace), "config", "user.name", "Test")
     assert harness.editor_calls == 1
     runner.close()
 
@@ -167,7 +169,7 @@ def test_participating_dependabot_runs_production_patch_repair_pipeline(tmp_path
         published = git(harness.remote, "rev-parse", "refs/heads/feature")
         receipt = harness.store.get_effect_strict(job_id, completed.execution_incarnation, "push")
         assert interrupted.disposition is PRRepairPublicationDisposition.PENDING
-        assert receipt is not None and receipt.state == "completed" and published in receipt.evidence
+        assert receipt is not None and receipt.state == "completed" and published in receipt.evidence, interrupted
         assert published != harness.head
         assert harness.store.get(job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
 
