@@ -234,6 +234,27 @@ class ObjectiveAnchorStore:
                     self._write(state)
         return self.capture(issue_number, submitted_body, source_identity)
 
+    def require_confirmed_submission(self, issue_number: int, current_body: str) -> ObjectiveAnchor:
+        """Return submission evidence without adopting the mutable current body."""
+        current = extract_objective(current_body)
+        with self._locked():
+            raw = self._read().get(str(issue_number))
+            if not isinstance(raw, dict):
+                raise ValueError(f"Confirmed Objective submission is unavailable for Issue #{issue_number}")
+            saved = raw.get("objective_anchor")
+            if not isinstance(saved, dict) or not saved.get("submission_sources"):
+                raise ValueError(f"Confirmed Objective submission is unavailable for Issue #{issue_number}")
+            conflicts = saved.get("conflicting_submissions", [])
+            if not isinstance(conflicts, list):
+                raise ValueError(f"Invalid Objective submission conflicts for Issue #{issue_number}")
+            if conflicts:
+                raise ObjectiveEvidenceConflict(f"Objective sources conflict for Issue #{issue_number}; owner confirmation of the exact text is required")
+            original = saved.get("original_text")
+            source = saved.get("source_identity")
+            if saved.get("state") != "ANCHORED" or not isinstance(original, str) or not isinstance(source, str) or not source:
+                raise ValueError(f"Invalid confirmed Objective submission for Issue #{issue_number}")
+            return ObjectiveAnchor(issue_number, "ANCHORED", original, source, current)
+
     def confirm_replacement(
         self,
         issue_number: int,

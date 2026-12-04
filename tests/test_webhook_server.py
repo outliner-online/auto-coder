@@ -66,6 +66,9 @@ class MockEngine:
         self.invalidations.append((repo_name, entity_type, number, delivery_id, event_type, action))
         return True
 
+    def capture_confirmed_issue_objective(self, repo_name, snapshot, submission_identity):
+        self.confirmed_objective = (repo_name, snapshot, submission_identity)
+
 
 @patch("src.auto_coder.webhook_server.init_dashboard")
 def test_real_ci_webhook_route_waits_for_merge_authority_boundary(mock_init_dashboard):
@@ -347,6 +350,41 @@ def test_near_miss_label_changes_still_invalidate(mock_init_dashboard, label_nam
         )
     assert response.status_code == 200
     assert engine.invalidations == [("owner/repo", "issue", 43, f"delivery-{label_name}", "issues", "labeled")]
+
+
+@patch("src.auto_coder.webhook_server.init_dashboard")
+def test_readiness_webhook_captures_submitted_revision_before_handoff(mock_init_dashboard):
+    engine = MockEngine()
+    app = create_app(engine, "owner/repo")
+    submitted = {
+        "id": 9001,
+        "number": 43,
+        "title": "Submitted purpose",
+        "body": "## Objective\nRevision A",
+        "state": "open",
+        "updated_at": "2026-12-04T10:00:00Z",
+        "labels": [{"name": "implementation-ready"}],
+    }
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/hooks/github",
+            json={
+                "action": "labeled",
+                "issue": submitted,
+                "label": {"name": "implementation-ready"},
+                "repository": {"full_name": "owner/repo"},
+            },
+            headers={"X-GitHub-Event": "issues", "X-GitHub-Delivery": "ready-a"},
+        )
+
+    assert response.status_code == 200
+    assert engine.confirmed_objective == (
+        "owner/repo",
+        submitted,
+        "github-webhook:ready-a:issues:labeled:implementation-ready",
+    )
+    assert engine.invalidations == [("owner/repo", "dependency", 1, "ready-a", "issues", "labeled"), ("owner/repo", "issue", 43, "ready-a", "issues", "labeled")]
 
 
 @patch("src.auto_coder.webhook_server.init_dashboard")

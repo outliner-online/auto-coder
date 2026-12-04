@@ -291,6 +291,21 @@ async def process_github_payload(
         # so removed edges and downtime cannot erase reverse discovery.
         identities.add(("dependency", 1))
 
+    changed_label = payload.get("label")
+    readiness_submission = event_type == "issues" and action == "labeled" and isinstance(changed_label, Mapping) and changed_label.get("name") == "implementation-ready"
+    submitted_issue = payload.get("issue")
+    if readiness_submission and isinstance(submitted_issue, dict):
+        try:
+            await asyncio.to_thread(
+                engine.capture_confirmed_issue_objective,
+                repo_name,
+                submitted_issue,
+                f"github-webhook:{delivery_id}:issues:labeled:implementation-ready",
+            )
+        except (OSError, ValueError) as exc:
+            logger.error("Failed confirmed Objective intake repository={} delivery={}: {}", repo_name, delivery_id, exc)
+            raise HTTPException(status_code=503, detail="Confirmed Objective submission persistence failed") from exc
+
     # Positively identified source Issue references for this delivery's
     # dependency-triggering evidence (Issue #2001, REQ-003): every "issue"
     # identity discovered above, whether from an Issue-lifecycle event or a

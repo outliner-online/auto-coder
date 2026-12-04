@@ -196,6 +196,23 @@ def test_confirmed_submission_survives_edit_redelivery_and_restart(tmp_path):
     assert observed.current.text == "Later editable wording"
     assert reopened.capture_submission(70, body("Owner-confirmed purpose"), source) == confirmed
 
+    required = ObjectiveAnchorStore("owner/repo", path).require_confirmed_submission(
+        70,
+        body("Later editable wording"),
+    )
+    assert required.original_text == "Owner-confirmed purpose"
+    assert required.current.text == "Later editable wording"
+
+
+def test_mutable_family_snapshot_cannot_supply_missing_child_submission(tmp_path):
+    store = ObjectiveAnchorStore("owner/repo", tmp_path / "anchors.json")
+    store.capture_submission(80, parent_body("Submitted parent"), "ready-webhook:parent-revision-a")
+
+    with pytest.raises(ValueError, match="unavailable for Issue #81"):
+        store.require_confirmed_submission(81, body("Mutable child snapshot"))
+
+    assert store.require_confirmed_submission(80, parent_body("Edited parent")).original_text == "Submitted parent"
+
 
 def test_conflicting_submission_waits_for_owner_and_replacement_keeps_linkage(tmp_path):
     path = tmp_path / "anchors.json"

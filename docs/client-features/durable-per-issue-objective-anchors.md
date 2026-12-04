@@ -9,8 +9,11 @@ Requirements contract; the set as a whole reaches Objective-evidence capture onl
 once every member, parent included, passes its own role-aware structural check.
 The first valid individual baseline takes precedence for legacy migration;
 otherwise the first admitted current snapshot wins atomically.
-New readiness submissions with an identified GitHub revision are captured at
-intake, before validation work is scheduled. The durable record includes the
+New readiness submissions with an identified GitHub revision are captured from
+the readiness-label webhook at intake, before the asynchronous invalidation
+handoff or validation work is scheduled. A later dispatch snapshot is never
+promoted to submission evidence; missing evidence, including a child without
+its own confirmed revision, defers for owner confirmation. The durable record includes the
 repository-scoped store, Issue number, exact Objective text, and attributable
 submission/revision identity, so a later body edit or process restart cannot
 be mistaken for the submitted purpose. Replaying the same submission is
