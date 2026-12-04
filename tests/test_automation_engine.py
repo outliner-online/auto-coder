@@ -3792,6 +3792,36 @@ class TestGetCandidates:
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
     @patch("auto_coder.issue_context.extract_linked_issues_from_pr_body")
+    def test_collector_retains_participating_dependabot_with_green_conflict(
+        self, mock_extract_issues, mock_check_actions, mock_github_client, mock_gemini_client, test_repo_name, tmp_path
+    ):
+        from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobStore
+
+        config = AutomationConfig()
+        config.ENABLE_MERGEABILITY_REMEDIATION = True
+        engine = AutomationEngine(mock_github_client, config=config)
+        engine.local_job_store = LocalJobStore(tmp_path / "jobs.sqlite3")
+        engine.local_job_store.record_dependabot_repair_participation(
+            DependabotRepairParticipation(test_repo_name, 1, test_repo_name, "dependabot/pkg", "old", test_repo_name, "main", "base", "check:1")
+        )
+        pr = {"number": 1, "title": "Update", "body": "", "head": {"ref": "dependabot/pkg", "sha": "a" * 40}, "labels": [], "mergeable": False, "created_at": "2024-01-01T00:00:00Z", "author": "dependabot[bot]", "user": {"login": "dependabot[bot]"}}
+        mock_github_client.get_open_pull_requests.return_value = [Mock(number=1, created_at=pr["created_at"])]
+        mock_github_client.get_open_prs_json.return_value = [pr]
+        mock_github_client.get_pr_details.return_value = pr
+        mock_github_client.get_open_issues_json.return_value = []
+        mock_github_client.get_pr_comments.return_value = []
+        mock_github_client.get_pr_commits.return_value = []
+        mock_github_client.get_open_sub_issues.return_value = []
+        mock_github_client.has_linked_pr.return_value = False
+        mock_extract_issues.return_value = []
+        mock_check_actions.side_effect = authoritative_ci_status(success=True, ids=[1])
+        with patch("auto_coder.automation_engine.LabelManager") as label:
+            label.return_value.__enter__.return_value = True
+            candidates = engine._get_candidates(test_repo_name, max_items=10)
+        assert [candidate.data["number"] for candidate in candidates] == [1]
+
+    @patch("auto_coder.util.github_action._check_github_actions_status")
+    @patch("auto_coder.issue_context.extract_linked_issues_from_pr_body")
     def test_get_candidates_auto_merge_dependabot_true_includes_passing(
         self,
         mock_extract_issues,

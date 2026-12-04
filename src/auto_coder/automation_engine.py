@@ -6268,8 +6268,15 @@ class AutomationEngine:
                 else:
                     dependency_bot_decision = dependency_bot_flag_decision
                 if not dependency_bot_decision.allowed:
+                    participating = False
+                    if _is_feature_slotless_dependabot_pr(pr_data) and not self.config.IGNORE_DEPENDABOT_PRS:
+                        try:
+                            participating = self._get_local_job_store().get_dependabot_repair_participation_strict(repo_name, pr_number) is not None
+                        except Exception as exc:
+                            logger.warning(f"Deferring Dependabot PR #{pr_number}: participation is unavailable: {exc}")
+                            continue
                     repair_candidate = _is_feature_slotless_dependabot_pr(pr_data) and not self.config.IGNORE_DEPENDABOT_PRS and _is_automatic_test_fix_enabled(self.config, repo_name) and not checks.success and not checks.in_progress and checks.error is None
-                    if repair_candidate:
+                    if participating or repair_candidate:
                         logger.debug(f"Retaining actual Dependabot PR #{pr_number} for serialized compatibility-repair admission")
                     else:
                         logger.debug(f"Skipping dependency-bot PR #{pr_number} at collector prefilter: {dependency_bot_decision.reason}")
