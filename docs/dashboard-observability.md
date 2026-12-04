@@ -4590,6 +4590,7 @@ publication and current-head CI continue to use the existing
 so the generic detail projection does not infer completion from adoption.
 Storage tests in `tests/test_dependabot_repair_participation.py` cover durable
 reopen, idempotent contention, and malformed-state deferral.
+
 ### Pre-dispatch worker access failure reconciliation
 
 The Supervisor's `startup_access_failed` outcome precedes worker-management and
