@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from .cloud_run import CloudRun, CloudRunRepository
 from .runtime_locks import ensure_lock_directory, lock_path
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
 class AttributionDisposition(str, Enum):
@@ -225,6 +226,35 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
     if not unique:
         return existing if existing.disposition is AttributionDisposition.VERIFIED else AttributionResult(AttributionDisposition.UNRESOLVED, boundary="no coherent accepted task and qualifying PR publication proof")
     run, evidence = next(iter(unique.values()))
+    # Runs created by the role-aware publisher carry all four immutable
+    # publication coordinates and must reconcile their pre-send reservation.
+    # Historical runs lacking those coordinates retain legacy attribution but
+    # cannot thereby acquire a workflow role.
+    if run.base_branch and run.publication_head_repository and run.publication_head_ref:
+        workflow_binding = WorkflowPrBindingRepository(repository).reserve(
+            target_branch=run.base_branch,
+            head_repository=run.publication_head_repository,
+            head_ref=run.publication_head_ref,
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(run.issue_number,),
+            publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
+        )
+        if workflow_binding.disposition is WorkflowBindingDisposition.UNAVAILABLE:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic)
+        if workflow_binding.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or workflow_binding.binding is None:
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary=workflow_binding.diagnostic or "workflow PR role conflicts with an active binding")
+        confirmed_role = WorkflowPrBindingRepository(repository).confirm(
+            workflow_binding.binding.binding_id,
+            number,
+            repository=repository,
+            target_branch=run.base_branch,
+            head_repository=run.publication_head_repository,
+            head_ref=run.publication_head_ref,
+        )
+        if confirmed_role.disposition is WorkflowBindingDisposition.UNAVAILABLE:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=confirmed_role.diagnostic)
+        if confirmed_role.disposition is not WorkflowBindingDisposition.CONFIRMED:
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary=confirmed_role.diagnostic or "workflow PR role could not be confirmed")
     origin = CodexPrOrigin(repository, number, run.issue_number, run.provider, run.task_id, run.backend_name, run.attempt, run.launch_identity, evidence, 0)
     if existing.disposition is AttributionDisposition.VERIFIED and existing.origin is not None:
         established = existing.origin

@@ -1,0 +1,143 @@
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from auto_coder.cloud_run import CloudRun, CloudRunRepository
+from auto_coder.codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository, resolve_codex_pr_origin
+from auto_coder.workflow_pr_binding import (
+    WorkflowBindingDisposition,
+    WorkflowPrBindingRepository,
+    WorkflowPrPurpose,
+)
+
+
+def _reserve(store, attempt, members=(10,), purpose=WorkflowPrPurpose.IMPLEMENTATION, successor_of=None):
+    return store.reserve(
+        target_branch="main",
+        head_repository="owner/repo",
+        head_ref=f"issue-{members[0]}-{attempt}",
+        purpose=purpose,
+        members=members,
+        publication_attempt=attempt,
+        successor_of=successor_of,
+    )
+
+
+def test_grouped_specification_is_atomic_and_non_closing_after_restart(tmp_path):
+    path = tmp_path / "bindings.json"
+    store = WorkflowPrBindingRepository("owner/repo", path)
+    reserved = _reserve(store, "spec-1", (10, 11), WorkflowPrPurpose.SPECIFICATION)
+    assert reserved.disposition is WorkflowBindingDisposition.RESERVED
+    assert reserved.binding is not None
+    assert reserved.binding.members == (10, 11)
+    assert reserved.binding.closing_members == ()
+
+    confirmed = store.confirm(
+        reserved.binding.binding_id,
+        70,
+        repository="owner/repo",
+        target_branch="main",
+        head_repository="owner/repo",
+        head_ref="issue-10-spec-1",
+    )
+    assert confirmed.disposition is WorkflowBindingDisposition.CONFIRMED
+    reopened = WorkflowPrBindingRepository("owner/repo", path)
+    assert reopened.get_by_pr(70).binding == confirmed.binding
+    assert reopened.get_active(11, WorkflowPrPurpose.SPECIFICATION).binding == confirmed.binding
+
+
+def test_implementation_has_one_owner_and_conflicting_evidence_fails_closed(tmp_path):
+    store = WorkflowPrBindingRepository("owner/repo", tmp_path / "bindings.json")
+    with pytest.raises(ValueError, match="exactly one"):
+        _reserve(store, "implementation-many", (10, 11))
+    reserved = _reserve(store, "implementation-1")
+    assert reserved.binding is not None
+    assert reserved.binding.closing_members == (10,)
+    conflict = store.confirm(
+        reserved.binding.binding_id,
+        71,
+        repository="owner/repo",
+        target_branch="release",
+        head_repository="owner/repo",
+        head_ref="issue-10-implementation-1",
+    )
+    assert conflict.disposition is WorkflowBindingDisposition.CONFLICT
+    assert "contradicts" in conflict.diagnostic
+    assert store.get_by_pr(71).disposition is WorkflowBindingDisposition.NOT_FOUND
+
+
+def test_concurrent_group_member_reservations_have_one_winner(tmp_path):
+    path = tmp_path / "bindings.json"
+
+    def contender(attempt, members):
+        return _reserve(WorkflowPrBindingRepository("owner/repo", path), attempt, members, WorkflowPrPurpose.SPECIFICATION)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = tuple(executor.map(lambda args: contender(*args), (("a", (10, 11)), ("b", (11, 12)))))
+    assert sorted(result.disposition for result in results) == [
+        WorkflowBindingDisposition.CONFLICT,
+        WorkflowBindingDisposition.RESERVED,
+    ]
+    winner = next(result.binding for result in results if result.disposition is WorkflowBindingDisposition.RESERVED)
+    assert winner is not None
+    loser_unique_member = 12 if winner.members == (10, 11) else 10
+    assert WorkflowPrBindingRepository("owner/repo", path).get_active(loser_unique_member, WorkflowPrPurpose.SPECIFICATION).disposition is WorkflowBindingDisposition.NOT_FOUND
+
+
+def test_retired_binding_is_traceable_and_explicit_successor_can_replace_it(tmp_path):
+    store = WorkflowPrBindingRepository("owner/repo", tmp_path / "bindings.json")
+    first = _reserve(store, "first")
+    assert first.binding is not None
+    confirmed = store.confirm(first.binding.binding_id, 80, repository="owner/repo", target_branch="main", head_repository="owner/repo", head_ref="issue-10-first")
+    assert confirmed.disposition is WorkflowBindingDisposition.CONFIRMED
+    retired = store.retire(first.binding.binding_id, superseded=True)
+    assert retired.binding is not None and retired.binding.state == "superseded"
+
+    successor = _reserve(store, "second", successor_of=first.binding.binding_id)
+    assert successor.disposition is WorkflowBindingDisposition.RESERVED
+    assert successor.binding is not None and successor.binding.successor_of == first.binding.binding_id
+    assert store.get_by_pr(80).binding == retired.binding
+    assert store.get_active(10, WorkflowPrPurpose.IMPLEMENTATION).binding == successor.binding
+
+
+def test_unknown_create_outcome_reuses_attempt_and_blocks_another_create(tmp_path):
+    store = WorkflowPrBindingRepository("owner/repo", tmp_path / "bindings.json")
+    first = _reserve(store, "send-1")
+    replay = _reserve(store, "send-1")
+    unrelated_retry = _reserve(store, "send-2")
+    assert replay == first
+    assert unrelated_retry.disposition is WorkflowBindingDisposition.CONFLICT
+    assert unrelated_retry.binding == first.binding
+
+
+def test_cloud_publication_reconciles_role_before_attribution(tmp_path, monkeypatch):
+    monkeypatch.setattr("auto_coder.workflow_pr_binding.Path.home", lambda: tmp_path)
+    run = CloudRun(
+        repo_name="owner/repo",
+        issue_number=10,
+        attempt=2,
+        provider="codex-cloud",
+        task_id="task_e_RoleAware",
+        backend_name="codex",
+        base_branch="main",
+        launch_identity="launch-2",
+        publication_head_repository="owner/repo",
+        publication_head_ref="issue-10-attempt-2-codex-cloud",
+    )
+    runs = CloudRunRepository("owner/repo", tmp_path / "runs.json")
+    assert runs.save(run)
+    result = resolve_codex_pr_origin(
+        "owner/repo",
+        {
+            "number": 91,
+            "body": "Closes #10",
+            "head": {"ref": run.publication_head_ref, "repo": {"full_name": "owner/repo"}},
+        },
+        runs,
+        CodexPrAttributionRepository("owner/repo", tmp_path / "attribution.json"),
+    )
+    assert result.disposition is AttributionDisposition.VERIFIED
+    role = WorkflowPrBindingRepository("owner/repo").get_by_pr(91)
+    assert role.disposition is WorkflowBindingDisposition.CONFIRMED
+    assert role.binding is not None
+    assert (role.binding.purpose, role.binding.members, role.binding.closing_members) == ("implementation", (10,), (10,))

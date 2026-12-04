@@ -715,6 +715,18 @@ def _process_issue_codex_cloud_mode(
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
     )
+    from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+    publication_role = WorkflowPrBindingRepository(repo_name).reserve(
+        target_branch=config.MAIN_BRANCH,
+        head_repository=repo_name,
+        head_ref=publication_head_ref,
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(issue_number,),
+        publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}",
+    )
+    if publication_role.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
     from .codex_work_fence import production_codex_issue_fence
 
     try:

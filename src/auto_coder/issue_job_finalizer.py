@@ -24,6 +24,7 @@ from .local_job_handoff import (
     LocalJobState,
     LocalJobStore,
 )
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
 @dataclass(frozen=True)
@@ -250,6 +251,21 @@ class IssueJobFinalizer:
         if not self._store.record_effect(claim, "push", "completed", commit_sha):
             return IssuePublicationResult(job_id, "pending", diagnostic="push checkpoint failed")
 
+        # Reserve the role before the GitHub effect.  The job identity is the
+        # immutable publication attempt, so replay and concurrent finalizers
+        # converge on this same reservation rather than creating another PR.
+        binding_store = WorkflowPrBindingRepository(record.repository)
+        reservation = binding_store.reserve(
+            target_branch=record.source_ref,
+            head_repository=record.repository,
+            head_ref=record.work_branch,
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(record.target_number,),
+            publication_attempt=record.job_id,
+        )
+        if reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or reservation.binding is None:
+            return self._pending(claim, "pr_binding", reservation.diagnostic or "implementation PR role could not be reserved", "indeterminate")
+
         try:
             existing = self._lookup_pr(record.repository, record.work_branch)
         except Exception as exc:
@@ -273,6 +289,16 @@ class IssueJobFinalizer:
             pr_number = self._attributable_pr(existing, record)
             if pr_number is None:
                 return self._pending(claim, "pr", "PR creation is not authoritatively confirmed", "indeterminate")
+        confirmed_binding = binding_store.confirm(
+            reservation.binding.binding_id,
+            pr_number,
+            repository=record.repository,
+            target_branch=record.source_ref,
+            head_repository=record.repository,
+            head_ref=record.work_branch,
+        )
+        if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
+            return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
         self._store.record_effect(claim, "pr", "completed", str(pr_number))
