@@ -4633,3 +4633,21 @@ UNKNOWN publication across reconstructed storage; the real local-control test
 checks warm startup and fresh maintenance generations. The owning behavior and
 operator procedure are in
 [`release-maintenance-startup.md`](client-features/release-maintenance-startup.md).
+
+Management Issue guidance generation can select its own single local adapter via
+`backend_issue_guidance_correction.backend`. The existing backend manager emits
+the selected backend in its `Running LLM` Loguru diagnostic; the private queue
+retains PROPOSED/FAILED/SAVED/UNKNOWN receipts and the management journal retains
+its existing authenticated operation identity. This route does not enter the
+ordinary Issue/PR implementation queue or emit dashboard job completion events.
+No new trace stage or renderer is needed: model success is still only a proposal,
+and only guarded publication readback is SAVED. Missing/invalid explicit adapter
+selection cannot fabricate successful dashboard work or enable suspended
+automation. Run `bash scripts/test.sh --ci-tests-only
+tests/test_issue_guidance_backend.py tests/test_issue_guidance_correction.py
+tests/test_release_maintenance.py tests/test_management_runtime_mcp.py` to verify
+both private worker modes, real repository config loading, provider failure,
+unchanged ordinary selectors and authenticated publication fences with doubles.
+Live provider enforcement/availability is not established by these tests. See
+[`management-issue-guidance-correction.md`](client-features/management-issue-guidance-correction.md)
+for configuration and activation prerequisites.
