@@ -1129,3 +1129,51 @@ def test_unresolved_push_restart_waits_without_resend_until_candidate_readback(f
     flow.publication.assert_not_called()
     flow.merge.assert_not_called()
     assert _caller_snapshot(flow.repository) == before
+
+
+def test_late_pending_label_prevents_ordinary_reviewer_launch_and_resumes(flow, monkeypatch):
+    capture = pr_processor.capture_review_workspace
+
+    def capture_and_pause(*args, **kwargs):
+        snapshot = capture(*args, **kwargs)
+        flow.client.get_pr_automation_history_strict.side_effect = lambda repo, pr: replace(flow.history(repo, pr), pending=True)
+        return snapshot
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(pr_processor, "capture_review_workspace", capture_and_pause)
+        flow.run()
+    assert flow.last_status.outcome is PRProcessingOutcome.BLOCKED
+    assert flow.last_status.retry_not_before is None
+    assert flow.reviewer.calls == []
+    flow.publication.assert_not_called()
+    flow.merge.assert_not_called()
+
+    flow.client.get_pr_automation_history_strict.side_effect = flow.history
+    flow.run()
+    assert flow.reviewer.calls == ["fresh"]
+    flow.publication.assert_called_once()
+
+
+def test_late_pending_label_preserves_selected_strong_wait_on_forced_retry(flow, monkeypatch):
+    from auto_coder.pr_automation_guard import PRAutomationRefused
+    from auto_coder.pr_review_cycle import RoundProvenance
+
+    inputs = _pending_strong_inputs(flow)
+    claim = inputs.gate.state.claim_strong_audit(PR_NUMBER, RoundProvenance(flow.initial_head, flow.base), inputs.contract, inputs.policy)
+    deadline = time.time() + 3600
+    inputs.gate.state.abandon_claim(PR_NUMBER, claim.claim_id, "quota wait", deadline)
+    capture = pr_processor.capture_review_workspace
+
+    def capture_and_pause(*args, **kwargs):
+        snapshot = capture(*args, **kwargs)
+        flow.client.get_pr_automation_history_strict.side_effect = lambda repo, pr: replace(flow.history(repo, pr), pending=True)
+        return snapshot
+
+    monkeypatch.setattr(pr_processor, "capture_review_workspace", capture_and_pause)
+    with pytest.raises(PRAutomationRefused, match="pending label"):
+        pr_processor._execute_pending_strong_audit(REPO_NAME, PR_NUMBER, inputs, allow_retry_override=True, admit_review=lambda: pr_processor._require_pr_automation(flow.client, REPO_NAME, PR_NUMBER))
+    state = inputs.gate.state.snapshot(PR_NUMBER)
+    assert state.active_claim is None
+    assert state.accepted_strong_round is None
+    assert (state.waiting_reason, state.retry_not_before) == ("quota wait", deadline)
+    assert flow.reviewer.calls == []

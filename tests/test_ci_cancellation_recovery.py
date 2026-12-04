@@ -22,7 +22,7 @@ class NativeAPI:
     """Simulate only native responses; run the real production policy/store."""
 
     def __init__(self, *, roots=("cancelled", "cancelled"), cause="unknown"):
-        self.metadata = {"number": 7, "state": "open", "merged_at": None, "head": {"sha": HEAD, "repo": {"full_name": REPOSITORY}}, "base": {"repo": {"full_name": REPOSITORY}}}
+        self.metadata = {"number": 7, "labels": [], "state": "open", "merged_at": None, "head": {"sha": HEAD, "repo": {"full_name": REPOSITORY}}, "base": {"repo": {"full_name": REPOSITORY}}}
         self.run = {
             "id": 100,
             "workflow_id": 20,
@@ -268,6 +268,24 @@ def test_final_revalidation_prevents_changed_head_request_and_releases_unsent_cl
     api.after_read = None
     api.metadata["head"]["sha"] = HEAD
     assert run().status == "accepted"
+
+
+def test_label_added_during_job_inventory_suppresses_rerun_until_removed(recovery):
+    api, run, _, _ = recovery
+
+    def pause_after_jobs(path):
+        if "/attempts/" in path:
+            api.metadata["labels"] = [{"name": "pending"}]
+
+    api.after_read = pause_after_jobs
+    refused = run()
+    assert (refused.status, refused.reason) == ("paused", "pending_label")
+    assert api.posts == []
+
+    api.after_read = None
+    api.metadata["labels"] = []
+    assert run().status == "accepted"
+    assert len(api.posts) == 1
 
 
 def test_newer_effective_run_supersedes_old_cancelled_attempt(recovery):

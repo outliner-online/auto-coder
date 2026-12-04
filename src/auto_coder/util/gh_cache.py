@@ -3387,7 +3387,7 @@ class GitHubClient:
         count remains authoritative above that limit, sufficient to stop an
         oversized PR, but an incomplete list never permits processing/resume.
         """
-        from ..pr_automation_guard import PRCommit, PRCommitHistory
+        from ..pr_automation_guard import PRCommit, PRCommitHistory, has_pending_pr_label
 
         before = self.get_pull_request_metadata_strict(repo_name, pr_number)
         head = (before.get("head") or {}).get("sha")
@@ -3400,7 +3400,8 @@ class GitHubClient:
         key = (repo_name.casefold(), pr_number, head, count, base)
         cache = getattr(self, "_pr_automation_history_cache", None)
         if isinstance(cache, dict) and key in cache:
-            return cache[key]
+            # Commit identities are immutable at this key; labels can change at the same head.
+            return PRCommitHistory(head, count, cache[key], pending=has_pending_pr_label(before.get("labels")))
         commits = []
         for page in range(1, 4):
             credential = self._credential_for(repo_name, {"pull_requests": "read"})
@@ -3419,7 +3420,7 @@ class GitHubClient:
         after = self.get_pull_request_metadata_strict(repo_name, pr_number)
         if ((after.get("head") or {}).get("sha"), after.get("commits"), (after.get("base") or {}).get("sha")) != (head, count, base):
             raise ValueError("PR history changed during observation")
-        history = PRCommitHistory(head, count, tuple(commits), len(commits) == count)
+        history = PRCommitHistory(head, count, tuple(commits), complete=len(commits) == count, pending=has_pending_pr_label(after.get("labels")))
         history.validate()
         if not history.complete and count <= 250:
             raise ValueError("PR commit history could not be completely enumerated")
@@ -3429,7 +3430,7 @@ class GitHubClient:
                 self._pr_automation_history_cache = cache
             if len(cache) >= 128:
                 cache.pop(next(iter(cache)), None)
-            cache[key] = history
+            cache[key] = history.commits
         return history
 
     def get_pr_commits(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:

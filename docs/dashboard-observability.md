@@ -4539,6 +4539,29 @@ readback emits corrective handoff, still requiring independent CI and review.
 `test_unresolved_push_restart_waits_without_resend_until_candidate_readback`
 exercises this production PR-processing and trace path with one send throughout.
 
+## Pull requests paused by the operator
+
+When a fresh PR observation finds the `pending` label, the controller records
+`pr.automation-pause` with outcome `blocked` and the observed head. The PR
+detail view displays **Paused by user (pending label)**. The invalidation
+worker acknowledges that evaluation without scheduling an automatic processing
+retry. Removing the label wakes normal admission. The separate
+`pr.automation-stop` stage reports Revert or commit-budget intervention.
+On the main dashboard, a parked implementation owner retains its detail
+link and PR memberships and displays **Slot released while paused**. Other
+owners can use the returned capacity.
+
+Run the worker-to-detail and ownership-to-panel regressions with:
+
+```bash
+bash scripts/test.sh --ci-tests-only \
+  tests/test_dashboard_observability.py::test_pending_label_worker_pause_reaches_mounted_detail \
+  tests/test_dashboard_slots_observability.py::test_parked_owner_reaches_mounted_slot_panel
+```
+
+Operators can find the label and resumption instructions in
+[Pause Auto-Coder on a pull request](client-features/pending-pr-label.md).
+
 ## PR automation intervention stop
 
 The production history guard emits `pr.automation-stop` with `blocked` when a

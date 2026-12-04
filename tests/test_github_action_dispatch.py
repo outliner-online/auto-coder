@@ -1,11 +1,31 @@
+import base64
 import unittest
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 
 from auto_coder.dispatch_claim_store import DispatchOutcome
+from auto_coder.pr_automation_guard import PENDING_LABEL_REASON, PRGuardDecision
 from auto_coder.util.gh_cache import get_ghapi_client
 from auto_coder.util.github_action import trigger_workflow_dispatch
+
+
+@pytest.mark.parametrize(("allowed_effects", "expected_dispatches", "expected_updates"), [(0, 0, 0), (1, 1, 0), (2, 1, 1)])
+def test_pending_label_fences_each_manual_dispatch_effect(allowed_effects, expected_dispatches, expected_updates):
+    controller = MagicMock()
+    api = controller.api_for.return_value
+    rejection = httpx.HTTPStatusError("workflow trigger missing", request=httpx.Request("POST", "https://api.github.com"), response=httpx.Response(422))
+    api.actions.create_workflow_dispatch.side_effect = [rejection, None]
+    api.repos.get_content.return_value = {"content": base64.b64encode(b"name: CI\non:\n  push:\n").decode(), "sha": "workflow-sha"}
+    paused = PRGuardDecision("paused", PENDING_LABEL_REASON)
+    guard = MagicMock(side_effect=[PRGuardDecision("allowed")] * allowed_effects + [paused])
+    with patch("time.sleep"):
+        result = trigger_workflow_dispatch("owner/repo", "ci.yml", "feature", controller, new_effect_guard=guard)
+    assert result.refusal == paused
+    assert result.outcome is DispatchOutcome.REJECTED
+    assert api.actions.create_workflow_dispatch.call_count == expected_dispatches
+    assert api.repos.create_or_update_file_contents.call_count == expected_updates
 
 
 class TestTriggerWorkflowDispatch(unittest.TestCase):

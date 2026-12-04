@@ -231,7 +231,7 @@ def observe_ci(api: Any, authority_key: str, repository: str, pr_number: int, he
         return snapshot
 
 
-def approve_waiting_deployment(api: Any, authority_key: str, repository: str, run_id: int, run_attempt: int, head_sha: str) -> bool | None:
+def approve_waiting_deployment(api: Any, authority_key: str, repository: str, run_id: int, run_attempt: int, head_sha: str, *, new_effect_allowed: Callable[[], bool] | None = None) -> bool | None:
     """Freshly revalidate and approve one authoritative waiting execution."""
     owner, repo = repository.split("/", 1)
     credential = authority_key
@@ -257,6 +257,8 @@ def approve_waiting_deployment(api: Any, authority_key: str, repository: str, ru
                 return True
             if identity in _indeterminate_approvals:
                 return None
+            if new_effect_allowed is not None and not new_effect_allowed():
+                return False
             try:
                 api.actions.review_pending_deployments_for_run(owner, repo, run_id, environment_ids=list(environment_ids), state="approved", comment="Auto-approved by Auto-Coder")
             except Exception:

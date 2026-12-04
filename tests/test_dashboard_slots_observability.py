@@ -123,6 +123,28 @@ def test_production_ownership_reaches_mounted_main_page(mock_ui, tmp_path):
 
 
 @patch("auto_coder.dashboard.ui")
+def test_parked_owner_reaches_mounted_slot_panel(mock_ui, tmp_path):
+    from auto_coder.implementation_reclamation_scheduler import run_due_reclamation_checks, schedule_reevaluation_for_pr_owner
+    from tests.test_implementation_reclamation_scheduler import _make_github_client
+
+    pr = {"number": 5021, "state": "open", "merged": False, "labels": [{"name": "pending"}]}
+    slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
+    assert slots.reserve(ImplementationOwner("pr", 5021))
+    github = _make_github_client(pr_responses={5021: pr}, open_prs=[pr])
+    assert schedule_reevaluation_for_pr_owner(pr, slots, github, reason="pending-label")
+    run_due_reclamation_checks(slots, github_client=github)
+
+    engine = AutomationEngine(github, AutomationConfig())
+    engine.implementation_slots = slots
+    _mount_main(mock_ui, engine)
+    asyncio.run(_slots_refresh_callback(mock_ui)())
+    assert ("Pr #5021", "/detail/pr/5021") in _link_calls(mock_ui)
+    labels = _label_texts(mock_ui)
+    assert "Slot released while paused" in labels
+    assert any("Normal: 0/1 used, 1 available" in text for text in labels)
+
+
+@patch("auto_coder.dashboard.ui")
 def test_capacity_override_and_emergency_ownership_are_honest(mock_ui, tmp_path):
     """AS-002: normal limit 1, two normal owners admitted via the explicit
     capacity bypass plus one emergency owner shows normal 2/1 used, normal

@@ -14,7 +14,9 @@ Retirement requires proving a conclusive terminal predicate across complete, coh
 * Every associated remote work unit must be conclusively ended for its latest admitted activity.
 * No unresolved submissions, assigned repairs, replacement-publication obligations, or already-admitted retry handoffs may still exist.
 
-If any associated pull request remains open, any local execution is live, any remote work is active, or any continuing obligation is pending, ownership is retained as `RETAINED_ACTIVE`. If any lifecycle evidence is unavailable, malformed, ambiguous, or unreadable (such as indeterminate process liveness or ambiguous provider attribution), ownership is retained as `RETAINED_UNKNOWN`.
+An open PR normally retains capacity. With the operator’s `pending` label, the reservation may instead enter `PARKED` when all open PRs in that reservation are paused and the remaining lifecycle checks establish that its work has ended. The same check can park an idle, local standalone PR. Parking releases normal or emergency capacity and preserves the owner, generation, and provider history. Its next execution must acquire normal capacity.
+
+An unpaused open PR, live local execution, active remote work, or continuing obligation retains capacity as `RETAINED_ACTIVE`. If any lifecycle evidence is unavailable, malformed, ambiguous, or unreadable (such as indeterminate process liveness or ambiguous provider attribution), ownership is retained as `RETAINED_UNKNOWN`.
 
 ## Incarnation and Activity Revision Protection
 
