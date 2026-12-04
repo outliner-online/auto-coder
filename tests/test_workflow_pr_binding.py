@@ -132,6 +132,7 @@ def test_cloud_publication_reconciles_role_before_attribution(tmp_path, monkeypa
             "number": 91,
             "body": "Closes #10",
             "head": {"ref": run.publication_head_ref, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
         },
         runs,
         CodexPrAttributionRepository("owner/repo", tmp_path / "attribution.json"),
@@ -141,3 +142,67 @@ def test_cloud_publication_reconciles_role_before_attribution(tmp_path, monkeypa
     assert role.disposition is WorkflowBindingDisposition.CONFIRMED
     assert role.binding is not None
     assert (role.binding.purpose, role.binding.members, role.binding.closing_members) == ("implementation", (10,), (10,))
+
+
+def test_cloud_reconciliation_rejects_retargeted_pr_and_recovers_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr("auto_coder.workflow_pr_binding.Path.home", lambda: tmp_path)
+    run = CloudRun(
+        repo_name="owner/repo",
+        issue_number=11,
+        attempt=3,
+        provider="codex-cloud",
+        task_id="task_e_Retargeted",
+        backend_name="codex",
+        base_branch="main",
+        launch_identity="launch-3",
+        publication_head_repository="owner/repo",
+        publication_head_ref="issue-11-attempt-3-codex-cloud",
+    )
+    runs_path = tmp_path / "runs.json"
+    attribution_path = tmp_path / "attribution.json"
+    runs = CloudRunRepository("owner/repo", runs_path)
+    assert runs.save(run)
+    pr = {
+        "number": 92,
+        "body": "Closes #11\n\nhttps://chatgpt.com/remote/task_e_Retargeted",
+        "head": {"ref": run.publication_head_ref, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "release", "repo": {"full_name": "owner/repo"}},
+    }
+
+    incomplete = dict(pr)
+    incomplete.pop("base")
+    unavailable = resolve_codex_pr_origin(
+        "owner/repo",
+        incomplete,
+        runs,
+        CodexPrAttributionRepository("owner/repo", attribution_path),
+    )
+    assert unavailable.disposition is AttributionDisposition.UNAVAILABLE
+    assert "coordinates are unavailable" in unavailable.boundary
+    assert WorkflowPrBindingRepository("owner/repo").get_by_pr(92).disposition is WorkflowBindingDisposition.NOT_FOUND
+
+    rejected = resolve_codex_pr_origin(
+        "owner/repo",
+        pr,
+        runs,
+        CodexPrAttributionRepository("owner/repo", attribution_path),
+    )
+    assert rejected.disposition is AttributionDisposition.CONFLICT
+    assert "contradicts" in rejected.boundary
+    assert CodexPrAttributionRepository("owner/repo", attribution_path).get(92).disposition is AttributionDisposition.UNRESOLVED
+    ledger = WorkflowPrBindingRepository("owner/repo")
+    assert ledger.get_by_pr(92).disposition is WorkflowBindingDisposition.NOT_FOUND
+    reserved = ledger.get_active(11, WorkflowPrPurpose.IMPLEMENTATION)
+    assert reserved.disposition is WorkflowBindingDisposition.RESERVED
+
+    # A restarted reconciler sees the same durable reservation.  Only a fresh
+    # authoritative snapshot matching its original base can confirm ownership.
+    pr["base"] = {"ref": "main", "repo": {"full_name": "owner/repo"}}
+    recovered = resolve_codex_pr_origin(
+        "owner/repo",
+        pr,
+        CloudRunRepository("owner/repo", runs_path),
+        CodexPrAttributionRepository("owner/repo", attribution_path),
+    )
+    assert recovered.disposition is AttributionDisposition.VERIFIED
+    assert WorkflowPrBindingRepository("owner/repo").get_by_pr(92).disposition is WorkflowBindingDisposition.CONFIRMED

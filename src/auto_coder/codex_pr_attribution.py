@@ -243,13 +243,25 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
             return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic)
         if workflow_binding.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or workflow_binding.binding is None:
             return AttributionResult(AttributionDisposition.CONFLICT, boundary=workflow_binding.diagnostic or "workflow PR role conflicts with an active binding")
+        base = pr.get("base")
+        raw_base_repo = base.get("repo") if isinstance(base, dict) else None
+        graph_base_repo = pr.get("baseRepository")
+        if isinstance(raw_base_repo, dict):
+            observed_base_repository = raw_base_repo.get("full_name")
+        elif isinstance(graph_base_repo, dict):
+            observed_base_repository = graph_base_repo.get("nameWithOwner")
+        else:
+            observed_base_repository = None
+        observed_base_ref = base.get("ref") if isinstance(base, dict) else pr.get("baseRefName")
+        if not isinstance(observed_base_repository, str) or not observed_base_repository or not isinstance(observed_base_ref, str) or not observed_base_ref or not isinstance(head_repo, str) or not head_repo or not isinstance(head_ref, str) or not head_ref:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary="authoritative PR base/head coordinates are unavailable")
         confirmed_role = WorkflowPrBindingRepository(repository).confirm(
             workflow_binding.binding.binding_id,
             number,
-            repository=repository,
-            target_branch=run.base_branch,
-            head_repository=run.publication_head_repository,
-            head_ref=run.publication_head_ref,
+            repository=observed_base_repository,
+            target_branch=observed_base_ref,
+            head_repository=head_repo,
+            head_ref=head_ref,
         )
         if confirmed_role.disposition is WorkflowBindingDisposition.UNAVAILABLE:
             return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=confirmed_role.diagnostic)
