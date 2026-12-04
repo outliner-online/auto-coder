@@ -563,60 +563,6 @@ class TestHighScoreBackendManagerIntegration:
         assert manager is None
         mock_build.assert_not_called()
 
-    @pytest.mark.parametrize(
-        ("config_section", "processor"),
-        [
-            ("backend_with_high_score_cloud", _process_issue_high_score_cloud),
-            ("backend", _process_issue_cloud_backend),
-        ],
-    )
-    def test_direct_issue_processing_does_not_restore_all_ineligible_candidates(self, config_section, processor):
-        """An exhausted Cloud pool defers so the caller can return idle capacity."""
-        from auto_coder.exceptions import CloudSubmissionNotStartedError
-
-        now = datetime.now(timezone.utc)
-        config = LLMBackendConfiguration.load_from_dict(
-            {
-                "quota_selection": {"strategy": "burst"},
-                config_section: {"order": ["codex-cloud", "disabled-cloud"]},
-                "backends": {
-                    "codex-cloud": {"backend_type": "codex-cloud"},
-                    "disabled-cloud": {"backend_type": "jules", "enabled": False},
-                },
-            }
-        )
-        usage = parse_codex_weekly_usage(
-            {
-                "rateLimits": {
-                    "secondary": {
-                        "usedPercent": 100,
-                        "windowDurationMins": 10_080,
-                        "resetsAt": (now + timedelta(days=2)).timestamp(),
-                    }
-                }
-            },
-            now=now,
-        )
-        with (
-            patch("auto_coder.llm_backend_config.get_llm_config", return_value=config),
-            patch("auto_coder.codex_usage_checker.get_codex_weekly_usage", return_value=usage),
-            patch("auto_coder.issue_processor._process_issue_codex_cloud_mode") as codex_dispatch,
-            patch("auto_coder.issue_processor._process_issue_jules_mode") as jules_dispatch,
-            patch("auto_coder.issue_processor._take_issue_actions") as default_dispatch,
-            patch("auto_coder.cli_helpers.create_high_score_cloud_backend_manager", return_value=None),
-            patch("auto_coder.cli_helpers.create_high_score_backend_manager", return_value=None),
-            patch("auto_coder.cli_helpers.create_cloud_backend_manager", return_value=None),
-        ):
-            if config_section == "backend":
-                assert processor("owner/repo", {"number": 1685}, AutomationConfig(), MagicMock()) == []
-            else:
-                with pytest.raises(CloudSubmissionNotStartedError, match="No configured .*Cloud backend is eligible to submit work"):
-                    processor("owner/repo", {"number": 1685}, AutomationConfig(), MagicMock())
-
-        codex_dispatch.assert_not_called()
-        jules_dispatch.assert_not_called()
-        default_dispatch.assert_not_called()
-
     @patch("auto_coder.cli_helpers.get_llm_config")
     @patch("auto_coder.cli_helpers.build_backend_manager")
     @patch("auto_coder.quota_selector.rank_high_score_backends_by_quota")

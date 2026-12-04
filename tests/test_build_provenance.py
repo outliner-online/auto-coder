@@ -78,6 +78,15 @@ def _embed(installed: Installed, cwd: Path, revision: Optional[str]) -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_installed_wheel_excludes_retired_jules_clients(tmp_path: Path, installed: Installed) -> None:
+    result = _run(
+        ["-c", "import importlib.util; assert all(importlib.util.find_spec('auto_coder.' + name) is None for name in ('jules_client', 'jules_engine', 'jules_candidate_submission'))"],
+        installed,
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def _observe(installed: Installed, cwd: Path, env_extra: Optional[Dict[str, str]] = None) -> dict:
     result = _run(["-m", "auto_coder.build_provenance"], installed, cwd, env_extra)
     assert result.returncode == 0, result.stderr

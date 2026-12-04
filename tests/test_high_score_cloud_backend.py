@@ -236,8 +236,7 @@ class TestDifficultIssueHandling:
 
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
-    @patch("auto_coder.issue_processor._process_issue_jules_mode")
-    def test_automation_engine_routes_difficult_issue_to_high_score_cloud(self, mock_jules_mode, mock_high_score_cloud, mock_label_manager):
+    def test_automation_engine_routes_difficult_issue_to_high_score_cloud(self, mock_high_score_cloud, mock_label_manager):
         """Test that candidate with difficult label skips Jules mode and routes to high score cloud."""
         mock_high_score_cloud.return_value = ["High score cloud action"]
         mock_ctx = MagicMock()
@@ -274,7 +273,6 @@ class TestDifficultIssueHandling:
         )
 
         # Should NOT call Jules mode because difficult label is present
-        mock_jules_mode.assert_not_called()
         # Should call high score cloud instead
         mock_high_score_cloud.assert_called_once()
         assert result.success is True

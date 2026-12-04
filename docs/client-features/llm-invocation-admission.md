@@ -73,14 +73,6 @@ Wired callers:
   bind `defer_checkpoint=True` around their analyzer call and settle only
   after `store.save()` of a READY/BLOCKED decision confirms (or immediately,
   for an ERROR decision that is never cached).
-- `jules_engine.check_and_start_recurrent_jules_tasks` admits before
-  `jules_client.start_session(...)` (a local submission of asynchronous
-  remote work) and settles only after `implementation_slots
-  .record_provider_session(...)` durably records the receipt — never waiting
-  on the remote Jules task's own completion. A rejection or transport failure
-  before that receipt settles immediately (nothing reusable survives); the
-  slot-reservation itself is released the same way an ordinary "no capacity"
-  refusal already is when admission is refused during draining.
 - `issue_processor.py`'s local-implementation call and `pr_processor.py`'s
   GitHub-Actions-log repair call bind an accurate repository/target/stage for
   diagnostics. The Issue caller defers settlement until its returned handle is

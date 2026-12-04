@@ -264,21 +264,6 @@ options_for_noedit = []
 # options_for_noedit = []
 
 
-# Jules Configuration
-# -------------------
-# Example configuration for Jules backend (session-based AI assistant)
-# [jules]
-# # enabled = true is the default (no need to specify)
-# backend_type = "jules"
-#
-# # Optional: Additional CLI options
-# # Jules is session-based, so minimal options are typically needed
-# # options: Used for code editing operations
-# # options_for_noedit: Used for message generation (commit messages, PR descriptions)
-# options = []
-# options_for_noedit = []
-
-
 # Fallback Backend for Failed PRs
 # --------------------------------
 # Quota ranking defaults to the balanced surplus strategy. Burst consumes usable
@@ -426,12 +411,7 @@ options_for_noedit = []
 # 4. "claude" - Use Claude client
 #    - Anthropic API integration
 #
-# 5. "jules" - Use Jules AI assistant
-#    - Session-based AI assistant
-#    - Requires Jules CLI installation and authentication
-#    - Integrated with cloud.csv for session management
-#
-# 6. "codex" (for default codex backend) - Use Codex client
+# 5. "codex" (for default codex backend) - Use Codex client
 #    - Default OpenAI Codex integration
 
 # Backend Aliases

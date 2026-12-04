@@ -90,21 +90,6 @@
       ]
     },
     {
-      "id": "jules-autonomy-checkpoint-recovery",
-      "prompt_dependencies": [
-        {
-          "path": "src/auto_coder/prompts.yaml",
-          "keys": [
-            "cloud_provider_instructions.jules.initial"
-          ]
-        }
-      ],
-      "config": "prompt-evals/targets/jules-autonomy-checkpoint-recovery/promptfooconfig.yaml",
-      "cases": [
-        "prompt-evals/targets/jules-autonomy-checkpoint-recovery/cases/*.yaml"
-      ]
-    },
-    {
       "id": "test-oracle-gap-completion",
       "prompt_dependencies": [
         {

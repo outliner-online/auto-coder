@@ -86,11 +86,6 @@ class OrdinaryIssueAdapterComposition:
         def invoke(candidate: CandidateHandoff) -> AdapterOutcome:
             nonlocal actions
             backend_type = candidate.provider.lower()
-            if backend_type == "jules":
-                return AdapterOutcome(
-                    DispatchOutcome.NOT_STARTED,
-                    diagnostic=f"ordinary Issue backend '{candidate.backend_name}' resolves to retired provider jules",
-                )
             observed_acceptance: List[AdapterOutcome] = []
 
             def accepted_evidence(diagnostic: str = "") -> Optional[AdapterOutcome]:

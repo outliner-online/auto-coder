@@ -8,9 +8,11 @@ review tracking family #2134, consuming #2139 and #2140).
 This module coordinates repair delivery and terminal correction observation
 across Auto-Coder's supported execution boundaries:
 - Local implementation boundary (in-process / workspace tool execution)
-- Jules session follow-up boundary (REST session API)
 - Codex Cloud follow-up boundary (WHAM task turns)
 - Claude Routine follow-up boundary (session API / cloud CLI)
+
+The historical ``jules`` provider enum remains decodeable for persisted
+provenance, but it has no executable repair adapter.
 """
 
 from __future__ import annotations
@@ -913,122 +915,6 @@ class CodexCloudRepairAdapter(BaseProviderRepairAdapter):
         return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, "No completed assistant turn after baseline"
 
 
-class JulesRepairAdapter(BaseProviderRepairAdapter):
-    """Adapter for Google Jules session follow-up boundary (REQ-004, REQ-005, REQ-010)."""
-
-    def capture_pre_send_baseline(self, target_owner_id: str, client: Optional[object] = None) -> ProviderBaselineEvidence:
-        update_time = ""
-        state = ""
-        msg_count = 0
-        if client is not None and hasattr(client, "get_session"):
-            try:
-                session = client.get_session(target_owner_id)
-                if isinstance(session, dict):
-                    update_time = str(session.get("updateTime") or "")
-                    state = str(session.get("state") or "")
-                    msg_count = len(session.get("messages") or []) if isinstance(session.get("messages"), list) else 0
-            except Exception as exc:
-                logger.warning(f"Could not capture pre-send baseline for Jules session {target_owner_id}: {exc}")
-        details = json.dumps({"update_time": update_time, "state": state, "msg_count": msg_count})
-        token = f"jules_baseline:{target_owner_id}:{update_time}"
-        return ProviderBaselineEvidence(
-            provider=ProviderType.JULES.value,
-            owner_id=target_owner_id,
-            baseline_token=token,
-            baseline_details_json=details,
-            observed_at=_now_iso(),
-        )
-
-    def send_followup(self, ticket: AdmissionTicket, message: str, client: Optional[object] = None) -> tuple[DeliveryStatus, str, str]:
-        op_id = f"jules_deliv_{ticket.generation_id}"
-        if client is None:
-            return DeliveryStatus.INDETERMINATE, op_id, ""
-
-        try:
-            send_fn = getattr(client, "send_followup", None)
-            if not callable(send_fn):
-                return DeliveryStatus.INDETERMINATE, op_id, ""
-            accepted = send_fn(ticket.owner_id, message)
-            if accepted:
-                receipt = f"jules_receipt_{hashlib.sha256(f'{ticket.owner_id}:{ticket.generation_id}'.encode()).hexdigest()[:16]}"
-                return DeliveryStatus.CONFIRMED, op_id, receipt
-            return DeliveryStatus.INDETERMINATE, op_id, ""
-        except Exception as exc:
-            from .exceptions import AutoCoderUsageLimitError
-
-            if isinstance(exc, AutoCoderUsageLimitError) or "quota" in str(exc).lower() or "429" in str(exc):
-                return DeliveryStatus.DEFINITE_NON_DELIVERY, op_id, ""
-            logger.warning(f"Jules follow-up transport exception for session {ticket.owner_id}: {exc}")
-            return DeliveryStatus.INDETERMINATE, op_id, ""
-
-    def observe_completion(
-        self,
-        ticket: AdmissionTicket,
-        client: Optional[object] = None,
-    ) -> tuple[CorrectionCompletionStatus, str, Optional[bool], bool, str]:
-        if client is None:
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, "No client provided"
-
-        session_fn = getattr(client, "get_session", None)
-        if not callable(session_fn):
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, "No get_session on Jules client"
-
-        try:
-            session = session_fn(ticket.owner_id)
-        except Exception as exc:
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, f"Could not fetch Jules session: {exc}"
-
-        if not isinstance(session, dict):
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, "Invalid session response"
-
-        # Check for task mismatch (REQ-006, AS-002)
-        sess_name = session.get("name", "")
-        sess_id = sess_name.split("/")[-1] if sess_name else session.get("id", "")
-        if sess_id and sess_id != ticket.owner_id:
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, f"Session ID mismatch: {sess_id} != {ticket.owner_id}"
-
-        raw_state = str(session.get("state") or "")
-        # REQ-005: PAUSED or AWAITING_USER_FEEDBACK or changed updated-at alone is NOT completed correction!
-        if raw_state in ("AWAITING_PLAN_APPROVAL", "AWAITING_USER_FEEDBACK", "AWAITING_COMMENT", "AWAITING_COMMENTS") or raw_state.startswith("AWAITING_"):
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, f"Jules task is paused waiting for input ({raw_state})"
-
-        if raw_state in ("IN_PROGRESS", "QUEUED"):
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, f"Jules task is still running ({raw_state})"
-
-        current_update_time = str(session.get("updateTime") or "")
-        try:
-            baseline_details = json.loads(ticket.baseline.baseline_details_json)
-            baseline_update_time = baseline_details.get("update_time", "")
-            baseline_msg_count = baseline_details.get("msg_count", 0)
-        except Exception:
-            baseline_update_time = ""
-            baseline_msg_count = 0
-
-        # REQ-004: Old terminal state or unchanged timestamp is insufficient (AS-002)
-        if current_update_time and baseline_update_time and current_update_time <= baseline_update_time:
-            return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, "Session updateTime has not advanced past pre-send baseline"
-
-        # Intervening competing user request detection (AS-003)
-        messages = session.get("messages")
-        if isinstance(messages, list) and baseline_msg_count > 0:
-            user_msgs_after = [m for m in messages[baseline_msg_count:] if isinstance(m, dict) and m.get("role") in ("user", "human")]
-            if len(user_msgs_after) > 1:
-                return CorrectionCompletionStatus.AMBIGUOUS, "", None, False, "Intervening competing user message detected in Jules session"
-
-        if raw_state == "COMPLETED":
-            outputs = session.get("outputs", {})
-            pr = None
-            if isinstance(outputs, dict):
-                pr = outputs.get("pullRequest") or outputs.get("pull_request")
-            output_msg = str(session.get("outputMessage") or session.get("result") or "")
-            is_no_change = "CANNOT_FIX" in output_msg or "no changes" in output_msg.lower() or "unable to fix" in output_msg.lower()
-            code_changed = False if is_no_change else (True if pr else True)
-            native_ref = f"jules_completed_session:{ticket.owner_id}:{current_update_time}"
-            return CorrectionCompletionStatus.COMPLETED, native_ref, code_changed, is_no_change, f"Jules session {ticket.owner_id} completed"
-
-        return CorrectionCompletionStatus.UNAVAILABLE, "", None, False, f"Jules session state is {raw_state}"
-
-
 class ClaudeRoutineRepairAdapter(BaseProviderRepairAdapter):
     """Adapter for Claude Routine follow-up boundary (REQ-004, REQ-005, REQ-010)."""
 
@@ -1222,7 +1108,6 @@ class ProviderRepairCoordinator:
         self.correlation_store = correlation_store or ProviderRepairCorrelationStore()
         self._adapters: dict[str, BaseProviderRepairAdapter] = {
             ProviderType.LOCAL.value: LocalRepairAdapter(),
-            ProviderType.JULES.value: JulesRepairAdapter(),
             ProviderType.CODEX_CLOUD.value: CodexCloudRepairAdapter(),
             ProviderType.CLAUDE_ROUTINE.value: ClaudeRoutineRepairAdapter(),
         }
@@ -1234,6 +1119,8 @@ class ProviderRepairCoordinator:
         return adapter
 
     def register_adapter(self, provider: str, adapter: BaseProviderRepairAdapter) -> None:
+        if provider == ProviderType.JULES.value:
+            raise ValueError(f"Unsupported repair provider: {provider}")
         self._adapters[provider] = adapter
 
     def bind_admission_ticket(

@@ -18,7 +18,7 @@ from .cli_helpers import build_backend_manager_from_config, build_message_backen
 from .cli_ui import Spinner, create_terminal_link, print_completion_message, print_configuration_summary, sleep_with_countdown
 from .git_utils import extract_number_from_branch, get_current_branch
 from .health_monitor import get_health_monitor, start_health_monitoring
-from .llm_backend_config import TASK_ONLY_BACKEND_TYPES, get_llm_config, is_cloud_mode_enabled, is_jules_mode_enabled, set_active_repo_name
+from .llm_backend_config import TASK_ONLY_BACKEND_TYPES, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
 from .logger_config import get_logger, setup_logger
 from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_invocations, redacted_dict
 from .progress_footer import setup_progress_footer_logging
@@ -181,11 +181,6 @@ async def _run_process_issues_daemon(
 @click.option("--enable-webhook/--disable-webhook", default=True, help="Enable webhook server in normal mode (default: True)")
 @click.option("--host", default="0.0.0.0", help="Host to bind the server to")
 @click.option("--port", default=8000, type=int, help="Port to bind the server to")
-@click.option(
-    "--jules-mode/--no-jules-mode",
-    default=None,
-    help="Enable or disable Jules/Cloud mode for issue processing (default: on)",
-)
 @click.option("--github-webhook-secret", envvar="GITHUB_WEBHOOK_SECRET", help="GitHub Webhook Secret")
 @click.option("--sentry-webhook-secret", envvar="SENTRY_WEBHOOK_SECRET", help="Sentry Webhook Secret")
 @click.option("--result-file", type=click.Path(dir_okay=False, path_type=Path), help="Write the authoritative explicit-target outcome as JSON (operator automation only).")
@@ -209,7 +204,6 @@ def process_issues(
     sentry_webhook_secret: Optional[str],
     result_file: Optional[Path],
     retry: bool = False,
-    jules_mode: Optional[bool] = None,
     resume: bool = False,
 ) -> None:
     """Process GitHub issues and PRs using AI CLI (codex or gemini)."""
@@ -230,8 +224,6 @@ def process_issues(
     set_active_repo_name(repo_name)
 
     config = get_llm_config(repo_name=repo_name)
-    if jules_mode is not None:
-        raise click.UsageError("--jules-mode/--no-jules-mode is retired; configure supported providers in [backend]")
     configured_cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
     selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
@@ -278,7 +270,7 @@ def process_issues(
     logger.info(f"Auto-merge: {auto_merge}")
     logger.info(f"Auto-merge Dependabot PRs: {auto_merge_dependabot_prs}")
     logger.info(f"Force clean before checkout: {force_clean_before_checkout}")
-    logger.info(f"Jules mode: {configured_cloud_mode}")
+    logger.info(f"Cloud mode: {configured_cloud_mode}")
 
     # Configure engine behavior flags
     engine_config = AutomationConfig()
@@ -297,7 +289,7 @@ def process_issues(
         summary["Model"] = primary_model
     summary.update(
         {
-            "Jules mode": configured_cloud_mode,
+            "Cloud mode": configured_cloud_mode,
             "Disable labels": disable_labels,
             "Main update before fixes": policy_str,
             "Ignore Dependabot PRs": ignore_dependabot_prs,
@@ -315,7 +307,7 @@ def process_issues(
     # The general and no-edit/message managers are synchronous prompt clients:
     # they are never the ordinary per-issue dispatcher (that reads the full
     # ordinary pool fresh from config and routes task-only remote candidates,
-    # such as Jules, straight to their own provider adapter). Building them
+    # straight to their own provider adapter). Building them
     # from the full ordinary pool would try to construct a synchronous client
     # for a task-only remote backend, and an all-remote ordinary policy would
     # fail bootstrap entirely even though no synchronous manager is needed to
@@ -966,11 +958,6 @@ def fix_to_pass_tests_command(
 @click.option("--verbose", is_flag=True, help="Enable verbose logging and detailed command traces")
 @click.option("--host", default="0.0.0.0", help="Host to bind the server to")
 @click.option("--port", default=8000, type=int, help="Port to bind the server to")
-@click.option(
-    "--jules-mode/--no-jules-mode",
-    default=None,
-    help="Enable or disable Jules/Cloud mode for issue processing (default: on)",
-)
 @click.option("--github-webhook-secret", envvar="GITHUB_WEBHOOK_SECRET", help="GitHub Webhook Secret")
 @click.option("--sentry-webhook-secret", envvar="SENTRY_WEBHOOK_SECRET", help="Sentry Webhook Secret")
 def serve(
@@ -989,7 +976,6 @@ def serve(
     port: int,
     github_webhook_secret: Optional[str],
     sentry_webhook_secret: Optional[str],
-    jules_mode: Optional[bool] = None,
 ) -> None:
     """Run Auto-Coder in daemon mode with FastAPI server."""
 
@@ -1050,8 +1036,6 @@ def serve(
     selected_backends = manager._all_backends[:]
     message_manager = build_message_backend_manager(models=models)
 
-    if jules_mode is not None:
-        raise click.UsageError("--jules-mode/--no-jules-mode is retired; configure supported providers in [backend]")
     configured_cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
     # Configure engine behavior flags

@@ -679,34 +679,6 @@ class TestJoinedProductionToView:
         assert "outcome: superseded" in diagram
         assert "merge delivery" not in diagram
 
-    @patch("auto_coder.issue_processor.get_commit_log", return_value="No commits")
-    @patch("auto_coder.issue_processor.JulesClient")
-    @patch("auto_coder.issue_processor.CloudManager")
-    @patch("auto_coder.issue_processor.render_prompt")
-    @patch("auto_coder.dashboard.ui")
-    def test_accepted_handoff_reaches_detail_view_without_pr_publication(self, mock_ui, mock_render, mock_cloud_manager_class, mock_jules_client_class, mock_get_commit_log):
-        from auto_coder.issue_processor import _process_issue_jules_mode
-
-        mock_jules_client = Mock()
-        mock_jules_client.start_session.return_value = "session_789"
-        mock_jules_client_class.return_value = mock_jules_client
-        mock_cloud_manager = Mock()
-        mock_cloud_manager.add_session.return_value = True
-        mock_cloud_manager_class.return_value = mock_cloud_manager
-
-        mock_config = Mock()
-        mock_config.MAIN_BRANCH = "main"
-        mock_config.JULES_SPECULATIVE_PARALLELISM = 1
-        with get_trace_collector().start_execution("owner/repo", "issue", 2301, origin="worker"):
-            _process_issue_jules_mode(repo_name="owner/repo", issue_data={"number": 2301, "title": "T", "body": "B"}, config=mock_config, github_client=Mock())
-
-        diagram = _mounted_detail(mock_ui, "issue", 2301)
-        assert "outcome: accepted_handoff" in diagram
-        # Accepting a remote task is not PR publication or completed
-        # implementation (REQ-006 of Issue #1947, REQ-007 of Issue #1948).
-        assert "pr-publication" not in diagram
-        assert "outcome: completed" not in diagram
-
     def test_validation_scheduler_job_is_a_distinct_execution_from_the_worker(self):
         class _Decision:
             verdict = "BLOCKED"

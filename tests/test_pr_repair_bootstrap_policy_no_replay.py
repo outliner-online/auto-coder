@@ -35,7 +35,6 @@ from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.issue_processor import (
     _process_issue_claude_routine_mode,
     _process_issue_codex_cloud_mode,
-    _process_issue_jules_mode,
 )
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.pr_processor import (
@@ -217,7 +216,7 @@ def test_fresh_stateless_pr_prompts_still_receive_contract_boundary_policies(key
     assert PARENT_CHILD_MARKER in prompt
 
 
-@pytest.mark.parametrize("key", ["issue.action", "jules.issue.action"])
+@pytest.mark.parametrize("key", ["issue.action"])
 def test_fresh_issue_dispatch_receives_all_three_policies_exactly_once(key):
     """REQ-002: new implementation dispatches inject each configured component once."""
     prompt = render_prompt(
@@ -406,62 +405,6 @@ def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_po
     for marker in ALL_MARKERS:
         assert marker not in adversarial_prompt
     assert "Concrete counterexample about empty input" in adversarial_prompt
-
-
-def test_jules_initial_dispatch_then_review_repair_omits_replayed_policies(cloud_home):
-    """AS-001/AS-002 for the Jules provider: real dispatch persists the session
-    via `CloudManager.add_session()`; the repair path reads that same real
-    binding back (through the linked-issue-number resolution production PRs
-    actually use) and delivers the follow-up through `JulesClient.send_followup`.
-    """
-    tmp_path = cloud_home
-    issue = {"number": 1902, "title": "Fix null pointer", "body": "Body", "labels": [], "state": "open", "user": {"login": "reporter"}}
-    session_id = "jules-session-bootstrap"
-    github_client = _feedback_github_client()
-
-    with (
-        patch("auto_coder.issue_processor.get_commit_log", return_value="commit context"),
-        patch("auto_coder.jules_client.JulesClient.start_session", return_value=session_id) as start_session,
-    ):
-        actions = _process_issue_jules_mode("owner/repo", issue, AutomationConfig(), github_client)
-
-    assert any(f"Started Jules session '{session_id}'" in action for action in actions)
-    initial_prompt = start_session.call_args.args[0]
-    for marker in ALL_MARKERS:
-        assert initial_prompt.count(marker) == 1
-
-    # Read the association back the same way the repair path does.
-    resolved_binding = CloudManager("owner/repo").get_binding(issue["number"])
-    assert resolved_binding.provider == "jules"
-    assert resolved_binding.task_id == session_id
-
-    pr_data = {
-        "number": 6000,
-        "body": f"Fixes #{issue['number']}\n\nCreated by Jules.",
-        "head": {"ref": "jules/issue-1902", "sha": "head-1"},
-        "base": {"ref": "main"},
-    }
-    thread = ReviewThread(id="PRRT_jules", comments=[ReviewThreadComment(database_id=1, body="Please add a null check", author_login="reviewer")])
-    github_client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(
-        head_ref="jules/issue-1902",
-        head_sha="head-1",
-        base_ref="main",
-    )
-
-    with (
-        patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "review.json"),
-        patch("auto_coder.jules_client.JulesClient.send_followup", return_value=True) as send_followup,
-    ):
-        _delegate_cloud_review_thread_repair("owner/repo", pr_data, github_client, (thread,))
-
-    send_followup.assert_called_once()
-    task_id, review_prompt = send_followup.call_args.args
-    assert task_id == session_id
-    for marker in ALL_MARKERS:
-        assert marker not in review_prompt
-    assert "Please add a null check" in review_prompt
-    assert "jules/issue-1902" in review_prompt
-    assert "Do not create a new pull request." in review_prompt
 
 
 def test_claude_routine_named_backend_dispatch_then_conflict_repair_omits_replayed_policies(cloud_home):

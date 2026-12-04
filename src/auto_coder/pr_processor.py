@@ -5327,7 +5327,7 @@ def _get_pr_diff(repo_name: str, pr_number: int, config: AutomationConfig) -> st
         return "Could not retrieve PR diff"
 
 
-def _create_pr_analysis_prompt(repo_name: str, pr_data: Dict[str, Any], pr_diff: str, config: AutomationConfig, github_client: Optional[Any] = None, is_jules: bool = False) -> str:
+def _create_pr_analysis_prompt(repo_name: str, pr_data: Dict[str, Any], pr_diff: str, config: AutomationConfig, github_client: Optional[Any] = None) -> str:
     """Create a PR prompt that prioritizes direct code changes over comments with label-based selection."""
     pr_body = pr_data.get("body") or ""
 
@@ -5359,7 +5359,6 @@ def _create_pr_analysis_prompt(repo_name: str, pr_data: Dict[str, Any], pr_diff:
         labels=pr_labels_list,
         label_prompt_mappings=config.pr_label_prompt_mappings,
         label_priorities=config.label_priorities,
-        is_jules=is_jules,
     )
     return result
 

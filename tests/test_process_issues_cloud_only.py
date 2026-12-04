@@ -112,6 +112,10 @@ def test_process_issues_only_passes_configured_cloud_mode(mode):
         )
 
     assert result.exit_code == 0
+    assert "Jules mode" not in result.output
+    assert "Cloud mode" in result.output
+    if not resume:
+        assert "codex-cloud-spark" in result.output
     cloud_mode.assert_called_once_with(repo_name=repo_name)
     if resume:
         prerequisites.assert_not_called()
@@ -131,7 +135,7 @@ def test_process_issues_only_passes_configured_cloud_mode(mode):
     )
 
 
-def test_process_issues_only_respects_no_jules_mode_cli_flag():
+def test_process_issues_only_rejects_removed_no_jules_mode_cli_flag():
     parent = click.Context(click.Command("auto-coder"))
     parent.params["force"] = False
     repo_name = "owner/repo"
@@ -192,12 +196,12 @@ def test_process_issues_only_respects_no_jules_mode_cli_flag():
         )
 
     assert result.exit_code == 2
-    assert "is retired" in result.output
+    assert "No such option" in result.output
     cloud_mode.assert_not_called()
     engine.process_single.assert_not_called()
 
 
-def test_process_issues_only_respects_jules_mode_cli_flag():
+def test_process_issues_only_rejects_removed_jules_mode_cli_flag():
     parent = click.Context(click.Command("auto-coder"))
     parent.params["force"] = False
     repo_name = "owner/repo"
@@ -258,7 +262,7 @@ def test_process_issues_only_respects_jules_mode_cli_flag():
         )
 
     assert result.exit_code == 2
-    assert "is retired" in result.output
+    assert "No such option" in result.output
     cloud_mode.assert_not_called()
     engine.process_single.assert_not_called()
 
