@@ -819,6 +819,17 @@ tests/test_controller_feedback_history.py tests/test_review_thread_closure_recei
 tests/test_pr_review_effects.py` for native consumer recovery, post-acceptance
 settlement refusal and duplicate-suppression evidence; the feedback tests assert
 that the existing success traces are absent while authority is unavailable.
+Verified Controller App account proof (issue #3026) retains the production
+`pr.review-thread-gate` failure and `phase=stale-rollback-registry` reason when
+canonical account evidence is rejected. Successful proof allows the existing
+recovery to continue to the next ordinary check; it does not emit merge success.
+No trace schema or detail renderer change is needed because the existing stage
+and diagnostic fields already expose both outcomes. Run `bash scripts/test.sh
+--ci-tests-only tests/test_review_thread_closure_receipt.py -k app_provider` for
+the real provider/client/`_handle_pr_merge` chain with synthetic GitHub responses,
+including an unchanged pending receipt on failed proof and recovery of that exact
+reply after valid proof. These tests assert the production gate emission and
+the closed effect boundary, without claiming live deployment verification.
 At the native GitHub boundary, refused authority uses the existing `REFUSED` /
 `DEFINITELY_NOT_SENT` request outcome with diagnostic
 `controller_authority_refused`. The governor releases only that request's owned

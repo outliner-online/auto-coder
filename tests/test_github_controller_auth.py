@@ -80,6 +80,9 @@ def test_app_verifies_identity_scope_renews_and_raced_invalidation(tmp_path: Pat
     minted = [0]
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/controller[bot]":
+            assert request.headers["Authorization"] == "Bearer token-1"
+            return httpx.Response(200, json={"login": "controller[bot]", "id": 98765})
         if request.url.path == "/app":
             return httpx.Response(200, json={"id": 123, "slug": "controller"})
         if request.url.path == "/repos/owner/project/installation":
@@ -93,7 +96,8 @@ def test_app_verifies_identity_scope_renews_and_raced_invalidation(tmp_path: Pat
 
     provider = select_controller_auth(REPO, config_path=config, home=tmp_path, clock=lambda: now[0], client=httpx.Client(transport=httpx.MockTransport(handler)))
     first = provider.credential_for(REPO, {"issues": "write"})
-    assert provider.identity_for(REPO).login == "controller[bot]"
+    identity = provider.identity_for(REPO)
+    assert (identity.login, identity.account_id, identity.app_id) == ("controller[bot]", 98765, 123)
     now[0] += 61
     second = provider.credential_for(REPO, {"issues": "write"})
     assert (first.token, second.token) == ("token-1", "token-2")

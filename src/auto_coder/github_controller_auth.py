@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 import tomllib
@@ -12,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Protocol
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -36,6 +38,22 @@ class ControllerIdentity:
     login: str
     account_id: Optional[int] = None
     app_id: Optional[int] = None
+
+
+def verified_controller_bot_identity(identity: ControllerIdentity, account: ControllerIdentity) -> ControllerIdentity:
+    """Bind a canonical bot account lookup to independently verified App evidence."""
+    if (
+        type(identity.app_id) is not int
+        or identity.app_id <= 0
+        or not re.fullmatch(r"[A-Za-z0-9-]+\[bot\]", identity.login)
+        or account.login != identity.login
+        or type(account.account_id) is not int
+        or account.account_id <= 0
+        or account.account_id == identity.app_id
+        or (identity.account_id is not None and identity.account_id != account.account_id)
+    ):
+        raise ControllerAuthError("bot_account_identity", "missing_or_mismatched")
+    return ControllerIdentity(account.login, account_id=account.account_id, app_id=identity.app_id)
 
 
 @dataclass(frozen=True)
@@ -301,8 +319,21 @@ class GitHubAppControllerAuth:
     def identity_for(self, repo_name: str) -> ControllerIdentity:
         self._bound(repo_name)
         with self._lock:
-            if self._identity is None:
-                self._identity = self._verify_identity(self._jwt())
+            if self._identity is not None and self._identity.account_id is not None:
+                return self._identity
+            permissions = dict(self._credential.permissions) if self._credential else {}
+        # Acquire repository authority before the account lookup, without
+        # recursively taking the provider lock or using an App ID as a user ID.
+        self.credential_for(repo_name, permissions)
+        with self._lock:
+            if self._identity is None or self._credential is None or self._identity.app_id != self._credential.app_id:
+                raise ControllerAuthError("bot_account_identity", "unavailable")
+            if self._identity.account_id is None:
+                account = self._request("GET", f"/users/{quote(self._identity.login, safe='')}", self._credential.token)
+                login = account.get("login")
+                if not isinstance(login, str):
+                    raise ControllerAuthError("bot_account_identity", "missing_or_mismatched")
+                self._identity = verified_controller_bot_identity(self._identity, ControllerIdentity(login, account_id=account.get("id")))
             return self._identity
 
     def invalidate(self, credential: ControllerCredential) -> None:

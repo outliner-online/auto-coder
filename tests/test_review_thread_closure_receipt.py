@@ -16,10 +16,15 @@ from urllib.parse import unquote
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
+from auto_coder import pr_processor as processor
 from auto_coder.adversarial_validator import ReviewThreadDisposition
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.canonical_pr_blocker_ledger import BlockerAdmissionPayload, BlockerAlias, BlockerDisposition, CanonicalPRBlockerLedger, CorrectionScope, QualifiedRequirement
 from auto_coder.controller_identity_history import controller_author_set_for_client
+from auto_coder.github_controller_auth import select_controller_auth
 from auto_coder.review_feedback_marker import REVIEW_ADDRESSED_MARKER
 from auto_coder.review_thread_closure_receipt import ClosureReceipt, ClosureReceiptError, closure_receipt_lock, format_receipt, observe_closure_receipt, put_receipt
 from auto_coder.review_thread_validation import (
@@ -35,7 +40,7 @@ from auto_coder.review_thread_validation import (
     substantive_discussion_digest,
 )
 from auto_coder.util import gh_cache
-from auto_coder.util.gh_cache import GitHubClient
+from auto_coder.util.gh_cache import GitHubClient, create_controller_client
 
 API_ORIGIN = "https://api.github.com"
 REPOSITORY = "owner/repo"
@@ -308,6 +313,110 @@ def receipt_scenario(monkeypatch, tmp_path):
         review_observation_identity="retry-counter-finding",
     )
     return ReceiptScenario(transport, tmp_path, blocker)
+
+
+@pytest.fixture
+def app_recovery(receipt_scenario, monkeypatch):
+    """Compose production auth/client/recovery with synthetic GitHub evidence."""
+    scenario = receipt_scenario
+    key_path = scenario.path / "controller.pem"
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_path.write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    config = scenario.path / ".auto-coder" / "owner" / "repo" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f'[github-app-auto-coder-controller]\napp_id = 123\nprivate_key_path = "{key_path}"\n[github-controller-identity-history]\nprior_logins = []\n')
+    account = {"login": CONTROLLER_LOGIN, "id": 701}
+    reads = []
+
+    def wire(request):
+        reads.append(request.url.path)
+        if request.url.path == "/app":
+            return httpx.Response(200, json={"id": 123, "slug": "auto-coder-controller"})
+        if request.url.path.endswith("/installation"):
+            return httpx.Response(200, json={"id": 456})
+        if request.url.path.endswith("/access_tokens"):
+            import json
+
+            permissions = json.loads(request.read())["permissions"]
+            return httpx.Response(201, json={"token": "synthetic-installation", "expires_at": "2027-01-15T08:02:00Z", "permissions": permissions, "repository_selection": "selected", "repositories": [{"full_name": REPOSITORY}]})
+        assert request.url.path == f"/users/{CONTROLLER_LOGIN}"
+        assert request.headers["Authorization"] == "Bearer synthetic-installation"
+        return httpx.Response(503 if account.get("unavailable") else 200, json=account)
+
+    provider = select_controller_auth(REPOSITORY, home=scenario.path, client=httpx.Client(transport=httpx.MockTransport(wire)), clock=lambda: 1_800_000_000.0)
+    client = create_controller_client(REPOSITORY, auth_provider=provider)
+    monkeypatch.setattr(gh_cache, "get_ghapi_client", lambda _token, **_kwargs: scenario.transport)
+    next_checks = []
+    stages = []
+    pr = {"number": PR_NUMBER, "head": {"sha": HEAD, "ref": "feature"}, "base": {"sha": BASE, "ref": "main"}, "state": "open"}
+    monkeypatch.setattr(processor, "_reject_unsafe_codex_cloud_pr", lambda *_: processor.UnsafeCodexCloudPRResult(authoritative_pr_data=pr))
+    monkeypatch.setattr(processor, "_record_pr_stage", lambda *args: stages.append(args))
+    monkeypatch.setattr(processor, "_apply_review_adjudication_effects", lambda *_: (processor.PRActionList(), False))
+
+    def next_check(**_kwargs):
+        next_checks.append("ordinary-ci-check")
+        raise RuntimeError("Synthetic stop at the next ordinary check")
+
+    monkeypatch.setattr(processor, "check_github_actions_and_exit_if_in_progress", next_check)
+    monkeypatch.setenv("AUTO_CODER_PR_REVIEW_THREAD_GATE", "true")
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(scenario.path / "invalidations.sqlite3"))
+
+    def invoke():
+        return processor._handle_pr_merge(client, REPOSITORY, pr, AutomationConfig(), {})
+
+    return scenario, client, account, reads, next_checks, stages, invoke
+
+
+def test_app_provider_no_blockers_crosses_real_pr_recovery_gate(app_recovery):
+    scenario, client, _account, reads, next_checks, stages, invoke = app_recovery
+    scenario.transport.comments.clear()
+    actions = invoke()
+    assert next_checks == ["ordinary-ci-check"]
+    identity = client.get_authenticated_controller_identity(REPOSITORY)
+    assert (identity.login, identity.account_id, identity.app_id) == (CONTROLLER_LOGIN, 701, 123)
+    assert reads.count(f"/users/{CONTROLLER_LOGIN}") == 2
+    assert not any("registry could not be read" in action for action in actions)
+    assert not any(stage[1] == "pr.review-thread-gate" for stage in stages)
+    assert scenario.transport.effects == []
+
+
+@pytest.mark.parametrize("bad_account", [{}, {"login": "other[bot]", "id": 701}, {"login": CONTROLLER_LOGIN}, *({"login": CONTROLLER_LOGIN, "id": value} for value in [0, -1, True, 701.0, "701", 123]), {"unavailable": True}])
+def test_app_provider_rejected_proof_retains_receipt_then_recovers_same_reply(app_recovery, bad_account):
+    scenario, client, account, _reads, next_checks, stages, invoke = app_recovery
+    # Seed a real receipt through the existing closure producer, then model a
+    # failed publication whose already-unresolved effect still needs cleanup.
+    assert scenario.close().resolved_thread_ids == (THREAD_ID,)
+    original = observe_closure_receipt(scenario.client(), REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+    assert original is not None
+    remote = next(comment for comment in scenario.transport.comments if comment.database_id == original.comment_id)
+    pending = replace(original, phase="ROLLBACK_REQUIRED")
+    remote.body = format_receipt(pending)
+    scenario.transport.resolved = False
+    effects = list(scenario.transport.effects)
+    before = remote.body
+    account.clear()
+    account.update(bad_account)
+
+    actions = invoke()
+
+    assert next_checks == []
+    assert any("Closure receipt recovery is deferred" in action for action in actions)
+    assert any(stage[1] == "pr.review-thread-gate" and stage[-1].get("phase") == "stale-rollback-registry" for stage in stages)
+    assert all("synthetic-installation" not in action for action in actions)
+    assert remote.body == before
+    assert scenario.transport.effects == effects
+    assert len(scenario.transport.posts) == 1
+
+    account.clear()
+    account.update(login=CONTROLLER_LOGIN, id=701)
+    invoke()
+
+    assert next_checks == ["ordinary-ci-check"]
+    recovered = observe_closure_receipt(client, REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+    assert recovered == replace(original, phase="ROLLED_BACK")
+    assert scenario.transport.effects == effects + ["patch"]
+    assert len(scenario.transport.posts) == 1
+    assert scenario.transport.patches[-1][0] == original.comment_id
 
 
 def test_same_head_reopen_and_reconstruction_reuse_one_reply(receipt_scenario):
