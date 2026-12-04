@@ -129,7 +129,7 @@ def test_real_strong_scope_birth_and_ordinary_mixed_dispatch(tmp_path, monkeypat
     github.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=20)
 
     def data():
-        return {"number": PR, "state": "open", "body": "Fixes #9", "head": {"ref": "work-branch", "sha": state["head"], "repo": {"full_name": REPO}}, "base": {"ref": "main", "sha": BASE, "repo": {"id": 3}}, "labels": [], "user": {"login": "maintainer"}}
+        return {"number": PR, "state": "open", "body": "Fixes #9", "head": {"ref": "work-branch", "sha": state["head"], "repo": {"id": 3, "full_name": REPO}}, "base": {"ref": "main", "sha": BASE, "repo": {"id": 3, "full_name": REPO}}, "labels": [], "user": {"login": "maintainer"}}
 
     github.get_pull_request_metadata_strict.side_effect = lambda *_args: data()
     github.get_pull_request_repair_metadata_strict.side_effect = lambda *_args: PullRequestRepairMetadata("work-branch", state["head"], "main")
