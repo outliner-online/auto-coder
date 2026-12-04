@@ -23,6 +23,7 @@ from .local_job_handoff import (
     LocalJobRecord,
     LocalJobState,
     LocalJobStore,
+    default_local_job_db_path,
 )
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
@@ -59,6 +60,18 @@ class IssueJobFinalizer:
         # Downstream ownership retains the runner incarnation; it is not a new
         # execution claim and therefore must never mint a replacement identity.
         return LocalJobClaim(record, True)
+
+    def _binding_store(self, repository: str) -> WorkflowPrBindingRepository:
+        """Keep an injected/local job store's effects inside its state root.
+
+        Production uses the repository-scoped default ledger.  Tests and
+        isolated controller instances commonly provide a non-default SQLite
+        store; coupling that job envelope to the process user's global ledger
+        leaks PR identities between otherwise independent operational stores.
+        """
+        if self._store.path == default_local_job_db_path():
+            return WorkflowPrBindingRepository(repository)
+        return WorkflowPrBindingRepository(repository, self._store.path.parent / "workflow-pr-bindings" / repository / "workflow_pr_bindings.json")
 
     def resume_all(self, repository: str) -> tuple[IssuePublicationResult, ...]:
         results = []
@@ -254,7 +267,7 @@ class IssueJobFinalizer:
         # Reserve the role before the GitHub effect.  The job identity is the
         # immutable publication attempt, so replay and concurrent finalizers
         # converge on this same reservation rather than creating another PR.
-        binding_store = WorkflowPrBindingRepository(record.repository)
+        binding_store = self._binding_store(record.repository)
         reservation = binding_store.reserve(
             target_branch=record.source_ref,
             head_repository=record.repository,
