@@ -71,7 +71,6 @@ from .ci_repair_verification import FocusedVerification, dedupe_targets, follow_
 from .claude_followup_waits import ClaudeFollowupHoldActive, get_claude_followup_wait_store, wait_from_error
 from .codex_cloud_task import canonical_codex_cloud_task_url, extract_codex_cloud_task_id, is_valid_codex_cloud_task_id
 from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository, resolve_codex_pr_origin, task_ids_from_text
-from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository
 from .conflict_resolver import ConflictPublicationDisposition, _get_merge_conflict_info, resolve_merge_conflicts_with_llm, resolve_pr_merge_conflicts
 from .controller_git_identity import resolve_controller_git_identity
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
@@ -218,6 +217,7 @@ from .util.github_request_outcome import GitHubRequestError
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, CommandResult, bind_command_execution_cwd, get_pr_author_login, is_same_github_login, log_action, reset_command_execution_cwd
 from .validation_runners import verification_metadata_from_exception
 from .verification_reporting import verification_trace_facts
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository
 from .worktree_utils import WorkspaceHandoffError
 
 logger = get_logger(__name__)
