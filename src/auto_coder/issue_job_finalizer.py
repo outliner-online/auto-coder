@@ -36,6 +36,10 @@ class IssuePublicationResult:
     diagnostic: str = ""
 
 
+class PrCreationDefinitelyUnsent(RuntimeError):
+    """The publisher failed before entering the GitHub create operation."""
+
+
 class IssueJobFinalizer:
     """Consume exact completed artifacts and checkpoint every external effect."""
 
@@ -269,7 +273,7 @@ class IssueJobFinalizer:
         # converge on this same reservation rather than creating another PR.
         binding_store = self._binding_store(record.repository)
         reservation = binding_store.reserve(
-            target_branch=record.source_ref,
+            target_branch=self._target_branch(record.source_ref),
             head_repository=record.repository,
             head_ref=record.work_branch,
             purpose=WorkflowPrPurpose.IMPLEMENTATION,
@@ -288,11 +292,16 @@ class IssueJobFinalizer:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
         if pr_number is None:
             prior_pr_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr")
-            if prior_pr_effect is not None:
+            if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
             self._store.record_effect(claim, "pr", "pending", "create requested")
             try:
-                self._create_pr(record, str(manifest.get("output", "")))
+                create_result = self._create_pr(record, str(manifest.get("output", "")))
+                if isinstance(create_result, str) and create_result.startswith("Validation failed for issue PR:"):
+                    raise PrCreationDefinitelyUnsent(create_result)
+            except PrCreationDefinitelyUnsent as exc:
+                self._store.record_effect(claim, "pr", "failed", str(exc))
+                return IssuePublicationResult(job_id, "pending", diagnostic=f"PR creation was definitely unsent: {exc}")
             except Exception:
                 pass
             try:
@@ -302,13 +311,16 @@ class IssueJobFinalizer:
             pr_number = self._attributable_pr(existing, record)
             if pr_number is None:
                 return self._pending(claim, "pr", "PR creation is not authoritatively confirmed", "indeterminate")
+        observed_identity = self._observed_pr_identity(existing)
+        if observed_identity is None:
+            return self._pending(claim, "pr_binding", f"PR #{pr_number} identity is incomplete", "indeterminate")
         confirmed_binding = binding_store.confirm(
             reservation.binding.binding_id,
             pr_number,
-            repository=record.repository,
-            target_branch=record.source_ref,
-            head_repository=record.repository,
-            head_ref=record.work_branch,
+            repository=observed_identity[0],
+            target_branch=observed_identity[1],
+            head_repository=observed_identity[2],
+            head_ref=observed_identity[3],
         )
         if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
             return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
@@ -354,3 +366,21 @@ class IssueJobFinalizer:
         if isinstance(number, int) and head_ref == record.work_branch and closes_target:
             return number
         return None
+
+    @staticmethod
+    def _observed_pr_identity(pr: Optional[Mapping[str, object]]) -> Optional[tuple[str, str, str, str]]:
+        if pr is None:
+            return None
+        base, head = pr.get("base"), pr.get("head")
+        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+            return None
+        base_repo, head_repo = base.get("repo"), head.get("repo")
+        if not isinstance(base_repo, Mapping) or not isinstance(head_repo, Mapping):
+            return None
+        values = (base_repo.get("full_name"), base.get("ref"), head_repo.get("full_name"), head.get("ref"))
+        return tuple(values) if all(isinstance(value, str) and value for value in values) else None  # type: ignore[return-value]
+
+    @staticmethod
+    def _target_branch(source_ref: str) -> str:
+        prefix = "refs/remotes/origin/"
+        return source_ref[len(prefix) :] if source_ref.startswith(prefix) else source_ref
