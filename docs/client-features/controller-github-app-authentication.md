@@ -31,6 +31,15 @@ repository grant before publishing a credential. Its stable authority key contai
 App identity is obtained with the App JWT; personal identity uses authenticated `GET /user`.
 Credentials and identity evidence are memory-only and are reconstructed after restart.
 
+Operational App identity also requires a canonical `GET /users/{bot-login}` lookup
+with the selected repository installation credential. The exact bot login derived
+from the verified App slug must match, and the account ID must be a positive integer
+distinct from the App ID. This proof uses the same binding rule as corrective Git
+identity. Missing, malformed, mismatched or unavailable account evidence fails closed
+before stale-thread, closure-receipt or feedback recovery can act. It neither
+substitutes the App ID nor grants authority from a matching login alone. Pending
+receipts remain available for recovery with the original reply after proof succeeds.
+
 `create_controller_client(repository)` composes that provider with the shared management
 adapter. Injected Issue and PR management callers use `GitHubClient.api_for`, which resolves a
 credential at every wire send (including later pages on a retained GhApi object) rather than
@@ -47,3 +56,9 @@ renewal only; they do not prove that a live installation has deployment permissi
 This adapter change is observability-neutral: it retains the shared request outcome boundary
 and existing trace event schema, while changing only authorization selection immediately before
 the request is sent. Dashboard event names, outcomes, and fields are therefore unchanged.
+Account proof failure retains the existing `pr.review-thread-gate` failure with
+`phase=stale-rollback-registry`; successful proof permits only the existing recovery
+and subsequent checks, without granting merge authority. Synthetic provider-to-handler
+regressions are `test_app_provider_no_blockers_crosses_real_pr_recovery_gate` and
+`test_app_provider_rejected_proof_retains_receipt_then_recovers_same_reply` in
+`tests/test_review_thread_closure_receipt.py`.
