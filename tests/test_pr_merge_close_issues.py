@@ -6,7 +6,7 @@ import pytest
 
 from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.issue_context import extract_linked_issues_from_pr_body
-from src.auto_coder.pr_processor import _close_linked_issues, _merge_pr
+from src.auto_coder.pr_processor import _close_linked_issues, _finalize_merge_success, _merge_pr
 from src.auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.pr_automation_fakes import install_pr_history
 
@@ -242,7 +242,7 @@ class TestCloseLinkedIssues:
         client.api_for.return_value = api
 
         with patch("src.auto_coder.pr_processor.WorkflowPrBindingRepository", return_value=ledger):
-            _close_linked_issues("test/repo", 789, client)
+            assert _finalize_merge_success("test/repo", 789, "squash", client)
 
         closed = tuple(call.args[2] for call in api.issues.update.call_args_list)
         assert closed == expected
