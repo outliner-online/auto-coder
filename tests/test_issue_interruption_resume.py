@@ -178,7 +178,13 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
             "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
             "body": "Closes #41",
         }
-        result = IssueJobFinalizer(reopened, slots, lambda *_args: pr, lambda *_args: None).finalize(after.job_id)
+        observed = None
+
+        def create(*_args) -> None:
+            nonlocal observed
+            observed = pr
+
+        result = IssueJobFinalizer(reopened, slots, lambda *_args: observed, create).finalize(after.job_id)
         assert result.disposition == "published"
         assert git(remote, "show", f"{after.work_branch}:partial.txt") == "first segment"
         assert git(remote, "show", f"{after.work_branch}:continued.txt") == "continued"

@@ -45,7 +45,13 @@ def _published(tmp_path: Path, number: int = 2583):
         "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
         "body": f"Closes #{number}",
     }
-    finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    finalizer = IssueJobFinalizer(store, slots, lambda *_: observed, create)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, finalizer
 
@@ -83,7 +89,13 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
         "base": {"ref": "main", "repo": {"full_name": repository_name}},
         "body": f"Closes #{number}",
     }
-    result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    result = IssueJobFinalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
     assert result.disposition == "published"
     return checkpoint
 
@@ -428,7 +440,13 @@ def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = Fals
         "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
         "body": f"Closes #{number}",
     }
-    finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    finalizer = IssueJobFinalizer(store, slots, lambda *_: observed, create)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, process
 
@@ -814,7 +832,13 @@ def test_issue_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_pat
     replay.start()
     assert initial_read.wait(5)
 
-    published = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = existing
+
+    published = IssueJobFinalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
     assert published.disposition == "published"
     assert reclaim_finalized_workspaces(store, retention_seconds=0, issue_root=tmp_path / "workspaces")[0].decision == "reclaimed"
     with patch("auto_coder.issue_job_finalizer.checkout_lock", side_effect=AssertionError("deleted checkout accessed")):

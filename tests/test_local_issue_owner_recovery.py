@@ -10,6 +10,7 @@ from auto_coder.automation_engine import AutomationEngine
 from auto_coder.execution_trace import get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotUnavailable
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 
@@ -58,6 +59,11 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
         return "ACTION_SUMMARY: implemented and verified"
 
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(claim, IssueJobSource("owner/repo", source, "main", "issue-61"), implement)
+    # Model an accepted create whose response was lost.  The later strict
+    # lookup is reconciliation evidence, not attribution from metadata alone.
+    current = store.get(checkpoint.job_id)
+    assert current is not None
+    assert store.record_effect(IssueJobFinalizer._claim(current), "pr", "pending", "create requested")
     return engine, slots, store, owner, execution, checkpoint, remote, snapshot
 
 
