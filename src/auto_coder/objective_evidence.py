@@ -224,8 +224,18 @@ class ObjectiveAnchorStore:
                         state[key] = record
                         self._write(state)
                     raise ObjectiveEvidenceConflict(f"Objective sources conflict for Issue #{issue_number}; owner confirmation of the exact text is required")
-                sources = saved.setdefault("submission_sources", [saved.get("source_identity")])
-                if not isinstance(sources, list):
+                sources = saved.get("submission_sources")
+                if sources is None:
+                    prior_source = saved.get("source_identity")
+                    observations = saved.setdefault("observation_sources", [])
+                    if not isinstance(observations, list):
+                        raise ValueError(f"Invalid Objective observation sources for Issue #{issue_number}")
+                    if isinstance(prior_source, str) and prior_source not in observations:
+                        observations.append(prior_source)
+                    sources = []
+                    saved["submission_sources"] = sources
+                    saved["source_identity"] = source_identity
+                elif not isinstance(sources, list):
                     raise ValueError(f"Invalid Objective submission sources for Issue #{issue_number}")
                 if source_identity not in sources:
                     sources.append(source_identity)

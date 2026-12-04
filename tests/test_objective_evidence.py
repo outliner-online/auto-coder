@@ -2,16 +2,21 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from starlette.testclient import TestClient
 
+from auto_coder.automation_config import AutomationConfig, Candidate
+from auto_coder.automation_engine import AutomationEngine
 from auto_coder.decomposition_analyzer import DecompositionAnalysisResult, DecompositionIssue
 from auto_coder.decomposition_validation_lifecycle import DecompositionValidationLifecycle
 from auto_coder.objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, extract_objective, submission_source_identity
 from auto_coder.requirement_contract import build_normative_issue_manifest
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, analyze_issue_specification
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
+from auto_coder.util.gh_cache import GitHubClient
+from auto_coder.webhook_server import create_app
 
 
 def body(objective: str) -> str:
@@ -212,6 +217,106 @@ def test_mutable_family_snapshot_cannot_supply_missing_child_submission(tmp_path
         store.require_confirmed_submission(81, body("Mutable child snapshot"))
 
     assert store.require_confirmed_submission(80, parent_body("Edited parent")).original_text == "Submitted parent"
+
+
+def test_equal_submission_promotes_legacy_observation_provenance(tmp_path):
+    path = tmp_path / "anchors.json"
+    store = ObjectiveAnchorStore("owner/repo", path)
+    store.capture(82, body("Same purpose"), "individual-current-snapshot:v1")
+
+    with pytest.raises(ValueError, match="unavailable for Issue #82"):
+        store.require_confirmed_submission(82, body("Same purpose"))
+
+    submitted_source = submission_source_identity(
+        {"id": 8200, "updated_at": "2026-12-04T12:00:00Z"},
+        "github-webhook:ready-82:issues:labeled:implementation-ready",
+    )
+    store.capture_submission(82, body("Same purpose"), submitted_source)
+
+    reopened = ObjectiveAnchorStore("owner/repo", path)
+    confirmed = reopened.require_confirmed_submission(82, body("Same purpose"))
+    assert confirmed.source_identity == submitted_source
+    persisted = json.loads(path.read_text())["82"]["objective_anchor"]
+    assert persisted["submission_sources"] == [submitted_source]
+    assert persisted["observation_sources"] == ["individual-current-snapshot:v1"]
+
+
+def test_real_readiness_intake_survives_edit_restart_and_refuses_unconfirmed_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+    submitted = {
+        "id": 8300,
+        "number": 83,
+        "title": "Submitted issue",
+        "body": body("Revision A"),
+        "state": "open",
+        "created_at": "2026-12-04T10:00:00Z",
+        "updated_at": "2026-12-04T12:00:00Z",
+        "labels": [{"name": "implementation-ready"}],
+    }
+    first_engine = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
+    with patch("auto_coder.webhook_server.init_dashboard"):
+        app = create_app(first_engine, "owner/repo")
+    with TestClient(app) as client:
+        response = client.post(
+            "/hooks/github",
+            json={
+                "action": "labeled",
+                "issue": submitted,
+                "label": {"name": "implementation-ready"},
+                "repository": {"full_name": "owner/repo"},
+            },
+            headers={"X-GitHub-Event": "issues", "X-GitHub-Delivery": "ready-83"},
+        )
+    assert response.status_code == 200
+
+    edited = {**submitted, "body": body("Revision B"), "updated_at": "2026-12-04T12:05:00Z"}
+    github = GitHubClient("test-token")
+    github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=edited)
+    github.get_direct_sub_issues_strict = MagicMock(return_value=[])
+    github.get_parent_issue_details_strict = MagicMock(return_value=None)
+    github.remove_labels = MagicMock()
+    github.add_comment_to_issue = MagicMock()
+    restarted = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
+    dispatch_snapshot = restarted.github.get_issue_dispatch_snapshot_strict("owner/repo", 83)
+    restarted.require_confirmed_issue_objective("owner/repo", dispatch_snapshot)
+    anchor = restarted._get_specification_validator("owner/repo").objective_store.require_confirmed_submission(
+        83,
+        dispatch_snapshot["body"],
+    )
+    assert anchor.original_text == "Revision A"
+    assert anchor.current.text == "Revision B"
+    assert anchor.source_identity == ("github-webhook:ready-83:issues:labeled:implementation-ready:" "issue-id=8300:updated-at=2026-12-04T12:00:00Z")
+
+    draft_calls = []
+    restarted._is_issue_author_allowed = MagicMock(return_value=True)
+    with (
+        patch(
+            "auto_coder.specification_validation_lifecycle.analyze_issue_specification",
+            side_effect=lambda *_args: draft_calls.append(True) or SpecificationAnalysisResult("READY"),
+        ),
+        patch.object(restarted, "_authorize_and_apply_blocked", return_value=None),
+    ):
+        dispatch_result = restarted._process_single_candidate_unified(
+            "owner/repo",
+            Candidate(type="issue", data=dict(submitted), priority=0, issue_number=83),
+            restarted.config,
+            generation_serialized=True,
+        )
+    assert dispatch_result.actions == ["Rejected - blocked specification"]
+    assert draft_calls == []
+
+    missing_child = {
+        "id": 8400,
+        "number": 84,
+        "title": "Child",
+        "body": body("Unconfirmed child"),
+        "state": "open",
+        "updated_at": "2026-12-04T12:00:00Z",
+    }
+    with pytest.raises(ValueError, match="unavailable for Issue #84"):
+        restarted._schedule_parent_validations("owner/repo", (dispatch_snapshot, [missing_child]))
+    assert draft_calls == []
 
 
 def test_conflicting_submission_waits_for_owner_and_replacement_keeps_linkage(tmp_path):
