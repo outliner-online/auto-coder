@@ -39,7 +39,12 @@ from .test_pr_repair_finalizer import repository as pr_repository
 
 def _published(tmp_path: Path, number: int = 2583):
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, number)
-    existing = {"number": 91, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
+    existing = {
+        "number": 91,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": f"Closes #{number}",
+    }
     finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, finalizer
@@ -72,7 +77,12 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
         IssueJobSource(repository_name, source, "main", f"issue-{number}"),
         edit,
     )
-    existing = {"number": number + 1000, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
+    existing = {
+        "number": number + 1000,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": repository_name}},
+        "base": {"ref": "main", "repo": {"full_name": repository_name}},
+        "body": f"Closes #{number}",
+    }
     result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
     assert result.disposition == "published"
     return checkpoint
@@ -412,7 +422,12 @@ def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = Fals
     artifact = store.persist_result_artifact(acquired, InvocationOutcome.COMPLETED, checkpoint.result_reference, executor_token="executor")
     assert artifact is not None
     assert store.record_result(acquired, InvocationOutcome.COMPLETED, artifact.artifact_id, executor_token="executor")
-    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
+    existing = {
+        "number": 92,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": f"Closes #{number}",
+    }
     finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, process
@@ -767,7 +782,12 @@ def test_every_cleanup_decision_is_logged_once_with_exact_context(tmp_path: Path
 
 def test_issue_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 2701)
-    existing = {"number": 101, "head": {"ref": checkpoint.work_branch}, "body": "Closes #2701"}
+    existing = {
+        "number": 101,
+        "head": {"ref": checkpoint.work_branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": "Closes #2701",
+    }
     stale_store = LocalJobStore(store.path)
     initial_read = ThreadEvent()
     resume = ThreadEvent()

@@ -172,7 +172,12 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
         assert (Path(after.workspace_path) / "continued.txt").read_text() == "continued\n"
         artifact = reopened.get_result_artifact(after.result_reference)
         assert artifact is not None and {"partial.txt", "continued.txt"} <= json.loads(artifact.output)["changed_files"].keys()
-        pr = {"number": 91, "head": {"ref": after.work_branch}, "body": "Closes #41"}
+        pr = {
+            "number": 91,
+            "head": {"ref": after.work_branch, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+            "body": "Closes #41",
+        }
         result = IssueJobFinalizer(reopened, slots, lambda *_args: pr, lambda *_args: None).finalize(after.job_id)
         assert result.disposition == "published"
         assert git(remote, "show", f"{after.work_branch}:partial.txt") == "first segment"

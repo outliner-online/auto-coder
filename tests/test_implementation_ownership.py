@@ -525,8 +525,8 @@ def test_ordinary_local_issue_stays_owned_until_its_published_pr_is_validated_an
             "state": "open",
             "merged": False,
             "body": "<!-- auto-coder:local-llm -->\n\nCloses #1",
-            "head": {"ref": record.work_branch, "sha": "published-head"},
-            "base": {"ref": "main", "sha": "base-head"},
+            "head": {"ref": record.work_branch, "sha": "published-head", "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "sha": "base-head", "repo": {"full_name": REPO}},
             "labels": [],
             "user": {"login": "local-agent"},
         }

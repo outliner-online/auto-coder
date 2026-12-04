@@ -25,7 +25,12 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     snapshot = {"number": 61, "title": "Retained implementation", "state": "open", "body": "## Objective\nUpdate the value.\n\n## Requirements\nREQ-001: Update value.txt.", "labels": []}
     github = MagicMock()
     github.get_issue_dispatch_snapshot_strict.return_value = snapshot
-    github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {"number": 77, "head": {"ref": branch}, "body": "Closes #61"}
+    github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {
+        "number": 77,
+        "head": {"ref": branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "body": "Closes #61",
+    }
     engine = AutomationEngine(github, AutomationConfig())
     monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_: None)
     generation = engine._compute_implementation_generation("owner/repo", snapshot, None)

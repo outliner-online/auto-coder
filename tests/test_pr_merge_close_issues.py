@@ -228,14 +228,17 @@ class TestCloseLinkedIssues:
             publication_attempt=f"attempt-{purpose.value}",
         )
         assert reserved.binding is not None
-        assert ledger.confirm(
-            reserved.binding.binding_id,
-            789,
-            repository="test/repo",
-            target_branch="main",
-            head_repository="test/repo",
-            head_ref="managed",
-        ).binding is not None
+        assert (
+            ledger.confirm(
+                reserved.binding.binding_id,
+                789,
+                repository="test/repo",
+                target_branch="main",
+                head_repository="test/repo",
+                head_ref="managed",
+            ).binding
+            is not None
+        )
         api = Mock()
         api.pulls.get.return_value = {"body": "Closes #123 and fixes #456"}
         client = Mock()
