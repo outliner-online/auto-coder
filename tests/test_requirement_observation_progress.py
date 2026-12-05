@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 from auto_coder.adversarial_validator import (
     AdversarialValidationContext,
     IssueRequirement,
+    _bind_requirement_observations,
     _merge_requirement_observations,
     _observation_identity,
     parse_adversarial_validation_response,
@@ -65,6 +66,7 @@ def test_retained_observation_identity_survives_scope_paraphrase() -> None:
         "requirement_id": "#3039/REQ-003",
         "requirement_text": "Persist accepted observations.",
         "scope": "between publication and settlement, recovery succeeds",
+        "scope_anchor": original_scope,
         "outcome": "ESTABLISHED",
         "evidence": "the publication restart test passed",
         "evidence_source": "tests/test_recovery.py::test_publication_restart",
@@ -77,6 +79,53 @@ def test_retained_observation_identity_survives_scope_paraphrase() -> None:
 
     assert parsed.result == "PASS"
     assert parsed.requirement_observations[0].observation_id == retained_id
+
+
+def test_retained_identity_rejects_sibling_scope_and_unjustified_carry_forward() -> None:
+    requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct.")
+    retained = RequirementObservation(
+        observation_id=_observation_identity(requirement.requirement_id, "publication recovery"),
+        requirement_id=requirement.requirement_id,
+        requirement_text=requirement.text,
+        scope="recovery after publication",
+        scope_anchor="publication recovery",
+        outcome="ESTABLISHED",
+        evidence="publication restart passed",
+        evidence_source="test_publication_restart@head-a",
+        observed_head_sha="head-a",
+        observed_base_sha="base-a",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    sibling = replace(retained, scope="recovery after reservation", scope_anchor="reservation recovery")
+    assert (
+        _bind_requirement_observations(
+            [sibling],
+            [requirement],
+            [retained],
+            head_sha="head-b",
+            base_sha="base-b",
+            validation_snapshot="snapshot-b",
+            manifest_identity="manifest-a",
+            provenance="review-b",
+        )
+        == f"observation {retained.observation_id} does not preserve its retained scope anchor"
+    )
+
+    unjustified = replace(retained, scope="post-publication recovery")
+    assert (
+        _bind_requirement_observations(
+            [unjustified],
+            [requirement],
+            [retained],
+            head_sha="head-b",
+            base_sha="base-b",
+            validation_snapshot="snapshot-b",
+            manifest_identity="manifest-a",
+            provenance="review-b",
+        )
+        == f"observation {retained.observation_id} requires a current carry-forward basis"
+    )
 
 
 def test_registry_reloads_progress_across_provider_transports(tmp_path) -> None:
@@ -290,17 +339,25 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
         )
     assert first.result == "PASS"
 
-    contrary_observation = [
+    second_observations = [
+        {
+            **first_observations[0],
+            "observation_id": _observation_identity(requirement.requirement_id, first_observations[0]["scope"]),
+            "scope": "recovery in the unchanged publication-to-settlement boundary",
+            "scope_anchor": first_observations[0]["scope"],
+            "carry_forward_basis": "the current diff and shared runtime ordering do not affect publication recovery",
+        },
         {
             **first_observations[1],
             "observation_id": _observation_identity(requirement.requirement_id, first_observations[1]["scope"]),
             "scope": "recovery after reservation but before the offer",
+            "scope_anchor": first_observations[1]["scope"],
             "outcome": "VIOLATED",
             "evidence": "offer recovery lost the reservation",
             "evidence_source": "trace-offer@head-b",
             "remaining_question": "",
             "limiting_condition": "",
-        }
+        },
     ]
     second_context = replace(context, validation_snapshot="snapshot-b")
     second_manager = MagicMock()
@@ -308,7 +365,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
     second_manager._last_session_id = "provider-b"
     with (
         patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=second_context),
-        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response(contrary_observation)) as invoke,
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response(second_observations)) as invoke,
     ):
         second = run_adversarial_validation(
             "owner/repo",
@@ -361,13 +418,17 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
 
     prompt = final_invoke.call_args.args[0]
     assert final.result == "PASS"
-    assert prompt.count("publication restart passed") == 1
+    assert prompt.count("publication restart passed") == 2
     assert "test_publication_restart@head-a" in prompt
     assert "Does offer recovery preserve the reservation?" in prompt
     assert "offer recovery lost the reservation" in prompt
+    assert "the current diff and shared runtime ordering do not affect publication recovery" in prompt
     assert "recovery after reservation but before the offer" in prompt
     assert _observation_identity(requirement.requirement_id, "affected reservation boundary") in prompt
     assert '"observed_head_sha": "head-a"' in prompt
     assert '"observed_head_sha": "head-b"' in prompt
     assert '"observed_base_sha": "base-a"' in prompt
     assert '"validation_snapshot": "snapshot-a"' in prompt
+    assert '"assessment_head_sha": "head-b"' in prompt
+    assert '"assessment_validation_snapshot": "snapshot-b"' in prompt
+    assert '"assessment_requirement_manifest_identity": "manifest-a"' in prompt

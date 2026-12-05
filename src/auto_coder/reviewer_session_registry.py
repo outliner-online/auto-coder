@@ -18,6 +18,7 @@ class RequirementObservation:
     requirement_id: str = ""
     requirement_text: str = ""
     scope: str = ""
+    scope_anchor: str = ""
     outcome: str = "UNINSPECTED"
     evidence: str = ""
     evidence_source: str = ""
@@ -29,6 +30,10 @@ class RequirementObservation:
     requirement_manifest_identity: str = ""
     provenance: str = ""
     carry_forward_basis: str = ""
+    assessment_head_sha: str = ""
+    assessment_base_sha: str = ""
+    assessment_validation_snapshot: str = ""
+    assessment_requirement_manifest_identity: str = ""
 
 
 @dataclass

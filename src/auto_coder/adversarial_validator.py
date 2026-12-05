@@ -470,20 +470,46 @@ def _bind_requirement_observations(
 ) -> Optional[str]:
     """Bind model evidence to controller inputs or return its admission error."""
     manifest = {entry.requirement_id: entry.text for entry in requirements}
-    retained_identities = {(entry.requirement_id, entry.observation_id) for entry in retained_observations}
+    retained_by_identity = {(entry.requirement_id, entry.observation_id): entry for entry in retained_observations}
     for observation in observations:
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
             return f"unknown observation requirement {observation.requirement_id}"
         if observation.requirement_text != authoritative_text:
             return f"observation {observation.observation_id} does not quote its authoritative requirement text exactly"
-        derived_identity = _observation_identity(observation.requirement_id, observation.scope)
-        if observation.observation_id != derived_identity and (observation.requirement_id, observation.observation_id) not in retained_identities:
+        scope_anchor = observation.scope_anchor or observation.scope
+        observation.scope_anchor = scope_anchor
+        derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
+        retained = retained_by_identity.get((observation.requirement_id, observation.observation_id))
+        if observation.observation_id != derived_identity and retained is None:
             return f"observation {observation.observation_id} is neither scope-derived nor a retained identity for {observation.requirement_id}"
-        observation.observed_head_sha = head_sha
-        observation.observed_base_sha = base_sha
-        observation.validation_snapshot = validation_snapshot
-        observation.requirement_manifest_identity = manifest_identity
+        if retained is not None:
+            retained_anchor = retained.scope_anchor or retained.scope
+            if scope_anchor != retained_anchor:
+                return f"observation {observation.observation_id} does not preserve its retained scope anchor"
+            reuses_evidence = observation.evidence == retained.evidence and observation.evidence_source == retained.evidence_source
+            inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
+            if reuses_evidence and inputs_changed:
+                if observation.outcome == "ESTABLISHED" and not observation.carry_forward_basis:
+                    return f"observation {observation.observation_id} requires a current carry-forward basis"
+                observation.observed_head_sha = retained.observed_head_sha
+                observation.observed_base_sha = retained.observed_base_sha
+                observation.validation_snapshot = retained.validation_snapshot
+                observation.requirement_manifest_identity = retained.requirement_manifest_identity
+            else:
+                observation.observed_head_sha = head_sha
+                observation.observed_base_sha = base_sha
+                observation.validation_snapshot = validation_snapshot
+                observation.requirement_manifest_identity = manifest_identity
+        else:
+            observation.observed_head_sha = head_sha
+            observation.observed_base_sha = base_sha
+            observation.validation_snapshot = validation_snapshot
+            observation.requirement_manifest_identity = manifest_identity
+        observation.assessment_head_sha = head_sha
+        observation.assessment_base_sha = base_sha
+        observation.assessment_validation_snapshot = validation_snapshot
+        observation.assessment_requirement_manifest_identity = manifest_identity
         observation.provenance = provenance
     return None
 
@@ -2121,6 +2147,7 @@ def parse_adversarial_validation_response(
                     requirement_id = str(item.get("requirement_id", "")).strip()
                     requirement_text = str(item.get("requirement_text", "")).strip()
                     scope = str(item.get("scope", "")).strip()
+                    scope_anchor = str(item.get("scope_anchor", "")).strip() or scope
                     outcome = str(item.get("outcome", "")).strip().upper()
                     evidence = str(item.get("evidence", "")).strip()
                     evidence_source = str(item.get("evidence_source", "")).strip()
@@ -2128,7 +2155,7 @@ def parse_adversarial_validation_response(
                     limiting_condition = str(item.get("limiting_condition", "")).strip()
                     carry_forward_basis = str(item.get("carry_forward_basis", "")).strip()
                     supplied_id = str(item.get("observation_id", "")).strip()
-                    observation_id = supplied_id or _observation_identity(requirement_id, scope)
+                    observation_id = supplied_id or _observation_identity(requirement_id, scope_anchor)
                     if (
                         not requirement_id
                         or not requirement_text
@@ -2148,6 +2175,7 @@ def parse_adversarial_validation_response(
                             requirement_id=requirement_id,
                             requirement_text=requirement_text,
                             scope=scope,
+                            scope_anchor=scope_anchor,
                             outcome=outcome,
                             evidence=evidence,
                             evidence_source=evidence_source,
