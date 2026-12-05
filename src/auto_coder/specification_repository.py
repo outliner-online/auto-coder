@@ -32,6 +32,20 @@ class PairResolution:
         return self.pair is not None
 
 
+def format_specification_repository_binding(pair: Optional[ResolvedSpecificationPair]) -> str:
+    """Render a verified pair for downstream work without granting authority."""
+    if pair is None:
+        return ""
+    return (
+        "VERIFIED MANAGED-WORK REPOSITORY BINDING (identity only; this does not "
+        "establish contract adoption, PR ownership, or merge authority):\n"
+        f"Implementation repository: {pair.implementation.canonical_name}\n"
+        f"Implementation target branch: {pair.implementation.target_branch}\n"
+        f"Specification repository: {pair.specification.canonical_name}\n"
+        f"Specification target branch: {pair.specification.target_branch}"
+    )
+
+
 def _field(value: Any, name: str) -> Any:
     if isinstance(value, dict):
         return value.get(name)

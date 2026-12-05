@@ -25,3 +25,8 @@ the managed Issue before downstream work. Restart and every retry attempt read t
 immutable pair, so later configuration or default-branch changes affect only new
 Issues. Ordinary independently admitted pull requests do not pass through this
 Issue-only binding gate.
+
+The verified pair is also delivered to the selected implementation consumer as
+explicit repository-and-branch identity. This handoff is identity evidence only:
+it does not establish contract adoption, PR ownership, publication permission,
+or merge authority.

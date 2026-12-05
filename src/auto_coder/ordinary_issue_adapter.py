@@ -73,6 +73,7 @@ class OrdinaryIssueAdapterComposition:
         from .llm_backend_config import get_llm_config
         from .prompt_loader import render_prompt
         from .retry_dispatch import RetryDispatchRepository
+        from .specification_repository import format_specification_repository_binding
         from .worktree_utils import LocalPreparationNotStartedError
 
         issue_number = request.identity.issue_number
@@ -192,6 +193,7 @@ class OrdinaryIssueAdapterComposition:
                             commit_log=get_commit_log(base_branch=request.config.MAIN_BRANCH) or "(No commit history)",
                             parent_issue_body=request.issue_data.get("parent_issue_body", ""),
                             main_branch=request.config.MAIN_BRANCH,
+                            specification_repository_binding=format_specification_repository_binding(pair),
                         )
                         accepted = request.local_job_store.offer_issue(
                             LocalJobOffer(

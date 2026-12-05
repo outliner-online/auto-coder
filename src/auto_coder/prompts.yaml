@@ -1819,6 +1819,8 @@ issue:
     Issue State: $issue_state
     Created by: $issue_author
 
+    $specification_repository_binding
+
     Current target Issue contract (preserve the supplied text):
     $issue_body
 
@@ -1860,6 +1862,8 @@ issue:
 
     Issue Description:
     $issue_body...
+
+    $specification_repository_binding
 
     $if(parent_issue_number)
     PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
@@ -2681,6 +2685,7 @@ codex_cloud:
     Actual base branch: $base_branch
     Required publication head repository: $publication_head_repository
     Required publication head ref: $publication_head_ref
+    $specification_repository_binding
     Source Issue: #$issue_number
     Canonical source Issue URL: $issue_url
     Current source Issue title:

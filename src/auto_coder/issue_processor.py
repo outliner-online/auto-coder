@@ -42,6 +42,7 @@ from .progress_footer import ProgressStage, newline_progress, set_progress_item
 from .prompt_loader import render_prompt
 from .retry_dispatch import RetryDispatchRepository
 from .shutdown_context import new_work_allowed
+from .specification_repository import format_specification_repository_binding
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor
@@ -257,13 +258,13 @@ def _take_issue_actions(
         ):
             if implementation_slots is None:
                 if raise_on_failure:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, raise_on_failure=True)
+                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, raise_on_failure=True, specification_pair=specification_pair)
                 else:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager)
+                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, specification_pair=specification_pair)
             elif raise_on_failure:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, raise_on_failure=True)
+                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, raise_on_failure=True, specification_pair=specification_pair)
             else:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots)
+                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, specification_pair=specification_pair)
         actions.extend(action_results)
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(
@@ -341,6 +342,7 @@ def _process_issue_claude_routine_mode(
             issue_state=issue_data.get("state", "open"),
             issue_author=issue_data.get("user", {}).get("login", "unknown"),
             commit_log=get_commit_log(base_branch=config.MAIN_BRANCH) or "(No commit history)",
+            specification_repository_binding=format_specification_repository_binding(specification_pair),
         )
 
         if not new_work_allowed():
@@ -700,6 +702,7 @@ def _process_issue_codex_cloud_mode(
         parent_issue_title=issue_data.get("parent_issue_title", ""),
         parent_issue_body=issue_data.get("parent_issue_body", ""),
         linked_issues_context=issue_data.get("linked_issues_context", ""),
+        specification_repository_binding=format_specification_repository_binding(specification_pair),
     )
 
     if not new_work_allowed():
@@ -1336,6 +1339,7 @@ def _apply_issue_actions_directly(
     backend_manager: Optional[BackendManager] = None,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
     raise_on_failure: bool = False,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Ask LLM CLI to analyze an issue and take appropriate actions directly.
 
@@ -1495,6 +1499,7 @@ def _apply_issue_actions_directly(
                     has_sub_issues=has_sub_issues,
                     sub_issues_summary=sub_issues_summary,
                     main_branch=config.MAIN_BRANCH,
+                    specification_repository_binding=format_specification_repository_binding(specification_pair),
                 )
                 logger.debug(
                     "Prepared issue-action prompt for #%s (preview: %s)",

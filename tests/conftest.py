@@ -34,7 +34,7 @@ def admitted_specification_repository_pair(monkeypatch, request):
     exercise unavailable admission instead and therefore retain the real
     adapter.
     """
-    if request.node.get_closest_marker("unconfigured_specification_repository"):
+    if request.node.get_closest_marker("unconfigured_specification_repository") or request.node.get_closest_marker("real_specification_repository_admission"):
         return
 
     def admit(
