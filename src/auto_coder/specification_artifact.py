@@ -95,12 +95,12 @@ def _artifact_contract_body(text: str) -> str | None:
     end = next((heading[0] for heading in headings if heading[0] > requirement_heading[0]), len(text.splitlines()))
     lines = text.splitlines(keepends=True)
     for token in tokens:
-        if token.type in {"code_block", "fence"} and token.level == 0 and token.map:
+        if token.type in {"code_block", "fence"} and token.map:
             for line in range(token.map[0], token.map[1]):
                 lines[line] = "\n"
     section = "".join(lines[requirement_heading[1] : end])
     # Comments cannot supply normative entries.
-    section = re.sub(r"<!--.*?(?:-->|\Z)", "", section, flags=re.DOTALL)
+    section = re.sub(r"<!--.*?(?:-->|\Z)", lambda match: "\n" * match.group().count("\n"), section, flags=re.DOTALL)
     return "## Requirements\n" + section
 
 

@@ -197,6 +197,16 @@ def test_html_comment_cannot_supply_a_requirement(tmp_path: Path):
     assert result.cause == "invalid_contract"
 
 
+def test_multiline_comment_cannot_join_a_requirement(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    text = "## Requirements\nREQ-001: <!--\nhidden\n--> fabricated\n"
+    commit = commit_spec(repository, text, "split requirement")
+
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "invalid_contract"
+
+
 def test_tree_read_oserror_is_an_explicit_failure(tmp_path: Path, monkeypatch):
     repository = make_repository(tmp_path / "repository")
     commit = commit_spec(repository, "## Requirements\nREQ-001: Real.\n", "contract")
@@ -229,6 +239,17 @@ def test_indented_code_cannot_supply_requirement(tmp_path: Path):
     result = read_specification_artifact(repository, "owner/project", reference(commit))
     assert isinstance(result, SpecificationArtifactFailure)
     assert result.cause == "invalid_contract"
+
+
+def test_nested_code_cannot_supply_requirement(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    text = "## Requirements\n- REQ-001: Real.\n\n      REQ-002: Code example.\n"
+    commit = commit_spec(repository, text, "nested code example")
+
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactSuccess)
+    assert result.text == text
+    assert [(item.requirement_id, item.text) for item in result.manifest.requirements] == [("REQ-001", "Real.")]
 
 
 def test_rejects_noninteger_issue_number(tmp_path: Path):
