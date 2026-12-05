@@ -22,17 +22,22 @@ the same attempt are idempotent, while member collisions, an unavailable
 ledger, a failed lookup, or contradictory PR evidence fail closed.  Thus an
 unknown create outcome is reconciled against the retained reservation instead
 of authorizing a second creation or an unrelated workflow binding.
+Member ownership is indexed by qualified implementation repository, Issue, and
+purpose at controller scope, so choosing a different specification PR
+repository cannot create a second active binding for the same work.
 An otherwise matching PR found before the attempt has durable create evidence
 is not claimed; visible coordinates and Issue text alone cannot attribute a
 pre-existing contributor PR to the controller's publication attempt.
 The production publisher reports whether it observed a candidate before send,
 received an accepted-create receipt, or lost the outcome after dispatch. The
 controller persists the resulting provider disposition separately from its
-pre-send checkpoint. Only a completed attributable dispatch (or an already
-confirmed binding) can authorize confirmation; an unknown outcome remains
-pending and cannot claim a later matching candidate. An unresolved
-specification repository/branch pair blocks publication before PR lookup or
-creation.
+pre-send checkpoint. A completed dispatch, or an indeterminate post-send
+dispatch that reconciles to the single PR matching the reserved coordinates,
+can authorize confirmation; reconciliation first checkpoints that recovered
+receipt and never sends another create. A merely pending pre-send checkpoint
+or a publisher-observed preexisting candidate cannot authorize a binding. An
+unresolved specification repository/branch pair blocks publication before PR
+lookup or creation.
 For local work, the resolved pair is retained with the accepted durable job and
 is read from that job again during normal finalization and startup replay. The
 runtime never reconstructs or guesses the pair after a restart.

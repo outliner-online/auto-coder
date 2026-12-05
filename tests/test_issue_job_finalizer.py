@@ -520,29 +520,29 @@ def test_post_checkpoint_workspace_drift_is_rejected(tmp_path: Path, mutation: s
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit") is None
 
 
-def test_unknown_pr_creation_does_not_claim_later_matching_candidate(tmp_path: Path, _use_real_commands) -> None:
+def test_lost_create_receipt_reconciles_matching_candidate_without_duplicate_create(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 47)
     creates = 0
+    observed = None
 
     def create(*_args) -> None:
-        nonlocal creates
+        nonlocal creates, observed
         creates += 1
+        observed = _pr_snapshot(93, checkpoint.work_branch, 47)
         raise TimeoutError("response lost")
 
-    first = _finalizer(store, slots, lambda *_: None, create).finalize(checkpoint.job_id)
-    reopened = LocalJobStore(store.path)
-    second = _finalizer(reopened, slots, lambda *_: None, create).finalize(checkpoint.job_id)
-    closed = {**_pr_snapshot(93, checkpoint.work_branch, 47), "state": "closed"}
-    recovered = _finalizer(LocalJobStore(store.path), slots, lambda *_: closed, create).finalize(checkpoint.job_id)
+    result = _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
 
-    assert first.disposition == second.disposition == "pending"
+    assert result.disposition == "published"
+    assert result.pr_number == 93
     assert creates == 1
-    assert recovered.disposition == "pending"
-    assert "predates durable publication-attempt evidence" in recovered.diagnostic
-    assert creates == 1
-    assert _finalizer(store, slots, lambda *_: closed, create)._binding_store("owner/repo").get_by_pr(93).binding is None
+    dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
+    assert dispatch is not None
+    assert (dispatch.state, dispatch.evidence) == ("completed", "reconciled:93")
+    binding = _finalizer(store, slots, lambda *_: observed, create)._binding_store("owner/repo").get_by_pr(93)
+    assert binding.disposition is WorkflowBindingDisposition.CONFIRMED
     owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 47))
-    assert owner.implementation_prs == ()
+    assert owner.implementation_prs == (93,)
 
 
 def test_publisher_precreate_candidate_remains_unbound_after_restart(tmp_path: Path, monkeypatch, _use_real_commands) -> None:
@@ -672,13 +672,18 @@ def test_post_create_lookup_outage_fences_repeated_creation(tmp_path: Path, _use
     def create(*_args) -> None:
         nonlocal creates
         creates += 1
+        raise TimeoutError("provider accepted create but its response was lost")
 
     first = _finalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
     second = _finalizer(LocalJobStore(store.path), slots, lambda *_: None, create).finalize(checkpoint.job_id)
+    candidate = _pr_snapshot(149, checkpoint.work_branch, 49)
+    recovered = _finalizer(LocalJobStore(store.path), slots, lambda *_: candidate, create).finalize(checkpoint.job_id)
 
     assert first.disposition == second.disposition == "pending"
+    assert recovered.disposition == "published"
+    assert recovered.pr_number == 149
     assert creates == 1
-    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").state == "indeterminate"  # type: ignore[union-attr]
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch").evidence == "reconciled:149"  # type: ignore[union-attr]
 
 
 def test_post_checkpoint_generated_cache_does_not_enter_publication(tmp_path: Path, _use_real_commands) -> None:

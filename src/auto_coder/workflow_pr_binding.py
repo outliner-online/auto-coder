@@ -79,12 +79,23 @@ class WorkflowBindingResult:
 class WorkflowPrBindingRepository:
     """Atomic repository-scoped role ledger and publication reservation store."""
 
-    def __init__(self, repository: str, storage_path: Optional[Path] = None):
+    def __init__(
+        self,
+        repository: str,
+        storage_path: Optional[Path] = None,
+        member_claims_path: Optional[Path] = None,
+    ):
         if not repository:
             raise ValueError("repository is required")
         self.repository = repository
         self.path = storage_path or Path.home() / ".auto-coder" / repository / "workflow_pr_bindings.json"
         self.lock_path = lock_path(repository, self.path, "workflow-pr-bindings")
+        self.member_claims_path = member_claims_path or (self.path.parent / "workflow_pr_member_claims.json" if storage_path is not None else Path.home() / ".auto-coder" / "workflow_pr_member_claims.json")
+        self.member_claims_lock_path = lock_path(
+            "workflow-pr-member-claims",
+            self.member_claims_path,
+            "workflow-pr-member-claims",
+        )
         self._lock = threading.Lock()
 
     def _read(self) -> dict[str, object]:
@@ -131,6 +142,47 @@ class WorkflowPrBindingRepository:
                 if changed:
                     self._write(value)
                 return result
+
+    def _read_member_claims(self) -> dict[str, object]:
+        if not self.member_claims_path.exists():
+            return {"claims": {}}
+        value = json.loads(self.member_claims_path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or not isinstance(value.get("claims"), dict):
+            raise ValueError("invalid workflow PR member claim ledger")
+        return value
+
+    def _write_member_claims(self, value: dict[str, object]) -> None:
+        self.member_claims_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.member_claims_path.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(temporary, "x", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, self.member_claims_path)
+        directory_fd = os.open(str(self.member_claims_path.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    @staticmethod
+    def _member_claim_key(
+        implementation_repository: str,
+        purpose: WorkflowPrPurpose,
+        member: int,
+    ) -> str:
+        return json.dumps(
+            [implementation_repository, purpose.value, member],
+            separators=(",", ":"),
+        )
+
+    def _with_member_claim_lock(self, operation):
+        """Serialize work ownership across every PR-repository ledger."""
+        self.member_claims_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_lock_directory(self.member_claims_lock_path)
+        with open(self.member_claims_lock_path, "a+", encoding="utf-8") as locked:
+            fcntl.flock(locked.fileno(), fcntl.LOCK_EX)
+            return operation(self._read_member_claims())
 
     def reserve_grouped_specification(
         self,
@@ -228,58 +280,103 @@ class WorkflowPrBindingRepository:
         elif normalized_family_evidence:
             raise ValueError("member family evidence is valid only for grouped specification members")
 
-        def operation(value):
-            records = value["bindings"]
-            assert isinstance(records, dict)
-            existing_attempt = [self._binding(raw) for raw in records.values() if self._binding(raw).publication_attempt == publication_attempt]
-            pair = (implementation_repository, specification_repository or "", specification_branch or "", family_issue, normalized_family_evidence)
-            identity = (self.repository, target_branch, head_repository, head_ref, purpose.value, normalized, pair)
-            if existing_attempt:
-                current = existing_attempt[0]
-                current_pair = (
-                    current.implementation_repository,
-                    current.specification_repository,
-                    current.specification_branch,
-                    current.family_issue,
-                    current.member_family_issues,
+        def reserve_with_claims(claim_ledger):
+            claims = claim_ledger["claims"]
+            assert isinstance(claims, dict)
+
+            def operation(value):
+                records = value["bindings"]
+                assert isinstance(records, dict)
+                existing_attempt = [self._binding(raw) for raw in records.values() if self._binding(raw).publication_attempt == publication_attempt]
+                pair = (implementation_repository, specification_repository or "", specification_branch or "", family_issue, normalized_family_evidence)
+                identity = (self.repository, target_branch, head_repository, head_ref, purpose.value, normalized, pair)
+                if existing_attempt:
+                    current = existing_attempt[0]
+                    current_pair = (
+                        current.implementation_repository,
+                        current.specification_repository,
+                        current.specification_branch,
+                        current.family_issue,
+                        current.member_family_issues,
+                    )
+                    current_identity = (current.repository, current.target_branch, current.head_repository, current.head_ref, current.purpose, current.members, current_pair)
+                    if current_identity == identity:
+                        return WorkflowBindingResult(WorkflowBindingDisposition(current.state), current), False
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "publication attempt already identifies a different workflow PR"), False
+                bindings = [self._binding(raw) for raw in records.values()]
+                predecessor = next((item for item in bindings if item.binding_id == successor_of), None) if successor_of else None
+                if successor_of and (predecessor is None or predecessor.state not in {"withdrawn", "superseded"}):
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, predecessor, "successor requires an authoritatively retired binding"), False
+                for current in bindings:
+                    if current.state in {"reserved", "confirmed"} and current.purpose == purpose.value and current.implementation_repository == implementation_repository and set(current.members).intersection(normalized):
+                        return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "an active binding already owns a selected Issue and purpose"), False
+                conflicting_claim = next(
+                    (
+                        claim
+                        for member in normalized
+                        if (
+                            claim := claims.get(
+                                self._member_claim_key(
+                                    implementation_repository,
+                                    purpose,
+                                    member,
+                                )
+                            )
+                        )
+                    ),
+                    None,
                 )
-                current_identity = (current.repository, current.target_branch, current.head_repository, current.head_ref, current.purpose, current.members, current_pair)
-                if current_identity == identity:
-                    return WorkflowBindingResult(WorkflowBindingDisposition(current.state), current), False
-                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "publication attempt already identifies a different workflow PR"), False
-            bindings = [self._binding(raw) for raw in records.values()]
-            predecessor = next((item for item in bindings if item.binding_id == successor_of), None) if successor_of else None
-            if successor_of and (predecessor is None or predecessor.state not in {"withdrawn", "superseded"}):
-                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, predecessor, "successor requires an authoritatively retired binding"), False
-            for current in bindings:
-                if current.state in {"reserved", "confirmed"} and current.purpose == purpose.value and current.implementation_repository == implementation_repository and set(current.members).intersection(normalized):
-                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "an active binding already owns a selected Issue and purpose"), False
-            revision = int(value["revision"]) + 1
-            binding = WorkflowPrBinding(
-                uuid.uuid4().hex,
-                self.repository,
-                target_branch,
-                head_repository,
-                head_ref,
-                purpose.value,
-                normalized,
-                publication_attempt,
-                "reserved",
-                None,
-                successor_of,
-                revision,
-                implementation_repository,
-                specification_repository or "",
-                specification_branch or "",
-                family_issue,
-                normalized_family_evidence,
-            )
-            records[binding.binding_id] = asdict(binding)
-            value["revision"] = revision
-            return WorkflowBindingResult(WorkflowBindingDisposition.RESERVED, binding), True
+                if conflicting_claim is not None:
+                    return (
+                        WorkflowBindingResult(
+                            WorkflowBindingDisposition.CONFLICT,
+                            diagnostic=("an active binding in another PR repository already " "owns a selected Issue and purpose"),
+                        ),
+                        False,
+                    )
+                revision = int(value["revision"]) + 1
+                binding = WorkflowPrBinding(
+                    uuid.uuid4().hex,
+                    self.repository,
+                    target_branch,
+                    head_repository,
+                    head_ref,
+                    purpose.value,
+                    normalized,
+                    publication_attempt,
+                    "reserved",
+                    None,
+                    successor_of,
+                    revision,
+                    implementation_repository,
+                    specification_repository or "",
+                    specification_branch or "",
+                    family_issue,
+                    normalized_family_evidence,
+                )
+                for member in normalized:
+                    claims[
+                        self._member_claim_key(
+                            implementation_repository,
+                            purpose,
+                            member,
+                        )
+                    ] = {
+                        "binding_id": binding.binding_id,
+                        "repository": self.repository,
+                        "publication_attempt": publication_attempt,
+                    }
+                # Persist the authority first: a crash may conservatively retain
+                # a claim, but can never expose duplicate active ownership.
+                self._write_member_claims(claim_ledger)
+                records[binding.binding_id] = asdict(binding)
+                value["revision"] = revision
+                return WorkflowBindingResult(WorkflowBindingDisposition.RESERVED, binding), True
+
+            return self._mutate(operation)
 
         try:
-            return self._mutate(operation)
+            return self._with_member_claim_lock(reserve_with_claims)
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding reservation failed: {type(exc).__name__}")
 
@@ -366,7 +463,24 @@ class WorkflowPrBindingRepository:
             value["revision"] = revision
             return WorkflowBindingResult(WorkflowBindingDisposition.CONFIRMED, retired), True
 
+        def retire_with_claims(claim_ledger):
+            result = self._mutate(operation)
+            if result.disposition is WorkflowBindingDisposition.CONFIRMED and result.binding is not None:
+                claims = claim_ledger["claims"]
+                assert isinstance(claims, dict)
+                for member in result.binding.members:
+                    key = self._member_claim_key(
+                        result.binding.implementation_repository,
+                        WorkflowPrPurpose(result.binding.purpose),
+                        member,
+                    )
+                    claim = claims.get(key)
+                    if isinstance(claim, dict) and claim.get("binding_id") == result.binding.binding_id:
+                        del claims[key]
+                self._write_member_claims(claim_ledger)
+            return result
+
         try:
-            return self._mutate(operation)
+            return self._with_member_claim_lock(retire_with_claims)
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding retirement failed: {type(exc).__name__}")

@@ -244,6 +244,41 @@ def test_concurrent_group_member_reservations_have_one_winner(tmp_path):
     assert WorkflowPrBindingRepository("owner/repo", path).get_active(loser_unique_member, WorkflowPrPurpose.SPECIFICATION).disposition is WorkflowBindingDisposition.NOT_FOUND
 
 
+def test_specification_member_collision_is_global_across_pr_repositories(tmp_path, monkeypatch):
+    monkeypatch.setattr("auto_coder.workflow_pr_binding.Path.home", lambda: tmp_path)
+    first_store = WorkflowPrBindingRepository("owner/spec-a")
+    second_store = WorkflowPrBindingRepository("owner/spec-b")
+    first = first_store.reserve(
+        target_branch="planning-a",
+        head_repository="owner/spec-a",
+        head_ref="spec-10-a",
+        purpose=WorkflowPrPurpose.SPECIFICATION,
+        members=(10,),
+        publication_attempt="spec-a-attempt",
+        implementation_repository="owner/product",
+        specification_repository="owner/spec-a",
+        specification_branch="planning-a",
+    )
+    second = second_store.reserve(
+        target_branch="planning-b",
+        head_repository="owner/spec-b",
+        head_ref="spec-10-b",
+        purpose=WorkflowPrPurpose.SPECIFICATION,
+        members=(10,),
+        publication_attempt="spec-b-attempt",
+        implementation_repository="owner/product",
+        specification_repository="owner/spec-b",
+        specification_branch="planning-b",
+    )
+
+    assert first.disposition is WorkflowBindingDisposition.RESERVED
+    assert second.disposition is WorkflowBindingDisposition.CONFLICT
+    assert "another PR repository" in second.diagnostic
+    assert not second_store.path.exists()
+    reopened = WorkflowPrBindingRepository("owner/spec-a")
+    assert reopened.get_active(10, WorkflowPrPurpose.SPECIFICATION).binding == first.binding
+
+
 def test_retired_binding_is_traceable_and_explicit_successor_can_replace_it(tmp_path):
     store = WorkflowPrBindingRepository("owner/repo", tmp_path / "bindings.json")
     first = _reserve(store, "first")
