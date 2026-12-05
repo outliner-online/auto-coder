@@ -4770,6 +4770,7 @@ The remaining cases exercise exact revision selection without Requirements,
 missing or conflicting sources, current preflight/owner provenance, expiry,
 predecessor changes, old replies and ordinary edits. The Review-lane and retained
 result regressions prove unconfirmed input cannot create admission history.
+
 ## CI commit-correlation credential routing
 
 The strict commit-to-PR lookup now selects the exact repository's controller
