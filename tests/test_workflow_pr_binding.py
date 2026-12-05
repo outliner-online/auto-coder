@@ -7,6 +7,7 @@ from auto_coder.codex_pr_attribution import AttributionDisposition, CodexPrAttri
 from auto_coder.workflow_pr_binding import (
     WorkflowBindingDisposition,
     WorkflowPrBindingRepository,
+    WorkflowPrMemberIdentity,
     WorkflowPrPurpose,
 )
 
@@ -62,6 +63,58 @@ def test_grouped_specification_is_atomic_and_non_closing_after_restart(tmp_path)
     reopened = WorkflowPrBindingRepository("owner/repo", path)
     assert reopened.get_by_pr(70).binding == confirmed.binding
     assert reopened.get_active(11, WorkflowPrPurpose.SPECIFICATION).binding == confirmed.binding
+
+
+def test_grouped_registration_rejects_mixed_authoritative_families_before_publication(tmp_path):
+    created = []
+
+    def publish_if_reserved(result):
+        if result.disposition is WorkflowBindingDisposition.RESERVED:
+            created.append(result.binding)
+
+    valid_path = tmp_path / "valid.json"
+    valid_store = WorkflowPrBindingRepository("owner/spec", valid_path)
+    siblings = valid_store.reserve_grouped_specification(
+        target_branch="planning",
+        head_repository="owner/spec",
+        head_ref="spec-family-9",
+        selected_members=(
+            WorkflowPrMemberIdentity("owner/product", 10, 9),
+            WorkflowPrMemberIdentity("owner/product", 11, 9),
+        ),
+        publication_attempt="siblings",
+        specification_repository="owner/spec",
+        specification_branch="planning",
+    )
+    publish_if_reserved(siblings)
+    assert siblings.disposition is WorkflowBindingDisposition.RESERVED
+    assert siblings.binding is not None
+    assert siblings.binding.members == (10, 11)
+    assert siblings.binding.member_family_issues == ((10, 9), (11, 9))
+    assert WorkflowPrBindingRepository("owner/spec", valid_path).get_active(11, WorkflowPrPurpose.SPECIFICATION).binding == siblings.binding
+    assert len(created) == 1
+
+    mixed_path = tmp_path / "mixed.json"
+    mixed_store = WorkflowPrBindingRepository("owner/spec", mixed_path)
+    mixed = mixed_store.reserve_grouped_specification(
+        target_branch="planning",
+        head_repository="owner/spec",
+        head_ref="spec-family-9-mixed",
+        selected_members=(
+            WorkflowPrMemberIdentity("owner/product", 10, 9),
+            WorkflowPrMemberIdentity("owner/product", 70, 69),
+        ),
+        publication_attempt="mixed-families",
+        specification_repository="owner/spec",
+        specification_branch="planning",
+    )
+    publish_if_reserved(mixed)
+    assert mixed.disposition is WorkflowBindingDisposition.CONFLICT
+    assert "one attributable" in mixed.diagnostic
+    assert not mixed_path.exists()
+    assert mixed_store.get_active(10, WorkflowPrPurpose.SPECIFICATION).disposition is WorkflowBindingDisposition.NOT_FOUND
+    assert mixed_store.get_active(70, WorkflowPrPurpose.SPECIFICATION).disposition is WorkflowBindingDisposition.NOT_FOUND
+    assert len(created) == 1
 
 
 def test_implementation_has_one_owner_and_conflicting_evidence_fails_closed(tmp_path):

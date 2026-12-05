@@ -35,6 +35,15 @@ class WorkflowBindingDisposition(str, Enum):
 
 
 @dataclass(frozen=True)
+class WorkflowPrMemberIdentity:
+    """Authoritative implementation work identity selected for a grouped PR."""
+
+    implementation_repository: str
+    issue_number: int
+    family_issue: Optional[int]
+
+
+@dataclass(frozen=True)
 class WorkflowPrBinding:
     binding_id: str
     repository: str
@@ -122,6 +131,56 @@ class WorkflowPrBindingRepository:
                 if changed:
                     self._write(value)
                 return result
+
+    def reserve_grouped_specification(
+        self,
+        *,
+        target_branch: str,
+        head_repository: str,
+        head_ref: str,
+        selected_members: tuple[WorkflowPrMemberIdentity, ...],
+        publication_attempt: str,
+        specification_repository: str,
+        specification_branch: str,
+        successor_of: Optional[str] = None,
+    ) -> WorkflowBindingResult:
+        """Register a group from authoritative, qualified work identities.
+
+        Selection code must retain each Issue's tracking-family attribution.
+        Deriving the flattened member set here prevents a caller from pairing an
+        arbitrary Issue list with unrelated family evidence before publication.
+        """
+        if len(selected_members) < 2:
+            return WorkflowBindingResult(
+                WorkflowBindingDisposition.CONFLICT,
+                diagnostic="grouped specification publication requires at least two selected work identities",
+            )
+        repositories = {member.implementation_repository for member in selected_members}
+        issues = [member.issue_number for member in selected_members]
+        families = {member.family_issue for member in selected_members}
+        invalid_identity = any(not member.implementation_repository or isinstance(member.issue_number, bool) or member.issue_number <= 0 or member.family_issue is None or isinstance(member.family_issue, bool) or member.family_issue <= 0 for member in selected_members)
+        if invalid_identity or len(repositories) != 1 or len(set(issues)) != len(issues) or len(families) != 1:
+            return WorkflowBindingResult(
+                WorkflowBindingDisposition.CONFLICT,
+                diagnostic="every selected work identity must belong to one attributable implementation repository and tracking family",
+            )
+        implementation_repository = next(iter(repositories))
+        family_issue = next(iter(families))
+        assert family_issue is not None
+        return self.reserve(
+            target_branch=target_branch,
+            head_repository=head_repository,
+            head_ref=head_ref,
+            purpose=WorkflowPrPurpose.SPECIFICATION,
+            members=tuple(issues),
+            publication_attempt=publication_attempt,
+            successor_of=successor_of,
+            implementation_repository=implementation_repository,
+            specification_repository=specification_repository,
+            specification_branch=specification_branch,
+            family_issue=family_issue,
+            member_family_issues=tuple((member.issue_number, family_issue) for member in selected_members),
+        )
 
     def reserve(
         self,

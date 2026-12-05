@@ -9,6 +9,10 @@ and the complete participating Issue set. Implementation and cleanup bindings
 have exactly one owning Issue; a grouped specification binding additionally
 identifies one tracking family and retains authoritative per-member family
 evidence proving that every selected member belongs to that family.
+The grouped registration boundary accepts qualified implementation work
+identities and derives both the member set and family evidence from them. It
+atomically rejects mixed-family, unavailable-family, cross-repository, or
+duplicate selections before a publisher can create a PR.
 Cancellation-cleanup and specification bindings never confer implementation
 ownership or request Issue closure.
 
