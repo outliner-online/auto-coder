@@ -154,6 +154,31 @@ def test_carry_forward_matches_older_evidence_not_latest_scope_record() -> None:
     assert submitted.assessment_head_sha == "head-c"
 
 
+def test_rephrased_execution_evidence_keeps_its_origin() -> None:
+    requirement = IssueRequirement("#3039/REQ-004", "Retain earlier evidence as history.")
+    old = RequirementObservation(
+        observation_id=_observation_identity(requirement.requirement_id, "publication"),
+        requirement_id=requirement.requirement_id,
+        requirement_text=requirement.text,
+        scope="publication",
+        scope_anchor="publication",
+        outcome="ESTABLISHED",
+        evidence="restart test passed",
+        evidence_source="immutable-run-a",
+        observed_head_sha="head-a",
+        observed_base_sha="base-a",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    submitted = replace(old, evidence="the restart execution succeeded")
+    arguments = dict(head_sha="head-b", base_sha="base-b", validation_snapshot="snapshot-b", manifest_identity="manifest-a", provenance="review-b")
+    assert _bind_requirement_observations([submitted], [requirement], [old], **arguments) == f"observation {old.observation_id} requires a current carry-forward basis"
+    submitted.carry_forward_basis = "current dependencies were inspected and are unaffected"
+    assert _bind_requirement_observations([submitted], [requirement], [old], **arguments) is None
+    assert (submitted.observed_head_sha, submitted.observed_base_sha, submitted.validation_snapshot) == ("head-a", "base-a", "snapshot-a")
+    assert submitted.assessment_head_sha == "head-b"
+
+
 def test_ordinary_review_rejects_sibling_reusing_retained_identity_after_restart(tmp_path) -> None:
     requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct across paraphrases.")
     context = AdversarialValidationContext(
@@ -482,6 +507,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
             "observation_id": _observation_identity(requirement.requirement_id, first_observations[0]["scope"]),
             "scope": "recovery in the unchanged publication-to-settlement boundary",
             "scope_anchor": first_observations[0]["scope"],
+            "evidence": "the publication restart succeeded",
             "carry_forward_basis": "the current diff and shared runtime ordering do not affect publication recovery",
         },
         {
@@ -555,7 +581,8 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
 
     prompt = final_invoke.call_args.args[0]
     assert final.result == "PASS"
-    assert prompt.count("publication restart passed") == 2
+    assert "publication restart passed" in prompt
+    assert "the publication restart succeeded" in prompt
     assert "test_publication_restart@head-a" in prompt
     assert "Does offer recovery preserve the reservation?" in prompt
     assert "offer recovery lost the reservation" in prompt

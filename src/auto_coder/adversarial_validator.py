@@ -483,7 +483,7 @@ def _bind_requirement_observations(
         observation.scope_anchor = scope_anchor
         derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
         matches = retained_by_identity.get((observation.requirement_id, observation.observation_id), [])
-        evidence_matches = [entry for entry in matches if entry.evidence == observation.evidence and entry.evidence_source == observation.evidence_source]
+        evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
         origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
         if len(origins) > 1:
             return f"observation {observation.observation_id} has ambiguous evidence origin"
@@ -494,7 +494,7 @@ def _bind_requirement_observations(
             retained_anchor = retained.scope_anchor or retained.scope
             if scope_anchor != retained_anchor:
                 return f"observation {observation.observation_id} does not preserve its retained scope anchor"
-            reuses_evidence = observation.evidence == retained.evidence and observation.evidence_source == retained.evidence_source
+            reuses_evidence = bool(observation.evidence_source) and observation.evidence_source == retained.evidence_source
             inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
             if reuses_evidence and inputs_changed:
                 if observation.outcome == "ESTABLISHED" and not observation.carry_forward_basis:
