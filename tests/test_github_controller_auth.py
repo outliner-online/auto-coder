@@ -199,18 +199,26 @@ def test_scope_cache_expiry_and_snapshot_invalidation_are_independent(scoped_app
     assert scopes == [read, write, {}, read, read]
 
 
-@pytest.mark.parametrize("warm", [False, True])
-def test_scope_cache_and_auth_http_remain_governed_during_cooldown(scoped_app, tmp_path, monkeypatch, warm):
+@pytest.mark.parametrize("state", ["cold", "warm", "expired"])
+def test_scope_cache_and_auth_http_remain_governed_during_cooldown(scoped_app, tmp_path, monkeypatch, state):
+    from auto_coder.automation_config import AutomationConfig
     from auto_coder.github_request_governor import GitHubRequestDeferred, GitHubRequestGovernor
     from auto_coder.util.gh_cache import GitHubClient
-    from auto_coder.util.github_request_outcome import github_http_client, instrument_github_client
+    from auto_coder.util.github_action import _check_github_actions_status
+    from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, github_http_client, instrument_github_client
 
-    provider, _, requests, scopes, handler = scoped_app
-    if warm:
-        for scope in ({"actions": "read"}, {"checks": "read"}):
-            provider.credential_for(REPO, scope)
+    provider, now, requests, scopes, handler = scoped_app
+    client = GitHubClient(auth_provider=provider, repository=REPO)
+    exact_scopes = [{"actions": "read"}, {"checks": "read"}]
+    ci_scope = {"actions": "read", "checks": "read"}
+    if state != "cold":
+        for scope in exact_scopes + [ci_scope]:
+            client.authority_key_for(REPO, required_permissions=scope)
+    if state == "expired":
+        now[0] += 3540  # Renewal is required at exactly 60 seconds remaining.
     initial_requests = list(requests)
-    governor = GitHubRequestGovernor(store_path=tmp_path / "governor.sqlite3")
+    initial_credentials = dict(provider._credentials)
+    governor = GitHubRequestGovernor(store_path=tmp_path / "governor.sqlite3", wall_time=lambda: now[0], monotonic=lambda: now[0])
     configure_github_request_boundary(governor.admit_blocking, governor.observe)
 
     def throttle(request):
@@ -221,20 +229,35 @@ def test_scope_cache_and_auth_http_remain_governed_during_cooldown(scoped_app, t
             assert trigger.get("https://api.github.com/synthetic-throttle").status_code == 429
         business = instrument_github_client(httpx.Client(transport=httpx.MockTransport(handler)), subsystem="synthetic-business")
         monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda *args, **kwargs: business)
-        client = GitHubClient(auth_provider=provider, repository=REPO)
-        for scope in ({"actions": "read"}, {"checks": "read"}) * 3:
-            if warm:
-                with pytest.raises(GitHubRequestDeferred) as deferred:
-                    client.api_for(REPO, required_permissions=scope)(f"/repos/{REPO}/actions/runs")
-                assert deferred.value.reason == "rate_limit_cooldown"
-            else:
-                with pytest.raises(ControllerAuthError, match="github_api/rejected_or_malformed"):
-                    client.api_for(REPO, required_permissions=scope)(f"/repos/{REPO}/actions/runs")
-        # A cold scope also cannot send authentication HTTP through the gate.
-        with pytest.raises(ControllerAuthError, match="github_api/rejected_or_malformed"):
-            provider.credential_for(REPO, {"issues": "read"})
+        deadlines = []
+        for scope in exact_scopes * 3:
+            with pytest.raises(GitHubRequestDeferred) as deferred:
+                client.api_for(REPO, required_permissions=scope)(f"/repos/{REPO}/actions/runs")
+            assert deferred.value.reason == "rate_limit_cooldown"
+            assert deferred.value.outcome.classification is GitHubApiOutcome.REFUSED
+            assert deferred.value.outcome.delivery is DeliveryCertainty.DEFINITELY_NOT_SENT
+            deadlines.append(deferred.value.retry_at)
+        # A never-cached scope keeps the same typed admission evidence too.
+        with pytest.raises(GitHubRequestDeferred) as cold:
+            client.authority_key_for(REPO, required_permissions={"issues": "read"})
+        assert cold.value.reason == "rate_limit_cooldown"
+        deadlines.append(cold.value.retry_at)
+        if state != "warm":
+            # The production CI caller must not turn checkout deferral into a
+            # false credential rejection or proceed to CI evidence/effects.
+            def unexpected_observation(*args, **kwargs):
+                pytest.fail("CI observation must not start while credential checkout is pending")
+
+            monkeypatch.setattr("auto_coder.util.github_action.observe_ci", unexpected_observation)
+            with pytest.raises(GitHubRequestDeferred) as ci:
+                _check_github_actions_status(REPO, {"number": 7, "head": {"sha": "exact-head"}}, AutomationConfig(), github_client=client)
+            assert ci.value.reason == "rate_limit_cooldown"
+            assert ci.value.outcome.delivery is DeliveryCertainty.DEFINITELY_NOT_SENT
+            deadlines.append(ci.value.retry_at)
+        assert deadlines == [now[0] + 600] * len(deadlines)
         assert requests == initial_requests
-        assert scopes == ([{"actions": "read"}, {"checks": "read"}] if warm else [])
+        assert provider._credentials == initial_credentials
+        assert scopes == (exact_scopes + [ci_scope] if state != "cold" else [])
     finally:
         configure_github_request_boundary()
         governor.close()
@@ -463,6 +486,34 @@ def test_transport_failure_has_sanitized_exception_graph_and_log(tmp_path: Path)
     assert error.__cause__ is None
     assert sentinel not in "".join(traceback.format_exception(error))
     assert sentinel not in output.getvalue()
+
+
+@pytest.mark.parametrize("failure", ["http", "invalid_json", "non_object"])
+def test_app_checkout_keeps_genuine_request_failures_sanitized(tmp_path, failure):
+    from auto_coder.util.gh_cache import GitHubClient
+
+    sentinel = "PRIVATE-HTTP-BODY-SENTINEL"
+    sends = []
+
+    def handler(request):
+        sends.append(request.url.path)
+        if failure == "http":
+            return httpx.Response(401, json={"message": sentinel})
+        if failure == "invalid_json":
+            return httpx.Response(200, text=sentinel)
+        return httpx.Response(200, json=[sentinel])
+
+    provider = app_provider(tmp_path, handler)
+    client = GitHubClient(auth_provider=provider, repository=REPO)
+    with pytest.raises(ControllerAuthError) as captured:
+        client.authority_key_for(REPO, required_permissions={"actions": "read"})
+    error = captured.value
+    assert (error.stage, error.category) == ("github_api", "rejected_or_malformed")
+    assert error.__context__ is None
+    assert error.__cause__ is None
+    assert sentinel not in str(error)
+    assert sends == ["/app"]
+    assert provider._credentials == {}
 
 
 @pytest.mark.parametrize(

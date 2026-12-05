@@ -37,7 +37,12 @@ attempt, including clients selected before the engine installs its governor. The
 boundary also receives that attempt's response or failure even if configuration changes
 while it is in flight. During cooldown, warm scopes require no authentication HTTP, and
 cold scopes cannot send App verification, installation lookup or mint requests past the
-governor. Cold authentication failures retain their existing sanitized error contract.
+governor. Cold and expired scopes preserve the same typed, definitely-not-sent local
+deferral, reason and retry deadline as warm scopes. The CI status caller propagates
+credential-checkout deferral before observing CI or starting any operation; it does not
+report a credential rejection. Genuine HTTP, transport and malformed authentication
+failures retain their sanitized error contract. Pending checkout never selects an
+alternate scope, falls back to another credential or replays a consumer operation.
 Bot account identity still requires the canonical numeric account lookup after a fresh
 App identity verification; cached tokens do not manufacture identity evidence.
 

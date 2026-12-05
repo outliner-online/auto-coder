@@ -20,6 +20,7 @@ import jwt
 
 from .auth_utils import get_github_token
 from .github_quota_identity import observe_user_identity, register_app_quota_identity, register_credential_role
+from .github_request_governor import GitHubRequestDeferred
 from .llm_backend_config import deep_merge_config_dict, resolve_repo_override_path
 from .util.github_request_outcome import instrument_github_client
 
@@ -222,6 +223,11 @@ class GitHubAppControllerAuth:
             body = response.json()
             if not isinstance(body, dict):
                 raise ValueError
+        except GitHubRequestDeferred:
+            # Local admission says nothing about credential validity. Preserve
+            # its definitely-unsent outcome and retry deadline for the caller.
+            token = ""
+            raise
         except Exception:
             failed = True
             body = {}
