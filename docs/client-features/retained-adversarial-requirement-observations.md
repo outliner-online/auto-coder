@@ -13,12 +13,11 @@ The controller derives the identity of a newly reported boundary from its stable
 scope anchor. Later reviews copy the retained identity, anchor, and canonical
 scope anchor exactly. Changed scope wording with that anchor is retained as the
 current human-readable `scope_description` without changing the canonical scope
-or identity. Because the canonical
-scope is immutable, a sibling boundary cannot borrow the identity by copying the
-anchor and relabeling the scope. The controller admits that sibling under a new
+or identity. A distinct sibling boundary uses its own stable anchor. If it is
+submitted with a retained sibling's ID, the controller assigns the boundary's
 scope-derived identity, keeping both evidence records distinguishable. An
-identity that is neither derived from the submitted new anchor nor present in the
-retained record is rejected during admission.
+identity that is neither derived from the submitted new anchor nor present in
+the retained record is rejected during admission.
 
 When an accepted review carries prior evidence to different inputs, the retained
 execution remains bound to its original head, base, contract, and validation
