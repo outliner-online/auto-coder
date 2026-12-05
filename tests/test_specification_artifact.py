@@ -267,6 +267,16 @@ def test_inline_code_comment_marker_preserves_requirements(tmp_path: Path):
     ]
 
 
+def test_multiline_code_span_cannot_create_requirements(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    text = "## Requirements\nREQ-001: Real `open\nREQ-002: hidden\nREQ-003: close`\n"
+    commit = commit_spec(repository, text, "multiline code span")
+
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "invalid_contract"
+
+
 def test_tree_read_oserror_is_an_explicit_failure(tmp_path: Path, monkeypatch):
     repository = make_repository(tmp_path / "repository")
     commit = commit_spec(repository, "## Requirements\nREQ-001: Real.\n", "contract")

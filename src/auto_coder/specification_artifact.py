@@ -105,8 +105,12 @@ def _artifact_contract_body(text: str) -> str | None:
                 lines[line] = "\n"
     section = "".join(lines[requirement_heading[1] : end])
     # Comments cannot supply normative entries.
+    inline_or_comment = r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--.*?(?:-->|\Z)"
+    # A code span crossing lines cannot be part of single-line entries.
+    if any(match.group(1) and "\n" in match.group() for match in re.finditer(inline_or_comment, section, re.DOTALL)):
+        return None
     section = re.sub(
-        r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--.*?(?:-->|\Z)",
+        inline_or_comment,
         lambda match: match.group() if match.group(1) else "\n" * match.group().count("\n"),
         section,
         flags=re.DOTALL,
