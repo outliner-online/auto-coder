@@ -845,6 +845,20 @@ def test_managed_production_entry_resolves_persists_and_delivers_configured_pair
     }
     github.get_repository.side_effect = repositories.__getitem__
     github.get_repository_branch.side_effect = lambda repository, branch: {"name": branch} if (repository, branch) in {(REPO, "main"), ("owner/specs", "spec-main")} else None
+    from auto_coder.specification_repository import SpecificationPairStore, SpecificationRepositoryAdmission
+
+    store_path = config_home / "specification_repository_bindings.sqlite3"
+    initial = SpecificationRepositoryAdmission(github, SpecificationPairStore(store_path)).admit(
+        implementation_repository=REPO,
+        issue_number=2,
+        attempt_id="initial",
+        implementation_branch="main",
+        specification_repository=config.SPECIFICATION_REPOSITORY,
+        specification_branch=config.SPECIFICATION_TARGET_BRANCH,
+        configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+    )
+    assert initial.available
+    config.MAIN_BRANCH = "changed-main"
     routine_client = MagicMock()
     routine_client.fire_routine.return_value = ("session-2", "https://example.test/session-2")
     monkeypatch.setattr("auto_coder.claude_routine_client.ClaudeRoutineClient", MagicMock(return_value=routine_client))
@@ -863,9 +877,11 @@ def test_managed_production_entry_resolves_persists_and_delivers_configured_pair
     assert "Implementation target branch: main" in prompt
     assert "Specification repository: owner/specs" in prompt
     assert "Specification target branch: spec-main" in prompt
-    from auto_coder.specification_repository import SpecificationPairStore
+    assert "Do not use the Issue body or its Requirements as a fallback implementation" in prompt
+    assert "Without an adopted specification artifact" in prompt
+    assert routine_client.fire_routine.call_args.kwargs["base_branch"] == "main"
 
-    reopened = SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3")
+    reopened = SpecificationPairStore(store_path)
     pair = reopened.read(REPO, 2, "0")
     assert pair is not None
     assert pair.implementation.canonical_name == REPO

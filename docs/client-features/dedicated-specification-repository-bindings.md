@@ -30,3 +30,9 @@ The verified pair is also delivered to the selected implementation consumer as
 explicit repository-and-branch identity. This handoff is identity evidence only:
 it does not establish contract adoption, PR ownership, publication permission,
 or merge authority.
+
+Downstream work uses the recorded implementation target branch even if current
+configuration later selects another branch. The Issue body remains contextual
+evidence and is never promoted to a fallback implementation contract; until an
+authoritative artifact consumer supplies an adopted specification, the provider
+must stop rather than implement or publish from Issue-body requirements.

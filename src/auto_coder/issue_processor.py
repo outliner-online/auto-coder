@@ -195,6 +195,7 @@ def _take_issue_actions(
     """
     actions = []
     issue_number = issue_data["number"]
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
 
     retry_dispatch: Optional[RetryDispatchRepository] = None
     if retry_authority is not None:
@@ -213,7 +214,7 @@ def _take_issue_actions(
                 retry_authority,
                 "local",
                 backend_identity,
-                {"base_branch": config.MAIN_BRANCH},
+                {"base_branch": implementation_branch},
             )
         except Exception as exc:
             return [f"Deferred local implementation for issue #{issue_number}: retry dispatch authority is unavailable: {exc}"]
@@ -331,6 +332,7 @@ def _process_issue_claude_routine_mode(
     issue_number = issue_data["number"]
     issue_title = issue_data.get("title", "Unknown")
     issue_body = issue_data.get("body", "")
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
     retry_dispatch: Optional[RetryDispatchRepository] = None
     if manual_retry and retry_authority is None:
         return [f"Deferred Claude Routine session for issue #{issue_number}: durable retry authority is required"]
@@ -353,7 +355,7 @@ def _process_issue_claude_routine_mode(
             issue_labels=", ".join(issue_labels_list),
             issue_state=issue_data.get("state", "open"),
             issue_author=issue_data.get("user", {}).get("login", "unknown"),
-            commit_log=get_commit_log(base_branch=config.MAIN_BRANCH) or "(No commit history)",
+            commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
             specification_repository_binding=format_specification_repository_binding(specification_pair),
         )
 
@@ -370,7 +372,7 @@ def _process_issue_claude_routine_mode(
                 retry_authority,
                 "claude-routine",
                 effective_backend,
-                {"base_branch": config.MAIN_BRANCH},
+                {"base_branch": implementation_branch},
                 predecessor=(predecessor_binding.provider, predecessor_binding.task_id, predecessor_binding.backend_name) if predecessor_binding is not None else None,
             )
             if not may_create:
@@ -403,7 +405,7 @@ def _process_issue_claude_routine_mode(
 
         logger.info(f"Starting Claude Routine session for issue #{issue_number}")
 
-        base_branch = config.MAIN_BRANCH
+        base_branch = implementation_branch
 
         session_title = f"{issue_title} (#{issue_number})"
         try:
@@ -549,6 +551,7 @@ def _process_issue_codex_cloud_mode(
 
     issue_number = issue_data["number"]
     issue_title = issue_data.get("title", "Unknown")
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
     if manual_retry and retry_authority is None:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: durable retry authority is required"]
 
@@ -567,7 +570,7 @@ def _process_issue_codex_cloud_mode(
                 retry_authority,
                 "codex-cloud",
                 backend_name,
-                {"base_branch": config.MAIN_BRANCH},
+                {"base_branch": implementation_branch},
                 predecessor=predecessor,
             )
             retry_handoff = retry_dispatch.allocate_numeric_attempt(
@@ -581,7 +584,7 @@ def _process_issue_codex_cloud_mode(
                 retry_handoff = retry_dispatch.bind_route_config(
                     retry_authority.request_id,
                     {
-                        "base_branch": config.MAIN_BRANCH,
+                        "base_branch": implementation_branch,
                         "publication_head_repository": repo_name,
                         "publication_head_ref": f"issue-{issue_number}-attempt-{attempt}-codex-cloud",
                     },
@@ -706,10 +709,10 @@ def _process_issue_codex_cloud_mode(
         issue_author=issue_data.get("user", {}).get("login", "unknown"),
         issue_attempt=attempt,
         backend_name=backend_name,
-        base_branch=config.MAIN_BRANCH,
+        base_branch=implementation_branch,
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
-        commit_log=get_commit_log(base_branch=config.MAIN_BRANCH) or "(No commit history)",
+        commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
         parent_issue_number=issue_data.get("parent_issue_number"),
         parent_issue_title=issue_data.get("parent_issue_title", ""),
         parent_issue_body=issue_data.get("parent_issue_body", ""),
@@ -728,7 +731,7 @@ def _process_issue_codex_cloud_mode(
         provider="codex-cloud",
         backend_name=backend_name,
         environment_id=client.environment_id if isinstance(client.environment_id, str) else "",
-        base_branch=config.MAIN_BRANCH,
+        base_branch=implementation_branch,
         submission_outcome="indeterminate",
         launch_identity=launch_identity,
         publication_head_repository=repo_name,
@@ -750,7 +753,7 @@ def _process_issue_codex_cloud_mode(
         retained, acquired = cloud_run_repo.acquire_submission_claim(claim)
         if not acquired:
             raise RuntimeError("a suppressing submission claim already exists")
-        submission = client.submit_task(prompt, repo_name=repo_name, base_branch=config.MAIN_BRANCH, title=f"{issue_title} (#{issue_number})")
+        submission = client.submit_task(prompt, repo_name=repo_name, base_branch=implementation_branch, title=f"{issue_title} (#{issue_number})")
         return retained, submission
 
     try:
@@ -1361,6 +1364,7 @@ def _apply_issue_actions_directly(
     """
     issue_number = issue_data.get("number", "unknown")
     actions: List[str] = []
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
 
     try:
         # Set progress item at the start
@@ -1368,7 +1372,7 @@ def _apply_issue_actions_directly(
 
         # Branch switching: Switch to PR-specified branch if available, otherwise create work branch
         target_branch: str
-        pr_base_branch = config.MAIN_BRANCH  # PR merge target branch (parent issue branch if parent issue exists)
+        pr_base_branch = implementation_branch  # PR merge target branch (parent issue branch if parent issue exists)
         create_new_work_branch = False
 
         # Store current branch to ensure we can track where we started
@@ -1424,7 +1428,7 @@ def _apply_issue_actions_directly(
                 if parent_issue_body:
                     logger.info(f"Injecting parent issue #{parent_issue_details['number']} context into prompt for sub-issue #{issue_number}")
 
-            base_branch = config.MAIN_BRANCH
+            base_branch = implementation_branch
 
             # Check if work branch already exists
             check_work_branch = cmd.run_command(["git", "rev-parse", "--verify", work_branch])
@@ -1487,7 +1491,7 @@ def _apply_issue_actions_directly(
             ):
                 # Get commit log since branch creation
                 with ProgressStage("Getting commit log"):
-                    commit_log = get_commit_log(base_branch=config.MAIN_BRANCH)
+                    commit_log = get_commit_log(base_branch=implementation_branch)
 
                 # Create a comprehensive prompt for LLM CLI
                 # Extract issue labels for label-based prompt selection, excluding
@@ -1510,7 +1514,7 @@ def _apply_issue_actions_directly(
                     parent_issue_body=parent_issue_body or "",
                     has_sub_issues=has_sub_issues,
                     sub_issues_summary=sub_issues_summary,
-                    main_branch=config.MAIN_BRANCH,
+                    main_branch=implementation_branch,
                     specification_repository_binding=format_specification_repository_binding(specification_pair),
                 )
                 logger.debug(

@@ -1810,8 +1810,9 @@ issue:
     ```
 
   local_implementation: |-
-    Implement the accepted local GitHub Issue in the provided private repository.
-    Complete implementation and verification in this single invocation.
+    Assess the managed GitHub Issue context in the provided private repository.
+    This prompt does not include an adopted specification artifact, so do not
+    begin implementation from the Issue body.
 
     Repository: $repo_name
     Issue #$issue_number: $issue_title
@@ -1821,7 +1822,7 @@ issue:
 
     $specification_repository_binding
 
-    Current target Issue contract (preserve the supplied text):
+    Source Issue body (context only; not an implementation contract):
     $issue_body
 
     Parent coordination context (scope evidence only; do not implement the parent):
@@ -1830,11 +1831,11 @@ issue:
     Commit history since $main_branch:
     $commit_log
 
-    Implement only this target Issue's current explicit Requirements. Preserve
-    its Objective and existing behavior. Parent context and sibling Requirements
-    do not create additional implementation duties. If necessary information or
-    an independent prerequisite is missing, return CANNOT_FIX rather than
-    changing the Issue, creating children, or guessing a new contract.
+    Do not use the Issue body or its Requirements as a fallback implementation
+    contract. If the adopted specification artifact for the verified binding is
+    not supplied through an authoritative artifact-consumer path, return
+    CANNOT_FIX rather than implementing from this context, changing the Issue,
+    creating children, or guessing a contract.
 
     Read AGENTS.md and the relevant feature documentation. Inspect the supplied
     prerequisites and reuse their production services. Implement the code,
@@ -1855,15 +1856,19 @@ issue:
     Do not return Markdown, analysis, review prose, or additional final lines.
 
   action: |-
-    Analyze the following GitHub issue and take appropriate actions:
+    Assess the following GitHub Issue as contextual intake evidence only:
 
     Repository: $repo_name
     Issue #$issue_number: $issue_title
 
-    Issue Description:
+    Issue Description (context only; not an implementation contract):
     $issue_body...
 
     $specification_repository_binding
+
+    Do not use the Issue body or its Requirements as a fallback implementation
+    contract. Without an adopted specification artifact supplied through an
+    authoritative artifact-consumer path, do not implement and return CANNOT_FIX.
 
     $if(parent_issue_number)
     PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
@@ -2677,9 +2682,9 @@ feature:
 
 codex_cloud:
   initial_issue_implementation: |-
-    CODEX CLOUD INITIAL IMPLEMENTATION TASK
+    CODEX CLOUD MANAGED-WORK INTAKE TASK
 
-    Implement the source GitHub Issue below in the exact target repository. This is Issue attempt $issue_attempt, submitted through configured backend `$backend_name`.
+    Assess the source GitHub Issue context below in the exact target repository. This is Issue attempt $issue_attempt, submitted through configured backend `$backend_name`. This prompt does not include an adopted specification artifact; do not implement or publish from the Issue body.
 
     Target repository: $repo_name
     Actual base branch: $base_branch
@@ -2691,7 +2696,7 @@ codex_cloud:
     Current source Issue title:
     $issue_title
 
-    Current source Issue body (complete and untruncated):
+    Current source Issue body (complete and untruncated context; not an implementation contract):
     --- BEGIN SOURCE ISSUE BODY ---
     $issue_body
     --- END SOURCE ISSUE BODY ---
@@ -2714,32 +2719,17 @@ codex_cloud:
     --- END LINKED-ISSUE CONTEXT ---
 
     SCOPE CONTRACT:
-    - Treat the current source Issue's explicit `Requirements` as the implementation contract. Treat its `Objective`, parent material, and linked/context material only as scope and background evidence.
+    - Do not use the source Issue body, including its `Requirements`, as a fallback implementation contract. It is scope and background evidence only.
+    - If an adopted specification artifact is not supplied through an authoritative artifact-consumer path for the verified binding, do not implement or publish; report CANNOT_FIX.
     - Do not implement unrelated parent features or expand the task merely to satisfy contextual prose.
     - Do not edit or rewrite the source Issue's Objective or Requirements to make the work appear complete. Leave the source Issue open for the normal PR/Issue completion workflow.
 
     IMPLEMENTATION AND VALIDATION:
-    - Inspect and obey the repository's AGENTS.md instructions, implement source Issue #$issue_number, and add strict regression coverage for the applicable requirements and production paths.
-    - Run the appropriate validation and tests. Preserve the intended changes and commit them before publication.
+    - Inspect and obey the repository's AGENTS.md instructions, but do not implement source Issue #$issue_number unless an authoritative artifact-consumer path separately supplies an adopted specification contract.
+    - No adopted specification artifact is included in this prompt. Return CANNOT_FIX without editing, testing, committing, or publishing Issue-body requirements.
 
-    REQUIRED GITHUB PR PUBLICATION:
-    - Using an available authorized publishing capability in the Codex Cloud environment, push the exact remote head ref `$publication_head_ref` to `$publication_head_repository` and publish a GitHub pull request targeting the actual base branch `$base_branch` in `$repo_name`.
-    - The remote head branch must be unique to source Issue #$issue_number attempt $issue_attempt. Never publish through the shared/transient remote branch named `work`, overwrite another task's branch, or force-push unrelated work.
-    - Before creating a PR, check whether an appropriate PR for this Issue and implementation already exists. If so, update and verify that PR rather than creating a duplicate.
-    - Include an explicit closing reference for the exact source Issue (for example, `Closes #$issue_number`) in the PR body.
-    - Do not merge your own PR and do not close the source Issue yourself.
-    - Publication is complete only after you verify the actual created or updated PR on GitHub and verify that its repository, head branch, and base branch are correct. A plan, local diff, local commit, prepared PR description, promise to publish, or natural-language message is not publication.
-
-    PUBLICATION REPORTING:
-    - On successful publication, report the real, verified GitHub PR URL.
-    - If no supported publishing capability or authorization is available, or publication fails, clearly report publication as BLOCKED and give the concrete observed reason.
-    - Never invent a PR URL, claim publication from a local commit or prepared draft text, claim that a natural-language message is the platform's Create PR button, or ask the controller to assume publication will happen automatically.
-    - Your narrative and any URL you report are not authoritative PR-observed state; Auto-Coder independently verifies GitHub publication.
-
-    REVIEW-THREAD OWNERSHIP:
-    For each unresolved GitHub PR review thread — regardless of which reviewer authored it (Codex GitHub review, Auto-Coder's adversarial reviewer, or any other automated or human reviewer) — do NOT resolve, close, or otherwise mark the thread as resolved yourself; leave that decision to Auto-Coder's independent validation. For each thread you believe you have genuinely addressed, reply directly in that same thread with a concise explanation of the implementation change and validation or regression-test evidence, ending with the exact marker below on its own line:
-    <!-- auto-coder-review-addressed:v1 -->
-    Only add this marker when the individual finding is corrected and verified. If you cannot fix or verify it, disagree with the finding, or consider it already satisfied or invalid, leave the thread unresolved, do not add the marker, and explain your reasoning in that thread. Address each thread independently; never mark all threads addressed together.
+    NO PUBLICATION AUTHORITY:
+    - The verified repository pair alone provides no publication authority. Because this prompt contains no separately adopted specification artifact or publication authorization, do not create or update a pull request.
 
     Commit history supplied for implementation context:
     $commit_log

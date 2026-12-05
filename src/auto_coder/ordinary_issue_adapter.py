@@ -78,6 +78,7 @@ class OrdinaryIssueAdapterComposition:
 
         issue_number = request.identity.issue_number
         pair = request.specification_pair
+        implementation_branch = pair.implementation.target_branch if pair is not None else request.config.MAIN_BRANCH
         if pair is not None and pair.implementation.canonical_name.casefold() != request.repo_name.casefold():
             return IssueDispatchExecution(
                 DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic="recorded specification pair does not match the implementation repository"),
@@ -190,9 +191,9 @@ class OrdinaryIssueAdapterComposition:
                             issue_labels=", ".join(issue_labels),
                             issue_state=request.issue_data.get("state", "open"),
                             issue_author=(request.issue_data.get("user") or {}).get("login", request.issue_data.get("author", "unknown")),
-                            commit_log=get_commit_log(base_branch=request.config.MAIN_BRANCH) or "(No commit history)",
+                            commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
                             parent_issue_body=request.issue_data.get("parent_issue_body", ""),
-                            main_branch=request.config.MAIN_BRANCH,
+                            main_branch=implementation_branch,
                             specification_repository_binding=format_specification_repository_binding(pair),
                         )
                         accepted = request.local_job_store.offer_issue(
