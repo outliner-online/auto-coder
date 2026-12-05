@@ -401,8 +401,8 @@ class IssueJobFinalizer:
             dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
             if dispatch_effect is None or dispatch_effect.state != "completed":
                 return self._pending(claim, "pr_candidate", f"PR #{pr_number} has no attributable provider dispatch evidence", "indeterminate")
-            if dispatch_effect.evidence.startswith("accepted:") and dispatch_effect.evidence != f"accepted:{pr_number}":
-                return self._pending(claim, "pr_candidate", f"PR #{pr_number} contradicts the accepted provider receipt", "indeterminate")
+        if dispatch_effect is not None and dispatch_effect.state == "completed" and dispatch_effect.evidence.startswith("accepted:") and dispatch_effect.evidence != f"accepted:{pr_number}":
+            return self._pending(claim, "pr_candidate", f"PR #{pr_number} contradicts the accepted provider receipt", "indeterminate")
         observed_identity = self._observed_pr_identity(existing)
         if observed_identity is None:
             return self._pending(claim, "pr_binding", f"PR #{pr_number} identity is incomplete", "indeterminate")

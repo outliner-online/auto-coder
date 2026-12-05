@@ -153,6 +153,36 @@ def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Pa
     assert creates == 1
 
 
+def test_restart_rejects_candidate_conflicting_with_accepted_receipt(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path)
+    calls = 0
+
+    def lookup(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        if calls == 2:
+            raise TimeoutError("lookup unavailable after acceptance")
+        return _pr_snapshot(92, checkpoint.work_branch, 41)
+
+    def create(*_args):
+        return PrCreationEvidence("accepted", pr_number=91)
+
+    first = _finalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+    reopened = LocalJobStore(store.path)
+    finalizer = _finalizer(reopened, slots, lookup, create)
+    replay = finalizer.finalize(checkpoint.job_id)
+
+    assert first.disposition == "pending"
+    assert replay.disposition == "pending"
+    assert "contradicts the accepted provider receipt" in replay.diagnostic
+    assert finalizer._binding_store("owner/repo").get_by_pr(92).binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 41))
+    assert owner.implementation_prs == ()
+    assert reopened.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
+
+
 def test_missing_specification_pair_blocks_before_pr_publication(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 54, specification_pair=False)
     lookups = 0
