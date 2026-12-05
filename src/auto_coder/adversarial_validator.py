@@ -486,16 +486,18 @@ def _bind_requirement_observations(
 def _merge_requirement_observations(*groups: Sequence[RequirementObservation]) -> List[RequirementObservation]:
     """Union independently sourced facts without last-writer-wins replacement."""
     merged: List[RequirementObservation] = []
-    seen: set[tuple[str, str, str, str, str]] = set()
+    seen: set[tuple[tuple[str, object], ...]] = set()
     for group in groups:
         for observation in group:
-            key = (
-                observation.observation_id,
-                observation.observed_head_sha,
-                observation.outcome,
-                observation.evidence_source,
-                observation.evidence,
-            )
+            # An identical delivery is idempotent, but evidence from another base,
+            # validation input, or contract revision is historical evidence rather
+            # than a duplicate even when the reviewer used identical prose.
+            identity = asdict(observation)
+            # Provider transport is audit provenance, not evidence identity: the
+            # same admitted result replayed through a new conversation remains
+            # one observation.
+            identity.pop("provenance")
+            key = tuple(identity.items())
             if key not in seen:
                 seen.add(key)
                 merged.append(observation)

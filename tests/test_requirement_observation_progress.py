@@ -1,10 +1,16 @@
 import json
+from dataclasses import replace
+from unittest.mock import MagicMock, patch
 
 from auto_coder.adversarial_validator import (
+    AdversarialValidationContext,
+    IssueRequirement,
     _merge_requirement_observations,
     _observation_identity,
     parse_adversarial_validation_response,
+    run_adversarial_validation,
 )
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.reviewer_session_registry import (
     RequirementObservation,
     ReviewerSession,
@@ -108,3 +114,185 @@ def test_duplicate_and_conflicting_delivery_preserve_truth() -> None:
         ("ESTABLISHED", "trace-a"),
         ("VIOLATED", "trace-b"),
     ]
+
+
+def test_merge_retains_same_prose_from_distinct_review_inputs_in_either_order() -> None:
+    first = RequirementObservation(
+        observation_id="obs_scope",
+        requirement_id="#3039/REQ-004",
+        requirement_text="Retain earlier evidence as history.",
+        scope="publication recovery",
+        outcome="ESTABLISHED",
+        evidence="restart test passed",
+        evidence_source="test_restart",
+        observed_head_sha="head",
+        observed_base_sha="base-a",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    second = replace(
+        first,
+        observed_base_sha="base-b",
+        validation_snapshot="snapshot-b",
+        requirement_manifest_identity="manifest-b",
+    )
+
+    assert _merge_requirement_observations([first], [second]) == [first, second]
+    assert _merge_requirement_observations([second], [first]) == [second, first]
+    assert _merge_requirement_observations([first], [first]) == [first]
+
+
+def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-006", "Retain evidence and outstanding questions.")
+    context = AdversarialValidationContext(
+        pr_title="Retain observations",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+
+    def response(observations: list[dict[str, str]]) -> str:
+        return json.dumps(
+            {
+                "result": "PASS",
+                "summary": "scoped review complete",
+                "requirement_coverage": [
+                    {
+                        "requirement_id": requirement.requirement_id,
+                        "status": "VERIFIED",
+                        "evidence": "The current production path was inspected.",
+                    }
+                ],
+                "requirement_observations": observations,
+                "findings": [],
+                "test_oracle_gaps": [],
+                "evidence_recovery": [],
+                "decision_critical_evidence_gaps": [],
+                "specification_gaps": [],
+                "unexplained_changes": [],
+                "thread_dispositions": [],
+            }
+        )
+
+    first_observations = [
+        {
+            "requirement_id": requirement.requirement_id,
+            "requirement_text": requirement.text,
+            "scope": "unchanged publication boundary",
+            "outcome": "ESTABLISHED",
+            "evidence": "publication restart passed",
+            "evidence_source": "test_publication_restart@head-a",
+            "remaining_question": "",
+            "limiting_condition": "",
+            "carry_forward_basis": "",
+        },
+        {
+            "requirement_id": requirement.requirement_id,
+            "requirement_text": requirement.text,
+            "scope": "affected reservation boundary",
+            "outcome": "PARTIAL",
+            "evidence": "reservation write was inspected",
+            "evidence_source": "trace-reservation@head-a",
+            "remaining_question": "Does offer recovery preserve the reservation?",
+            "limiting_condition": "offer projection unavailable",
+            "carry_forward_basis": "",
+        },
+    ]
+    state_path = tmp_path / "reviewer-sessions.json"
+    first_manager = MagicMock()
+    first_manager.get_current_backend_identity.return_value = ("first", "codex", "strong")
+    first_manager._last_session_id = "provider-a"
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response(first_observations)),
+    ):
+        first = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=first_manager,
+            session_registry=ReviewerSessionRegistry(state_path),
+        )
+    assert first.result == "PASS"
+
+    contrary_observation = [
+        {
+            **first_observations[1],
+            "outcome": "VIOLATED",
+            "evidence": "offer recovery lost the reservation",
+            "evidence_source": "trace-offer@head-b",
+            "remaining_question": "",
+            "limiting_condition": "",
+        }
+    ]
+    second_context = replace(context, validation_snapshot="snapshot-b")
+    second_manager = MagicMock()
+    second_manager.get_current_backend_identity.return_value = ("second", "codex", "strong")
+    second_manager._last_session_id = "provider-b"
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=second_context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response(contrary_observation)) as invoke,
+    ):
+        second = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
+            AutomationConfig(),
+            backend_manager=second_manager,
+            session_registry=ReviewerSessionRegistry(state_path),
+        )
+
+    assert second.result == "PASS"
+    assert "publication restart passed" in invoke.call_args.args[0]
+
+    # Deliver the older accepted result after the newer contradiction. Exact
+    # replay is idempotent, while the independently bound contrary fact remains.
+    late_manager = MagicMock()
+    late_manager.get_current_backend_identity.return_value = ("late", "codex", "strong")
+    late_manager._last_session_id = "provider-late"
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response(first_observations)),
+    ):
+        late = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=late_manager,
+            session_registry=ReviewerSessionRegistry(state_path),
+        )
+    assert late.result == "PASS"
+
+    # A legacy result with no observation array content still receives all
+    # retained provenance and uncertainty through a new provider transport.
+    final_manager = MagicMock()
+    final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")
+    final_manager._last_session_id = "provider-final"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response([])) as final_invoke,
+    ):
+        final = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=final_manager,
+            session_registry=ReviewerSessionRegistry(state_path),
+        )
+
+    prompt = final_invoke.call_args.args[0]
+    assert final.result == "PASS"
+    assert prompt.count("publication restart passed") == 1
+    assert "test_publication_restart@head-a" in prompt
+    assert "Does offer recovery preserve the reservation?" in prompt
+    assert "offer recovery lost the reservation" in prompt
+    assert '"observed_head_sha": "head-a"' in prompt
+    assert '"observed_head_sha": "head-b"' in prompt
+    assert '"observed_base_sha": "base-a"' in prompt
+    assert '"validation_snapshot": "snapshot-a"' in prompt
