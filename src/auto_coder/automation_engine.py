@@ -2360,6 +2360,13 @@ class AutomationEngine:
         else:
             store.capture_submission(number, body, source)
 
+    def mark_issue_objective_submission_pending(self, repo_name: str, snapshot: Dict[str, Any], source_identity: str) -> None:
+        """Persist readiness intake without claiming that its actor approved text."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        self._get_specification_validator(repo_name).objective_store.mark_submission_pending(number, source_identity)
+
     def require_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> None:
         """Require intake evidence without treating a later dispatch read as submission."""
         number = snapshot.get("number")
@@ -2385,11 +2392,11 @@ class AutomationEngine:
         store = self._get_specification_validator(repo_name).objective_store
         if store.has_confirmed_submission(number):
             return True
+        if store.has_pending_submission(number):
+            return True
         if store.is_legacy_migration_eligible(number):
             return False
-        # Minimal test/local adapters predate attributable webhook intake.  A
-        # production GitHub client must never infer legacy status from absence.
-        return isinstance(self.github, GitHubClient)
+        return False
 
     def _schedule_parent_validations(
         self,

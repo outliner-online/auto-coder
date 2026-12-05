@@ -76,6 +76,9 @@ class MockEngine:
     def capture_confirmed_issue_objective(self, repo_name, snapshot, submission_identity, **decision):
         self.confirmed_objective = (repo_name, snapshot, submission_identity, decision)
 
+    def mark_issue_objective_submission_pending(self, repo_name, snapshot, source_identity):
+        self.pending_objective = (repo_name, snapshot, source_identity)
+
 
 @patch("src.auto_coder.webhook_server.init_dashboard")
 def test_real_ci_webhook_route_waits_for_merge_authority_boundary(mock_init_dashboard):
@@ -401,6 +404,11 @@ def test_readiness_webhook_captures_submitted_revision_before_handoff(mock_init_
             "preflight_identity": "objective-preflight:issue-id=9001:updated-at=2026-12-04T10:00:00Z",
         },
     )
+    assert engine.pending_objective == (
+        "owner/repo",
+        submitted,
+        "github-webhook:ready-a:issues:labeled:implementation-ready",
+    )
     assert engine.invalidations == [("owner/repo", "dependency", 1, "ready-a", "issues", "labeled"), ("owner/repo", "issue", 43, "ready-a", "issues", "labeled")]
 
 
@@ -442,6 +450,7 @@ def test_readiness_webhook_without_owner_approval_never_confirms(mock_init_dashb
     assert response.status_code == 200
     store = engine._get_specification_validator("owner/repo").objective_store
     assert store.has_confirmed_submission(44) is False
+    assert store.has_pending_submission(44) is True
     github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=payload["issue"])
     github.get_direct_sub_issues_strict = MagicMock(return_value=[])
     github.get_parent_issue_details_strict = MagicMock(return_value=None)

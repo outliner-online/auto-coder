@@ -244,6 +244,38 @@ class ObjectiveAnchorStore:
                     self._write(state)
         return self.capture(issue_number, submitted_body, source_identity)
 
+    def mark_submission_pending(self, issue_number: int, source_identity: str) -> None:
+        """Record that readiness intake occurred without asserting owner approval."""
+        if not source_identity.strip():
+            raise ValueError("Objective pending source identity is required")
+        key = str(issue_number)
+        with self._locked():
+            state = self._read()
+            raw = state.get(key)
+            if raw is not None and not isinstance(raw, dict):
+                raise ValueError(f"Invalid individual-review history for Issue #{issue_number}")
+            record = raw if isinstance(raw, dict) else {}
+            pending = record.setdefault("objective_submission_pending", [])
+            if not isinstance(pending, list):
+                raise ValueError(f"Invalid pending Objective submissions for Issue #{issue_number}")
+            if source_identity not in pending:
+                pending.append(source_identity)
+                state[key] = record
+                self._write(state)
+
+    def has_pending_submission(self, issue_number: int) -> bool:
+        """Return whether readiness intake requires attributable confirmation."""
+        with self._locked():
+            raw = self._read().get(str(issue_number))
+            if not isinstance(raw, dict):
+                return False
+            pending = raw.get("objective_submission_pending")
+            if pending is None:
+                return False
+            if not isinstance(pending, list):
+                raise ValueError(f"Invalid pending Objective submissions for Issue #{issue_number}")
+            return bool(pending)
+
     def require_confirmed_submission(self, issue_number: int, current_body: str) -> ObjectiveAnchor:
         """Return submission evidence without adopting the mutable current body."""
         current = extract_objective(current_body)

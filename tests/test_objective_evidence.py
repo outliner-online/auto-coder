@@ -343,9 +343,19 @@ def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, 
     github = GitHubClient("test-token")
     engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
     objective_store = engine._get_specification_validator("owner/repo").objective_store
+    write = objective_store._write
+    write_calls = 0
+
+    def fail_confirmed_write(state):
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 2:
+            raise OSError("disk unavailable")
+        write(state)
+
     with patch("auto_coder.webhook_server.init_dashboard"):
         app = create_app(engine, "owner/repo")
-    with patch.object(objective_store, "_write", side_effect=OSError("disk unavailable")):
+    with patch.object(objective_store, "_write", side_effect=fail_confirmed_write):
         with TestClient(app) as client:
             response = client.post(
                 "/hooks/github",
@@ -377,6 +387,7 @@ def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, 
     assert result.target_outcome == ExplicitTargetOutcome.DEFERRED
     assert result.actions == ["Deferred - confirmed Objective submission requires owner decision"]
     assert objective_store.has_confirmed_submission(85) is False
+    assert objective_store.has_pending_submission(85) is True
     assert objective_store.is_legacy_migration_eligible(85) is False
     draft.assert_not_called()
 

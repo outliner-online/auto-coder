@@ -314,6 +314,13 @@ async def process_github_payload(
     readiness_submission = event_type == "issues" and action == "labeled" and isinstance(changed_label, Mapping) and changed_label.get("name") == "implementation-ready"
     submitted_issue = payload.get("issue")
     submitter_identity = _objective_submitter_identity(engine, payload) if readiness_submission else None
+    if readiness_submission and isinstance(submitted_issue, dict):
+        pending_identity = f"github-webhook:{delivery_id}:issues:labeled:implementation-ready"
+        try:
+            await asyncio.to_thread(engine.mark_issue_objective_submission_pending, repo_name, submitted_issue, pending_identity)
+        except (OSError, ValueError) as exc:
+            logger.error("Failed pending Objective intake repository={} delivery={}: {}", repo_name, delivery_id, exc)
+            raise HTTPException(status_code=503, detail="Pending Objective submission persistence failed") from exc
     if readiness_submission and isinstance(submitted_issue, dict) and submitter_identity is not None:
         issue_id = submitted_issue.get("id")
         updated_at = submitted_issue.get("updated_at")

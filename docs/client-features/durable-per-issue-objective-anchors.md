@@ -14,7 +14,9 @@ the readiness-label webhook at intake, before the asynchronous invalidation
 handoff or validation work is scheduled. The signed delivery must identify the
 allowlisted Issue author as both the Issue owner and the actor applying readiness;
 a collaborator's label change remains pending rather than confirming the current
-body. A later dispatch snapshot is never promoted to submission evidence. Once readiness intake has identified a new
+body. Readiness intake first persists that pending state independently of owner
+confirmation, so polling can distinguish a new unconfirmed submission from work
+with no intake record. A later dispatch snapshot is never promoted to submission evidence. Once readiness intake has identified a new
 submission, missing member evidence (including a child without its own confirmed
 revision) defers for owner confirmation; pre-intake legacy work retains the
 existing first-valid-baseline migration only when its durable history positively
