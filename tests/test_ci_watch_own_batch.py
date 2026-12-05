@@ -18,7 +18,7 @@ PR = 6060
 
 
 def deliver(queue, name, now, head="head", number=PR, attempt=1):
-    return queue.accept_ci_delivery(CIWebhookDelivery(REPO, name, "workflow_run", "completed", (number,), head, run_id="run", run_attempt=attempt), now=now)
+    return queue.accept_ci_delivery(CIWebhookDelivery(REPO, name, "workflow_run", "completed", () if number is None else (number,), head, run_id="run", run_attempt=attempt), now=now)
 
 
 def seeded(path, deadline=200):
@@ -35,7 +35,8 @@ def deadline(queue):
     return queue._connection.execute("SELECT next_reconcile_at FROM ci_watches WHERE pr_number = ?", (PR,)).fetchone()[0]
 
 
-def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("numberless", [False, True])
+def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path, monkeypatch, numberless):
     path = tmp_path / "queue.db"
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(path))
     github = GitHubClient("test-token")
@@ -45,6 +46,12 @@ def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path,
     monkeypatch.setattr(github, "get_pull_request_metadata_strict", lambda *_: metadata.append("read") or data.copy())
     engine = AutomationEngine(github, AutomationConfig())
     engine.invalidations = seeded(path)
+    if numberless:
+        # A recent complete residual lookup must not delay the watched PR.
+        with engine.invalidations._connection:
+            engine.invalidations._connection.execute("INSERT INTO ci_correlation_schedule VALUES (?, ?, 300)", (REPO, "head"))
+    lookups = MagicMock(side_effect=AssertionError("known PR progression must not wait for residual lookup"))
+    monkeypatch.setattr(github, "get_pull_request_numbers_for_commit", lookups)
     adjudication = MagicMock()
     monkeypatch.setattr(engine, "refresh_review_adjudications", adjudication)
     monkeypatch.setattr(engine, "_check_if_pr_merged_or_closed", lambda *_: False)
@@ -62,8 +69,8 @@ def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path,
 
     monkeypatch.setattr("auto_coder.pr_processor._check_github_actions_status", read)
     for i, receipt in enumerate((0, 1, 1.5)):
-        assert deliver(engine.invalidations, str(i), receipt)
-    assert not deliver(engine.invalidations, "2", 1.5)
+        assert deliver(engine.invalidations, str(i), receipt, number=None if numberless else PR)
+    assert not deliver(engine.invalidations, "2", 1.5, number=None if numberless else PR)
 
     async def scenario():
         worker = asyncio.create_task(engine._worker_loop(REPO, 0))
@@ -88,6 +95,10 @@ def test_real_scheduler_receipts_0_1_1point5_only_one_fresh_evaluation(tmp_path,
     assert adjudication.call_count == 1
     downstream.assert_not_called()
     slots.assert_not_called()
+    lookups.assert_not_called()
+    if numberless:
+        assert engine.invalidations._connection.execute("SELECT count(*) FROM ci_webhook_deliveries WHERE correlation_pending = 1").fetchone() == (3,)
+        assert engine.invalidations._connection.execute("SELECT eligible_at FROM ci_correlations").fetchone() == (300,)
     assert engine.invalidations._connection.execute("SELECT count(*) FROM ci_webhook_deliveries").fetchone() == (3,)
     assert engine.invalidations._connection.execute("SELECT observation_epoch FROM ci_watches").fetchone() == (3,)
 

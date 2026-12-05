@@ -4735,3 +4735,35 @@ governor deferral, restart recovery, scoped pagination and malformed responses.
 The numeric-alias cases additionally verify durable completion, original-resource
 request URLs, partial-failure retention, cycle rejection and unfollowed redirects.
 These are controlled transport fixtures, not evidence of live installation grants.
+
+## Proposed 300-second CI residual correlation
+
+Known exact repository/full-head watch targets and directly numbered CI events
+retain their existing PR batch timing. Numberless known wakes are stored in the
+separate provisional relation; ordinary association targets appear only after
+complete API enumeration. Materialization preserves applied provisional wakes,
+and distinct delivery evidence prevents a second normal wake or epoch for them.
+Every original numberless receipt retains its independent residual obligation.
+The owner-selected 300-second residual interval is independent of the unchanged
+300-second PR watchdog. Clean residual scopes do not poll the commit API.
+
+These remain existing pre-entity wakes and pending/complete/superseded correlation
+diagnostics. The strict boundary retains all HTTP delivery/outcome facts; no local
+hint, legacy handoff or residual timer emits a CI verdict, new provider route,
+write permission, processing outcome or event schema. Intake's payload-number log
+meaning is unchanged. Durable ordinary/provisional rows distinguish enumerated
+associations from known wakes; no extra renderer or production trace is required.
+
+Normal exact-#3037 rollback now enumerates both known and secondary targets because
+provisional wakes do not satisfy its ordinary-target anti-join. Re-upgrade derives
+only live pending receipts from the scope count and insertion order, retains
+retry/deadline constraints, and does not revive settled-empty generations. A
+compatibility-only redundant fresh observation cannot replay an external effect;
+the unchanged exact identity/claim gates remain mandatory. Arbitrary destructive
+history/schema rewrites or concurrent old/new controllers are outside this contract.
+
+Run `bash scripts/test.sh tests/test_ci_residual_correlation.py tests/test_ci_watch_own_batch.py tests/test_ci_webhook_intake.py` for signed terminal intake,
+real worker 2s/10s progression, second-page discovery, restart, quota failure,
+supersession, materialization before/after known wake, legacy pending backfill and
+native no-double-rerun proof. The offline actual-old-code handoff probe separately
+verifies #3037 association rows and normal rollback/re-upgrade timing and evidence.
