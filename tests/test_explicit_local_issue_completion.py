@@ -97,7 +97,17 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     assert execution
     identity = IssueAttemptIdentity("owner", "repo", 41, attempt)
     reserved = guard.reserve(identity, CandidateHandoff("codex", "local"))
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, attempt, "codex", "implement", execution)
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        "owner/repo",
+        41,
+        attempt,
+        "codex",
+        "implement",
+        execution,
+        "owner/spec",
+        "planning",
+    )
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted
     # An unrelated earlier job must remain untouched by --only.

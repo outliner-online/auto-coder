@@ -33,6 +33,9 @@ confirmed binding) can authorize confirmation; an unknown outcome remains
 pending and cannot claim a later matching candidate. An unresolved
 specification repository/branch pair blocks publication before PR lookup or
 creation.
+For local work, the resolved pair is retained with the accepted durable job and
+is read from that job again during normal finalization and startup replay. The
+runtime never reconstructs or guesses the pair after a restart.
 
 Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late

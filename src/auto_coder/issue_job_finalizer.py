@@ -286,7 +286,9 @@ class IssueJobFinalizer:
         # immutable publication attempt, so replay and concurrent finalizers
         # converge on this same reservation rather than creating another PR.
         binding_store = self._binding_store(record.repository)
-        if not self._specification_repository or not self._specification_branch:
+        specification_repository = record.specification_repository or self._specification_repository
+        specification_branch = record.specification_branch or self._specification_branch
+        if not specification_repository or not specification_branch:
             return self._pending(
                 claim,
                 "pr_binding",
@@ -302,8 +304,8 @@ class IssueJobFinalizer:
                 members=(record.target_number,),
                 publication_attempt=record.job_id,
                 implementation_repository=record.repository,
-                specification_repository=self._specification_repository,
-                specification_branch=self._specification_branch,
+                specification_repository=specification_repository,
+                specification_branch=specification_branch,
             )
         except ValueError as exc:
             return self._pending(claim, "pr_binding", str(exc), "indeterminate")

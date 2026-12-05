@@ -16,6 +16,7 @@ from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationDefinite
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.issue_processor import _create_pr_for_issue
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrPurpose
 
 from .test_issue_job_workspace import claim, git, repository
 
@@ -31,7 +32,14 @@ def _finalizer(store, slots, lookup_pr, create_pr):
     )
 
 
-def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = False, change: bool = True):
+def _completed_job(
+    tmp_path: Path,
+    number: int = 41,
+    *,
+    tracked_ignored: bool = False,
+    change: bool = True,
+    specification_pair: bool = True,
+):
     source, head = repository(tmp_path)
     if tracked_ignored:
         context = source / ".auto-coder" / "context.md"
@@ -49,7 +57,12 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, number)
+    acquired = claim(
+        store,
+        number,
+        specification_repository="owner/spec" if specification_pair else "",
+        specification_branch="planning" if specification_pair else "",
+    )
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
     assert slots.reserve_new(ImplementationOwner("issue", number))
 
@@ -104,10 +117,17 @@ def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Pa
     def create(record, _summary: str) -> PrCreationEvidence:
         nonlocal creates
         creates += 1
+        reserved = finalizer._binding_store(record.repository).get_active(record.target_number, WorkflowPrPurpose.IMPLEMENTATION)
+        assert reserved.disposition is WorkflowBindingDisposition.RESERVED
+        assert reserved.binding is not None
+        assert (reserved.binding.specification_repository, reserved.binding.specification_branch) == (
+            "owner/spec",
+            "planning",
+        )
         observed[record.work_branch] = _pr_snapshot(91, record.work_branch, record.target_number)
         return PrCreationEvidence("accepted", "provider accepted create", 91)
 
-    finalizer = _finalizer(store, slots, lookup, create)
+    finalizer = IssueJobFinalizer(store, slots, lookup, create)
     result = finalizer.finalize(checkpoint.job_id)
 
     assert result.disposition == "published"
@@ -116,7 +136,7 @@ def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Pa
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit").state == "completed"  # type: ignore[union-attr]
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "push").state == "completed"  # type: ignore[union-attr]
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").evidence == "91"  # type: ignore[union-attr]
-    retained_binding = _finalizer(store, slots, lookup, create)._binding_store("owner/repo").get_by_pr(91)
+    retained_binding = IssueJobFinalizer(LocalJobStore(store.path), slots, lookup, create)._binding_store("owner/repo").get_by_pr(91)
     assert retained_binding.binding is not None
     assert (
         retained_binding.binding.implementation_repository,
@@ -127,14 +147,14 @@ def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Pa
     assert git(remote, "rev-parse", "issue-41") == git(checkpoint.workspace, "rev-parse", "HEAD")
     assert finalizer.resume_all("owner/repo") == ()
     shutil.rmtree(checkpoint.workspace)
-    replay = finalizer.finalize(checkpoint.job_id)
+    replay = IssueJobFinalizer(LocalJobStore(store.path), slots, lookup, create).finalize(checkpoint.job_id)
     assert replay.disposition == "published"
     assert replay.pr_number == 91
     assert creates == 1
 
 
 def test_missing_specification_pair_blocks_before_pr_publication(tmp_path: Path, _use_real_commands) -> None:
-    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 54)
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 54, specification_pair=False)
     lookups = 0
     creates = 0
 

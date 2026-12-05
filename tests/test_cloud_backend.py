@@ -272,6 +272,8 @@ class TestNonDifficultCloudIssueRouting:
                     "state": "open",
                     "labels": [{"name": "bug"}] if mapped_label else [],
                     "user": {"login": "allowed"},
+                    "specification_repository": "owner/spec",
+                    "specification_branch": "planning",
                 },
                 config,
                 MagicMock(),
@@ -287,6 +289,10 @@ class TestNonDifficultCloudIssueRouting:
         assert accepted.state is LocalJobState.PENDING
         assert accepted.upstream_attempt == "4"
         assert accepted.backend_name == "local-team"
+        assert (accepted.specification_repository, accepted.specification_branch) == (
+            "owner/spec",
+            "planning",
+        )
         assert contract in accepted.invocation_input
         assert parent in accepted.invocation_input
         assert "ACTION_SUMMARY: <brief description of implementation and verification>" in accepted.invocation_input
