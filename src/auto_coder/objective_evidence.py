@@ -265,6 +265,26 @@ class ObjectiveAnchorStore:
                 raise ValueError(f"Invalid confirmed Objective submission for Issue #{issue_number}")
             return ObjectiveAnchor(issue_number, "ANCHORED", original, source, current)
 
+    def has_confirmed_submission(self, issue_number: int) -> bool:
+        """Report whether intake recorded attributable submission evidence."""
+        with self._locked():
+            raw = self._read().get(str(issue_number))
+            if raw is None:
+                return False
+            if not isinstance(raw, dict):
+                raise ValueError(f"Invalid individual-review history for Issue #{issue_number}")
+            saved = raw.get("objective_anchor")
+            if saved is None:
+                return False
+            if not isinstance(saved, dict):
+                raise ValueError(f"Invalid Objective anchor for Issue #{issue_number}")
+            sources = saved.get("submission_sources")
+            if sources is None:
+                return False
+            if not isinstance(sources, list):
+                raise ValueError(f"Invalid Objective submission sources for Issue #{issue_number}")
+            return bool(sources)
+
     def confirm_replacement(
         self,
         issue_number: int,

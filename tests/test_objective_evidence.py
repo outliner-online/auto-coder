@@ -223,6 +223,7 @@ def test_equal_submission_promotes_legacy_observation_provenance(tmp_path):
     path = tmp_path / "anchors.json"
     store = ObjectiveAnchorStore("owner/repo", path)
     store.capture(82, body("Same purpose"), "individual-current-snapshot:v1")
+    assert store.has_confirmed_submission(82) is False
 
     with pytest.raises(ValueError, match="unavailable for Issue #82"):
         store.require_confirmed_submission(82, body("Same purpose"))
@@ -232,6 +233,7 @@ def test_equal_submission_promotes_legacy_observation_provenance(tmp_path):
         "github-webhook:ready-82:issues:labeled:implementation-ready",
     )
     store.capture_submission(82, body("Same purpose"), submitted_source)
+    assert store.has_confirmed_submission(82) is True
 
     reopened = ObjectiveAnchorStore("owner/repo", path)
     confirmed = reopened.require_confirmed_submission(82, body("Same purpose"))

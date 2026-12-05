@@ -2355,6 +2355,13 @@ class AutomationEngine:
             str(snapshot.get("body") or ""),
         )
 
+    def has_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> bool:
+        """Return whether this Issue belongs to a captured readiness submission."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        return self._get_specification_validator(repo_name).objective_store.has_confirmed_submission(number)
+
     def _schedule_parent_validations(
         self,
         repo_name: str,
@@ -2370,8 +2377,9 @@ class AutomationEngine:
         """
         parent, children = authoritative_set
         parent_number = int(parent["number"])
-        for member in (parent, *children):
-            self.require_confirmed_issue_objective(repo_name, member)
+        if self.has_confirmed_issue_objective(repo_name, parent):
+            for member in (parent, *children):
+                self.require_confirmed_issue_objective(repo_name, member)
         if isinstance(self.github, GitHubClient):
             waiting = False
             for member in [parent, *children]:
@@ -7372,7 +7380,7 @@ class AutomationEngine:
                 _record_issue_stage_result(item_number, "issue.readiness-admission", f"issue#{item_number} readiness admission", Outcome.SKIPPED, {"reason": result.actions[0]})
                 return result
 
-            if independently_ready:
+            if independently_ready and self.has_confirmed_issue_objective(repo_name, current_issue):
                 try:
                     self.require_confirmed_issue_objective(repo_name, current_issue)
                 except (OSError, ValueError) as exc:
@@ -7387,15 +7395,16 @@ class AutomationEngine:
                 parent_snapshot, child_snapshots = authoritative_set
                 # Every member needs its own intake evidence before a validation
                 # job can draft, summarize, or correct its text.
-                try:
-                    for member in (parent_snapshot, *child_snapshots):
-                        self.require_confirmed_issue_objective(repo_name, member)
-                except (OSError, ValueError) as exc:
-                    result.error = f"Confirmed Objective submission is unavailable: {exc}"
-                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                    result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
-                    result.refill_retry_required = True
-                    return result
+                if self.has_confirmed_issue_objective(repo_name, parent_snapshot):
+                    try:
+                        for member in (parent_snapshot, *child_snapshots):
+                            self.require_confirmed_issue_objective(repo_name, member)
+                    except (OSError, ValueError) as exc:
+                        result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                        result.refill_retry_required = True
+                        return result
                 if self._defer_initial_issue_stabilization(repo_name, parent_snapshot):
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.actions = ["Deferred - readiness submission is in its initial stabilization window"]
