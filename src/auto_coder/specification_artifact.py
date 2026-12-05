@@ -71,7 +71,7 @@ def _failure(reference: SpecificationArtifactReference, cause: SpecificationArti
 
 
 def _git(repository_path: Path, *arguments: str) -> subprocess.CompletedProcess[bytes]:
-    command = ["git", *arguments]
+    command = ["git", "--no-replace-objects", *arguments]
     try:
         return subprocess.run(command, cwd=repository_path, capture_output=True, check=False)
     except OSError as exc:

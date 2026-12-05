@@ -57,6 +57,20 @@ def test_reads_exact_old_revision_after_dirty_change_and_deletion(tmp_path: Path
     assert deleted.cause == "artifact_missing"
 
 
+def test_reads_original_commit_despite_git_replacement(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    original_text = "## Requirements\nREQ-001: Original.\n"
+    original = commit_spec(repository, original_text, "original")
+    replacement = commit_spec(repository, "## Requirements\nREQ-001: Replacement.\n", "replacement")
+    git(repository, "replace", original, replacement)
+
+    result = read_specification_artifact(repository, "owner/project", reference(original))
+    assert isinstance(result, SpecificationArtifactSuccess)
+    assert result.reference == reference(original)
+    assert result.text == original_text
+    assert [(item.requirement_id, item.text) for item in result.manifest.requirements] == [("REQ-001", "Original.")]
+
+
 def test_rejects_cross_repository_path_floating_and_unknown_references(tmp_path: Path):
     repository = make_repository(tmp_path / "one")
     commit = commit_spec(repository, "## Requirements\nREQ-001: Exact.\n", "contract")
