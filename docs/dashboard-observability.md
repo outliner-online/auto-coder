@@ -1,5 +1,12 @@
 # Dashboard observability verification
 
+Observation-sized adversarial-review progress is durable controller input but
+does not add a dashboard event or change the existing
+`pr.adversarial-validation` outcome. Accepted facts are projected into the next
+ordinary review across provider-session changes; requirement coverage, findings,
+effective verdicts, and merge events remain the observable authorities. Focused
+codec/store coverage lives in `tests/test_requirement_observation_progress.py`.
+
 Adversarial native tests and temporary programs retain one metadata-only
 `verification_execution` receipt. Existing `pr.adversarial-validation` stage
 events now include explicit started/completed facts, actual exit status,

@@ -43,7 +43,7 @@ from .prompt_loader import render_prompt
 from .requirement_contract import build_normative_issue_manifest, is_explicit_test_deliverable
 from .review_capture import validation_evidence
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
-from .reviewer_session_registry import RecoveredFileEvidence, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
+from .reviewer_session_registry import RecoveredFileEvidence, RequirementObservation, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
 from .security_utils import redact_string
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient, PartialPRChangedFilesError
@@ -450,6 +450,58 @@ class RequirementCoverageEntry:
     evidence: str = ""
 
 
+def _observation_identity(requirement_id: str, scope: str) -> str:
+    """Derive an identity from the obligation boundary, not reviewer wording."""
+    normalized_scope = " ".join(scope.casefold().split())
+    digest = hashlib.sha256(f"{requirement_id}\0{normalized_scope}".encode()).hexdigest()[:20]
+    return f"obs_{digest}"
+
+
+def _bind_requirement_observations(
+    observations: Sequence[RequirementObservation],
+    requirements: Sequence[IssueRequirement],
+    *,
+    head_sha: str,
+    base_sha: str,
+    validation_snapshot: str,
+    manifest_identity: str,
+    provenance: str,
+) -> Optional[str]:
+    """Bind model evidence to controller inputs or return its admission error."""
+    manifest = {entry.requirement_id: entry.text for entry in requirements}
+    for observation in observations:
+        authoritative_text = manifest.get(observation.requirement_id)
+        if authoritative_text is None:
+            return f"unknown observation requirement {observation.requirement_id}"
+        if observation.requirement_text != authoritative_text:
+            return f"observation {observation.observation_id} does not quote its authoritative requirement text exactly"
+        observation.observed_head_sha = head_sha
+        observation.observed_base_sha = base_sha
+        observation.validation_snapshot = validation_snapshot
+        observation.requirement_manifest_identity = manifest_identity
+        observation.provenance = provenance
+    return None
+
+
+def _merge_requirement_observations(*groups: Sequence[RequirementObservation]) -> List[RequirementObservation]:
+    """Union independently sourced facts without last-writer-wins replacement."""
+    merged: List[RequirementObservation] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+    for group in groups:
+        for observation in group:
+            key = (
+                observation.observation_id,
+                observation.observed_head_sha,
+                observation.outcome,
+                observation.evidence_source,
+                observation.evidence,
+            )
+            if key not in seen:
+                seen.add(key)
+                merged.append(observation)
+    return merged
+
+
 @dataclass
 class EvidenceRecoveryEntry:
     """Independent attempt to recover initially absent validator evidence."""
@@ -547,6 +599,7 @@ class AdversarialValidationResult:
     diagnostic_category: Optional[str] = None
     diagnostic_reason: Optional[str] = None
     requirement_coverage: List[RequirementCoverageEntry] = field(default_factory=list)
+    requirement_observations: List[RequirementObservation] = field(default_factory=list)
     evidence_recovery: List[EvidenceRecoveryEntry] = field(default_factory=list)
     decision_critical_evidence_gaps: List[DecisionCriticalEvidenceGap] = field(default_factory=list)
     specification_gaps: List[SpecificationGap] = field(default_factory=list)
@@ -2049,6 +2102,54 @@ def parse_adversarial_validation_response(
                         )
                     )
 
+                raw_observations = parsed.get("requirement_observations", [])
+                if not isinstance(raw_observations, list):
+                    return _parse_error(raw_response, "schema_error", "Malformed requirement observations", "requirement_observations must be a list")
+                requirement_observations: List[RequirementObservation] = []
+                seen_observation_ids: set[str] = set()
+                valid_observation_outcomes = {"ESTABLISHED", "PARTIAL", "UNINSPECTED", "UNDECIDED", "VIOLATED"}
+                for item in raw_observations:
+                    if not isinstance(item, dict):
+                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "requirement observation entries must be objects")
+                    requirement_id = str(item.get("requirement_id", "")).strip()
+                    requirement_text = str(item.get("requirement_text", "")).strip()
+                    scope = str(item.get("scope", "")).strip()
+                    outcome = str(item.get("outcome", "")).strip().upper()
+                    evidence = str(item.get("evidence", "")).strip()
+                    evidence_source = str(item.get("evidence_source", "")).strip()
+                    remaining_question = str(item.get("remaining_question", "")).strip()
+                    limiting_condition = str(item.get("limiting_condition", "")).strip()
+                    carry_forward_basis = str(item.get("carry_forward_basis", "")).strip()
+                    observation_id = _observation_identity(requirement_id, scope)
+                    supplied_id = str(item.get("observation_id", "")).strip()
+                    if (
+                        not requirement_id
+                        or not requirement_text
+                        or not scope
+                        or outcome not in valid_observation_outcomes
+                        or (outcome != "UNINSPECTED" and (not evidence or not evidence_source))
+                        or (outcome in {"PARTIAL", "UNDECIDED"} and not remaining_question)
+                        or (supplied_id and supplied_id != observation_id)
+                    ):
+                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a stable scope-derived identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
+                    if observation_id in seen_observation_ids:
+                        return _parse_error(raw_response, "schema_error", "Duplicate requirement observation", f"observation {observation_id} appears more than once")
+                    seen_observation_ids.add(observation_id)
+                    requirement_observations.append(
+                        RequirementObservation(
+                            observation_id=observation_id,
+                            requirement_id=requirement_id,
+                            requirement_text=requirement_text,
+                            scope=scope,
+                            outcome=outcome,
+                            evidence=evidence,
+                            evidence_source=evidence_source,
+                            remaining_question=remaining_question,
+                            limiting_condition=limiting_condition,
+                            carry_forward_basis=carry_forward_basis,
+                        )
+                    )
+
                 raw_recovery = parsed.get("evidence_recovery", [])
                 if not isinstance(raw_recovery, list) or len(raw_recovery) > ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET:
                     return _parse_error(raw_response, "schema_error", "Malformed evidence recovery report", f"evidence_recovery must contain at most {ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET} entries")
@@ -2296,6 +2397,7 @@ def parse_adversarial_validation_response(
                     dynamic_check_requested=dynamic_check,
                     verification_probe=probe,
                     requirement_coverage=requirement_coverage,
+                    requirement_observations=requirement_observations,
                     evidence_recovery=evidence_recovery,
                     decision_critical_evidence_gaps=decision_gaps,
                     specification_gaps=specification_gaps,
@@ -4429,6 +4531,8 @@ def run_adversarial_validation(
             "(Unverified path metadata unavailable)",
         )
     registry = session_registry or ReviewerSessionRegistry()
+    retained_observations = _merge_requirement_observations(*(session.requirement_observations for session in registry.sessions_for_pr(repo_name, pr_number)))
+    retained_observation_projection = json.dumps([asdict(observation) for observation in retained_observations], indent=2, sort_keys=True) if retained_observations else "(No accepted observation-level evidence has been recorded for this PR.)"
 
     def manager_identity() -> tuple[str, str, str]:
         identity = backend_manager.get_current_backend_identity()
@@ -4526,6 +4630,7 @@ def run_adversarial_validation(
         claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
         ordinary_requirement_ids=json.dumps([requirement.requirement_id for requirement in context.issue_requirements]),
         prior_test_oracle_gaps=prior_test_oracle_gaps,
+        prior_requirement_observations=retained_observation_projection,
         accepted_strong_findings=render_accepted_findings(accepted_projection),
         correction_references=json.dumps({"context_fingerprint": context.correction_reference_context.fingerprint, **asdict(context.correction_reference_context)}, indent=2) if context.correction_reference_context is not None else "null",
         ci_execution_evidence=current_ci_review_evidence(),
@@ -5258,6 +5363,20 @@ def run_adversarial_validation(
         validation_evidence.observe_coverage_check_end(terminal_check, result.result, result.diagnostic_category, result.diagnostic_reason)
     elif not result.is_exhausted:
         result = _apply_coverage_and_verdict_precedence(result, context)
+    observation_admission_error = _bind_requirement_observations(
+        result.requirement_observations,
+        context.issue_requirements,
+        head_sha=head_sha,
+        base_sha=projection_target.base_sha,
+        validation_snapshot=context.validation_snapshot,
+        manifest_identity=context.requirement_manifest_identity,
+        provenance=reviewer_provenance,
+    )
+    if observation_admission_error is not None:
+        result.result = "ERROR"
+        result.diagnostic_category = "requirement_observation_admission_failed"
+        result.diagnostic_reason = observation_admission_error
+        result.requirement_observations = []
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
@@ -5269,9 +5388,10 @@ def run_adversarial_validation(
         persisted_session_id = provider_session_id if isinstance(provider_session_id, str) and provider_session_id else stored_session.session_id if stored_session else ""
     else:
         persisted_session_id = provider_session_id if isinstance(provider_session_id, str) and provider_session_id else ""
-    if used_backend and persisted_session_id:
+    if used_backend:
         incomplete_lifecycle_diagnostics = {"incomplete_evidence_coverage", "incomplete_requirement_coverage"}
         lifecycle_completed = result.result in {"PASS", "NEEDS_FIX", "NEEDS_TESTS"} and result.diagnostic_category not in incomplete_lifecycle_diagnostics
+        accepted_observations = result.requirement_observations if lifecycle_completed else []
         # A proven exact-thread closure is authoritative for that gap even
         # when an unrelated gate (for example change provenance) keeps the
         # overall verdict inconclusive. Persist the semantic transition before
@@ -5304,6 +5424,7 @@ def run_adversarial_validation(
             evidence_head_sha=head_sha,
             evidence_validation_snapshot=context.validation_snapshot,
             recovered_file_evidence=_build_recovery_ledger(result, effective_stored_session, context, head_sha),
+            requirement_observations=_merge_requirement_observations(retained_observations, accepted_observations),
         )
         result.reviewer_session_checkpoint = checkpoint
         result.reviewer_session_registry = registry
