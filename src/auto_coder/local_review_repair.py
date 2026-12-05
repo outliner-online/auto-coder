@@ -340,14 +340,19 @@ class LocalReviewRepairStore:
 
     def _recover_dead_owners(self, connection: sqlite3.Connection, request: LocalReviewRepairRequest) -> None:
         rows = connection.execute(
-            "SELECT attempt_id, owner_pid, owner_boot_id, owner_start_ticks, workspace_path, head_sha, pre_push_evidence_json " "FROM local_review_repair_attempts WHERE repository=? AND pr_number=? AND phase='executing'",
+            "SELECT attempt_id, owner_pid, owner_boot_id, owner_start_ticks, workspace_path, head_sha, pre_push_evidence_json, feedback_json, publication_send_state " "FROM local_review_repair_attempts WHERE repository=? AND pr_number=? AND phase='executing'",
             (request.repository, request.pr_number),
         ).fetchall()
-        for attempt_id, pid, boot_id, start_ticks, workspace, head_sha, pre_push_evidence_json in rows:
+        for attempt_id, pid, boot_id, start_ticks, workspace, head_sha, pre_push_evidence_json, feedback_json, send_state in rows:
             # Legacy or unavailable ownership evidence cannot prove an exit.
             if pid is None or not boot_id or start_ticks is None:
                 continue
             if not process_is_dead(ProcessIdentity(pid, boot_id, start_ticks), read_process_identity(pid)):
+                continue
+            if send_state != "not_entered" and any(identity.startswith("review-output:") for identity in json.loads(feedback_json)):
+                # A dead process alone cannot prove whether an old sender reached Git.
+                # Preserve its timestamps and candidate evidence for read-only reconciliation.
+                connection.execute("UPDATE local_review_repair_attempts SET phase='indeterminate' WHERE repository=? AND pr_number=? AND attempt_id=? AND phase='executing'", (request.repository, request.pr_number, attempt_id))
                 continue
             # Captured settled output remains recovery work even when the owner
             # exited before recording its final local failure disposition.
@@ -445,14 +450,21 @@ class LocalReviewRepairStore:
         with self._connect() as connection:
             return self._get_record(connection, request, attempt_id or request.attempt_id)
 
-    def retire_unsent_review_output(self, request: LocalReviewRepairRequest, record: LocalReviewRepairRecord) -> bool:
+    def retire_unsent_review_output(self, request: LocalReviewRepairRequest, record: LocalReviewRepairRecord, *, legacy_root: Optional[Path] = None) -> bool:
         """Fence a settled legacy review attempt that durably never entered a push."""
-        if not is_reviewer_output(record) or record.publication_send_state != "not_entered" or record.phase not in {"indeterminate", "publication_pending"}:
+        if not is_reviewer_output(record) or record.phase not in {"indeterminate", "publication_pending"}:
             return False
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._get_record(connection, request, record.attempt_id) != record:
                 return False
+            if record.publication_send_state != "not_entered":
+                if legacy_root is None or record.publication_send_state != "unknown" or record.phase != "indeterminate" or record.result_sha or record.publication_started:
+                    return False
+                from .review_supersession import legacy_pre_push_is_proven
+
+                if not legacy_pre_push_is_proven(request, record, legacy_root):
+                    return False
             connection.execute(
                 "UPDATE local_review_repair_attempts SET phase='review_output_retired', updated_at=? WHERE repository=? AND pr_number=? AND attempt_id=?",
                 (time.time(), request.repository, request.pr_number, record.attempt_id),

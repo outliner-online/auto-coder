@@ -154,3 +154,48 @@ def test_implementer_can_publish_own_fix(repository, tmp_path):
     result = execute_local_review_repair(request, store=store, executor=executor, root=root)
     assert result.phase == "awaiting_validation" and result.published
     assert _git(remote, "show", "refs/heads/review-head:source.py") == "value = 2"
+
+
+@pytest.mark.parametrize("evidence", ["settled", "changed-after-failure", "candidate-in-reflog", "unavailable", "push-started"])
+def test_unmarked_indeterminate_requires_positive_pre_push_proof(legacy, tmp_path, monkeypatch, evidence):
+    root, remote, request, store, claim = legacy
+    workspace = tmp_path / "auto_coder_review_42_legacy"
+    _git(root, "worktree", "add", "--detach", str(workspace), request.head_sha)
+    assert store.transition(request, claim, "executing", workspace_path=str(workspace))
+    assert store.mark_invocation_entered(request, claim)
+    (workspace / "source.py").write_text("value = 'old edit'\n", encoding="utf-8")
+    _git(workspace, "add", "source.py")
+    if evidence == "candidate-in-reflog":
+        _git(workspace, "commit", "-m", "Temporary old candidate")
+        _git(workspace, "reset", "--soft", request.head_sha)
+    assert store.transition(request, claim, "indeterminate", reason="old commit failure", workspace_path=str(workspace))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE local_review_repair_attempts SET publication_send_state='unknown', publication_started=? WHERE attempt_id=?", (int(evidence == "push-started"), request.attempt_id))
+    if evidence == "changed-after-failure":
+        (workspace / "source.py").write_text("value = 3\n", encoding="utf-8")
+    if evidence == "unavailable":
+        _git(root, "worktree", "remove", "--force", str(workspace))
+
+    before = store.get(request)
+    _forbid_writes(monkeypatch)
+    outcome = _resume(root, LocalReviewRepairStore(store.path))
+    if evidence == "settled":
+        assert outcome.phase == "review_output_retired"
+        assert _resume(root, store) is None
+    else:
+        assert outcome.phase == "indeterminate"
+        assert store.get(request) == before
+    assert not outcome.published
+    assert _git(remote, "rev-parse", "refs/heads/review-head") == request.head_sha
+
+
+def test_dead_unmarked_reviewer_with_missing_workspace_stays_unresolved(legacy, monkeypatch):
+    root, remote, request, store, _claim = legacy
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE local_review_repair_attempts SET publication_send_state='unknown' WHERE attempt_id=?", (request.attempt_id,))
+    monkeypatch.setattr(local_review_repair, "process_is_dead", lambda *_: True)
+    _forbid_writes(monkeypatch)
+    before = store.get(request)
+    assert _resume(root, store).phase == "indeterminate"
+    assert store.get(request) == replace(before, phase="indeterminate")
+    assert _git(remote, "rev-parse", "refs/heads/review-head") == request.head_sha

@@ -134,10 +134,13 @@ def resume_pending_review_publication(
     record = store.get_unfinished(lookup, feedback_prefix=REVIEW_OUTPUT_PREFIX)
     if record is None:
         return None
-    if record.publication_send_state == "not_entered" and record.phase in {"publication_pending", "indeterminate"}:
-        if store.retire_unsent_review_output(lookup, record):
+    unmarked = record.publication_send_state == "unknown" and record.phase == "indeterminate" and not record.publication_started and not record.result_sha
+    if unmarked or (record.publication_send_state == "not_entered" and record.phase in {"publication_pending", "indeterminate"}):
+        request = LocalReviewRepairRequest(repository, pr_number, repository, record.head_ref, record.head_sha, record.feedback_identities, "", expected_push_url=record.expected_push_url)
+        legacy_root = Path(root() if callable(root) else root).resolve() if unmarked else None
+        if store.retire_unsent_review_output(request, record, legacy_root=legacy_root):
             return LocalReviewRepairOutcome("review_output_retired", "Unsent reviewer edits retired; evaluate the current PR head independently")
-        return LocalReviewRepairOutcome("indeterminate", "Reviewer output changed before retirement; reconciliation is required")
+        return LocalReviewRepairOutcome("indeterminate", "Pre-push evidence is missing or changed; reviewer output requires reconciliation")
     if record.phase == "executing" or not record.result_sha:
         return LocalReviewRepairOutcome("indeterminate", "Legacy reviewer output has no settled candidate for readback")
     observed = observe_retained_publication(lookup, store, record, Path(root() if callable(root) else root).resolve())
