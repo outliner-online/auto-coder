@@ -11,6 +11,33 @@ from typing import ClassVar, List, Optional
 
 
 @dataclass
+class RequirementObservation:
+    """Accepted, observation-sized review evidence owned by the controller."""
+
+    observation_id: str = ""
+    requirement_id: str = ""
+    requirement_text: str = ""
+    scope: str = ""
+    scope_anchor: str = ""
+    scope_description: str = ""
+    outcome: str = "UNINSPECTED"
+    evidence: str = ""
+    evidence_source: str = ""
+    remaining_question: str = ""
+    limiting_condition: str = ""
+    observed_head_sha: str = ""
+    observed_base_sha: str = ""
+    validation_snapshot: str = ""
+    requirement_manifest_identity: str = ""
+    provenance: str = ""
+    carry_forward_basis: str = ""
+    assessment_head_sha: str = ""
+    assessment_base_sha: str = ""
+    assessment_validation_snapshot: str = ""
+    assessment_requirement_manifest_identity: str = ""
+
+
+@dataclass
 class TestOracleGap:
     """Persisted material gap in regression protection for an Issue requirement."""
 
@@ -77,6 +104,7 @@ class ReviewerSession:
     evidence_head_sha: str = ""
     recovered_file_evidence: List[RecoveredFileEvidence] = field(default_factory=list)
     evidence_validation_snapshot: str = ""
+    requirement_observations: List[RequirementObservation] = field(default_factory=list)
 
 
 class ReviewerSessionRegistry:
@@ -125,6 +153,14 @@ class ReviewerSessionRegistry:
                     if not isinstance(raw_entry, dict):
                         return None
                     recovered_evidence.append(RecoveredFileEvidence(**raw_entry))
+                raw_observations = raw.get("requirement_observations", [])
+                if not isinstance(raw_observations, list):
+                    return None
+                observations: List[RequirementObservation] = []
+                for raw_observation in raw_observations:
+                    if not isinstance(raw_observation, dict):
+                        return None
+                    observations.append(RequirementObservation(**raw_observation))
                 return ReviewerSession(
                     repository=str(raw["repository"]),
                     pr_number=stored_pr_number,
@@ -137,6 +173,7 @@ class ReviewerSessionRegistry:
                     evidence_head_sha=str(raw.get("evidence_head_sha", "")),
                     evidence_validation_snapshot=str(raw.get("evidence_validation_snapshot", "")),
                     recovered_file_evidence=recovered_evidence,
+                    requirement_observations=observations,
                 )
             except (KeyError, TypeError, ValueError):
                 return None
@@ -158,11 +195,23 @@ class ReviewerSessionRegistry:
             return sessions
 
     def save(self, session: ReviewerSession) -> None:
-        if not session.session_id:
+        if not session.session_id and not session.requirement_observations and not session.test_oracle_gaps and not session.recovered_file_evidence:
             return
         with self._lock:
             data = self._load()
-            data[self._key(session.repository, session.pr_number, session.backend_name, session.backend_type, session.model_name)] = asdict(session)
+            key = self._key(session.repository, session.pr_number, session.backend_name, session.backend_type, session.model_name)
+            previous = self.get(session.repository, session.pr_number, session.backend_name, session.backend_type, session.model_name)
+            record = asdict(session)
+            observations = []
+            seen = set()
+            for observation in (previous.requirement_observations if previous else []) + session.requirement_observations:
+                item = asdict(observation)
+                identity = tuple((name, value) for name, value in item.items() if name != "provenance")
+                if identity not in seen:
+                    seen.add(identity)
+                    observations.append(item)
+            record["requirement_observations"] = observations
+            data[key] = record
             self._write(data)
 
     def _write(self, data: dict[str, dict[str, object]]) -> None:
