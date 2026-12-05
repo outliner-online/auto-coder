@@ -1013,8 +1013,7 @@ def _dispatch_issue_candidates(
         identity = IssueAttemptIdentity(owner, repository, issue_number, str(attempt))
 
     issue_body = issue_data.get("body")
-    labels = filter_legacy_auto_coder_label(issue_data.get("labels", []))
-    managed_new_work = "implementation-ready" in labels or (isinstance(issue_body, str) and "## Objective" in issue_body and "## Requirements" not in issue_body) or config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None
+    managed_new_work = (isinstance(issue_body, str) and "## Objective" in issue_body and "## Requirements" not in issue_body) or config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None
     specification_pair = None
     if managed_new_work:
         # This is the managed new-work admission boundary. It must never fall

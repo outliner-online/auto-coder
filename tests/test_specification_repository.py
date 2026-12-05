@@ -268,8 +268,7 @@ def test_production_entry_without_configuration_never_reaches_downstream_dispatc
         "owner/app",
         {
             "number": 28,
-            "body": "## Requirements\nREQ-001: Do the work.\n",
-            "labels": [{"name": "implementation-ready"}],
+            "body": "## Objective\n\nDo the work.\n",
         },
         AutomationConfig(repo_name="owner/app"),
         RepositoryClient(),

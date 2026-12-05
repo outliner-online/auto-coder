@@ -153,7 +153,7 @@ class OrdinaryIssueAdapterComposition:
                         request.github_client,
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
-                        specification_pair=pair,
+                        **({"specification_pair": pair} if pair is not None else {}),
                         **({"implementation_slots": request.implementation_slots} if request.implementation_slots is not None else {}),  # type: ignore[arg-type]
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
@@ -166,7 +166,7 @@ class OrdinaryIssueAdapterComposition:
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
                         acceptance_observer=observed_acceptance.append,
-                        specification_pair=pair,
+                        **({"specification_pair": pair} if pair is not None else {}),
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
                 elif backend_type in self._LOCAL_TYPES:
@@ -228,7 +228,7 @@ class OrdinaryIssueAdapterComposition:
                         implementation_slots=request.implementation_slots,
                         implementation_attempt=request.identity.implementation_attempt_id,
                         raise_on_failure=True,
-                        specification_pair=pair,
+                        **({"specification_pair": pair} if pair is not None else {}),
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),
                     )
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)
