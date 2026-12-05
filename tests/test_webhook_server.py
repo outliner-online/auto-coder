@@ -436,6 +436,9 @@ def test_readiness_webhook_without_owner_approval_never_confirms(mock_init_dashb
     store = engine._get_specification_validator("owner/repo").objective_store
     assert store.has_confirmed_submission(44) is False
     assert store.has_pending_submission(44) is True
+    persisted = json.loads(store.path.read_text())["44"]
+    assert "objective_anchor" not in persisted
+    assert persisted["objective_submission_pending"] == ["github-webhook:ready-unapproved:issues:labeled:implementation-ready"]
     github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=payload["issue"])
     github.get_direct_sub_issues_strict = MagicMock(return_value=[])
     github.get_parent_issue_details_strict = MagicMock(return_value=None)

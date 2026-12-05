@@ -149,6 +149,9 @@ def test_fresh_scope_decision_resumes_real_issue_flow_and_fences_old_reply(tmp_p
     w.github.issue["body"] = w.github.issue["body"].replace("Purpose A", "Purpose B")
     selected_b = dict(w.github.issue)
     assert w.ready(delivery="conflicting-ready-b").status_code == 503
+    before_preflight = json.loads(w.store.path.read_text())["71"]
+    assert before_preflight["objective_anchor"]["original_text"] == "Purpose A"
+    assert "objective_scope_preflights" not in before_preflight
     assert w.command("confirm", "scope-b", 199).status_code == 409
     prepared = w.command("preflight", "scope-b", 200)
     receipt = prepared.json()["objective_decision"]
