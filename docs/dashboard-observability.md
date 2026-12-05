@@ -983,18 +983,21 @@ checks that strong roots use the existing reviewer-thread admission path, while
 spoofed authors remain blocked and neither path resolves a thread. This retains
 the existing `pr.review-thread-gate` event schema and unresolved-thread semantics.
 
-GitHub webhook-driven cache eviction and expedited CI watch recheck (PR #2119)
+GitHub webhook-driven cache eviction and durable CI waiting (Issue #1882 REQ-003/004)
 improve the turnaround time from CI completion to validation launch. Upon webhook intake,
 matching HTTP cache entries in Hishel SQLite storage are evicted, CI observation requests
 pass `Cache-Control: no-cache` to prevent reading stale checks, and when PR Actions checks
-are in progress the PR is marked DEFERRED with a 30-second recheck scheduled on its active
-CI watch. This is an admission-timing and cache-invalidation optimization; it introduces
+are in progress the PR is marked DEFERRED while its active CI watch retains the
+300-second fallback from the last reconciliation attempt across restart. Relevant
+webhooks retain their two-second quiet/ten-second maximum coalescing window, and
+explicit operator/retry wakes remain independent. This admission-timing correction introduces
 no new production trace stage, origin, provider route, structured event schema, or dashboard
 projection. The existing PR processing trace reports `PRProcessingOutcome.DEFERRED` with the
 action message "GitHub Actions checks are still in progress for PR #<number>, skipping to next PR".
 Production-boundary tests in `tests/test_gh_cache_eviction.py`, `tests/test_entity_invalidation.py`,
-and `tests/test_pr_processor.py` cover cache eviction, CI watch recheck scheduling, and
-`_handle_pr_merge` behavior; run `bash scripts/test.sh tests/test_gh_cache_eviction.py tests/test_entity_invalidation.py tests/test_pr_processor.py`.
+and `tests/test_pr_processor.py::TestPRMergeChecksInProgress` cover cache eviction,
+durable fallback, coalesced webhook wakes and fresh CI reads at `_handle_pr_merge`;
+run `bash scripts/test.sh tests/test_pr_processor.py::TestPRMergeChecksInProgress tests/test_ci_watch_own_batch.py tests/test_pr_worker_observation_status.py`.
 
 The generation-aware Issue routing store is a pre-worker durability boundary:
 it classifies and orders Review and Implementation lane records but does not yet

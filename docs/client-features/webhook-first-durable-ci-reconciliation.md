@@ -63,7 +63,11 @@ entity path (`/pulls/{n}` and `/issues/{n}`). All CI observation reads send
 `Cache-Control: no-cache` to ensure stale cached check-run or workflow-run status
 is never consumed. When background correlation resolves PR numbers from a commit
 SHA, it advances the active `ci_watches.next_reconcile_at` directly to `eligible_at`
-and evicts the PR's HTTP cache. When a PR evaluation discovers GitHub Actions
-checks are still in progress, it schedules an expedited recheck of the active watch
-in 30 seconds rather than waiting for the 300-second missed-event fallback deadline.
+and evicts the PR's HTTP cache. When a normal PR evaluation waits for CI, it
+retains the active watch's 300-second fallback from the last reconciliation
+attempt, including across restart. Waiting itself does not schedule an earlier
+recurring CI fetch. Relevant webhooks still advance eligibility through the
+two-second quiet/ten-second maximum window; explicit operator actions and pending
+operational retries retain their existing timing. Every eligible reevaluation
+still obtains current CI evidence and passes the existing merge/security gates.
 
