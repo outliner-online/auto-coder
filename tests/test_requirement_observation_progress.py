@@ -105,24 +105,26 @@ def test_stale_checkpoint_cannot_overwrite_independently_accepted_observations(t
 def test_deferred_ordinary_reviews_preserve_both_accepted_results(tmp_path) -> None:
     requirement = IssueRequirement("#3039/REQ-003", "Persist accepted observations.")
     context = AdversarialValidationContext(
-        pr_title="Progress", pr_diff="diff --git a/a.py b/a.py\n+changed = True", all_changed_files=["a.py"],
-        issue_context="Issue #3039", issue_requirements=[requirement], requirement_manifest_mode="explicit",
-        validation_snapshot="snapshot", requirement_manifest_identity="manifest",
+        pr_title="Progress",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot",
+        requirement_manifest_identity="manifest",
     )
     manager = MagicMock()
     manager.get_current_backend_identity.return_value = ("same", "codex", "model")
     manager._last_session_id = "provider"
+    manager.continue_session.return_value = _response([])
     path = tmp_path / "sessions.json"
     pr = {"number": 12, "head": {"sha": "head"}, "base": {"sha": "base"}}
 
     def observation(scope: str) -> dict[str, str]:
-        return {"requirement_id": requirement.requirement_id, "requirement_text": requirement.text,
-                "scope": scope, "outcome": "ESTABLISHED", "evidence": f"evidence for {scope}",
-                "evidence_source": f"test {scope}"}
+        return {"requirement_id": requirement.requirement_id, "requirement_text": requirement.text, "scope": scope, "outcome": "ESTABLISHED", "evidence": f"evidence for {scope}", "evidence_source": f"test {scope}"}
 
-    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch(
-        "auto_coder.adversarial_validator.run_llm_prompt", side_effect=[_response([observation("first")]), _response([observation("second")]), _response([])]
-    ) as invoke:
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=[_response([observation("first")]), _response([observation("second")])]):
         first = run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=ReviewerSessionRegistry(path), defer_session_persistence=True)
         second = run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=ReviewerSessionRegistry(path), defer_session_persistence=True)
         assert first.reviewer_session_checkpoint is not None
@@ -131,7 +133,7 @@ def test_deferred_ordinary_reviews_preserve_both_accepted_results(tmp_path) -> N
         registry.save(second.reviewer_session_checkpoint)
         registry.save(first.reviewer_session_checkpoint)
         run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=ReviewerSessionRegistry(path))
-    prompt = invoke.call_args.args[0]
+    prompt = manager.continue_session.call_args.args[1]
     assert "evidence for first" in prompt
     assert "evidence for second" in prompt
 
