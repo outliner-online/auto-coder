@@ -172,6 +172,8 @@ def test_github_pr_webhook(mock_init_dashboard):
     ("event_type", "payload", "expected_type"),
     [
         ("pull_request", {"action": "synchronize", "pull_request": {"number": 7}}, "pr"),
+        ("pull_request", {"action": "labeled", "label": {"name": "pending"}, "pull_request": {"number": 7}}, "pr"),
+        ("pull_request", {"action": "unlabeled", "label": {"name": "pending"}, "pull_request": {"number": 7}}, "pr"),
         ("pull_request_review_thread", {"action": "resolved", "pull_request": {"number": 8}}, "pr"),
         ("pull_request_review", {"action": "submitted", "pull_request": {"number": 9}}, "pr"),
         ("pull_request_review_comment", {"action": "created", "pull_request": {"number": 10}}, "pr"),

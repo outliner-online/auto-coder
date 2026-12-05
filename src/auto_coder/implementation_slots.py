@@ -93,6 +93,7 @@ class ImplementationOwnerSnapshot:
     admission_established: Optional[bool]
     incarnation: Optional[str] = None
     activity_revision: Optional[int] = None
+    capacity_parked: bool = False
 
     @property
     def owner(self) -> ImplementationOwner:
@@ -441,6 +442,7 @@ class ImplementationSlotRepository:
                 raise ImplementationSlotUnavailable(f"invalid {field}: key does not match kind and number")
 
             emergency = bool(ImplementationSlotRepository._optional_bool(record, "emergency", False, field))
+            parked = bool(ImplementationSlotRepository._optional_bool(record, "capacity_parked", False, field))
             pending = ImplementationSlotRepository._optional_bool(record, "admission_pending", None, field)
             established = ImplementationSlotRepository._optional_bool(record, "admission_established", None, field)
             prs = ImplementationSlotRepository._positive_integer_list(record, "implementation_prs", field)
@@ -452,7 +454,7 @@ class ImplementationSlotRepository:
             activity_revision = record.get("activity_revision")
             if activity_revision is not None and (isinstance(activity_revision, bool) or not isinstance(activity_revision, int) or activity_revision < 0):
                 raise ImplementationSlotUnavailable(f"invalid {field}.activity_revision: expected non-negative integer")
-            if emergency:
+            if emergency and not parked:
                 emergency_usage += 1
                 if emergency_usage > 1:
                     raise ImplementationSlotUnavailable("invalid emergency projection: multiple emergency owners")
@@ -469,10 +471,11 @@ class ImplementationSlotRepository:
                     established,
                     incarnation=incarnation,
                     activity_revision=activity_revision,
+                    capacity_parked=parked,
                 )
             )
         projected.sort(key=lambda value: (value.kind, value.number))
-        normal_usage = len(projected) - emergency_usage
+        normal_usage = sum(not owner.capacity_parked for owner in projected) - emergency_usage
         return tuple(projected), normal_usage, emergency_usage
 
     @staticmethod
@@ -562,7 +565,9 @@ class ImplementationSlotRepository:
         """Return normal slot usage and whether the durable emergency lane is held."""
         normal = 0
         emergency_in_use = False
-        for record in owners.values():
+        for key, record in owners.items():
+            if ImplementationSlotRepository._optional_bool(record, "capacity_parked", False, key):
+                continue
             emergency = record.get("emergency", False)
             if not isinstance(emergency, bool):
                 raise ImplementationSlotUnavailable("Cannot safely parse implementation slot capacity class")
@@ -580,6 +585,18 @@ class ImplementationSlotRepository:
         current = rev if isinstance(rev, int) and not isinstance(rev, bool) else 0
         record["activity_revision"] = current + 1
 
+    def _reacquire_parked_capacity(self, owners: Dict[str, Dict[str, object]], record: Dict[str, object]) -> bool:
+        """Reattach capacity to an existing identity under the store lock."""
+        if not record.get("capacity_parked"):
+            return True
+        normal_usage, _ = self._capacity_usage(owners)
+        if normal_usage >= self.max_implementations:
+            return False
+        record.pop("capacity_parked")
+        record["emergency"] = False
+        self._increment_activity_revision(record)
+        return True
+
     def reserve(self, owner: ImplementationOwner, implementation_pr: Optional[int] = None) -> bool:
         """Reserve *owner* and durably record a PR known to belong to it."""
         if implementation_pr is not None and (owner.kind == "pr" or isinstance(implementation_pr, bool) or not isinstance(implementation_pr, int)):
@@ -587,8 +604,11 @@ class ImplementationSlotRepository:
         with self._state_lock():
             owners = self._read()
             if owner.key in owners:
+                record = owners[owner.key]
+                changed = bool(record.get("capacity_parked"))
+                if not self._reacquire_parked_capacity(owners, record):
+                    return False
                 if implementation_pr is not None:
-                    record = owners[owner.key]
                     known_prs = record.setdefault("implementation_prs", [])
                     if not isinstance(known_prs, list):
                         raise ImplementationSlotUnavailable("Cannot safely parse implementation slot PR membership")
@@ -597,7 +617,9 @@ class ImplementationSlotRepository:
                         if "incarnation" not in record or not record["incarnation"]:
                             record["incarnation"] = uuid.uuid4().hex
                         self._increment_activity_revision(record)
-                        self._write(owners)
+                        changed = True
+                if changed:
+                    self._write(owners)
                 return True
             normal_usage, _ = self._capacity_usage(owners)
             if normal_usage >= self.max_implementations:
@@ -765,6 +787,8 @@ class ImplementationSlotRepository:
             if not isinstance(executions, list) or any(not isinstance(value, dict) or not isinstance(value.get("id"), str) for value in executions):
                 raise ImplementationSlotUnavailable("Cannot safely parse active implementation executions")
             if executions and not bypass_active_execution:
+                return None
+            if not self._reacquire_parked_capacity(owners, record):
                 return None
             known_prs = record.setdefault("implementation_prs", [])
             if not isinstance(known_prs, list):
@@ -969,6 +993,8 @@ class ImplementationSlotRepository:
                 return False
             if any(execution.execution_id == job.implementation_execution_id for key, value in owners.items() for execution in self._execution_snapshots(value, key)):
                 return False
+            if not self._reacquire_parked_capacity(owners, record):
+                return False
             record["executions"] = [{"id": job.implementation_execution_id, "local_job_id": job.job_id}]
             self._increment_activity_revision(record)
             self._write(owners)
@@ -1086,7 +1112,19 @@ class ImplementationSlotRepository:
             if owners.pop(owner.key, None) is not None:
                 self._write(owners)
 
-    def _release_if_idle(self, owner: ImplementationOwner, expected_implementation_prs: Optional[tuple[int, ...]] = None) -> bool:
+    def reconcile_closed_parked_pr(self, pr_number: int, github_client: Any) -> None:
+        """Remove an idle parked standalone owner after confirmed PR closure."""
+        from .implementation_retirement_observer import _observe_pr
+
+        owner = ImplementationOwner("pr", pr_number)
+        with self._state_lock():
+            record = self._read().get(owner.key)
+        if record is None or not record.get("capacity_parked") or not callable(getattr(github_client, "get_pull_request_metadata_strict", None)):
+            return
+        if _observe_pr(github_client, self.repo_name, pr_number).is_terminal:
+            self._release_if_idle(owner, expected_record=record)
+
+    def _release_if_idle(self, owner: ImplementationOwner, expected_implementation_prs: Optional[tuple[int, ...]] = None, *, expected_record: Optional[Dict[str, object]] = None) -> bool:
         """Release an owner only if relevant durable state is still unchanged.
 
         Lifecycle evidence is necessarily fetched without holding the registry
@@ -1097,7 +1135,7 @@ class ImplementationSlotRepository:
         with self._state_lock():
             owners = self._read()
             record = owners.get(owner.key)
-            if record is None:
+            if record is None or (expected_record is not None and record != expected_record):
                 return False
             executions = record.get("executions", [])
             if not isinstance(executions, list) or any(not isinstance(value, dict) or not isinstance(value.get("id"), str) for value in executions):
@@ -1179,6 +1217,8 @@ class ImplementationSlotRepository:
                 raise ImplementationSlotUnavailable("Cannot safely parse provider session membership")
             if session_id not in provider_sessions:
                 provider_sessions.append(session_id)
+                # Newly observed accepted work already consumes capacity.
+                record.pop("capacity_parked", None)
                 changed = True
             if record.get("admission_pending", False) and not record.get("admission_established", False):
                 record["admission_established"] = True
@@ -1274,6 +1314,7 @@ class ImplementationSlotRepository:
                 sessions.append(session_id)
                 changed = True
             if changed:
+                record.pop("capacity_parked", None)
                 if not restored:
                     self._increment_activity_revision(record)
                 self._write(owners)
@@ -1313,6 +1354,8 @@ class ImplementationSlotRepository:
             if record is None:
                 # Owner incarnation already retired (or never reserved) — the
                 # outbound mutation must not be sent (REQ-009).
+                return False
+            if not self._reacquire_parked_capacity(owners, record):
                 return False
             provider_sessions = record.setdefault("provider_sessions", [])
             if not isinstance(provider_sessions, list):

@@ -112,8 +112,11 @@ def test_uncertain_deployment_approval_is_not_repeated_after_renewal():
             return super().credential_for(repo_name, required_permissions)
 
     renewed = [False]
+    from tests.pr_automation_fakes import install_pr_history
+
     provider = ApprovalProvider()
     client = GitHubClient(auth_provider=provider, repository="owner/repo")
+    install_pr_history(client, "head")
     requests = []
 
     def send(method, url, **kwargs):

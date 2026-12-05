@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
 from ghapi.all import GhApi
@@ -450,7 +451,7 @@ def _finalize_caching_failure(observation_hook: ObservationHook | None, failure:
                 pass
 
 
-def _caching_request(client: httpx.Client, method: str, url: str, *, path_template: str, subsystem: str = "ghapi", **kwargs: Any) -> httpx.Response:
+def _caching_request(client: httpx.Client, method: str, url: str, *, path_template: str, subsystem: str = "ghapi", preserve_read_throttle: bool = False, **kwargs: Any) -> httpx.Response:
     """Perform one direct ``get_caching_client()`` request and resolve its reservation.
 
     ``get_ghapi_client()`` finalizes every request it sends through the shared
@@ -472,7 +473,12 @@ def _caching_request(client: httpx.Client, method: str, url: str, *, path_templa
     except BaseException as exc:
         _finalize_caching_failure(observation_hook, exc)
         raise
-    _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    outcome = _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    # Parent reconciliation needs the actual classified response, rather than
+    # a raw HTTPStatusError or an invented definitely-unsent refusal. Other
+    # HTTP errors retain their existing caller-specific handling (notably 404).
+    if preserve_read_throttle and method.upper() == "GET" and outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
+        raise GitHubRequestError(outcome)
     return resp
 
 
@@ -1398,27 +1404,55 @@ class GitHubClient:
     def get_pull_request_numbers_for_commit(self, repo_name: str, commit_sha: str) -> List[int]:
         """Return PR numbers associated with a commit using GitHub's REST API."""
         owner, repo = repo_name.split("/")
-        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        url: Optional[str] = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_sha}/pulls?per_page=100"
+        resource = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/commits/{quote(commit_sha, safe='')}/pulls"
+        # GitHub documents numeric repository aliases in Link headers. No
+        # repository ID is locally bound here; the alias supplies only pagination
+        # controls, never the resource to which credentials or requests are sent.
+        numeric_resource = r"https://api\.github\.com/repositories/[1-9][0-9]*" + re.escape(f"/commits/{quote(commit_sha, safe='')}/pulls")
+        url: Optional[str] = f"{resource}?per_page=100"
         numbers: set[int] = set()
         visited_urls: set[str] = set()
         while url:
             if url in visited_urls or len(visited_urls) >= 1000:
                 raise RuntimeError("GitHub associated-PR pagination did not terminate safely")
             visited_urls.add(url)
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            credential = self._credential_for(repo_name, {"pull_requests": "read"})
+            if credential.token:
+                headers["Authorization"] = f"Bearer {credential.token}"
             response = _strict_request("GET", url, headers=headers, follow_redirects=False, timeout=30)
             response.raise_for_status()
             payload = response.json()
             if not isinstance(payload, list):
                 raise RuntimeError(f"GitHub did not return associated PRs for commit {commit_sha}")
-            numbers.update(number for item in payload if isinstance(item, dict) and isinstance((number := item.get("number")), int))
-            next_link = response.links.get("next", {})
-            next_url = next_link.get("url") if isinstance(next_link, dict) else None
-            if next_url is not None and not isinstance(next_url, str):
-                raise RuntimeError("GitHub associated-PR pagination link was invalid")
-            url = next_url
+            for item in payload:
+                number = item.get("number") if isinstance(item, dict) else None
+                if type(number) is not int or number <= 0:
+                    raise RuntimeError("GitHub associated-PR response contained an invalid PR number")
+                numbers.add(number)
+            # httpx's permissive Link parser can silently discard malformed
+            # entries. Validate every target before selecting another credential.
+            links: dict[str, str] = {}
+            if "link" in response.headers:
+                for entry in response.headers["link"].split(","):
+                    match = re.fullmatch(r'\s*<([^<>\s]+)>;\s*rel="(next|prev|first|last)"\s*', entry)
+                    if match is None or match[2] in links:
+                        raise RuntimeError("GitHub associated-PR pagination link was invalid")
+                    target, relation = match.groups()
+                    parsed = urlsplit(target)
+                    query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+                    target_resource = target.split("?", 1)[0]
+                    if (
+                        (target_resource != resource and re.fullmatch(numeric_resource, target_resource) is None)
+                        or parsed.fragment
+                        or "#" in target
+                        or not query
+                        or len({key for key, _ in query}) != len(query)
+                        or any(key not in {"page", "per_page"} or re.fullmatch(r"[1-9][0-9]*", value) is None for key, value in query)
+                    ):
+                        raise RuntimeError("GitHub associated-PR pagination escaped its resource")
+                    links[relation] = f"{resource}?{urlencode(query)}"
+            url = links.get("next")
         return sorted(numbers)
 
     @retry_with_backoff()
@@ -1938,6 +1972,7 @@ class GitHubClient:
                     params={"per_page": 100, "page": page} if paginated else None,
                     timeout=30,
                     subsystem="controller-issue-read",
+                    preserve_read_throttle=relation == "parent",
                     path_template="/repos/{owner}/{repo}/issues/{issue_number}" + (f"/{relation}" if relation else ""),
                     extensions={"auto_coder_invalidate_issue_read": revalidate},
                 )
@@ -3387,7 +3422,7 @@ class GitHubClient:
         count remains authoritative above that limit, sufficient to stop an
         oversized PR, but an incomplete list never permits processing/resume.
         """
-        from ..pr_automation_guard import PRCommit, PRCommitHistory
+        from ..pr_automation_guard import PRCommit, PRCommitHistory, has_pending_pr_label
 
         before = self.get_pull_request_metadata_strict(repo_name, pr_number)
         head = (before.get("head") or {}).get("sha")
@@ -3400,7 +3435,8 @@ class GitHubClient:
         key = (repo_name.casefold(), pr_number, head, count, base)
         cache = getattr(self, "_pr_automation_history_cache", None)
         if isinstance(cache, dict) and key in cache:
-            return cache[key]
+            # Commit identities are immutable at this key; labels can change at the same head.
+            return PRCommitHistory(head, count, cache[key], pending=has_pending_pr_label(before.get("labels")))
         commits = []
         for page in range(1, 4):
             credential = self._credential_for(repo_name, {"pull_requests": "read"})
@@ -3419,7 +3455,7 @@ class GitHubClient:
         after = self.get_pull_request_metadata_strict(repo_name, pr_number)
         if ((after.get("head") or {}).get("sha"), after.get("commits"), (after.get("base") or {}).get("sha")) != (head, count, base):
             raise ValueError("PR history changed during observation")
-        history = PRCommitHistory(head, count, tuple(commits), len(commits) == count)
+        history = PRCommitHistory(head, count, tuple(commits), complete=len(commits) == count, pending=has_pending_pr_label(after.get("labels")))
         history.validate()
         if not history.complete and count <= 250:
             raise ValueError("PR commit history could not be completely enumerated")
@@ -3429,7 +3465,7 @@ class GitHubClient:
                 self._pr_automation_history_cache = cache
             if len(cache) >= 128:
                 cache.pop(next(iter(cache)), None)
-            cache[key] = history
+            cache[key] = history.commits
         return history
 
     def get_pr_commits(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:

@@ -26,10 +26,39 @@ seconds remain. `invalidate` affects only the exact returned snapshot, so it can
 newer concurrent credential and never replays a consumer operation. Authentication failures
 contain only a nonsecret stage and category.
 
+Each retained provider caches credentials separately for the exact normalized permission
+tuple. Alternating Actions, Checks, Issue or PR scopes reuses their independently verified
+snapshots; it never substitutes a superset credential. Expiry and snapshot invalidation
+apply independently to each scope. Creating another provider still creates a separate
+memory cache; no process-global credential sharing or broader-credential fallback is added.
+
+Authentication clients resolve the current process-wide request boundary at each wire
+attempt, including clients selected before the engine installs its governor. The admitting
+boundary also receives that attempt's response or failure even if configuration changes
+while it is in flight. During cooldown, warm scopes require no authentication HTTP, and
+cold scopes cannot send App verification, installation lookup or mint requests past the
+governor. Cold and expired scopes preserve the same typed, definitely-not-sent local
+deferral, reason and retry deadline as warm scopes. The CI status caller propagates
+credential-checkout deferral before observing CI or starting any operation; it does not
+report a credential rejection. Genuine HTTP, transport and malformed authentication
+failures retain their sanitized error contract. Pending checkout never selects an
+alternate scope, falls back to another credential or replays a consumer operation.
+Bot account identity still requires the canonical numeric account lookup after a fresh
+App identity verification; cached tokens do not manufacture identity evidence.
+
 The provider verifies App identity, installation, permissions, expiry, and an exact singleton
 repository grant before publishing a credential. Its stable authority key contains no token.
 App identity is obtained with the App JWT; personal identity uses authenticated `GET /user`.
 Credentials and identity evidence are memory-only and are reconstructed after restart.
+
+Operational App identity also requires a canonical `GET /users/{bot-login}` lookup
+with the selected repository installation credential. The exact bot login derived
+from the verified App slug must match, and the account ID must be a positive integer
+distinct from the App ID. This proof uses the same binding rule as corrective Git
+identity. Missing, malformed, mismatched or unavailable account evidence fails closed
+before stale-thread, closure-receipt or feedback recovery can act. It neither
+substitutes the App ID nor grants authority from a matching login alone. Pending
+receipts remain available for recovery with the original reply after proof succeeds.
 
 `create_controller_client(repository)` composes that provider with the shared management
 adapter. Injected Issue and PR management callers use `GitHubClient.api_for`, which resolves a
@@ -47,3 +76,9 @@ renewal only; they do not prove that a live installation has deployment permissi
 This adapter change is observability-neutral: it retains the shared request outcome boundary
 and existing trace event schema, while changing only authorization selection immediately before
 the request is sent. Dashboard event names, outcomes, and fields are therefore unchanged.
+Account proof failure retains the existing `pr.review-thread-gate` failure with
+`phase=stale-rollback-registry`; successful proof permits only the existing recovery
+and subsequent checks, without granting merge authority. Synthetic provider-to-handler
+regressions are `test_app_provider_no_blockers_crosses_real_pr_recovery_gate` and
+`test_app_provider_rejected_proof_retains_receipt_then_recovers_same_reply` in
+`tests/test_review_thread_closure_receipt.py`.

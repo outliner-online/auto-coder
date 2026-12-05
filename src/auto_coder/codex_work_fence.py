@@ -187,6 +187,8 @@ class CodexWorkFence:
                 raise CodexWorkOverlap("Existing Codex wire reservation cannot be replayed by force; duplicate send refused")
             if not registration.created and not force:
                 raise ImplementationSlotUnavailable("Codex logical operation was already accounted; duplicate send refused")
+            if not registration.created and not self.accounting.slots.reserve(owner):
+                raise ImplementationSlotUnavailable("Forced Codex retry is waiting for implementation capacity")
             return send()
 
     def record_delivery(

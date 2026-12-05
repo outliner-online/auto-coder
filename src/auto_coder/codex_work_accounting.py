@@ -343,6 +343,8 @@ class CodexWorkAccounting:
                     if previous is None or replace(CodexSendProvenance.from_record(previous), outcome="reserved") != send_provenance:
                         raise ValueError("Codex send provenance collision; legacy work cannot be backfilled")
                 return CodexWorkRegistration(self._snapshot_from_record(owner, incarnation, record), False, False)
+            if not self.slots._reacquire_parked_capacity(owners, record):
+                raise ImplementationSlotUnavailable("Codex work is waiting for implementation capacity")
             from .strong_correction_scope import claim_sources
 
             claim_sources(accounting, self.slots, owner, incarnation, logical_operation_id, send_provenance, task_id)

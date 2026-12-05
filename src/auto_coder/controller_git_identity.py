@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from .github_app_reviewer import load_reviewer_app_config
-from .github_controller_auth import ControllerAuthError, ControllerAuthProvider, select_controller_auth
+from .github_controller_auth import ControllerAuthError, ControllerAuthProvider, select_controller_auth, verified_controller_bot_identity
 from .util.gh_cache import GitHubClient
 
 
@@ -77,9 +77,9 @@ def resolve_controller_git_identity(
         if reviewer is not None and int(reviewer.app_id) == identity.app_id:
             raise ControllerGitIdentityError("controller_git_identity: Controller App must be separate from the Reviewer App")
         account = GitHubClient(credential.token).resolve_github_account_identity(identity.login)
-        if account.login != identity.login or account.account_id is None:
-            raise ControllerGitIdentityError("controller_git_identity: GitHub bot account does not match the verified App")
-        return ControllerGitIdentity(repository, account.login, account.account_id, identity.app_id)
+        proven = verified_controller_bot_identity(identity, account)
+        assert proven.account_id is not None and proven.app_id is not None
+        return ControllerGitIdentity(repository, proven.login, proven.account_id, proven.app_id)
     except ControllerGitIdentityError:
         raise
     except ControllerAuthError as exc:

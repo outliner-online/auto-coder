@@ -39,6 +39,18 @@ class ImplementationPRObservation:
     number: int
     state: PRTerminalState
     merged: bool = False
+    pending: Optional[bool] = None
+
+    @classmethod
+    def open(cls, number: int, labels: object) -> ImplementationPRObservation:
+        from .pr_automation_guard import has_pending_pr_label
+
+        try:
+            pending = has_pending_pr_label(labels)
+        except ValueError:
+            # Missing/malformed labels cannot authorize lending capacity.
+            return cls(number, PRTerminalState.OPEN)
+        return cls(number, PRTerminalState.OPEN, pending=pending)
 
     @property
     def is_terminal(self) -> bool:
@@ -149,6 +161,8 @@ class RetirementStatus(str, Enum):
     """Outcome status of an implementation slot retirement operation."""
 
     RELEASED = "RELEASED"
+    PARKED = "PARKED"
+    ALREADY_PARKED = "ALREADY_PARKED"
     RETAINED_ACTIVE = "RETAINED_ACTIVE"
     RETAINED_UNKNOWN = "RETAINED_UNKNOWN"
     STALE_OBSERVATION = "STALE_OBSERVATION"
@@ -175,7 +189,8 @@ def evaluate_retirement_predicate(
     Validates that the owner is within retirement scope (REQ-001) and evaluates
     terminality across PRs, sessions, executions, and continuing obligations (REQ-002, REQ-003).
     """
-    if observation.owner.kind != "issue":
+    park = any(pr.state is PRTerminalState.OPEN and pr.pending for pr in observation.implementation_prs)
+    if observation.owner.kind != "issue" and not (park and observation.owner.kind == "pr"):
         return RetirementResult(
             RetirementStatus.RETAINED_UNKNOWN,
             diagnostic=f"Unsupported candidate type {observation.owner.kind}: only Issue-owned reservations are eligible for retirement",
@@ -213,7 +228,8 @@ def evaluate_retirement_predicate(
     # 1. Implementation PRs
     for pr in observation.implementation_prs:
         if pr.state == PRTerminalState.OPEN:
-            active_blockers.append(f"pr:{pr.number}")
+            if not pr.pending:
+                active_blockers.append(f"pr:{pr.number}")
         elif pr.state == PRTerminalState.UNKNOWN or not pr.is_terminal:
             unknown_blockers.append(f"pr:{pr.number}")
 
@@ -259,7 +275,7 @@ def evaluate_retirement_predicate(
             diagnostic=f"Uncertain or unavailable lifecycle evidence: {', '.join(unknown_blockers)}",
         )
 
-    return RetirementResult(RetirementStatus.RELEASED)
+    return RetirementResult(RetirementStatus.PARKED if park else RetirementStatus.RELEASED)
 
 
 def retire_implementation_slot(
@@ -365,6 +381,26 @@ def retire_implementation_slot(
                         responsible_members=responsible,
                         diagnostic=f"Active local executions retained in store: {responsible}",
                     )
+
+            if predicate_result.status is RetirementStatus.PARKED:
+                # Keep lifecycle ownership, provider history and the original generation
+                # available to reconciliation. Resumption must obtain capacity again.
+                if record.get("capacity_parked"):
+                    return RetirementResult(RetirementStatus.ALREADY_PARKED)
+                if slots._execution_snapshots(record, observation.owner.key):
+                    return RetirementResult(RetirementStatus.RETAINED_ACTIVE, diagnostic="Recorded execution still owns capacity")
+                if record.get("admission_pending") and not record.get("admission_established"):
+                    return RetirementResult(RetirementStatus.RETAINED_UNKNOWN, diagnostic="Implementation admission is incomplete")
+                if observation.owner.kind == "issue":
+                    record["implementation_prs"] = sorted(observed_prs)
+                    record["provider_sessions"] = sorted(observed_sessions)
+                # Return the emergency lane too. Late receipts belong to normal
+                # capacity even if another urgent owner has taken that lane.
+                record["emergency"] = False
+                record["capacity_parked"] = True
+                slots._increment_activity_revision(record)
+                slots._write(active_owners)
+                return RetirementResult(RetirementStatus.PARKED)
 
             # Predicate check passed; proceed to atomic commit sequence:
             # Step 1: Preserve acquired-start responsibility in routing store
