@@ -12,6 +12,7 @@ from .util.gh_cache import GitHubClient
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobStore
+    from .specification_repository import ResolvedSpecificationPair
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class OrdinaryIssueAdapterInput:
     retry_authority: Optional[ImplementationRetryRequest] = None
     local_job_store: Optional["LocalJobStore"] = None
     implementation_execution_id: str = ""
+    specification_pair: Optional["ResolvedSpecificationPair"] = None
 
 
 class OrdinaryIssueAdapterComposition:

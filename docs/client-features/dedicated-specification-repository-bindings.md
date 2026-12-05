@@ -8,9 +8,10 @@ target branch is configured. Missing, inaccessible, same-repository, or invalid
 metadata fails closed before provider dispatch.
 
 The new specification-artifact workflow uses
-`SpecificationRepositoryAdmission` before any of its drafting or publication
-effects. The legacy Issue-body implementation flow remains unchanged until the
-final workflow cutover. The repository-scoped `config.toml` setting is:
+`SpecificationRepositoryAdmission` at the ordinary Issue entry before any of its
+drafting or publication effects. Supplying the repository-scoped setting selects
+that managed-work path; unconfigured installations retain the legacy Issue-body
+flow during cutover. The repository-scoped `config.toml` setting is:
 
 ```toml
 [specification]

@@ -1,5 +1,8 @@
 from pathlib import Path
+from unittest.mock import MagicMock
 
+from auto_coder.automation_config import AutomationConfig
+from auto_coder.issue_processor import _dispatch_issue_candidates
 from auto_coder.specification_repository import SpecificationPairStore, SpecificationRepositoryAdmission, resolve_specification_pair
 
 
@@ -97,3 +100,47 @@ def test_admission_fails_before_binding_and_recovers_original_pair(tmp_path: Pat
         configuration_conflict="new configuration conflict",
     )
     assert recovered == accepted
+
+
+def test_configured_ordinary_entry_binds_and_exposes_pair_after_restart(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    (config_home / "config.toml").write_text(
+        '[repository."owner/app".specification]\nrepository = "owner/specs"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    observed = []
+
+    def dispatch(_composition, request):
+        observed.append(request.specification_pair)
+        return MagicMock()
+
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+    config = AutomationConfig(repo_name="owner/app")
+
+    _dispatch_issue_candidates("owner/app", {"number": 23}, config, RepositoryClient(), ["codex"])
+
+    assert observed[0] is not None
+    reopened = SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3")
+    assert reopened.read("owner/app", 23, "0") == observed[0]
+
+
+def test_configured_ordinary_entry_stops_before_dispatch_when_pair_unavailable(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    (config_home / "config.toml").write_text(
+        '[repository."owner/app".specification]\nrepository = "owner/missing"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    dispatch = MagicMock()
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+
+    result = _dispatch_issue_candidates("owner/app", {"number": 24}, AutomationConfig(repo_name="owner/app"), RepositoryClient(), ["codex"])
+
+    assert result.result.outcome.value == "deferred"
+    assert "unavailable" in result.result.diagnostic
+    dispatch.assert_not_called()

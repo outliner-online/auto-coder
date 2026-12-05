@@ -134,8 +134,8 @@ class SpecificationPairStore:
 class SpecificationRepositoryAdmission:
     """Admission adapter for the new specification-repository workflow.
 
-    The existing Issue-body workflow deliberately does not call this adapter:
-    final cutover is owned by the workflow that consumes versioned artifacts.
+    Repository configuration selects this adapter at the ordinary Issue entry;
+    unconfigured installations retain the legacy Issue-body workflow.
     """
 
     def __init__(self, github_client: Any, store: Optional[SpecificationPairStore] = None) -> None:

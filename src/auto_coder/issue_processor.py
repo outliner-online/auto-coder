@@ -1008,6 +1008,29 @@ def _dispatch_issue_candidates(
     else:
         identity = IssueAttemptIdentity(owner, repository, issue_number, str(attempt))
 
+    specification_pair = None
+    # A configured planning repository selects the new managed-work path. Keep
+    # installations that have not cut over on the existing Issue-body path.
+    if config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None:
+        from .specification_repository import SpecificationRepositoryAdmission
+
+        admission = SpecificationRepositoryAdmission(github_client).admit(
+            implementation_repository=repo_name,
+            implementation_branch=config.MAIN_BRANCH,
+            issue_number=issue_number,
+            attempt_id=identity.implementation_attempt_id,
+            specification_repository=config.SPECIFICATION_REPOSITORY,
+            specification_branch=config.SPECIFICATION_TARGET_BRANCH,
+            configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+        )
+        if admission.pair is None:
+            diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"
+            return IssueDispatchExecution(
+                DispatchResult(identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic, tracking_complete=True),
+                [diagnostic],
+            )
+        specification_pair = admission.pair
+
     return OrdinaryIssueAdapterComposition().dispatch(
         OrdinaryIssueAdapterInput(
             repo_name=repo_name,
@@ -1029,6 +1052,7 @@ def _dispatch_issue_candidates(
             retry_authority=retry_authority,
             local_job_store=local_job_store,
             implementation_execution_id=implementation_execution_id,
+            specification_pair=specification_pair,
         )
     )
 
