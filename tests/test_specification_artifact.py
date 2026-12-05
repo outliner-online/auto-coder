@@ -16,10 +16,10 @@ def git(repository: Path, *arguments: str) -> str:
 
 
 def commit_spec(repository: Path, text: str, message: str) -> str:
-    artifact = repository / "specs" / "17.md"
+    artifact = repository / "changes" / "17.md"
     artifact.parent.mkdir(exist_ok=True)
     artifact.write_text(text)
-    git(repository, "add", "specs/17.md")
+    git(repository, "add", "changes/17.md")
     git(repository, "commit", "-m", message)
     return git(repository, "rev-parse", "HEAD")
 
@@ -33,15 +33,15 @@ def make_repository(path: Path) -> Path:
     return path
 
 
-def reference(commit: str, *, repository: str = "owner/project", issue_number: int = 17, path: str = "specs/17.md") -> SpecificationArtifactReference:
-    return SpecificationArtifactReference(repository, issue_number, commit, path)
+def reference(commit: str, *, repository: str = "owner/project", issue_number: int = 17, path: str = "changes/17.md") -> SpecificationArtifactReference:
+    return SpecificationArtifactReference("owner/implementation", repository, issue_number, commit, path)
 
 
 def test_reads_exact_old_revision_after_dirty_change_and_deletion(tmp_path: Path):
     repository = make_repository(tmp_path / "one")
     first = commit_spec(repository, "## Requirements\nREQ-001: Value is 3.\n\n## Context\nREQ-999: Not normative.\n", "first")
     commit_spec(repository, "## Requirements\nREQ-001: Value is 5.\n", "second")
-    (repository / "specs" / "17.md").write_text("dirty working copy")
+    (repository / "changes" / "17.md").write_text("dirty working copy")
 
     old = read_specification_artifact(repository, "owner/project", reference(first))
     assert isinstance(old, SpecificationArtifactSuccess)
@@ -49,8 +49,8 @@ def test_reads_exact_old_revision_after_dirty_change_and_deletion(tmp_path: Path
     assert old.text == "## Requirements\nREQ-001: Value is 3.\n\n## Context\nREQ-999: Not normative.\n"
     assert [(item.requirement_id, item.text) for item in old.manifest.requirements] == [("REQ-001", "Value is 3.")]
 
-    git(repository, "restore", "specs/17.md")
-    git(repository, "rm", "specs/17.md")
+    git(repository, "restore", "changes/17.md")
+    git(repository, "rm", "changes/17.md")
     git(repository, "commit", "-m", "delete")
     deleted = read_specification_artifact(repository, "owner/project", reference(git(repository, "rev-parse", "HEAD")))
     assert isinstance(deleted, SpecificationArtifactFailure)
@@ -88,6 +88,25 @@ def test_rejects_cross_repository_path_floating_and_unknown_references(tmp_path:
         result = read_specification_artifact(local, "owner/project", artifact_reference)
         assert isinstance(result, SpecificationArtifactFailure)
         assert result.cause == cause
+
+
+def test_requires_distinct_repository_pair_and_canonical_changes_path(tmp_path: Path):
+    repository = make_repository(tmp_path / "planning")
+    text = "## Requirements\nREQ-001: Exact.\n"
+    commit = commit_spec(repository, text, "contract")
+    artifact = reference(commit)
+    result = read_specification_artifact(repository, "owner/project", artifact)
+    assert isinstance(result, SpecificationArtifactSuccess)
+    assert result.reference == artifact
+    assert result.text == text
+    for implementation, specification, path in [
+        ("", "owner/project", "changes/17.md"),
+        ("owner/project", "owner/project", "changes/17.md"),
+        ("owner/implementation", "", "changes/17.md"),
+        ("owner/implementation", "owner/project", "specs/17.md"),
+    ]:
+        invalid = SpecificationArtifactReference(implementation, specification, 17, commit, path)
+        assert isinstance(read_specification_artifact(repository, "owner/project", invalid), SpecificationArtifactFailure)
 
 
 def test_invalid_contracts_expose_no_success_or_partial_manifest(tmp_path: Path):
@@ -176,10 +195,10 @@ REQ-002: Real second.
 
 def test_non_document_tree_entry_is_rejected(tmp_path: Path):
     repository = make_repository(tmp_path / "repository")
-    (repository / "specs").mkdir()
+    (repository / "changes").mkdir()
     (repository / "target").write_text("## Requirements\nREQ-001: Elsewhere.\n")
-    (repository / "specs" / "17.md").symlink_to("../target")
-    git(repository, "add", "specs/17.md", "target")
+    (repository / "changes" / "17.md").symlink_to("../target")
+    git(repository, "add", "changes/17.md", "target")
     git(repository, "commit", "-m", "symlink")
 
     result = read_specification_artifact(repository, "owner/project", reference(git(repository, "rev-parse", "HEAD")))
@@ -254,12 +273,12 @@ def test_nested_code_cannot_supply_requirement(tmp_path: Path):
 
 def test_rejects_noninteger_issue_number(tmp_path: Path):
     repository = make_repository(tmp_path / "repository")
-    (repository / "specs").mkdir()
-    (repository / "specs" / "17.5.md").write_text("## Requirements\nREQ-001: Real.\n")
-    git(repository, "add", "specs/17.5.md")
+    (repository / "changes").mkdir()
+    (repository / "changes" / "17.5.md").write_text("## Requirements\nREQ-001: Real.\n")
+    git(repository, "add", "changes/17.5.md")
     git(repository, "commit", "-m", "noninteger path")
     commit = git(repository, "rev-parse", "HEAD")
-    result = read_specification_artifact(repository, "owner/project", reference(commit, issue_number=17.5, path="specs/17.5.md"))
+    result = read_specification_artifact(repository, "owner/project", reference(commit, issue_number=17.5, path="changes/17.5.md"))
     assert isinstance(result, SpecificationArtifactFailure)
     assert result.cause == "invalid_reference"
 

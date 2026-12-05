@@ -1,10 +1,10 @@
 # Versioned Issue specification artifacts
 
 `specification_artifact` reads an implementation Issue's canonical
-`specs/<issue-number>.md` file directly from a supplied full Git commit identity.
-The immutable reference binds the target repository, positive Issue number, commit,
-and canonical path; repository or path disagreement and floating revisions are not
-accepted as resolved contracts.
+`changes/<issue-number>.md` file directly from a supplied full Git commit identity.
+The immutable reference binds the distinct implementation and specification
+repositories, positive Issue number, commit, and canonical path; repository or
+path disagreement and floating revisions are not accepted as resolved contracts.
 The local checkout's GitHub origin must identify the requested repository.
 
 A successful read returns the unchanged UTF-8 document and its exact, ordered

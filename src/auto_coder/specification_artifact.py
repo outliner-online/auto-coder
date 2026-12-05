@@ -20,7 +20,8 @@ _FULL_COMMIT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 class SpecificationArtifactReference:
     """Immutable identity of one Issue contract artifact."""
 
-    repository: str
+    implementation_repository: str
+    specification_repository: str
     issue_number: int
     commit: str
     path: str
@@ -63,7 +64,7 @@ def canonical_specification_path(issue_number: int) -> str:
     """Return the only artifact path admitted for a positive Issue number."""
     if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
         raise ValueError("issue number must be a positive integer")
-    return f"specs/{issue_number}.md"
+    return f"changes/{issue_number}.md"
 
 
 def _failure(reference: SpecificationArtifactReference, cause: SpecificationArtifactFailureCause, detail: str) -> SpecificationArtifactFailure:
@@ -110,7 +111,9 @@ def read_specification_artifact(repository_path: Path, target_repository: str, r
         expected_path = canonical_specification_path(reference.issue_number)
     except (TypeError, ValueError):
         return _failure(reference, "invalid_reference", "issue number must be a positive integer")
-    if reference.repository != target_repository:
+    if not reference.implementation_repository or not reference.specification_repository or reference.implementation_repository.lower() == reference.specification_repository.lower():
+        return _failure(reference, "invalid_reference", "distinct implementation and specification repositories are required")
+    if reference.specification_repository != target_repository:
         return _failure(reference, "repository_mismatch", "artifact repository does not match the target repository")
     if reference.path != expected_path:
         return _failure(reference, "invalid_reference", f"artifact path must be {expected_path}")
