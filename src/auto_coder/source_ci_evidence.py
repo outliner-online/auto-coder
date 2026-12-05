@@ -82,7 +82,7 @@ def receipt_complete(payload: dict[str, object], plan: VerifiedPlan, shard: int)
     return collected == plan.inventory and assigned == selected == executed == plan.shards[shard - 1] and type(payload.get("native_exit_status")) is int and payload["native_exit_status"] == 0 and _native_phases(executed, payload.get("reports"))
 
 
-def validate_receipt(payload: dict[str, object], plan: VerifiedPlan, shard: int, run_id: int, attempt: int, *, job: dict[str, object] | None = None) -> None:
+def validate_receipt(payload: dict[str, object], plan: VerifiedPlan, shard: int, run_id: int, attempt: int, *, job: dict[str, object] | None = None, workflow_name: str = WORKFLOW_NAME) -> None:
     origin = plan.context.origin
     expected = {
         "schema_version": RECEIPT_SCHEMA,
@@ -96,7 +96,7 @@ def validate_receipt(payload: dict[str, object], plan: VerifiedPlan, shard: int,
         "run_id": run_id,
         "run_attempt": attempt,
         "planning_attempt": origin.get("planning_attempt"),
-        "workflow": WORKFLOW_NAME,
+        "workflow": workflow_name,
         "job_key": SOURCE_JOB,
     }
     if any(payload.get(key) != value for key, value in expected.items()):
@@ -183,6 +183,11 @@ def verify_current_source_attempt(client: GitHubGitDataClient, run_id: int, atte
     # remains the PR branch head and must be checked as a distinct identity.
     if any(run.get(key) != value for key, value in {"id": run_id, "run_attempt": attempt, "head_sha": origin["run_head_sha"], "event": origin["event_name"], "path": WORKFLOW_PATH}.items()):
         raise SourceEvidenceError("source run/attempt/tested SHA or workflow path is foreign")
+    return verify_source_job_evidence(client, plan, run_id, attempt, artifacts_root, run)
+
+
+def verify_source_job_evidence(client: GitHubGitDataClient, plan: VerifiedPlan, run_id: int, attempt: int, artifacts_root: Path, run: dict[str, object], *, workflow_name: str = WORKFLOW_NAME) -> VerifiedPlan:
+    """Shared native job/receipt checks, after a consumer authenticates its run."""
     attempt_started = _time(run.get("run_started_at"), "current attempt start")
     jobs = _all_pages(client, f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
     expected_names = [PLAN_JOB_NAME, *(f"Complete source tests ({i}/{len(plan.shards)})" for i in range(1, len(plan.shards) + 1))]
@@ -226,5 +231,5 @@ def verify_current_source_attempt(client: GitHubGitDataClient, run_id: int, atte
             parsed = _object(payload, "receipt")
         except (OSError, UnicodeError, ValueError) as error:
             raise SourceEvidenceError(f"unreadable receipt for shard {number}") from error
-        validate_receipt(parsed, plan, number, run_id, attempt, job=job_by_name[f"Complete source tests ({number}/{len(plan.shards)})"])
+        validate_receipt(parsed, plan, number, run_id, attempt, job=job_by_name[f"Complete source tests ({number}/{len(plan.shards)})"], workflow_name=workflow_name)
     return plan
