@@ -1,0 +1,131 @@
+"""Verified, durable implementation/specification repository bindings."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+
+@dataclass(frozen=True)
+class ResolvedRepositoryIdentity:
+    canonical_name: str
+    repository_id: Optional[int]
+    target_branch: str
+
+
+@dataclass(frozen=True)
+class ResolvedSpecificationPair:
+    implementation: ResolvedRepositoryIdentity
+    specification: ResolvedRepositoryIdentity
+    configured_specification_repository: str
+
+
+@dataclass(frozen=True)
+class PairResolution:
+    pair: Optional[ResolvedSpecificationPair] = None
+    diagnostic: str = ""
+
+    @property
+    def available(self) -> bool:
+        return self.pair is not None
+
+
+def _field(value: Any, name: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _identity(metadata: Any, requested: str, branch: str) -> ResolvedRepositoryIdentity:
+    canonical = _field(metadata, "full_name")
+    if not isinstance(canonical, str) or canonical.count("/") != 1:
+        raise ValueError(f"repository {requested!r} returned an ambiguous canonical identity")
+    repository_id = _field(metadata, "id")
+    if repository_id is not None and (not isinstance(repository_id, int) or isinstance(repository_id, bool)):
+        raise ValueError(f"repository {requested!r} returned an invalid stable ID")
+    return ResolvedRepositoryIdentity(canonical, repository_id, branch)
+
+
+def resolve_specification_pair(
+    github_client: Any,
+    implementation_repository: str,
+    implementation_branch: str,
+    specification_repository: Optional[str],
+    specification_branch: Optional[str] = None,
+) -> PairResolution:
+    """Resolve both canonical identities and prove both designated branches exist."""
+    if not specification_repository:
+        return PairResolution(diagnostic="specification repository is not configured")
+    if not implementation_branch:
+        return PairResolution(diagnostic="implementation target branch is not configured")
+    try:
+        implementation_metadata = github_client.get_repository(implementation_repository)
+        specification_metadata = github_client.get_repository(specification_repository)
+        specification_default = _field(specification_metadata, "default_branch")
+        selected_specification_branch = specification_branch or specification_default
+        if not isinstance(selected_specification_branch, str) or not selected_specification_branch:
+            raise ValueError("specification repository has no unambiguous target branch")
+        implementation = _identity(implementation_metadata, implementation_repository, implementation_branch)
+        specification = _identity(specification_metadata, specification_repository, selected_specification_branch)
+        if implementation.canonical_name.casefold() == specification.canonical_name.casefold() or (implementation.repository_id is not None and implementation.repository_id == specification.repository_id):
+            raise ValueError("implementation and specification repositories must be distinct")
+        github_client.get_repository_branch(implementation.canonical_name, implementation_branch)
+        github_client.get_repository_branch(specification.canonical_name, selected_specification_branch)
+        return PairResolution(ResolvedSpecificationPair(implementation, specification, specification_repository))
+    except Exception as exc:
+        return PairResolution(diagnostic=f"specification repository pair is unavailable: {exc}")
+
+
+def default_binding_db_path() -> Path:
+    return Path.home() / ".auto-coder" / "specification_repository_bindings.sqlite3"
+
+
+class SpecificationPairStore:
+    """Immutable per-work bindings, keyed by the managed Issue attempt."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path or default_binding_db_path()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(str(self.path))
+        connection.row_factory = sqlite3.Row
+        connection.execute("""CREATE TABLE IF NOT EXISTS specification_repository_bindings (
+            implementation_repository TEXT NOT NULL, issue_number INTEGER NOT NULL, attempt_id TEXT NOT NULL,
+            implementation_id INTEGER, implementation_branch TEXT NOT NULL,
+            specification_repository TEXT NOT NULL, specification_id INTEGER, specification_branch TEXT NOT NULL,
+            configured_repository TEXT NOT NULL,
+            PRIMARY KEY (implementation_repository, issue_number, attempt_id))""")
+        return connection
+
+    def bind(self, issue_number: int, attempt_id: str, pair: ResolvedSpecificationPair) -> ResolvedSpecificationPair:
+        with self._connect() as connection:
+            existing = connection.execute(
+                "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? AND issue_number=? AND attempt_id=?",
+                (pair.implementation.canonical_name, issue_number, attempt_id),
+            ).fetchone()
+            if existing is not None:
+                return self._from_row(existing)
+            connection.execute(
+                "INSERT INTO specification_repository_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pair.implementation.canonical_name, issue_number, attempt_id, pair.implementation.repository_id, pair.implementation.target_branch, pair.specification.canonical_name, pair.specification.repository_id, pair.specification.target_branch, pair.configured_specification_repository),
+            )
+        return pair
+
+    def read(self, implementation_repository: str, issue_number: int, attempt_id: str) -> Optional[ResolvedSpecificationPair]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? AND issue_number=? AND attempt_id=?",
+                (implementation_repository, issue_number, attempt_id),
+            ).fetchone()
+        return self._from_row(row) if row is not None else None
+
+    @staticmethod
+    def _from_row(row: sqlite3.Row) -> ResolvedSpecificationPair:
+        return ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity(str(row["implementation_repository"]), row["implementation_id"], str(row["implementation_branch"])),
+            ResolvedRepositoryIdentity(str(row["specification_repository"]), row["specification_id"], str(row["specification_branch"])),
+            str(row["configured_repository"]),
+        )

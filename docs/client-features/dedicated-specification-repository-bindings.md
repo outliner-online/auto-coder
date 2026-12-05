@@ -1,0 +1,23 @@
+# Dedicated specification repository bindings
+
+Each implementation repository must explicitly configure one distinct, existing
+specification repository. The normal Issue implementation admission resolves both
+canonical GitHub repository identities, verifies the implementation target branch,
+and uses the specification repository's verified default branch unless an explicit
+target branch is configured. Missing, inaccessible, same-repository, or invalid
+metadata fails closed before provider dispatch.
+
+The repository-scoped `config.toml` setting is:
+
+```toml
+[specification]
+repository = "outliner-online/auto-coder-specs"
+# target_branch = "main" # optional; otherwise the verified default is used
+```
+
+The example is illustrative; Auto-Coder does not create the repository, grant
+permissions, or infer a companion repository. A verified pair is stored against
+the Issue implementation attempt before downstream work. Restart and retry read
+that immutable pair, so later configuration or default-branch changes affect only
+new work. Ordinary independently admitted pull requests do not pass through this
+Issue-only binding gate.

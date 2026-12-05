@@ -2057,6 +2057,41 @@ def _get_config_value(
     return default
 
 
+def get_specification_repository_from_config(config_path: Optional[str] = None, repo_name: Optional[str] = None) -> Optional[str]:
+    """Return the explicitly configured planning repository for ``repo_name``."""
+    value = _get_config_value("specification", "repository", None, config_path=config_path, repo_name=repo_name)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def get_specification_target_branch_from_config(config_path: Optional[str] = None, repo_name: Optional[str] = None) -> Optional[str]:
+    """Return an optional explicit planning-repository target branch."""
+    value = _get_config_value("specification", "target_branch", None, config_path=config_path, repo_name=repo_name)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def get_specification_repository_conflict_from_config(config_path: Optional[str] = None, repo_name: Optional[str] = None) -> Optional[str]:
+    """Diagnose duplicate inline planning-repository assignments owned here."""
+    data = load_app_config_data(config_path=config_path, repo_name=None)
+    repositories = data.get("repository", {})
+    if not isinstance(repositories, dict):
+        return None
+    owners: dict[str, str] = {}
+    for implementation, settings in repositories.items():
+        if not isinstance(implementation, str) or not isinstance(settings, dict):
+            continue
+        specification = settings.get("specification", {})
+        selected = specification.get("repository") if isinstance(specification, dict) else None
+        if not isinstance(selected, str) or not selected.strip():
+            continue
+        canonical = selected.strip().casefold()
+        previous = owners.get(canonical)
+        if previous is not None and previous.casefold() != implementation.casefold():
+            if repo_name is None or repo_name.casefold() in {previous.casefold(), implementation.casefold()}:
+                return f"specification repository {selected.strip()!r} is assigned to both {previous!r} and {implementation!r}"
+        owners[canonical] = implementation
+    return None
+
+
 def get_jules_enabled_from_config(
     config_path: Optional[str] = None,
     repo_name: Optional[str] = None,

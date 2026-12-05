@@ -16,8 +16,21 @@ from auto_coder.llm_backend_config import (
     get_pr_allowlist_from_config,
     get_pr_review_allowlist_from_config,
     get_review_adjudicator_allowlist_from_config,
+    get_specification_repository_conflict_from_config,
+    get_specification_repository_from_config,
     load_app_config_data,
 )
+
+
+def test_specification_repository_setting_and_conflict(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[repository."owner/app".specification]\nrepository = "owner/specs"\n' '[repository."other/app".specification]\nrepository = "owner/specs"\n',
+        encoding="utf-8",
+    )
+
+    assert get_specification_repository_from_config(str(config_path), "owner/app") == "owner/specs"
+    assert "assigned to both" in (get_specification_repository_conflict_from_config(str(config_path), "owner/app") or "")
 
 
 def test_auto_update_enabled_defaults_to_true(tmp_path: Path):

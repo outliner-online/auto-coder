@@ -1008,6 +1008,35 @@ def _dispatch_issue_candidates(
     else:
         identity = IssueAttemptIdentity(owner, repository, issue_number, str(attempt))
 
+    # Bind the repository pair before any provider adapter can draft or publish.
+    # Existing work always reuses its recorded pair, even after configuration or
+    # a repository default branch changes.
+    from .specification_repository import SpecificationPairStore, resolve_specification_pair
+
+    pair_store = SpecificationPairStore()
+    recorded_pair = pair_store.read(repo_name, issue_number, identity.implementation_attempt_id)
+    if recorded_pair is None:
+        if config.SPECIFICATION_REPOSITORY_CONFLICT:
+            diagnostic = f"Deferred issue #{issue_number}: {config.SPECIFICATION_REPOSITORY_CONFLICT}"
+            return IssueDispatchExecution(
+                DispatchResult(identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic, tracking_complete=True),
+                [diagnostic],
+            )
+        resolution = resolve_specification_pair(
+            github_client,
+            repo_name,
+            config.MAIN_BRANCH,
+            config.SPECIFICATION_REPOSITORY,
+            config.SPECIFICATION_TARGET_BRANCH,
+        )
+        if not resolution.available or resolution.pair is None:
+            diagnostic = f"Deferred issue #{issue_number}: {resolution.diagnostic}"
+            return IssueDispatchExecution(
+                DispatchResult(identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic, tracking_complete=True),
+                [diagnostic],
+            )
+        pair_store.bind(issue_number, identity.implementation_attempt_id, resolution.pair)
+
     return OrdinaryIssueAdapterComposition().dispatch(
         OrdinaryIssueAdapterInput(
             repo_name=repo_name,

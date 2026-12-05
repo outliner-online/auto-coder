@@ -1,0 +1,64 @@
+from pathlib import Path
+
+from auto_coder.specification_repository import SpecificationPairStore, resolve_specification_pair
+
+
+class RepositoryClient:
+    def __init__(self) -> None:
+        self.repositories = {
+            "owner/app": {"id": 1, "full_name": "owner/app", "default_branch": "main"},
+            "owner/specs": {"id": 2, "full_name": "owner/specs", "default_branch": "trunk"},
+            "other/specs": {"id": 3, "full_name": "other/specs", "default_branch": "next"},
+        }
+        self.branches = {("owner/app", "main"), ("owner/specs", "trunk"), ("other/specs", "next")}
+
+    def get_repository(self, name: str):
+        return self.repositories[name]
+
+    def get_repository_branch(self, name: str, branch: str):
+        if (name, branch) not in self.branches:
+            raise KeyError(f"missing branch {name}:{branch}")
+        return {"name": branch}
+
+
+def test_resolver_verifies_distinct_repositories_and_branches() -> None:
+    client = RepositoryClient()
+    result = resolve_specification_pair(client, "owner/app", "main", "owner/specs")
+
+    assert result.available
+    assert result.pair is not None
+    assert result.pair.implementation.repository_id == 1
+    assert result.pair.specification.canonical_name == "owner/specs"
+    assert result.pair.specification.target_branch == "trunk"
+
+
+def test_resolver_fails_closed_for_missing_same_or_unavailable_configuration() -> None:
+    client = RepositoryClient()
+
+    assert "not configured" in resolve_specification_pair(client, "owner/app", "main", None).diagnostic
+    assert "must be distinct" in resolve_specification_pair(client, "owner/app", "main", "owner/app").diagnostic
+    assert "missing branch" in resolve_specification_pair(client, "owner/app", "missing", "owner/specs").diagnostic
+    assert "unavailable" in resolve_specification_pair(client, "owner/app", "main", "owner/absent").diagnostic
+
+
+def test_store_keeps_original_pair_when_configuration_changes(tmp_path: Path) -> None:
+    client = RepositoryClient()
+    store = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    original = resolve_specification_pair(client, "owner/app", "main", "owner/specs").pair
+    changed = resolve_specification_pair(client, "owner/app", "main", "other/specs").pair
+    assert original is not None and changed is not None
+
+    assert store.bind(42, "0", original) == original
+    assert store.bind(42, "0", changed) == original
+    reopened = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    assert reopened.read("owner/app", 42, "0") == original
+    assert reopened.bind(43, "0", changed) == changed
+
+
+def test_same_issue_number_in_different_implementation_repositories_isolated(tmp_path: Path) -> None:
+    store = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    first = resolve_specification_pair(RepositoryClient(), "owner/app", "main", "owner/specs").pair
+    assert first is not None
+    store.bind(7, "0", first)
+
+    assert store.read("other/app", 7, "0") is None
