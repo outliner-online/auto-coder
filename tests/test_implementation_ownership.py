@@ -44,7 +44,7 @@ from auto_coder.implementation_slots import (
 )
 from auto_coder.issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.issue_implementation_service import IssueImplementationService
-from auto_coder.issue_job_finalizer import IssueJobFinalizer
+from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationEvidence
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authorization_ports
 from auto_coder.issue_processor import handle_stale_jules_issue_sessions
@@ -467,6 +467,8 @@ def test_ordinary_local_issue_stays_owned_until_its_published_pr_is_validated_an
     from auto_coder.util.github_action import GitHubActionsStatusResult
 
     snapshot = _standalone_snapshot(1, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
+    snapshot["specification_repository"] = "owner/specifications"
+    snapshot["specification_branch"] = "main"
     config = AutomationConfig(repo_name=REPO)
     config.MAX_CONCURRENT_IMPLEMENTATIONS = 3
     config.AUTO_MERGE = True
@@ -530,9 +532,10 @@ def test_ordinary_local_issue_stays_owned_until_its_published_pr_is_validated_an
             "labels": [],
             "user": {"login": "local-agent"},
         }
+        return PrCreationEvidence("accepted", pr_number=77)
 
     published = IssueJobFinalizer(jobs, engine.implementation_slots, lookup, create).finalize(checkpoint.job_id)
-    assert published.disposition == "published"
+    assert published.disposition == "published", published.diagnostic
     assert published.pr_number == 77
     pr_data = observed_prs[checkpoint.work_branch]
     install_pr_history(github, lambda _repo, _number: pr_data["head"]["sha"])

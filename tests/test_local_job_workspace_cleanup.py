@@ -62,7 +62,16 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
     source_root.mkdir()
     source, _ = repository(source_root)
     attempt = f"attempt-{number}"
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, repository_name, number, attempt, "codex", f"prompt-{number}")
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        repository_name,
+        number,
+        attempt,
+        "codex",
+        f"prompt-{number}",
+        specification_repository=f"{owner}/specifications",
+        specification_branch="main",
+    )
     identity = IssueAttemptIdentity(owner, name, number, attempt)
     guard = IssueDispatchGuard(tmp_path / f"dispatch-{owner}-{name}.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
@@ -404,7 +413,12 @@ def _hold_workspace_lock(store_path: str, job_id: str, entered: Event, release: 
 def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = False):
     source, _head = repository(tmp_path)
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, number)
+    acquired = claim(
+        store,
+        number,
+        specification_repository="owner/specifications",
+        specification_branch="main",
+    )
     with store._connect() as connection:
         connection.execute("UPDATE local_jobs SET runner_owner='executor' WHERE job_id=?", (acquired.record.job_id,))
     record = store.get(acquired.record.job_id)

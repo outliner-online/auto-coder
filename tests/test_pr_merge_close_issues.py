@@ -240,6 +240,7 @@ class TestCloseLinkedIssues:
             purpose=purpose,
             members=members,
             publication_attempt=f"attempt-{purpose.value}",
+            member_family_issues=(tuple((member, 100) for member in members) if purpose is WorkflowPrPurpose.SPECIFICATION and len(members) > 1 else ()),
             **qualified_role,
         )
         assert reserved.binding is not None

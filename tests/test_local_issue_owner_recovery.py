@@ -49,7 +49,21 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     identity = IssueAttemptIdentity("owner", "repo", 61, "attempt-61")
     guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
-    offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 61, "attempt-61", "codex", "implement", execution), identity, guard)
+    offered = store.offer_issue(
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            61,
+            "attempt-61",
+            "codex",
+            "implement",
+            execution,
+            "owner/specifications",
+            "main",
+        ),
+        identity,
+        guard,
+    )
     assert offered is not None
     claim = store.claim(offered.job_id)
     assert claim is not None
@@ -63,7 +77,12 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     # lookup is reconciliation evidence, not attribution from metadata alone.
     current = store.get(checkpoint.job_id)
     assert current is not None
-    assert store.record_effect(IssueJobFinalizer._claim(current), "pr", "pending", "create requested")
+    assert store.record_effect(
+        IssueJobFinalizer._claim(current),
+        "pr_dispatch",
+        "completed",
+        "accepted:77",
+    )
     return engine, slots, store, owner, execution, checkpoint, remote, snapshot
 
 
