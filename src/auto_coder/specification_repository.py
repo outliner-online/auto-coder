@@ -1,0 +1,238 @@
+"""Verified, durable implementation/specification repository bindings."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+
+@dataclass(frozen=True)
+class ResolvedRepositoryIdentity:
+    canonical_name: str
+    repository_id: Optional[int]
+    target_branch: str
+
+
+@dataclass(frozen=True)
+class ResolvedSpecificationPair:
+    implementation: ResolvedRepositoryIdentity
+    specification: ResolvedRepositoryIdentity
+    configured_specification_repository: str
+
+
+@dataclass(frozen=True)
+class PairResolution:
+    pair: Optional[ResolvedSpecificationPair] = None
+    diagnostic: str = ""
+
+    @property
+    def available(self) -> bool:
+        return self.pair is not None
+
+
+def format_specification_repository_binding(pair: Optional[ResolvedSpecificationPair]) -> str:
+    """Render a verified pair for downstream work without granting authority."""
+    if pair is None:
+        return ""
+    return (
+        "VERIFIED MANAGED-WORK REPOSITORY BINDING (identity only; this does not "
+        "establish contract adoption, PR ownership, or merge authority):\n"
+        f"Implementation repository: {pair.implementation.canonical_name}\n"
+        f"Implementation target branch: {pair.implementation.target_branch}\n"
+        f"Specification repository: {pair.specification.canonical_name}\n"
+        f"Specification target branch: {pair.specification.target_branch}"
+    )
+
+
+def _field(value: Any, name: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _identity(metadata: Any, requested: str, branch: str) -> ResolvedRepositoryIdentity:
+    canonical = _field(metadata, "full_name")
+    if not isinstance(canonical, str) or canonical.count("/") != 1:
+        raise ValueError(f"repository {requested!r} returned an ambiguous canonical identity")
+    repository_id = _field(metadata, "id")
+    if repository_id is not None and (not isinstance(repository_id, int) or isinstance(repository_id, bool)):
+        raise ValueError(f"repository {requested!r} returned an invalid stable ID")
+    return ResolvedRepositoryIdentity(canonical, repository_id, branch)
+
+
+def resolve_specification_pair(
+    github_client: Any,
+    implementation_repository: str,
+    implementation_branch: str,
+    specification_repository: Optional[str],
+    specification_branch: Optional[str] = None,
+) -> PairResolution:
+    """Resolve both canonical identities and prove both designated branches exist."""
+    if not specification_repository:
+        return PairResolution(diagnostic="specification repository is not configured")
+    if not implementation_branch:
+        return PairResolution(diagnostic="implementation target branch is not configured")
+    try:
+        implementation_metadata = github_client.get_repository(implementation_repository)
+        specification_metadata = github_client.get_repository(specification_repository)
+        specification_default = _field(specification_metadata, "default_branch")
+        selected_specification_branch = specification_branch or specification_default
+        if not isinstance(selected_specification_branch, str) or not selected_specification_branch:
+            raise ValueError("specification repository has no unambiguous target branch")
+        implementation = _identity(implementation_metadata, implementation_repository, implementation_branch)
+        specification = _identity(specification_metadata, specification_repository, selected_specification_branch)
+        if implementation.canonical_name.casefold() == specification.canonical_name.casefold() or (implementation.repository_id is not None and implementation.repository_id == specification.repository_id):
+            raise ValueError("implementation and specification repositories must be distinct")
+        github_client.get_repository_branch(implementation.canonical_name, implementation_branch)
+        github_client.get_repository_branch(specification.canonical_name, selected_specification_branch)
+        return PairResolution(ResolvedSpecificationPair(implementation, specification, specification_repository))
+    except Exception as exc:
+        return PairResolution(diagnostic=f"specification repository pair is unavailable: {exc}")
+
+
+def resolve_configuration_ownership_conflict(github_client: Any, assignments: tuple[tuple[str, str], ...]) -> Optional[str]:
+    """Resolve configured aliases and reject one specification identity with multiple owners."""
+    owners: dict[tuple[str, object], ResolvedRepositoryIdentity] = {}
+    try:
+        for implementation_name, specification_name in assignments:
+            implementation = _identity(github_client.get_repository(implementation_name), implementation_name, "")
+            specification = _identity(github_client.get_repository(specification_name), specification_name, "")
+            specification_key: tuple[str, object]
+            if specification.repository_id is not None:
+                specification_key = ("id", specification.repository_id)
+            else:
+                specification_key = ("name", specification.canonical_name.casefold())
+            previous = owners.get(specification_key)
+            if previous is not None:
+                same_implementation = (implementation.repository_id is not None and previous.repository_id is not None and implementation.repository_id == previous.repository_id) or implementation.canonical_name.casefold() == previous.canonical_name.casefold()
+                if not same_implementation:
+                    return f"specification repository {specification.canonical_name!r} is assigned to both " f"{previous.canonical_name!r} and {implementation.canonical_name!r}"
+            owners[specification_key] = implementation
+    except Exception as exc:
+        return f"specification repository ownership is unavailable: {exc}"
+    return None
+
+
+def default_binding_db_path() -> Path:
+    return Path.home() / ".auto-coder" / "specification_repository_bindings.sqlite3"
+
+
+class SpecificationPairStore:
+    """Immutable per-work bindings, keyed by the managed Issue identity."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path or default_binding_db_path()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(str(self.path))
+        connection.row_factory = sqlite3.Row
+        connection.execute("""CREATE TABLE IF NOT EXISTS specification_repository_bindings (
+            implementation_repository TEXT NOT NULL, issue_number INTEGER NOT NULL, attempt_id TEXT NOT NULL,
+            implementation_id INTEGER, implementation_branch TEXT NOT NULL,
+            specification_repository TEXT NOT NULL, specification_id INTEGER, specification_branch TEXT NOT NULL,
+            configured_repository TEXT NOT NULL,
+            PRIMARY KEY (implementation_repository, issue_number, attempt_id))""")
+        return connection
+
+    def bind(self, issue_number: int, attempt_id: str, pair: ResolvedSpecificationPair) -> ResolvedSpecificationPair:
+        with self._connect() as connection:
+            # Serialize the ownership check with the insert.  Configured aliases
+            # can only be compared after GitHub has supplied canonical identity.
+            connection.execute("BEGIN IMMEDIATE")
+            existing = self._read_connection(connection, pair.implementation.canonical_name, issue_number)
+            if existing is not None:
+                return existing
+            for row in connection.execute("SELECT * FROM specification_repository_bindings").fetchall():
+                recorded = self._from_row(row)
+                same_specification = (
+                    pair.specification.repository_id is not None and recorded.specification.repository_id is not None and pair.specification.repository_id == recorded.specification.repository_id
+                ) or pair.specification.canonical_name.casefold() == recorded.specification.canonical_name.casefold()
+                same_implementation = (
+                    pair.implementation.repository_id is not None and recorded.implementation.repository_id is not None and pair.implementation.repository_id == recorded.implementation.repository_id
+                ) or pair.implementation.canonical_name.casefold() == recorded.implementation.canonical_name.casefold()
+                if same_specification and not same_implementation:
+                    raise ValueError(f"specification repository {pair.specification.canonical_name!r} is already assigned " f"to implementation repository {recorded.implementation.canonical_name!r}")
+            connection.execute(
+                "INSERT INTO specification_repository_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pair.implementation.canonical_name, issue_number, attempt_id, pair.implementation.repository_id, pair.implementation.target_branch, pair.specification.canonical_name, pair.specification.repository_id, pair.specification.target_branch, pair.configured_specification_repository),
+            )
+        return pair
+
+    def read(self, implementation_repository: str, issue_number: int, attempt_id: str) -> Optional[ResolvedSpecificationPair]:
+        with self._connect() as connection:
+            return self._read_connection(connection, implementation_repository, issue_number)
+
+    @classmethod
+    def _read_connection(cls, connection: sqlite3.Connection, implementation_repository: str, issue_number: int) -> Optional[ResolvedSpecificationPair]:
+        rows = connection.execute(
+            "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? COLLATE NOCASE AND issue_number=?",
+            (implementation_repository, issue_number),
+        ).fetchall()
+        if not rows:
+            return None
+        pairs = [cls._from_row(row) for row in rows]
+        if any(pair != pairs[0] for pair in pairs[1:]):
+            raise ValueError(f"conflicting recorded specification repository pairs for {implementation_repository}#{issue_number}")
+        return pairs[0]
+
+    @staticmethod
+    def _from_row(row: sqlite3.Row) -> ResolvedSpecificationPair:
+        return ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity(str(row["implementation_repository"]), row["implementation_id"], str(row["implementation_branch"])),
+            ResolvedRepositoryIdentity(str(row["specification_repository"]), row["specification_id"], str(row["specification_branch"])),
+            str(row["configured_repository"]),
+        )
+
+
+class SpecificationRepositoryAdmission:
+    """Admission adapter for the new specification-repository workflow.
+
+    Every ordinary Issue enters through this adapter; unavailable configuration
+    prevents contract-dependent progress rather than selecting an Issue-body
+    compatibility path.
+    """
+
+    def __init__(self, github_client: Any, store: Optional[SpecificationPairStore] = None) -> None:
+        self._github_client = github_client
+        self._store = store or SpecificationPairStore()
+
+    def admit(
+        self,
+        *,
+        implementation_repository: str,
+        implementation_branch: str,
+        issue_number: int,
+        attempt_id: str,
+        specification_repository: Optional[str],
+        specification_branch: Optional[str] = None,
+        configuration_conflict: Optional[str] = None,
+        configured_ownership: tuple[tuple[str, str], ...] = (),
+    ) -> PairResolution:
+        """Recover or resolve and durably bind one managed work identity."""
+        try:
+            recorded = self._store.read(implementation_repository, issue_number, attempt_id)
+        except ValueError as exc:
+            return PairResolution(diagnostic=str(exc))
+        if recorded is not None:
+            return PairResolution(pair=recorded)
+        if configuration_conflict:
+            return PairResolution(diagnostic=configuration_conflict)
+        canonical_conflict = resolve_configuration_ownership_conflict(self._github_client, configured_ownership)
+        if canonical_conflict:
+            return PairResolution(diagnostic=canonical_conflict)
+        resolution = resolve_specification_pair(
+            self._github_client,
+            implementation_repository,
+            implementation_branch,
+            specification_repository,
+            specification_branch,
+        )
+        if resolution.pair is None:
+            return resolution
+        try:
+            return PairResolution(pair=self._store.bind(issue_number, attempt_id, resolution.pair))
+        except ValueError as exc:
+            return PairResolution(diagnostic=str(exc))

@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.issue_dispatch import (
     AdapterOutcome,
@@ -52,6 +54,7 @@ def _owned_retry_authority(request_id: str = "implementation-retry-0766bfcfcdbb"
     return routing.mark_retry_owned(request_id, f"invocation-{request_id}")
 
 
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_explicit_retry_reaches_dispatch_under_its_own_durable_attempt(tmp_path, monkeypatch):
     """AS-001/REQ-002: the retry's durable attempt A must not collide with the
     predecessor's suppressing row at the stale numeric attempt "0", and the
@@ -100,6 +103,7 @@ def test_explicit_retry_reaches_dispatch_under_its_own_durable_attempt(tmp_path,
     assert new_claim.outcome is DispatchOutcome.LOCAL_COMPLETED
 
 
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_replay_of_same_retry_recovers_receipt_without_second_invocation(tmp_path, monkeypatch):
     """REQ-005/REQ-006: replaying the identical retry request must not start a
     second local invocation once the first has durably completed."""
@@ -135,6 +139,7 @@ def test_replay_of_same_retry_recovers_receipt_without_second_invocation(tmp_pat
     assert call_count["n"] == 1
 
 
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_ordinary_reevaluation_without_retry_authority_stays_suppressed(tmp_path, monkeypatch):
     """REQ-007: outside a verified explicit retry, ordinary same-attempt
     suppression against the predecessor's indeterminate row is unchanged."""

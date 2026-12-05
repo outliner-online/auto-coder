@@ -26,6 +26,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
+
 from auto_coder.automation_config import AutomationConfig, Candidate, CandidateProcessingResult, ExplicitTargetOutcome
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cloud_manager import CloudManager
@@ -796,6 +798,96 @@ def _ready_engine(tmp_path, monkeypatch, snapshots, config):
     engine.implementation_slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
     record_owner_submission(REPO, *snapshots.values(), store=engine._get_specification_validator(REPO).objective_store)
     return engine, github
+
+
+@pytest.mark.unconfigured_specification_repository
+def test_managed_production_entry_stops_before_provider_without_repository_pair(tmp_path, monkeypatch):
+    """Ordinary managed work fails closed at the normal engine admission boundary."""
+    snapshot = _standalone_snapshot(1, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
+    config = AutomationConfig(repo_name=REPO)
+    config.issue_specification_validation = True
+    config.issue_decomposition_validation = False
+    engine, github = _ready_engine(tmp_path, monkeypatch, {1: snapshot}, config)
+    github.get_issue_comments_strict.return_value = []
+    provider = MagicMock()
+    monkeypatch.setattr("auto_coder.issue_processor._take_issue_actions", provider)
+    monkeypatch.setattr("auto_coder.issue_processor._ordinary_issue_candidates", lambda _repo: ["codex"])
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    monkeypatch.setattr("auto_coder.automation_engine.resolve_authoritative_item_type", lambda *_args: "issue")
+
+    result = engine._process_single_candidate_unified(REPO, Candidate("issue", dict(snapshot), 0), config, origin="worker")
+
+    assert result.dispatch_result is not None
+    assert result.dispatch_result.outcome is DispatchOutcome.DEFERRED
+    assert "specification repository is not configured" in result.dispatch_result.diagnostic
+    provider.assert_not_called()
+
+
+@pytest.mark.real_specification_repository_admission
+def test_managed_production_entry_resolves_persists_and_delivers_configured_pair(tmp_path, monkeypatch):
+    """Configured managed work crosses real admission before provider dispatch."""
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    (config_home / "config.toml").write_text(
+        f'[repository."{REPO}".specification]\nrepository = "owner/specs"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    snapshot = _standalone_snapshot(2, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
+    config = AutomationConfig(repo_name=REPO)
+    config.issue_specification_validation = True
+    config.issue_decomposition_validation = False
+    engine, github = _ready_engine(tmp_path, monkeypatch, {2: snapshot}, config)
+    github.get_issue_comments_strict.return_value = []
+    repositories = {
+        REPO: {"id": 101, "full_name": REPO, "default_branch": "main"},
+        "owner/specs": {"id": 202, "full_name": "owner/specs", "default_branch": "spec-main"},
+    }
+    github.get_repository.side_effect = repositories.__getitem__
+    github.get_repository_branch.side_effect = lambda repository, branch: {"name": branch} if (repository, branch) in {(REPO, "main"), ("owner/specs", "spec-main")} else None
+    from auto_coder.specification_repository import SpecificationPairStore, SpecificationRepositoryAdmission
+
+    store_path = config_home / "specification_repository_bindings.sqlite3"
+    initial = SpecificationRepositoryAdmission(github, SpecificationPairStore(store_path)).admit(
+        implementation_repository=REPO,
+        issue_number=2,
+        attempt_id="initial",
+        implementation_branch="main",
+        specification_repository=config.SPECIFICATION_REPOSITORY,
+        specification_branch=config.SPECIFICATION_TARGET_BRANCH,
+        configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+    )
+    assert initial.available
+    config.MAIN_BRANCH = "changed-main"
+    routine_client = MagicMock()
+    routine_client.fire_routine.return_value = ("session-2", "https://example.test/session-2")
+    monkeypatch.setattr("auto_coder.claude_routine_client.ClaudeRoutineClient", MagicMock(return_value=routine_client))
+    monkeypatch.setattr("auto_coder.issue_processor._ordinary_issue_candidates", lambda _repo: ["claude-routine"])
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    monkeypatch.setattr("auto_coder.automation_engine.resolve_authoritative_item_type", lambda *_args: "issue")
+
+    result = engine._process_single_candidate_unified(REPO, Candidate("issue", dict(snapshot), 0), config, origin="worker")
+
+    assert result.dispatch_result is not None
+    assert result.dispatch_result.outcome is DispatchOutcome.REMOTE_ACCEPTED
+    assert "specification repository is not configured" not in result.dispatch_result.diagnostic
+    routine_client.fire_routine.assert_called_once()
+    prompt = routine_client.fire_routine.call_args.args[0]
+    assert "Implementation repository: owner/repo" in prompt
+    assert "Implementation target branch: main" in prompt
+    assert "Specification repository: owner/specs" in prompt
+    assert "Specification target branch: spec-main" in prompt
+    assert "Do not use the Issue body or its Requirements as a fallback implementation" in prompt
+    assert "Without an adopted specification artifact" in prompt
+    assert routine_client.fire_routine.call_args.kwargs["base_branch"] == "main"
+
+    reopened = SpecificationPairStore(store_path)
+    pair = reopened.read(REPO, 2, "0")
+    assert pair is not None
+    assert pair.implementation.canonical_name == REPO
+    assert pair.implementation.target_branch == "main"
+    assert pair.specification.canonical_name == "owner/specs"
+    assert pair.specification.target_branch == "spec-main"
 
 
 @pytest.mark.asyncio

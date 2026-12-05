@@ -22,6 +22,42 @@ if str(_src_path) not in sys.path:
 from src.auto_coder.automation_engine import AutomationEngine
 from src.auto_coder.backend_manager import LLMBackendManager, get_llm_backend_manager
 from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
+from src.auto_coder.specification_repository import PairResolution, ResolvedRepositoryIdentity, ResolvedSpecificationPair
+
+
+@pytest.fixture
+def admitted_specification_repository_pair(monkeypatch, request):
+    """Give tests of later Issue lifecycle stages an already verified pair.
+
+    These tests are not repository-admission tests, but their production paths
+    now correctly cross that prerequisite. Tests carrying the explicit marker
+    exercise unavailable admission instead and therefore retain the real
+    adapter.
+    """
+    if request.node.get_closest_marker("unconfigured_specification_repository") or request.node.get_closest_marker("real_specification_repository_admission"):
+        return
+
+    def admit(
+        _self,
+        *,
+        implementation_repository,
+        implementation_branch,
+        issue_number,
+        attempt_id,
+        specification_repository,
+        specification_branch=None,
+        configuration_conflict=None,
+    ):
+        del issue_number, attempt_id, specification_repository, configuration_conflict
+        return PairResolution(
+            pair=ResolvedSpecificationPair(
+                ResolvedRepositoryIdentity(implementation_repository, 1, implementation_branch),
+                ResolvedRepositoryIdentity("owner/specifications", 2, specification_branch or "main"),
+                "owner/specifications",
+            )
+        )
+
+    monkeypatch.setattr("auto_coder.specification_repository.SpecificationRepositoryAdmission.admit", admit)
 
 
 def pytest_runtest_logreport(report):
