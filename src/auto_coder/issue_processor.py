@@ -35,7 +35,7 @@ from .implementation_slots import ImplementationOwner, ImplementationSlotReposit
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
 from .issue_context import get_linked_issues_context, validate_issue_references
 from .issue_dispatch import AdapterOutcome
-from .issue_job_finalizer import PrCreationEvidence
+from .issue_job_finalizer import PrCreationEvidence, publication_attempt_marker
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from .label_manager import LabelManager, LabelManagerContext, LabelOperationError, filter_legacy_auto_coder_label, resolve_pr_labels_with_priority
 from .logger_config import get_gh_logger, get_logger
@@ -1140,6 +1140,7 @@ def _create_pr_for_issue(
     config: AutomationConfig,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
     return_publication_evidence: bool = False,
+    publication_attempt: str = "",
 ) -> Union[str, PrCreationEvidence]:
     """
     Create a pull request for the issue.
@@ -1208,6 +1209,8 @@ def _create_pr_for_issue(
         local_marker = "<!-- auto-coder:local-llm -->"
         if local_marker not in pr_body:
             pr_body = f"{local_marker}\n\n{pr_body}"
+        if publication_attempt:
+            pr_body = f"{publication_attempt_marker(publication_attempt)}\n\n{pr_body}"
 
         # Validate issue references in PR body
         try:

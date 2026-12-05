@@ -3366,6 +3366,7 @@ class AutomationEngine:
                 self.config,
                 None,
                 return_publication_evidence=True,
+                publication_attempt=record.job_id,
             )
 
         def observe(result: IssuePublicationResult, origin: str, owner_restored: bool) -> None:

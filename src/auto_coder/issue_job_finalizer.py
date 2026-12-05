@@ -49,6 +49,12 @@ class PrCreationEvidence:
     pr_number: Optional[int] = None
 
 
+def publication_attempt_marker(publication_attempt: str) -> str:
+    """Return the opaque marker that binds a create payload to its reservation."""
+    digest = hashlib.sha256(publication_attempt.encode("utf-8")).hexdigest()
+    return f"<!-- auto-coder-publication-attempt:v1:{digest} -->"
+
+
 class IssueJobFinalizer:
     """Consume exact completed artifacts and checkpoint every external effect."""
 
@@ -324,7 +330,8 @@ class IssueJobFinalizer:
         precreate_candidate = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_precreate_candidate")
         confirmed_replay = reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding.pr_number == pr_number
         attributable_dispatch = dispatch_effect is not None and dispatch_effect.state == "completed"
-        if pr_number is not None and not attributable_dispatch and not confirmed_replay:
+        attributable_unknown_dispatch = dispatch_effect is not None and dispatch_effect.state == "indeterminate" and existing is not None and publication_attempt_marker(record.job_id) in str(existing.get("body") or "")
+        if pr_number is not None and not attributable_dispatch and not attributable_unknown_dispatch and not confirmed_replay:
             return self._pending(
                 claim,
                 "pr_candidate",
@@ -345,6 +352,10 @@ class IssueJobFinalizer:
                 f"PR #{pr_number} was observed before this attempt sent a create request",
                 "indeterminate",
             )
+        if pr_number is not None and attributable_unknown_dispatch and not confirmed_replay:
+            if not self._store.record_effect(claim, "pr_dispatch", "completed", f"reconciled:{pr_number}"):
+                return IssuePublicationResult(job_id, "pending", diagnostic="reconciled provider dispatch could not be checkpointed")
+            dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
         if pr_number is None:
             if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
@@ -399,6 +410,10 @@ class IssueJobFinalizer:
             if pr_number is None:
                 return self._pending(claim, "pr", "PR creation is not authoritatively confirmed", "indeterminate")
             dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
+            if dispatch_effect is not None and dispatch_effect.state == "indeterminate" and existing is not None and publication_attempt_marker(record.job_id) in str(existing.get("body") or ""):
+                if not self._store.record_effect(claim, "pr_dispatch", "completed", f"reconciled:{pr_number}"):
+                    return IssuePublicationResult(job_id, "pending", diagnostic="reconciled provider dispatch could not be checkpointed")
+                dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
             if dispatch_effect is None or dispatch_effect.state != "completed":
                 return self._pending(claim, "pr_candidate", f"PR #{pr_number} has no attributable provider dispatch evidence", "indeterminate")
         if dispatch_effect is not None and dispatch_effect.state == "completed" and dispatch_effect.evidence.startswith("accepted:") and dispatch_effect.evidence != f"accepted:{pr_number}":

@@ -545,6 +545,57 @@ def test_unknown_create_outcome_does_not_claim_matching_candidate_or_duplicate_c
     assert owner.implementation_prs == ()
 
 
+def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
+    tmp_path: Path,
+    monkeypatch,
+    _use_real_commands,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 151)
+    observed = None
+    creates = 0
+    github = Mock()
+    github.find_pr_by_head_branch.return_value = None
+    github.get_issue.return_value = {"number": 151, "title": "Issue"}
+    api = Mock()
+
+    def accepted_without_receipt(_owner, _repo, *, title, body, head, base):
+        nonlocal observed, creates
+        creates += 1
+        observed = _pr_snapshot(196, head, 151, base=base)
+        observed["body"] = body
+        raise TimeoutError("provider accepted create but response was lost")
+
+    api.pulls.create.side_effect = accepted_without_receipt
+    monkeypatch.setattr("auto_coder.issue_processor.get_ghapi_client", lambda *_args: api)
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_kwargs: "")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
+
+    def publisher(record, summary):
+        return _create_pr_for_issue(
+            record.repository,
+            {"number": record.target_number, "title": "Issue", "body": ""},
+            record.work_branch,
+            "main",
+            summary,
+            github,
+            AutomationConfig(),
+            return_publication_evidence=True,
+            publication_attempt=record.job_id,
+        )
+
+    result = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+    replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+
+    assert result.disposition == replay.disposition == "published"
+    assert result.pr_number == replay.pr_number == 196
+    assert creates == 1
+    dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
+    assert dispatch is not None
+    assert (dispatch.state, dispatch.evidence) == ("completed", "reconciled:196")
+    binding = _finalizer(store, slots, lambda *_: observed, publisher)._binding_store("owner/repo").get_by_pr(196)
+    assert binding.disposition is WorkflowBindingDisposition.CONFIRMED
+
+
 def test_accepted_create_receipt_reconciles_after_lookup_outage_without_duplicate_create(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 150)
     creates = 0
