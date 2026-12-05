@@ -394,7 +394,16 @@ def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, 
 
     legacy = {**edited, "id": 8600, "number": 86, "body": body("Known legacy purpose")}
     objective_store.capture(86, legacy["body"], "individual-current-snapshot:v1")
-    assert engine._requires_confirmed_issue_objective("owner/repo", legacy) is False
+    assert engine._requires_confirmed_issue_objective("owner/repo", legacy) is True
+    with pytest.raises(ValueError, match="unavailable for Issue #86"):
+        engine._require_confirmed_issue_objectives("owner/repo", (legacy,))
+    github.get_issue_dispatch_snapshot_strict.return_value = legacy
+    with patch("auto_coder.specification_validation_lifecycle.analyze_issue_specification", draft):
+        legacy_result = engine._process_single_candidate_unified(
+            "owner/repo", Candidate(type="issue", data=legacy, priority=0, issue_number=86), engine.config, generation_serialized=True
+        )
+    assert legacy_result.target_outcome == ExplicitTargetOutcome.DEFERRED
+    draft.assert_not_called()
 
     with pytest.raises(ValueError, match="unavailable for Issue #85"):
         engine._schedule_parent_validations("owner/repo", (legacy, [edited]))

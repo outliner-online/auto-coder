@@ -1,13 +1,9 @@
 # Durable per-Issue Objective anchors
 
 Admitted individual and complete direct-child-set specification reviews consume
-a repository-and-Issue-number-scoped Objective anchor (Issue #1953). Positively
-identified legacy work can migrate its durable first-valid review baseline once
-it passes the structural check for its role: a contract-free tracking parent
-needs its required Objective, while an implementation child needs its own valid
-explicit Requirements. Complete-set capture waits for every member's role-aware
-check. Neither a first observation nor creation of review history for a new
-unconfirmed Issue can establish legacy eligibility.
+a repository-and-Issue-number-scoped Objective anchor (Issue #1953). A legacy
+first-observed review baseline is not attributable submission evidence; work
+without such evidence waits for the owner to confirm the exact Objective.
 New readiness submissions with an identified GitHub revision are captured from
 the readiness-label webhook at intake, before the asynchronous invalidation
 handoff or validation work is scheduled. Only a delivery verified with the configured GitHub webhook secret can establish
@@ -20,9 +16,7 @@ body. Readiness intake first persists that pending state independently of owner
 confirmation, so polling can distinguish a new unconfirmed submission from work
 with no intake record. A later dispatch snapshot is never promoted to submission evidence. Once readiness intake has identified a new
 submission, missing member evidence (including a child without its own confirmed
-revision) defers for owner confirmation. Only work with durable pre-intake
-legacy evidence retains first-valid-baseline behavior; missing intake evidence
-alone cannot establish legacy eligibility. The durable record includes the
+revision) defers for owner confirmation. The durable record includes the
 repository-scoped store, Issue number, exact Objective text, and attributable
 submission/revision identity, so a later body edit or process restart cannot
 be mistaken for the submitted purpose. Replaying the same submission is

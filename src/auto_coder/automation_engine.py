@@ -2399,17 +2399,10 @@ class AutomationEngine:
         return self._get_specification_validator(repo_name).objective_store.has_confirmed_submission(number)
 
     def _requires_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> bool:
-        """Fail closed for production Issues without positive legacy evidence."""
+        """Require attributable submission evidence, including for legacy work."""
         number = snapshot.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
             raise ValueError("Objective submission is missing its Issue number")
-        store = self._get_specification_validator(repo_name).objective_store
-        if store.has_confirmed_submission(number):
-            return True
-        if store.has_pending_submission(number):
-            return True
-        if store.is_legacy_migration_eligible(number):
-            return False
         return True
 
     def _require_confirmed_issue_objectives(self, repo_name: str, members: Sequence[dict[str, object]]) -> None:
