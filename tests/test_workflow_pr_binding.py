@@ -12,6 +12,14 @@ from auto_coder.workflow_pr_binding import (
 
 
 def _reserve(store, attempt, members=(10,), purpose=WorkflowPrPurpose.IMPLEMENTATION, successor_of=None):
+    extra = {}
+    if purpose is not WorkflowPrPurpose.IMPLEMENTATION:
+        extra = {
+            "implementation_repository": "owner/product",
+            "specification_repository": "owner/repo",
+            "specification_branch": "main",
+            "family_issue": 9 if len(members) > 1 else None,
+        }
     return store.reserve(
         target_branch="main",
         head_repository="owner/repo",
@@ -20,6 +28,7 @@ def _reserve(store, attempt, members=(10,), purpose=WorkflowPrPurpose.IMPLEMENTA
         members=members,
         publication_attempt=attempt,
         successor_of=successor_of,
+        **extra,
     )
 
 
@@ -30,6 +39,9 @@ def test_grouped_specification_is_atomic_and_non_closing_after_restart(tmp_path)
     assert reserved.disposition is WorkflowBindingDisposition.RESERVED
     assert reserved.binding is not None
     assert reserved.binding.members == (10, 11)
+    assert reserved.binding.implementation_repository == "owner/product"
+    assert reserved.binding.specification_repository == "owner/repo"
+    assert reserved.binding.family_issue == 9
     assert reserved.binding.closing_members == ()
 
     confirmed = store.confirm(
@@ -64,6 +76,34 @@ def test_implementation_has_one_owner_and_conflicting_evidence_fails_closed(tmp_
     assert conflict.disposition is WorkflowBindingDisposition.CONFLICT
     assert "contradicts" in conflict.diagnostic
     assert store.get_by_pr(71).disposition is WorkflowBindingDisposition.NOT_FOUND
+
+
+def test_role_targets_and_qualified_group_ownership_are_enforced(tmp_path):
+    specification = WorkflowPrBindingRepository("owner/spec", tmp_path / "bindings.json")
+    with pytest.raises(ValueError, match="tracking family"):
+        specification.reserve(
+            target_branch="planning",
+            head_repository="owner/spec",
+            head_ref="spec-10",
+            purpose=WorkflowPrPurpose.SPECIFICATION,
+            members=(10, 11),
+            publication_attempt="bad-family",
+            implementation_repository="owner/product",
+            specification_repository="owner/spec",
+            specification_branch="planning",
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        specification.reserve(
+            target_branch="planning",
+            head_repository="owner/spec",
+            head_ref="cleanup-10",
+            purpose=WorkflowPrPurpose.CANCELLATION_CLEANUP,
+            members=(10, 11),
+            publication_attempt="bad-cleanup",
+            implementation_repository="owner/product",
+            specification_repository="owner/spec",
+            specification_branch="planning",
+        )
 
 
 def test_concurrent_group_member_reservations_have_one_winner(tmp_path):

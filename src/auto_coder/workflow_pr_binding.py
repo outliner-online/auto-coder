@@ -48,6 +48,10 @@ class WorkflowPrBinding:
     pr_number: Optional[int]
     successor_of: Optional[str]
     revision: int
+    implementation_repository: str = ""
+    specification_repository: str = ""
+    specification_branch: str = ""
+    family_issue: Optional[int] = None
 
     @property
     def closing_members(self) -> tuple[int, ...]:
@@ -122,22 +126,44 @@ class WorkflowPrBindingRepository:
         members: tuple[int, ...],
         publication_attempt: str,
         successor_of: Optional[str] = None,
+        implementation_repository: Optional[str] = None,
+        specification_repository: Optional[str] = None,
+        specification_branch: Optional[str] = None,
+        family_issue: Optional[int] = None,
     ) -> WorkflowBindingResult:
         """Reserve all member/purpose keys before attempting GitHub publication."""
         normalized = tuple(sorted(set(members)))
+        implementation_repository = implementation_repository or (self.repository if purpose is WorkflowPrPurpose.IMPLEMENTATION else "")
         if not target_branch or not head_repository or not head_ref or not publication_attempt or not normalized or any(isinstance(member, bool) or member <= 0 for member in normalized):
             raise ValueError("complete publication identity and positive members are required")
-        if purpose is WorkflowPrPurpose.IMPLEMENTATION and len(normalized) != 1:
-            raise ValueError("an implementation PR must have exactly one owning Issue")
+        if purpose in {WorkflowPrPurpose.IMPLEMENTATION, WorkflowPrPurpose.CANCELLATION_CLEANUP} and len(normalized) != 1:
+            raise ValueError("an implementation or cleanup PR must have exactly one owning Issue")
+        if not implementation_repository:
+            raise ValueError("implementation repository is required")
+        if purpose is WorkflowPrPurpose.IMPLEMENTATION:
+            if self.repository != implementation_repository:
+                raise ValueError("implementation PR must target the implementation repository")
+        else:
+            if not specification_repository or not specification_branch:
+                raise ValueError("specification repository pair is required")
+            if specification_repository == implementation_repository:
+                raise ValueError("specification repository must be distinct")
+            if (self.repository, target_branch) != (specification_repository, specification_branch):
+                raise ValueError("specification and cleanup PRs must target the specification pair")
+        if purpose is WorkflowPrPurpose.SPECIFICATION and len(normalized) > 1:
+            if family_issue is None or isinstance(family_issue, bool) or family_issue <= 0:
+                raise ValueError("grouped specification members require one tracking family")
 
         def operation(value):
             records = value["bindings"]
             assert isinstance(records, dict)
             existing_attempt = [self._binding(raw) for raw in records.values() if self._binding(raw).publication_attempt == publication_attempt]
-            identity = (self.repository, target_branch, head_repository, head_ref, purpose.value, normalized)
+            pair = (implementation_repository, specification_repository or "", specification_branch or "", family_issue)
+            identity = (self.repository, target_branch, head_repository, head_ref, purpose.value, normalized, pair)
             if existing_attempt:
                 current = existing_attempt[0]
-                current_identity = (current.repository, current.target_branch, current.head_repository, current.head_ref, current.purpose, current.members)
+                current_pair = (current.implementation_repository, current.specification_repository, current.specification_branch, current.family_issue)
+                current_identity = (current.repository, current.target_branch, current.head_repository, current.head_ref, current.purpose, current.members, current_pair)
                 if current_identity == identity:
                     return WorkflowBindingResult(WorkflowBindingDisposition(current.state), current), False
                 return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "publication attempt already identifies a different workflow PR"), False
@@ -146,10 +172,27 @@ class WorkflowPrBindingRepository:
             if successor_of and (predecessor is None or predecessor.state not in {"withdrawn", "superseded"}):
                 return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, predecessor, "successor requires an authoritatively retired binding"), False
             for current in bindings:
-                if current.state in {"reserved", "confirmed"} and current.purpose == purpose.value and set(current.members).intersection(normalized):
+                if current.state in {"reserved", "confirmed"} and current.purpose == purpose.value and current.implementation_repository == implementation_repository and set(current.members).intersection(normalized):
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "an active binding already owns a selected Issue and purpose"), False
             revision = int(value["revision"]) + 1
-            binding = WorkflowPrBinding(uuid.uuid4().hex, self.repository, target_branch, head_repository, head_ref, purpose.value, normalized, publication_attempt, "reserved", None, successor_of, revision)
+            binding = WorkflowPrBinding(
+                uuid.uuid4().hex,
+                self.repository,
+                target_branch,
+                head_repository,
+                head_ref,
+                purpose.value,
+                normalized,
+                publication_attempt,
+                "reserved",
+                None,
+                successor_of,
+                revision,
+                implementation_repository,
+                specification_repository or "",
+                specification_branch or "",
+                family_issue,
+            )
             records[binding.binding_id] = asdict(binding)
             value["revision"] = revision
             return WorkflowBindingResult(WorkflowBindingDisposition.RESERVED, binding), True

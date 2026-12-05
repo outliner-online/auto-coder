@@ -3,9 +3,11 @@
 Controller-published workflow pull requests use a durable role ledger rather
 than PR text, branch names, closing keywords, or generic Issue links as their
 authority.  Before publication, the controller atomically reserves the
-repository, base and head identities, publication attempt, purpose, and the
-complete participating Issue set.  Implementation bindings have exactly one
-owning Issue; specification bindings may contain an explicitly selected group.
+actual PR repository, base and head identities, implementation repository,
+distinct specification repository/branch pair, publication attempt, purpose,
+and the complete participating Issue set. Implementation and cleanup bindings
+have exactly one owning Issue; a grouped specification binding additionally
+identifies one tracking family shared by all selected members.
 Cancellation-cleanup and specification bindings never confer implementation
 ownership or request Issue closure.
 
@@ -18,6 +20,10 @@ of authorizing a second creation or an unrelated workflow binding.
 An otherwise matching PR found before the attempt has durable create evidence
 is not claimed; visible coordinates and Issue text alone cannot attribute a
 pre-existing contributor PR to the controller's publication attempt.
+The production publisher reports whether it observed a candidate before send,
+received an accepted-create receipt, or lost the outcome after dispatch. That
+attempt evidence is persisted before reconciliation, so a candidate discovered
+inside the publisher cannot be mistaken for a controller-created PR.
 
 Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late

@@ -40,6 +40,15 @@ class PrCreationDefinitelyUnsent(RuntimeError):
     """The publisher failed before entering the GitHub create operation."""
 
 
+@dataclass(frozen=True)
+class PrCreationEvidence:
+    """Attempt-specific evidence returned by the production publisher."""
+
+    disposition: str
+    diagnostic: str = ""
+    pr_number: Optional[int] = None
+
+
 class IssueJobFinalizer:
     """Consume exact completed artifacts and checkpoint every external effect."""
 
@@ -291,6 +300,7 @@ class IssueJobFinalizer:
         if existing is not None and pr_number is None:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
         prior_pr_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr")
+        precreate_candidate = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_precreate_candidate")
         confirmed_replay = reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding.pr_number == pr_number
         if pr_number is not None and prior_pr_effect is None and not confirmed_replay:
             return self._pending(
@@ -299,11 +309,18 @@ class IssueJobFinalizer:
                 f"PR #{pr_number} predates durable publication-attempt evidence and cannot be claimed",
                 "indeterminate",
             )
-        if pr_number is not None and prior_pr_effect is not None and prior_pr_effect.state == "failed" and not confirmed_replay:
+        if pr_number is not None and prior_pr_effect is not None and prior_pr_effect.state in {"failed", "blocked"} and not confirmed_replay:
             return self._pending(
                 claim,
                 "pr_candidate",
-                f"PR #{pr_number} cannot be attributed to a definitively unsent publication attempt",
+                f"PR #{pr_number} cannot be attributed to an unsent publication attempt",
+                "indeterminate",
+            )
+        if pr_number is not None and precreate_candidate is not None and not confirmed_replay:
+            return self._pending(
+                claim,
+                "pr_candidate",
+                f"PR #{pr_number} was observed before this attempt sent a create request",
                 "indeterminate",
             )
         if pr_number is None:
@@ -312,6 +329,25 @@ class IssueJobFinalizer:
             self._store.record_effect(claim, "pr", "pending", "create requested")
             try:
                 create_result = self._create_pr(record, str(manifest.get("output", "")))
+                if isinstance(create_result, PrCreationEvidence):
+                    if create_result.disposition == "preexisting":
+                        self._store.record_effect(
+                            claim,
+                            "pr_precreate_candidate",
+                            "completed",
+                            create_result.diagnostic,
+                        )
+                        self._store.record_effect(claim, "pr", "indeterminate", create_result.diagnostic)
+                        return IssuePublicationResult(job_id, "pending", diagnostic=create_result.diagnostic)
+                    if create_result.disposition == "definitely_unsent":
+                        raise PrCreationDefinitelyUnsent(create_result.diagnostic)
+                    if create_result.disposition == "accepted":
+                        self._store.record_effect(
+                            claim,
+                            "pr",
+                            "pending",
+                            f"provider accepted create for PR #{create_result.pr_number}",
+                        )
                 if isinstance(create_result, str) and create_result.startswith("Validation failed for issue PR:"):
                     raise PrCreationDefinitelyUnsent(create_result)
             except PrCreationDefinitelyUnsent as exc:

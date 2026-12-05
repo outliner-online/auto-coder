@@ -5,6 +5,7 @@ Issue processing functionality for Auto-Coder automation engine.
 import hashlib
 import json
 import os
+import re
 import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,7 @@ from .implementation_slots import ImplementationOwner, ImplementationSlotReposit
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
 from .issue_context import get_linked_issues_context, validate_issue_references
 from .issue_dispatch import AdapterOutcome
+from .issue_job_finalizer import PrCreationEvidence
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from .label_manager import LabelManager, LabelManagerContext, LabelOperationError, filter_legacy_auto_coder_label, resolve_pr_labels_with_priority
 from .logger_config import get_gh_logger, get_logger
@@ -1100,7 +1102,8 @@ def _create_pr_for_issue(
     github_client: GitHubClient,
     config: AutomationConfig,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
-) -> str:
+    return_publication_evidence: bool = False,
+) -> Union[str, PrCreationEvidence]:
     """
     Create a pull request for the issue.
 
@@ -1158,10 +1161,15 @@ def _create_pr_for_issue(
                 pr_body_parts.append(issue_body[:200])
             pr_body = "\n\n".join(pr_body_parts)
 
-        # Ensure PR body contains "Closes #<issue_number>" for automatic linking
+        # Generated prose is not closure authority. Remove every closing
+        # directive before adding the controller-authorized owner exactly once.
+        pr_body = re.sub(
+            r"(?im)^\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:[\w.-]+/[\w.-]+)?#\d+\s*[.,;:]?\s*$",
+            "",
+            pr_body,
+        ).strip()
         closes_keyword = f"Closes #{issue_number}"
-        if closes_keyword not in pr_body:
-            pr_body = f"{closes_keyword}\n\n{pr_body}"
+        pr_body = f"{closes_keyword}\n\n{pr_body}"
 
         # Inject local LLM marker so PR is unambiguously recognized as local LLM PR
         local_marker = "<!-- auto-coder:local-llm -->"
@@ -1174,7 +1182,8 @@ def _create_pr_for_issue(
         except ValueError as e:
             logger.error(f"Validation failed for issue PR: {e}")
             _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.BLOCKED, {"reason": str(e)})
-            return f"Validation failed for issue PR: {e}"
+            message = f"Validation failed for issue PR: {e}"
+            return PrCreationEvidence("definitely_unsent", message) if return_publication_evidence else message
 
         # Create PR using GhApi
         try:
@@ -1189,7 +1198,8 @@ def _create_pr_for_issue(
                 pr_url = existing_pr.get("html_url", f"https://github.com/{repo_name}/pull/{pr_number}")
                 logger.info(f"PR already exists for issue #{issue_number}: {pr_url}")
                 _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.COMPLETED, {"pr_number": pr_number, "pr_url": pr_url, "already_existed": True})
-                return f"PR already exists for issue #{issue_number}: {pr_url}"
+                message = f"PR already exists for issue #{issue_number}: {pr_url}"
+                return PrCreationEvidence("preexisting", message, int(pr_number)) if return_publication_evidence else message
 
             if isinstance(github_client, GitHubClient):
                 controller_app_id = github_client.configured_controller_app_id(repo_name)
@@ -1298,16 +1308,19 @@ def _create_pr_for_issue(
             if observed_author is not None:
                 publication_facts["pr_author"] = observed_author
             _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.COMPLETED, publication_facts)
-            return f"Successfully created PR for issue #{issue_number}: {pr_title}"
+            message = f"Successfully created PR for issue #{issue_number}: {pr_title}"
+            return PrCreationEvidence("accepted", message, int(pr_number) if isinstance(pr_number, int) else None) if return_publication_evidence else message
         except Exception as e:
             logger.error(f"Failed to create PR via GhApi for issue #{issue_number}: {e}")
             _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": str(e)})
-            return f"Failed to create PR for issue #{issue_number}: {e}"
+            message = f"Failed to create PR for issue #{issue_number}: {e}"
+            return PrCreationEvidence("unknown", message) if return_publication_evidence else message
 
     except Exception as e:
         logger.error(f"Error creating PR for issue #{issue_number}: {e}")
         _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": str(e)})
-        return f"Error creating PR for issue #{issue_number}: {e}"
+        message = f"Error creating PR for issue #{issue_number}: {e}"
+        return PrCreationEvidence("definitely_unsent", message) if return_publication_evidence else message
 
 
 def _apply_issue_actions_directly(
@@ -1563,15 +1576,18 @@ def _apply_issue_actions_directly(
                     # Create PR if this is a regular issue (not a PR)
                     if "head_branch" not in issue_data and target_branch and commit_outcome is Outcome.COMPLETED:
                         with ProgressStage("Creating PR"):
-                            pr_creation_result = _create_pr_for_issue(
-                                repo_name=repo_name,
-                                issue_data=issue_data,
-                                work_branch=target_branch,
-                                base_branch=pr_base_branch,
-                                llm_response=response,
-                                github_client=github_client,
-                                config=config,
-                                implementation_slots=implementation_slots,
+                            pr_creation_result = cast(
+                                str,
+                                _create_pr_for_issue(
+                                    repo_name=repo_name,
+                                    issue_data=issue_data,
+                                    work_branch=target_branch,
+                                    base_branch=pr_base_branch,
+                                    llm_response=response,
+                                    github_client=github_client,
+                                    config=config,
+                                    implementation_slots=implementation_slots,
+                                ),
                             )
                         actions.append(pr_creation_result)
 

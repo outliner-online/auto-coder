@@ -10,7 +10,7 @@ import pytest
 import auto_coder.issue_job_finalizer as finalizer_module
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
-from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationDefinitelyUnsent
+from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationDefinitelyUnsent, PrCreationEvidence
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 
@@ -444,6 +444,35 @@ def test_unknown_pr_creation_is_reconciled_without_second_create(tmp_path: Path,
     assert creates == 1
     assert recovered.disposition == "published"
     assert recovered.pr_number == 93
+
+
+def test_publisher_precreate_candidate_remains_unbound_after_restart(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 147)
+    candidate = _pr_snapshot(193, checkpoint.work_branch, 147)
+    lookups = 0
+    creates = 0
+
+    def lookup(*_args):
+        nonlocal lookups
+        lookups += 1
+        return None if lookups == 1 else candidate
+
+    def publisher(*_args):
+        nonlocal creates
+        # The production adapter observed the candidate before its create call.
+        # This is definitely not evidence that this attempt sent a request.
+        creates += 1
+        return PrCreationEvidence("preexisting", "matching PR appeared before create", 193)
+
+    first = IssueJobFinalizer(store, slots, lookup, publisher).finalize(checkpoint.job_id)
+    second = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: candidate, publisher).finalize(checkpoint.job_id)
+
+    assert first.disposition == second.disposition == "pending"
+    assert creates == 1
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 147))
+    assert owner.implementation_prs == ()
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
+    assert IssueJobFinalizer(store, slots, lambda *_: candidate, publisher)._binding_store("owner/repo").get_by_pr(193).binding is None
 
 
 def test_retargeted_pr_does_not_confirm_binding_or_ownership(tmp_path: Path, _use_real_commands) -> None:

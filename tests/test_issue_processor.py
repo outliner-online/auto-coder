@@ -299,7 +299,7 @@ class TestPRMessageGeneration:
         github_client.find_pr_by_head_branch.return_value = None
 
         # Simple JSON response
-        json_response = '{"title": "Fix bug", "body": "This fixes the bug"}'
+        json_response = '{"title": "Fix bug", "body": "Closes #999\\n\\nThis fixes the bug\\n\\nRefs #999"}'
 
         # Mock gh pr create
         # Mock gh pr create
@@ -316,6 +316,9 @@ class TestPRMessageGeneration:
             mock_api.pulls.create.assert_called_once()
             kwargs = mock_api.pulls.create.call_args[1]
             assert kwargs["title"] == "Fix bug"
+            assert kwargs["body"].count("Closes #123") == 1
+            assert "Closes #999" not in kwargs["body"]
+            assert "Refs #999" in kwargs["body"]
 
     def test_create_pr_with_conversation_history(self):
         """Test PR creation with conversation history (list of messages)."""
