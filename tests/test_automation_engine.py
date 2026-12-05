@@ -1680,7 +1680,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             patch("auto_coder.pr_processor.isolated_pr_head_worktree") as worktree,
             patch(
                 "auto_coder.pr_processor.capture_review_workspace",
-                return_value=ReviewWorkspaceSnapshot(tmp_path, "abc123", (), "https://github.com/owner/repo.git"),
+                return_value=ReviewWorkspaceSnapshot(tmp_path, "abc123", ()),
             ) as capture,
             patch("auto_coder.pr_processor.run_adversarial_validation", side_effect=RuntimeError("validator subprocess crashed")) as validator,
             patch("auto_coder.pr_processor.publish_adversarial_review", return_value=Mock(success=True, event="submitted")),

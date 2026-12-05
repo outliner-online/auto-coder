@@ -326,28 +326,13 @@ before local acknowledgment was interrupted, exact native-publication
 reconciliation appends a confirmed effect without another POST; audit records
 remain non-authorizing. See [deferred PR validation results](deferred-pr-validation-results.md).
 
-Retained editable-review supersession appears as
-`effect=reviewer-correction-superseded` in the ordinary adversarial stage,
-with `local_phase=superseded`, `published=false` and a deferred retry.
-The reason identifies the retained attempt and replacement head. These facts
-describe evidence-only release of a previous blocker; they add no reviewer
-interaction, publication attribution, approval or merge. Refused reconciliation
-keeps the recovery wait and its specific evidence category. The next ordinary
-pass still owns CI and fresh independent review of the current head. The
-production-entry regression is
-`tests/test_editable_pr_review_flow.py::test_legacy_retained_correction_supersession_still_requires_new_ci_and_independent_review`.
-
-Current-head reviewer commit recovery uses `effect=reviewer-publication-resumed`
-with the existing deferred outcome, `local_phase`, `published`, `reason` and
-`review_disposition` fields. A missing Controller App identity or refused
-source/ownership/target proof stays `RECONCILIATION_WAIT`; a confirmed candidate
-push is `CORRECTIVE_HANDOFF`, awaiting new-head CI and independent review. No
-additional reviewer interaction is recorded for publishing the retained output.
-An entered or historically unknown Git send stays in `RECONCILIATION_WAIT` when
-readback is unchanged or unavailable; its deferred reason explains why no resend
-is authorized. Later exact-candidate readback confirms the existing publication
-without adding a reviewer interaction or another push. The production regression is
-`tests/test_editable_pr_review_flow.py::test_controller_identity_failure_resumes_without_review_and_waits_for_fresh_ci`.
+Reviewer experiments produce review findings or an inconclusive result for the
+admitted commit. A post-edit check and a controller-dispatched implementer fix
+have separate provenance. Historical records of reviewer publication remain
+inspectable. During recovery, an unsent candidate may retire; uncertain
+delivery may be confirmed only by observing the exact candidate. A confirmed
+older publication still requires CI and independent review. See
+[Editable PR review workspaces](editable-pr-reviewers.md#existing-publication-records).
 
 ### Failed review publication with no transmission
 
