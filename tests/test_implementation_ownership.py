@@ -59,6 +59,7 @@ from auto_coder.specification_analyzer import SpecificationAnalysisResult
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.stale_jules_recovery import recovery_request_id
 from auto_coder.util.gh_cache import GitHubClient
+from tests.objective_submission_fakes import record_owner_submission
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_issue_job_workspace import git, repository
 from tests.test_issue_stage_routing import REPO, _routing_engine
@@ -795,6 +796,7 @@ def _ready_engine(tmp_path, monkeypatch, snapshots, config):
             SpecificationValidationLifecycle(REPO, "policy", tmp_path / "ready.json", lambda *_args: SpecificationAnalysisResult("READY")),
         )
     engine.implementation_slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
+    record_owner_submission(REPO, *snapshots.values(), store=engine._get_specification_validator(REPO).objective_store)
     return engine, github
 
 
@@ -1480,6 +1482,7 @@ async def test_family_supersession_and_exact_reversion_do_not_rebind_old_ownersh
     engine, github = _routing_engine(tmp_path, monkeypatch, snapshots, [11], config)
     engine._process_single_candidate = AutomationEngine._process_single_candidate.__get__(engine)
     engine._specification_validators[REPO] = SpecificationValidationLifecycle(REPO, "policy", tmp_path / "ready.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission(REPO, *snapshots.values(), store=engine._get_specification_validator(REPO).objective_store)
     engine.implementation_slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
     engine._process_single_candidate_reserved = MagicMock(return_value=CandidateProcessingResult(type="issue", number=11, success=True, actions=["dispatched"]))
     github.get_issue_comments_strict.return_value = []

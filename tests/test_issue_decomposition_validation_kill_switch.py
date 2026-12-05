@@ -28,10 +28,11 @@ from auto_coder.requirement_contract import build_normative_issue_manifest
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, SpecificationFinding
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.validation_scheduler import ValidationScheduler
+from tests.objective_submission_fakes import record_owner_submission
 
-PARENT_BODY = "## Requirements\n- REQ-001: Parent feature specification."
-CHILD1_BODY = "Parent-Issue: #10\n\n## Requirements\n- REQ-001: First child specification."
-CHILD2_BODY = "Parent-Issue: #10\n\n## Requirements\n- REQ-001: Second child specification."
+PARENT_BODY = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Parent feature specification."
+CHILD1_BODY = "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n- REQ-001: First child specification."
+CHILD2_BODY = "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n- REQ-001: Second child specification."
 
 SET_FINDING = DecompositionFinding(
     "missing_requirement_ownership",
@@ -179,6 +180,8 @@ def make_engine(
     if specification_gate is not None:
         engine._specification_validators[repo_name] = specification_gate
     engine._process_single_candidate_reserved = Mock(side_effect=lambda repo, cand, *args, **kwargs: CandidateProcessingResult("issue", cand.data["number"], cand.data.get("title"), True, ["dispatched"]))
+    if isinstance(github, DecompositionGitHubFlow):
+        record_owner_submission(repo_name, github.parent, *github.children, store=engine._get_specification_validator(repo_name).objective_store)
     return engine
 
 

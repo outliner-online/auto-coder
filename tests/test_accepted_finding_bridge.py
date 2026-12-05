@@ -88,7 +88,7 @@ def _simulated_review_source(worktree: Path, head: str) -> Iterator[None]:
             return capture(cwd, expected_head)
         assert expected_head == head, "the simulated checkout must match the admitted lifecycle head"
         assert not any(root.iterdir()), "this lifecycle fixture must start with unchanged simulated source"
-        snapshot = ReviewWorkspaceSnapshot(root=root, head_sha=expected_head, files=(), origin_push_url=f"https://github.com/{REPO}.git")
+        snapshot = ReviewWorkspaceSnapshot(root=root, head_sha=expected_head, files=())
         owned_snapshots.add(id(snapshot))
         return snapshot
 

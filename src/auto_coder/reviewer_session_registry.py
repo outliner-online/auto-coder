@@ -175,10 +175,9 @@ class ReviewerSessionRegistry:
     def invalidate_transport_for_pr(self, repository: str, pr_number: int) -> None:
         """Require fresh reviewer conversations without discarding accepted evidence.
 
-        An editing reviewer cannot independently approve its own resulting
-        candidate. Retain its lifecycle facts, but clear every saved transport
-        identity for this PR so none of those conversations can be continued.
-        A subsequently completed independent review supplies its own checkpoint.
+        Clear saved transport identities for this PR after discarding an edited
+        workspace. Each new conversation must start from the admitted revision.
+        Retained lifecycle facts and accepted findings remain available.
         """
         with self._lock:
             data = self._load()

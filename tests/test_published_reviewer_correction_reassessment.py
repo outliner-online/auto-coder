@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import sqlite3
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -17,44 +15,57 @@ from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
 from tests.test_editable_pr_review_flow import audit_store  # noqa: F401
 from tests.test_editable_pr_review_flow import flow  # noqa: F401
 from tests.test_editable_pr_review_flow import (
+    PASS_PAYLOAD,
     PR_NUMBER,
     REPO_NAME,
     _caller_snapshot,
-    _correction_events,
-    _edit_source,
     _git,
 )
 
 pytestmark = pytest.mark.parametrize("flow", ["defective"], indirect=True)
 
 
-def _publish_correction(flow):
-    before = _caller_snapshot(flow.repository)
-    trace_start = get_trace_collector().get_snapshot().sequence_high_watermark
-    flow.reviewer.mutation = _edit_source
+def _previously_published_correction(flow):
+    """Seed the on-disk and remote state left by a worker before the upgrade."""
+    from auto_coder.review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker
 
-    actions = flow.run()
+    checkout = flow.remote.parent / "historical-publisher"
+    _git(["clone", "--branch", "feature-branch", str(flow.remote), str(checkout)], flow.remote.parent)
+    _git(["config", "user.name", "Historical Controller"], checkout)
+    _git(["config", "user.email", "historical@example.com"], checkout)
+    (checkout / "sample.py").write_text('def greet():\n    return "hello"\n', encoding="utf-8")
+    _git(["add", "sample.py"], checkout)
+    _git(["commit", "-m", f"Retain reviewer corrections for PR #{PR_NUMBER}"], checkout)
+    candidate = _git(["rev-parse", "HEAD"], checkout)
+    _git(["push", "origin", "HEAD:refs/heads/feature-branch"], checkout)
 
-    corrected_head = flow.head()
-    assert corrected_head != flow.initial_head, actions
-    assert flow.reviewer.calls == ["fresh"]
-    flow.publication.assert_not_called()
-    flow.merge.assert_not_called()
-    assert _caller_snapshot(flow.repository) == before
-    events = _correction_events(trace_start)
-    assert len(events) == 1
-    assert events[0].facts["published"] is True
-    assert events[0].facts["local_phase"] == "awaiting_validation"
-    with sqlite3.connect(local_review_repair.local_review_repair_db_path(REPO_NAME)) as connection:
-        records = connection.execute(
-            "SELECT phase, result_sha, feedback_json FROM local_review_repair_attempts WHERE repository=? AND pr_number=?",
-            (REPO_NAME, PR_NUMBER),
-        ).fetchall()
-    assert len(records) == 1
-    phase, result_sha, feedback_json = records[0]
-    assert (phase, result_sha) == ("awaiting_validation", corrected_head)
-    assert all(identity.startswith("review-output:") for identity in json.loads(feedback_json))
-    return corrected_head
+    blocker = ReviewCorrectionBlocker(
+        requirement_ids=("#99/REQ-001",),
+        requirement_texts=("greet() returns the string hello.",),
+        boundary="sample.py:greet",
+        evidence="greet() returned incorrect at the admitted revision.",
+        counterexample="Call greet().",
+        required_behavior="hello",
+        actual_behavior="incorrect",
+        regression="Call greet() and check the return value.",
+    )
+    basis = ReviewCorrectionBasis(flow.initial_head, "original contract", "NEEDS_FIX", (blocker,))
+    request = local_review_repair.LocalReviewRepairRequest(
+        REPO_NAME,
+        PR_NUMBER,
+        REPO_NAME,
+        "feature-branch",
+        flow.initial_head,
+        ("review-output:ordinary:previous-worker",),
+        "",
+        expected_push_url=str(flow.remote),
+        review_correction_basis_json=basis.to_json(),
+    )
+    store = local_review_repair.LocalReviewRepairStore(local_review_repair.local_review_repair_db_path(REPO_NAME))
+    claim = store.admit(request)
+    assert store.transition(request, claim, "awaiting_validation", result_sha=candidate)
+    flow.reviewer._responses = [PASS_PAYLOAD]
+    return candidate
 
 
 def _ordinary_thread():
@@ -111,7 +122,7 @@ def _reassessment_events(after_sequence):
 
 @pytest.mark.parametrize("formatter_descendant", [False, True])
 def test_published_correction_admits_fresh_review_but_preserves_ordinary_blockers(flow, monkeypatch, tmp_path, formatter_descendant):
-    corrected_head = _publish_correction(flow)
+    corrected_head = _previously_published_correction(flow)
     current_head = _advance_branch(flow, tmp_path) if formatter_descendant else corrected_head
     if formatter_descendant:
         assert _git(["rev-parse", f"{current_head}^"], flow.remote) == corrected_head
@@ -122,8 +133,8 @@ def test_published_correction_admits_fresh_review_but_preserves_ordinary_blocker
 
     actions = flow.run()
 
-    assert flow.reviewer.calls == ["fresh", "fresh"], actions
-    assert [head for _, head, _ in flow.seen] == [flow.initial_head, current_head]
+    assert flow.reviewer.calls == ["fresh"], actions
+    assert [head for _, head, _ in flow.seen] == [current_head]
     assert flow.head() == current_head
     flow.publication.assert_called_once()
     assert flow.publication.call_args.args[3].result == "PASS"
@@ -151,13 +162,13 @@ def test_published_correction_admits_fresh_review_but_preserves_ordinary_blocker
 
 @pytest.mark.parametrize(("delivered", "no_pending_feedback"), [(True, True), (False, False)])
 def test_new_or_unproven_feedback_prevents_correction_reassessment(flow, monkeypatch, delivered, no_pending_feedback):
-    corrected_head = _publish_correction(flow)
+    corrected_head = _previously_published_correction(flow)
     thread, _read_threads, delegate, push = _wait_with_ordinary_thread(flow, monkeypatch, delivered=delivered, no_pending_feedback=no_pending_feedback)
     trace_start = get_trace_collector().get_snapshot().sequence_high_watermark
 
     actions = flow.run()
 
-    assert flow.reviewer.calls == ["fresh"], actions
+    assert flow.reviewer.calls == [], actions
     assert flow.head() == corrected_head
     delegate.assert_called_once()
     flow.publication.assert_not_called()
@@ -169,7 +180,7 @@ def test_new_or_unproven_feedback_prevents_correction_reassessment(flow, monkeyp
 
 
 def test_saved_error_on_corrected_head_does_not_repeat_review(flow, monkeypatch):
-    corrected_head = _publish_correction(flow)
+    corrected_head = _previously_published_correction(flow)
     _thread, _read_threads, _delegate, push = _wait_with_ordinary_thread(flow, monkeypatch)
     flow.client.get_pr_reviews_strict.return_value = [
         {
@@ -185,7 +196,7 @@ def test_saved_error_on_corrected_head_does_not_repeat_review(flow, monkeypatch)
     first = flow.run()
     second = flow.run()
 
-    assert flow.reviewer.calls == ["fresh"], (first, second)
+    assert flow.reviewer.calls == [], (first, second)
     flow.publication.assert_not_called()
     flow.merge.assert_not_called()
     push.assert_not_called()
@@ -193,7 +204,7 @@ def test_saved_error_on_corrected_head_does_not_repeat_review(flow, monkeypatch)
 
 
 def test_new_thread_feedback_after_codex_check_prevents_reassessment(flow, monkeypatch):
-    _publish_correction(flow)
+    _previously_published_correction(flow)
     original, read_threads, delegate, push = _wait_with_ordinary_thread(flow, monkeypatch)
 
     def completed_codex_review(*args):
@@ -207,7 +218,7 @@ def test_new_thread_feedback_after_codex_check_prevents_reassessment(flow, monke
     actions = flow.run()
 
     delegate.assert_called_once()
-    assert flow.reviewer.calls == ["fresh"], actions
+    assert flow.reviewer.calls == [], actions
     assert any("Codex review completed" in action and "validation not started" in action for action in actions)
     assert read_threads.return_value[0] != original
     flow.publication.assert_not_called()
@@ -218,7 +229,7 @@ def test_new_thread_feedback_after_codex_check_prevents_reassessment(flow, monke
 
 @pytest.mark.parametrize("target_change", ["branch", "lineage"])
 def test_other_branch_or_unrelated_head_cannot_reuse_published_correction(flow, monkeypatch, tmp_path, target_change):
-    corrected_head = _publish_correction(flow)
+    corrected_head = _previously_published_correction(flow)
     if target_change == "branch":
         metadata = flow.metadata
 
@@ -237,7 +248,7 @@ def test_other_branch_or_unrelated_head_cannot_reuse_published_correction(flow, 
 
     actions = flow.run()
 
-    assert flow.reviewer.calls == ["fresh"], actions
+    assert flow.reviewer.calls == [], actions
     delegate.assert_called_once()
     flow.publication.assert_not_called()
     flow.merge.assert_not_called()

@@ -597,6 +597,44 @@ def test_editable_private_commit_delivers_files_and_preserves_caller_history(tmp
     assert _git(repo, "rev-parse", "HEAD") == head_before
 
 
+@pytest.mark.parametrize("leave_tracked_edit", [False, True])
+def test_pr_review_handoff_observes_source_and_discards_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _use_real_commands, leave_tracked_edit: bool) -> None:
+    from src.auto_coder.editable_review import bind_editable_review, capture_review_workspace, review_workspace_changed
+    from src.auto_coder.invocation_admission import bind_pr_review_designation
+
+    repo = _repository(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "remote", "add", "origin", str(repo))
+    review = tmp_path / "review"
+    _git(repo, "worktree", "add", "--detach", str(review), head)
+    snapshot = capture_review_workspace(str(review), head)
+    probe_body = tmp_path / "experiment.py"
+    probe_body.write_text(
+        "from pathlib import Path\n"
+        "import subprocess\n"
+        "probe = Path('.agent-tmp/probe.py')\n"
+        "probe.parent.mkdir(exist_ok=True)\n"
+        "probe.write_text(\"from pathlib import Path; assert Path('tracked.txt').read_text().strip() == 'before'\")\n"
+        "subprocess.run([sys.executable, str(probe)], check=True)\n" + ("Path('tracked.txt').write_text('temporary edit')\n" if leave_tracked_edit else "")
+    )
+    events = tmp_path / "response.jsonl"
+    events.write_text(_stdout_with_answer("probe passed on original"))
+    monkeypatch.setenv("AUTOCODER_OPENCODE_CLI", str(_driver(tmp_path)))
+    monkeypatch.setenv("OPENCODE_TEST_BODY_FILE", str(probe_body))
+    monkeypatch.setenv("OPENCODE_TEST_STDOUT_FILE", str(events))
+    monkeypatch.chdir(review)
+    config = LLMBackendConfiguration(backends={"opencode": BackendConfig(name="opencode", backend_type="opencode", model="fake/reviewer")})
+    manager = _manager(config)
+    with bind_editable_review(snapshot), bind_pr_review_designation():
+        assert manager._run_llm_cli("Review the original file", is_noedit=False) == "probe passed on original"
+        assert review_workspace_changed(snapshot) is leave_tracked_edit
+
+    assert not (review / ".agent-tmp" / "probe.py").exists()
+    assert (review / "tracked.txt").read_text() == ("temporary edit" if leave_tracked_edit else "before\n")
+    assert _git(repo, "status", "--porcelain") == ""
+    assert _git(repo, "rev-parse", "HEAD") == head
+
+
 def test_editable_direct_client_refuses_without_shared_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _use_real_commands) -> None:
     repo = _repository(tmp_path)
     real_git = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()

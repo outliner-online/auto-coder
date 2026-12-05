@@ -148,6 +148,7 @@ def test_incremental_rereview_semantic_cases_use_production_prompt_and_record_ex
             "keys": [
                 "pr.adversarial_validation",
                 "pr.adversarial_validation_rereview",
+                "pr.editable_review_permissions",
                 "policies.objective_requirements_boundary",
                 "policies.parent_child_contract_boundary",
                 "policies.pr_validation_contract_boundary",

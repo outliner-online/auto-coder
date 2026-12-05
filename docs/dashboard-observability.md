@@ -54,61 +54,13 @@ handoff without duplicate reviews or dropped findings. The transport note is
 included in the exact publication receipt; it changes no event schema, processing
 origin or dashboard decision authority.
 
-Editable PR reviewers report source changes through the existing
-`pr.adversarial-validation` stage with `Outcome.DEFERRED`,
-`effect=reviewer-source-changes`, the original `examined_head`, `local_phase`,
-`published`, `reason`, `review_disposition`, and a bounded `retry_not_before`.
-A confirmed candidate push is `CORRECTIVE_HANDOFF`; an unconfirmed publication
-is `RECONCILIATION_WAIT`. Neither is a review PASS or merge completion. The retry
-deadline retains the worker's wake even when a failed push produced no GitHub
-head-change event. Recovery emits `effect=reviewer-publication-resumed` without
-another reviewer invocation. The existing detail evidence renderer displays
-these facts without a new event schema or dashboard-owned decision. Strong
-reviewer edits retain the existing deferred `pr.strong-audit` reason and retry
-path, without accepting that invocation's Strong result.
-
-Correction eligibility is checked before publication. A reviewer that changes
-source while returning PASS, INCONCLUSIVE, malformed output, or no qualifying
-current-Requirement evidence is refused with `local_phase=not_started`,
-`published=false`, and a `reason` beginning `reviewer correction refused:`.
-The existing `reviewer-source-changes` effect and role-specific deferred trace
-retain that reason; ordinary validation also exposes
-`diagnostic_category=reviewer_correction_refused`. These facts represent refused
-publication, never a corrective commit, successful handoff, approval or merge.
-The dashboard uses its existing stage and reason projection; no event schema or
-renderer changes are introduced.
-
-Run `bash scripts/test.sh tests/test_editable_pr_review_flow.py` for real
-detached-workspace and bare-origin publication, interrupted reviewer/check
-refusal, pending CI followed by fresh-session review, and lost-push-response
-recovery. In particular,
-`test_review_fix_is_published_without_self_approval_then_independently_reviewed`
-and `test_accepted_push_with_lost_acknowledgement_resumes_without_another_reviewer`
-read the actual TraceCollector snapshot and assert the deferred effect facts,
-publication state, and absence of approval/merge from the editing invocation.
-`tests/test_editable_review.py` covers the durable publisher's exact-commit,
-destination, concurrent-update and interruption boundaries.
-
-Evidence-only retained-review supersession uses the same
-`pr.adversarial-validation` stage with `Outcome.DEFERRED`,
-`effect=reviewer-correction-superseded`, `local_phase=superseded`,
-`published=false`, `review_disposition=RECONCILIATION_WAIT` and the existing
-bounded retry deadline. Its reason names the retained attempt and independently
-observed replacement head. This is the release of one old blocker, not a new
-review execution, successful publication, approval or merge. The following
-ordinary pass must acquire its own CI and review evidence. Failed supersession
-retains the existing recovery-wait event with a specific evidence category in
-`reason`; it never reports a corrective publication.
-
-Run `bash scripts/test.sh tests/test_review_supersession.py
-tests/test_review_supersession_store.py tests/test_editable_pr_review_flow.py`.
-`test_legacy_retained_correction_supersession_still_requires_new_ci_and_independent_review` exercises the
-actual PR processor and TraceCollector, verifies the supersession facts and
-absence of approval/merge, then checks pending CI and subsequent independent
-review. The real-Git resumption tests reproduce local identity failure and
-cover exact incorporation, restart, concurrent evaluation, partial or changed
-content, missing ownership/history and potentially started publication. The
-store regressions verify atomic provenance and stale-writer fencing.
+PR review experiments run in a disposable checkout. The ordinary
+`pr.adversarial-validation` and `pr.strong-audit` stages report review outcomes
+for the admitted commit. Corrective delivery follows acceptance of actionable
+review findings. An experiment that passes after changing the implementation
+does not constitute verified coverage, closure, or a published implementation
+change. The dashboard retains historical publication events from older releases.
+See [Editable PR review workspaces](client-features/editable-pr-reviewers.md).
 
 PR `Worker` diagnostics distinguish admission `skipped`, processing `deferred`,
 and an error-free `evaluated` observation. A successful function return alone
@@ -758,19 +710,14 @@ and `tests/test_pr_review_cycle.py::test_renewed_strong_pass_preserves_open_find
 verifies that this PASS does not emit another corrective handoff and only reaches
 merge after independent exact closure.
 
-A renewed Strong audit that edits source remains DEFERRED while its existing
-`reason` records publication or refusal after the current head/base/contract/policy
-and PR publication authority are checked again. The existing
-`pr.adversarial-validation` source-correction event carries `local_phase`,
-`published`, `review_disposition`, and the same `retry_not_before` deadline as the
-processing result. An uncertain push retains its commit and schedules publication
-recovery before another reviewer can run. Retained findings stay open, and neither
-the source-producing verdict nor the recovered push approves the new head. These
-events already reach the stage timeline, so no schema or dashboard projection
-change is required. Runnable real-Git coverage is
-`tests/test_editable_pr_review_flow.py::test_renewed_strong_fix_is_published_without_closing_retained_findings`,
-`tests/test_editable_pr_review_flow.py::test_renewed_strong_fix_refuses_publication_when_target_changes`,
-and `tests/test_editable_pr_review_flow.py::test_renewed_strong_pending_publication_retries_without_another_reviewer`.
+After a renewed Strong audit experiments with source, its review can report
+demonstrated findings about the original revision. The controller checks the
+current head, base, contract and policy before accepting them. A passing result
+from a modified tree cannot clear retained findings. The existing
+`pr.strong-audit` event records the reason and whether the *review* was
+published. The PR branch keeps its admitted commit. Real-Git coverage includes
+`tests/test_editable_pr_review_flow.py::test_renewed_strong_experiment_keeps_original_head_and_open_finding`
+and `tests/test_editable_pr_review_flow.py::test_renewed_strong_experiment_rejects_changed_target`.
 
 Automatic local reviewer selection uses the existing interaction mode to report
 fresh execution when the manager does not retain the original private workspace;
@@ -785,9 +732,8 @@ was released emits a new `llm.local-execution` with invocation mode `fresh` and
 keeps the existing PR execution identity. Cloud or retained-local continuations
 keep their existing mode; a rejected explicit continuation never falls back to
 fresh execution. The validation-attempt prompt fingerprint and manifest describe
-the actual complete fresh-call prompt. Existing review-result, source-correction
-and thread-disposition emissions remain unchanged, so the dashboard requires no
-new schema or projection. Run
+the actual complete fresh-call prompt. Review results and thread dispositions
+use the existing stage timeline. Run
 `bash scripts/test.sh tests/test_adversarial_dynamic_followup.py` for the real
 manager's released-workspace recovery, both target-correction paths, exact prompt
 fingerprints, refusal without fallback, and source-edit rejection. These checks
@@ -1932,7 +1878,8 @@ also mount and refresh the detail view from that snapshot.
 | Cached negative Issue admission, before strict refresh or family enumeration | `tests/test_dashboard_observability.py::test_cached_terminal_refusal_reaches_mounted_detail_without_github`; `tests/test_issue_admission_cache.py::test_worker_acknowledges_terminal_refusal_without_strict_refresh_or_validation`; `tests/test_issue_admission_cache.py::test_worker_cancels_waiting_refresh_when_webhook_supplies_refusal` verifies an unsent initial refresh is cancelled when negative evidence arrives, and that evidence removed before acknowledgment cannot authorize or complete work; `tests/test_issue_admission_cache.py::test_completed_contract_refusal_is_reused_until_webhook_then_strictly_refreshed` |
 | Codex Cloud quota acquisition and admission | `tests/test_dashboard_observability.py::test_codex_app_server_failure_remains_deferred_in_detail_view` |
 | Standalone sibling-dependency admission (empty vs nonempty declaration) | `tests/test_dashboard_observability.py::test_standalone_dependency_gate_reaches_mounted_detail_view` |
-| Normal/explicit Issue processing and pre-worker admission | `tests/test_dashboard_observability.py::test_issue_admission_reaches_mounted_detail_view`; `tests/test_dashboard_observability.py::TestNewOriginCoverage::test_explicit_single_target_origin_is_recorded`; `tests/test_issue_production_instrumentation.py::TestPreAdmissionGateVisible::test_author_disallowed_issue_records_skip_without_dispatch` |
+| Explicit owner Objective scope request/decision | `tests/test_objective_scope_workflow.py::test_requested_preflight_and_accepted_decision_reach_mounted_issue_detail` drives verified Issue comments through `github-objective-scope`, the durable preflight/decision store and the mounted detail; pending assessment is DEFERRED and accepted evidence is COMPLETED, without a semantic-review or implementation success claim. |
+| Normal/explicit Issue processing and pre-worker admission | `tests/test_decomposition_validation_lifecycle.py::test_signed_owner_family_resumes_with_member_evidence_before_dispatch` covers confirmed member evidence and a pending Objective reaching the existing readiness stage and mounted detail; `tests/test_dashboard_observability.py::test_issue_admission_reaches_mounted_detail_view`; `tests/test_dashboard_observability.py::TestNewOriginCoverage::test_explicit_single_target_origin_is_recorded`; `tests/test_issue_production_instrumentation.py::TestPreAdmissionGateVisible::test_author_disallowed_issue_records_skip_without_dispatch` |
 | Normal/explicit PR processing | `tests/test_dashboard_observability.py::test_pr_admission_reaches_mounted_detail_view`; `tests/test_pr_production_instrumentation.py::TestPrAdmissionGateVisible::test_author_disallowed_pr_records_skip_without_dispatch`; `tests/test_pr_production_instrumentation.py::TestPrAdmissionGateVisible::test_dependency_bot_pr_admission_records_skip_without_dispatch` (Issue #1995: the common `pr.dependency-bot-admission` gate, reached by every PR-processing origin, not only the `_get_candidates` prefilter) |
 | Individual/decomposition validation jobs | `tests/test_dashboard_observability.py::test_standalone_dependency_gate_reaches_mounted_detail_view` drives the real standalone worker and lifecycle for fresh model evaluation, stored-decision reuse, and a local-only Objective-integrity result; `tests/test_specification_validation_lifecycle.py::test_async_logical_owner_allows_changed_generation_validation` drives retained provider ownership through production reevaluation; `tests/test_specification_validation_lifecycle.py::test_exact_caller_manifest_binding_prevents_same_markdown_reuse_across_restart` proves that distinct caller manifests cannot share an otherwise identical individual-review decision; `tests/test_issue_review_service.py::test_closed_child_is_decomposition_context_but_not_an_individual_review_gate` proves closed children remain in decomposition evidence without creating an individual job; `tests/test_issue_production_instrumentation.py::TestValidationJobsGetTheirOwnExecutionIdentity::test_traced_validation_job_does_not_borrow_ambient_worker_scope`; `tests/test_issue_production_instrumentation.py::TestValidationJobsGetTheirOwnExecutionIdentity::test_disabled_decomposition_validation_is_distinguishable_from_blocked`; `tests/test_dashboard_observability.py::TestOutcomeMatrixCoverage::test_queued_validation_is_distinguishable_from_disabled_and_blocked`; `tests/test_dashboard_observability.py::TestJoinedProductionToView::test_validation_scheduler_job_is_a_distinct_execution_from_the_worker` covers the parent/direct-child scheduler and mounted detail callback. Producers have separate execution identities; caller observations reference the exact decision identity, which now includes the ordered authoritative manifest binding. Reused and local-only lifecycle decisions are labeled by evaluation source, and disabled bypasses remain observations rather than fresh model executions. Closed-subject exclusion occurs before a job exists, so it emits no fabricated review PASS/READY event and requires no dashboard schema or projection change. Evidence is process-local and is not restart-readable review history. |
 | Issue pending-work resumption | `tests/test_issue_production_instrumentation.py::TestDurableResumptionCreatesAnotherExecution::test_resumption_origin_and_identity_differ_from_a_fresh_evaluation` |
@@ -1952,7 +1899,7 @@ also mount and refresh the detail view from that snapshot.
 | Current-head review after acknowledged cloud repairs | `tests/test_adversarial_validation_pr_flow.py::TestClaimedReviewThreadValidationFlow::test_acknowledged_mixed_reviews_admit_only_current_head_reassessment` drives the coordinator through mixed App/external threads and an unreviewed current head with only acknowledged ordinary roots, unchanged and changed post-Codex observations, same-head reuse, active and uncertain corrections, review-count limits, and the final merge gate. `tests/test_codex_cloud_pr_review_flow.py::test_review_repair_acknowledgement_preserves_delivery_and_closure_boundaries` and `test_review_repair_native_uncertainty_prevents_acknowledged_admission` exercise the production observation producer. The existing `pr.review-thread-gate` stage emits `DEFERRED` with `effect=acknowledged-review-reassessment`, `examined_head`, `blocking_thread_ids` and `revalidation_thread_ids`. For ordinary-only admission, `revalidation_thread_ids` is empty. This records only current-head review admission; the existing repair stage remains deferred, only authenticated findings enter closure, and unresolved external roots still block merge. The generic detail renderer displays these existing-schema facts without a new origin, outcome or history schema. |
 | First current-head review after completed ordinary Codex feedback | `tests/test_completed_cloud_review_reassessment.py` exercises the production repair observation and coordinator admission; `tests/test_codex_completed_review_feedback.py` exercises native completion evidence. `tests/test_codex_failed_task_review_feedback.py` and `tests/test_codex_failed_current_task.py` cover a later failed/error request with positively completed older feedback, exact complete idle native history, a stable current-task recheck and immutable receipts; the production coordinator regression uses the real readiness observer and mounted detail view. The completed-feedback event never declares that later failed request successful. Confirmed selected delivery receipts, complete discussion, exact current PR/task ownership and a native completed assistant turn chronologically later than every retained pre-send baseline admit review only when no current-head saved verdict exists. The existing `pr.review-thread-gate` stage emits `DEFERRED` with `effect=completed-cloud-review-reassessment`, `examined_head` and `blocking_thread_ids`. The existing generic detail renderer displays admission separately from the deferred repair observation and subsequent validation; no task identity or comment content is added. Ordinary roots retain their closure/merge gate, and saved-verdict deduplication, reviewer limits and uncertain-delivery waits remain active. |
 | First current-head review with retained historical Codex feedback | `tests/test_codex_settled_review_feedback.py` exercises complete native graph/current-turn evidence and immutable confirmed receipts when an old baseline is absent. `tests/test_completed_cloud_review_reassessment.py` drives the production observer/coordinator, unchanged and changed post-Codex thread snapshots, review limits, saved verdicts, final merge refusal and mounted dashboard detail for both readiness outcomes. The existing `pr.review-thread-gate` emits `DEFERRED` with `effect=settled-cloud-task-reassessment`, `examined_head` and `blocking_thread_ids`. It records first-review admission from settled current execution, without asserting historical request completion or settling work accounting. The generic detail renderer needs no new origin/schema; receipt deduplication, correction allowance and thread closure/merge authority are unchanged. |
-| Current-head review after a published reviewer correction | `tests/test_published_reviewer_correction_reassessment.py` drives the production publisher and coordinator with real Git history, a formatting descendant, ordinary unresolved threads, changed post-Codex discussion, new or uncertain feedback and saved-verdict suppression. It checks the mounted detail view. The existing `pr.review-thread-gate` emits `DEFERRED` with `effect=published-reviewer-correction-reassessment`, `examined_head` and `blocking_thread_ids`. The generic renderer needs no schema change. This records independent-review admission from confirmed publication, not cloud completion, new delivery, closure or merge. Ordinary thread and final merge gates remain active. |
+| Current-head review after a legacy published reviewer correction | `tests/test_published_reviewer_correction_reassessment.py` drives the coordinator with a recorded legacy publication, real Git history, a formatting descendant, ordinary unresolved threads, changed post-Codex discussion, new or uncertain feedback and saved-verdict suppression. It checks the mounted detail view. The existing `pr.review-thread-gate` emits `DEFERRED` with `effect=published-reviewer-correction-reassessment`, `examined_head` and `blocking_thread_ids`. The generic renderer needs no schema change. This records independent-review admission from confirmed publication, not cloud completion, new delivery, closure or merge. Ordinary thread and final merge gates remain active. |
 | Fresh review-thread read at the merge boundary (issue #2106) | Same tests as above, plus `test_forced_revalidation_with_mixed_threads_only_promotes_authentic_root` (asserts `merge_pr` is not called and the human thread remains unresolved). This adds one more `pr.review-thread-gate` emission (`phase: "merge-boundary"` in its metadata) immediately before merge, reusing the existing event name/schema; it fires for every merge attempt (forced or not) whenever the review-thread gate is enabled, not only the forced path. |
 | Green-CI non-merge routing (issue #2195) | `tests/test_pr_adversarial_validation_kill_switch.py::TestAS005NonAdversarialMergeGatesStillApply::test_legacy_false_merge_result_is_deferred_without_ci_repair` covers the opaque legacy-false result. `tests/test_adversarial_validation_pr_flow.py::TestAdversarialValidationPRFlow::test_configured_strong_tier_blocks_real_merge_boundary_after_cached_ordinary_pass` reaches the production-created pending strong-audit gate, while `test_definitive_merge_rejection_remains_failed_without_ci_repair` verifies rejection mapping. Together they assert returned dispositions and zero CI/provider/local repair effects. The shared boundary emits `pr.merge-route` with `Outcome.DEFERRED` for pending or unconfirmed work and `Outcome.FAILED` for a definitive rejection, always with the merge reason and `ci_failure=false`; existing strong-audit and merge-delivery owners are unchanged. |
 | Two-tier accepted-review publication (issue #2209) | `tests/test_pr_review_effects.py` exercises exact accepted payload preservation, reservation contention, uncertain-response reconciliation across restart, and stale-authority rejection at the production effect journal. Its parametrized `test_production_consumer_publishes_exact_accepted_record_and_persists_receipt` covers both PASS and FINDINGS through real cycle acceptance and verifies that claim-owned findings survive publication under the distinct accepted round ID. Production PR processing emits `pr.two-tier-review-effect` after the strong-audit stage with `effect="review-publication"`, the current review-cycle phase, and a receipt/reconciliation reason. `COMPLETED` means the authenticated exact publication was confirmed; every unconfirmed, unavailable, or contended effect is `DEFERRED`, remains outside CI-repair routing, and cannot grant merge authority. |
@@ -4567,37 +4514,17 @@ Log. Store tests cover normalized result/checkpoint restoration and exact-attemp
 retirement. Operational behavior is documented in
 [`deferred-pr-validation-results.md`](client-features/deferred-pr-validation-results.md).
 
-## Current-head reviewer commit recovery
+## Recovering earlier reviewer publication records
 
-The production PR processor supplies the verified Controller App identity to
-ordinary/Strong source publication and retained-output resumption. It retains
-`pr.adversarial-validation` / `Outcome.DEFERRED` with
-`effect=reviewer-publication-resumed`, `local_phase`, `published`, `reason`,
-`review_disposition` and `retry_not_before`. The same source corrections remain
-pending when identity or evidence is unavailable; a confirmed push is corrective
-handoff, never PASS or merge. No new event schema or dashboard projection is
-needed, but the publication-time identity requirement changes which outcomes
-can reach confirmed handoff.
-
-Run `bash scripts/test.sh tests/test_controller_git_identity.py
-tests/test_review_publication_recovery.py tests/test_editable_pr_review_flow.py`.
-`test_controller_identity_failure_resumes_without_review_and_waits_for_fresh_ci`
-drives the real PR processor, Git worktrees, durable store, TraceCollector and
-detail evidence renderer through identity failure, retained commit recovery,
-pending CI, and independent review. It asserts no extra reviewer call at
-recovery and no approval/merge until the candidate's new CI/review pass. The
-real-Git recovery cases also cover legacy evidence, concurrency, restart,
-missing/conflicting authority, altered output, hook mutations, lost candidate
-checkpoint and ambiguous push acknowledgment.
-
-An entered but unresolved Git send remains `local_phase=publication_pending`,
-`published=false` and `review_disposition=RECONCILIATION_WAIT` while readback is
-unchanged or unavailable. Its reason distinguishes unknown publication from a
-candidate that is proven not to have entered a send. Repeated evaluation and
-restart observe the durable marker and do not resend. Later exact-candidate
-readback emits corrective handoff, still requiring independent CI and review.
-`test_unresolved_push_restart_waits_without_resend_until_candidate_readback`
-exercises this production PR-processing and trace path with one send throughout.
+The controller may encounter an unfinished reviewer publication from an older
+release. A settled attempt with durable proof that no send started can retire
+in `review_output_retired`. For an entered or uncertain send, only observation
+of the existing candidate at the expected remote branch can confirm delivery.
+An unavailable or conflicting observation remains pending. A recorded
+`awaiting_validation` is a delivery fact; the live head still requires CI and
+independent review. No recovery path initiates or retries a reviewer push.
+The existing review decision log shows the phase, publication status and reason.
+See [existing publication records](client-features/editable-pr-reviewers.md#existing-publication-records).
 
 ## Pull requests paused by the operator
 
@@ -4734,6 +4661,41 @@ unchanged ordinary selectors and authenticated publication fences with doubles.
 Live provider enforcement/availability is not established by these tests. See
 [`management-issue-guidance-correction.md`](client-features/management-issue-guidance-correction.md)
 for configuration and activation prerequisites.
+
+### Confirmed Objective intake and owner scope decisions (#3012)
+
+Verified owner readiness intake retains the exact submission before invalidation;
+unsigned or collaborator intake remains pending. Parent, Review-lane descriptor
+creation and retained-decision observation use the existing
+`issue.readiness-admission` DEFERRED result before history, model work or dispatch.
+No current snapshot becomes new-submission authority.
+
+Explicit owner comments at the existing verified GitHub webhook create a durable
+scope preflight and consume a separate subsequent owner confirmation. The narrow
+`github-objective-scope` origin emits `issue.objective-scope-decision`: request
+assessment is DEFERRED (`phase=pending`), while confirmed evidence is COMPLETED
+(`phase=accepted`). Facts retain `request_id`, `phase` and the assessment plus returned preflight
+identity in `reason`, so the owner can name the completed assessment in the
+confirmation comment.
+This is completion of an Objective decision, never a semantic-review READY or
+implementation completion. Failures remain nonpassing. The existing generic
+stage renderer and event schema require no modification, and the anonymous
+read-only `/api` keeps its existing write prohibition and redacted projections.
+
+Run the production-to-view and functional checks with:
+
+```bash
+bash scripts/test.sh --ci-tests-only tests/test_objective_scope_workflow.py tests/test_objective_evidence.py tests/test_decomposition_validation_lifecycle.py::test_signed_owner_family_resumes_with_member_evidence_before_dispatch tests/test_webhook_server.py::test_readiness_webhook_captures_submitted_revision_before_handoff tests/test_webhook_server.py::test_readiness_webhook_without_owner_approval_never_confirms
+```
+
+`test_requested_preflight_and_accepted_decision_reach_mounted_issue_detail` drives
+both real signed request/confirmation producers and mounted detail outcomes.
+`test_fresh_scope_decision_resumes_real_issue_flow_and_fences_old_reply` covers
+standalone and child processing after restart, plus superseded delivery replay.
+The remaining cases exercise exact revision selection without Requirements,
+missing or conflicting sources, current preflight/owner provenance, expiry,
+predecessor changes, old replies and ordinary edits. The Review-lane and retained
+result regressions prove unconfirmed input cannot create admission history.
 
 ## CI commit-correlation credential routing
 

@@ -568,6 +568,33 @@ def make_flow(flow_env: Env, monkeypatch: pytest.MonkeyPatch, pr: int, origin: s
     return flow
 
 
+@pytest.mark.parametrize("origin", ["cloud", "local"])
+def test_experimental_ordinary_finding_reaches_its_implementer_once(flow_env: Env, monkeypatch: pytest.MonkeyPatch, origin: str) -> None:
+    from tests.test_accepted_finding_bridge import _context
+    from tests.test_adversarial_validator import _demonstrated_finding_with_anchor
+
+    flow = make_flow(flow_env, monkeypatch, 3025, origin, saved_status=None, auto_status=True)
+    context = _context()
+    context.requirement_manifest_mode = "explicit-contract"
+    monkeypatch.setattr("tests.test_accepted_finding_bridge._context", lambda: replace(context))
+    flow.client.get_issue.return_value = {"number": 2401, "title": "Preserve state", "body": "## Requirements\nREQ-001: Preserve accepted findings."}
+    finding = {**_demonstrated_finding_with_anchor(40), "requirement_id": "#2401/REQ-001"}
+    flow.model_responses = [json.dumps({"result": "NEEDS_FIX", "summary": "The admitted head drops state.", "findings": [finding], "requirement_coverage": [{"requirement_id": "#2401/REQ-001", "status": "VIOLATED", "evidence": finding["counterexample"]}]})]
+
+    actions = flow.run(on_review=lambda: (flow_env.worktree / "experimental.py").write_text("state = 'trial-only'\n"))
+
+    assert [review["event"] for review in flow.reviews] == ["REQUEST_CHANGES"], actions
+    retained = flow.retained()
+    assert retained is not None and retained.status == "NEEDS_FIX" and retained.handoff == HANDOFF_DISPATCHED, actions
+    assert len(flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr).get_open_blockers()) == 1
+    assert flow.handoffs == 1 and "State is discarded" in flow.handoff_text()
+    assert "trial-only" not in flow.handoff_text()
+    flow.run()
+    assert flow.model_calls == 1 and flow.handoffs == 1 and len(flow.reviews) == 1
+    assert len(flow.local_executions if origin == "local" else flow.provider.followups) == 1
+    flow.merge.assert_not_called()
+
+
 def test_unknown_canonical_reference_publishes_diagnostic_without_closing_threads(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     """PR #5783: a misspelled owner must not resolve threads then fail publication."""
     from auto_coder.dashboard_reviews import list_row

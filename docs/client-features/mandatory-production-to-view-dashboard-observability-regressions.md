@@ -257,3 +257,21 @@ before any new durable boundary emission; it introduces no success event or
 dashboard schema. Required original-history Docker acceptance is mapped in
 `management-original-attempt-provenance.md`, separately from these structured
 trace regressions.
+
+Confirmed Objective intake never projects an owner decision from unsigned actor
+fields or a readiness timestamp. A submitted parent waiting for a member's own
+Objective evidence emits the existing `issue.readiness-admission` stage as
+DEFERRED with a reason, and starts no review or implementation job. The signed
+family regression in `tests/test_decomposition_validation_lifecycle.py` covers
+both restart dispatch with confirmed member evidence and the pending case reaching
+the mounted detail; the runnable command and intake assessment are recorded in
+`docs/dashboard-observability.md`. No trace schema or renderer change is required.
+
+Explicit owner Objective scope requests use the existing signed Issue-comment
+webhook. The narrow `github-objective-scope` origin records
+`issue.objective-scope-decision` with pending assessment as DEFERRED and accepted
+owner evidence as COMPLETED; this does not represent review or implementation
+success. `tests/test_objective_scope_workflow.py::test_requested_preflight_and_accepted_decision_reach_mounted_issue_detail`
+exercises both producers and the mounted detail. The preflight, expiry, selected
+revision and predecessor are durable, while these trace events retain the existing
+process-local retention. The generic renderer and schema remain sufficient.

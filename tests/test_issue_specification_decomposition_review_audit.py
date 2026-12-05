@@ -42,6 +42,7 @@ from auto_coder.review_audit import EvaluationLifecycle, ExecutionMode, ReviewAu
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, SpecificationFinding, parse_specification_analysis_response
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.validation_scheduler import ValidationScheduler
+from tests.objective_submission_fakes import record_owner_submission
 
 REPO = "owner/repo"
 
@@ -421,6 +422,7 @@ class TestAS003DistinctNonReadyCases:
         config.issue_decomposition_validation = False
         config.issue_specification_validation = False
         engine = AutomationEngine(MagicMock(), config=config)
+        record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
 
         set_job, child_jobs = engine._schedule_parent_validations(REPO, (parent, children), config)
         assert set_job is None
@@ -569,6 +571,7 @@ class TestAuditFailuresAreNonAuthorizing:
         config = AutomationConfig(repo_name=REPO)
         config.issue_decomposition_validation = False
         engine = AutomationEngine(MagicMock(), config=config)
+        record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
         engine._schedule_parent_validations(REPO, (parent, children), config)
 
         bypassed_before = temp_audit_db.get_related_evaluations(REPO, "issue", "1000", review_kind="issue_decomposition").records
