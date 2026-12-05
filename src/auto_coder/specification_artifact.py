@@ -105,7 +105,12 @@ def _artifact_contract_body(text: str) -> str | None:
                 lines[line] = "\n"
     section = "".join(lines[requirement_heading[1] : end])
     # Comments cannot supply normative entries.
-    section = re.sub(r"<!--.*?(?:-->|\Z)", lambda match: "\n" * match.group().count("\n"), section, flags=re.DOTALL)
+    section = re.sub(
+        r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--.*?(?:-->|\Z)",
+        lambda match: match.group() if match.group(1) else "\n" * match.group().count("\n"),
+        section,
+        flags=re.DOTALL,
+    )
     return "## Requirements\n" + section
 
 

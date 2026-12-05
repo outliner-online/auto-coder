@@ -253,6 +253,20 @@ def test_multiline_comment_cannot_join_a_requirement(tmp_path: Path):
     assert result.cause == "invalid_contract"
 
 
+def test_inline_code_comment_marker_preserves_requirements(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    text = "## Requirements\nREQ-001: Render `<!--` literally.\nREQ-002: Preserve this.\n"
+    commit = commit_spec(repository, text, "inline code marker")
+
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactSuccess)
+    assert result.text == text
+    assert [(item.requirement_id, item.text) for item in result.manifest.requirements] == [
+        ("REQ-001", "Render `<!--` literally."),
+        ("REQ-002", "Preserve this."),
+    ]
+
+
 def test_tree_read_oserror_is_an_explicit_failure(tmp_path: Path, monkeypatch):
     repository = make_repository(tmp_path / "repository")
     commit = commit_spec(repository, "## Requirements\nREQ-001: Real.\n", "contract")
