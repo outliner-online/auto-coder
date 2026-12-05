@@ -278,7 +278,17 @@ class TestPRMessageGeneration:
 
         return result
 
-    def test_create_pr_with_simple_json_response(self):
+    @pytest.mark.parametrize(
+        ("generated_body", "expected_non_closing"),
+        (
+            (
+                "This closes #999 inline. FIXES owner/repo#998. " "Closes #123.\n\nRefs #997",
+                ("Refs #999", "Refs owner/repo#998", "Refs #997"),
+            ),
+            ("Closes #123\n\nOwner-only generated body", ()),
+        ),
+    )
+    def test_create_pr_with_simple_json_response(self, generated_body, expected_non_closing):
         """Test PR creation with a simple JSON response."""
         repo_name = "owner/repo"
         issue_number = 123
@@ -299,7 +309,7 @@ class TestPRMessageGeneration:
         github_client.find_pr_by_head_branch.return_value = None
 
         # Simple JSON response
-        json_response = '{"title": "Fix bug", "body": "Closes #999\\n\\nThis fixes the bug\\n\\nRefs #999"}'
+        json_response = json.dumps({"title": "Fix bug", "body": generated_body})
 
         # Mock gh pr create
         # Mock gh pr create
@@ -317,8 +327,10 @@ class TestPRMessageGeneration:
             kwargs = mock_api.pulls.create.call_args[1]
             assert kwargs["title"] == "Fix bug"
             assert kwargs["body"].count("Closes #123") == 1
-            assert "Closes #999" not in kwargs["body"]
-            assert "Refs #999" in kwargs["body"]
+            assert "closes #999" not in kwargs["body"].lower()
+            assert "fixes owner/repo#998" not in kwargs["body"].lower()
+            for reference in expected_non_closing:
+                assert reference in kwargs["body"]
 
     def test_create_pr_with_conversation_history(self):
         """Test PR creation with conversation history (list of messages)."""

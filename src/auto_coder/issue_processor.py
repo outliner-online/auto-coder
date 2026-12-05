@@ -55,6 +55,17 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 cmd = CommandExecutor()
 
+_CLOSING_REFERENCE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+" r"(?=(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+\b)",
+    re.IGNORECASE,
+)
+
+
+def _implementation_pr_body(generated_body: str, issue_number: int) -> str:
+    """Render generated prose with one controller-authorized closing reference."""
+    non_closing_body = _CLOSING_REFERENCE.sub("Refs ", generated_body).strip()
+    return f"Closes #{issue_number}\n\n{non_closing_body}"
+
 
 def _durable_retry_authority(
     repository: str,
@@ -1161,15 +1172,10 @@ def _create_pr_for_issue(
                 pr_body_parts.append(issue_body[:200])
             pr_body = "\n\n".join(pr_body_parts)
 
-        # Generated prose is not closure authority. Remove every closing
-        # directive before adding the controller-authorized owner exactly once.
-        pr_body = re.sub(
-            r"(?im)^\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:[\w.-]+/[\w.-]+)?#\d+\s*[.,;:]?\s*$",
-            "",
-            pr_body,
-        ).strip()
-        closes_keyword = f"Closes #{issue_number}"
-        pr_body = f"{closes_keyword}\n\n{pr_body}"
+        # Generated prose is not closure authority. Render every generated
+        # closing directive as a non-closing reference, then add the sole
+        # implementation owner at the outgoing publication boundary.
+        pr_body = _implementation_pr_body(pr_body, int(issue_number))
 
         # Inject local LLM marker so PR is unambiguously recognized as local LLM PR
         local_marker = "<!-- auto-coder:local-llm -->"
