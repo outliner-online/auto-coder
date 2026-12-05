@@ -470,7 +470,9 @@ def _bind_requirement_observations(
 ) -> Optional[str]:
     """Bind model evidence to controller inputs or return its admission error."""
     manifest = {entry.requirement_id: entry.text for entry in requirements}
-    retained_by_identity = {(entry.requirement_id, entry.observation_id): entry for entry in retained_observations}
+    retained_by_identity: dict[tuple[str, str], list[RequirementObservation]] = {}
+    for entry in retained_observations:
+        retained_by_identity.setdefault((entry.requirement_id, entry.observation_id), []).append(entry)
     for observation in observations:
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
@@ -480,7 +482,12 @@ def _bind_requirement_observations(
         scope_anchor = observation.scope_anchor or observation.scope
         observation.scope_anchor = scope_anchor
         derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
-        retained = retained_by_identity.get((observation.requirement_id, observation.observation_id))
+        matches = retained_by_identity.get((observation.requirement_id, observation.observation_id), [])
+        evidence_matches = [entry for entry in matches if entry.evidence == observation.evidence and entry.evidence_source == observation.evidence_source]
+        origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
+        if len(origins) > 1:
+            return f"observation {observation.observation_id} has ambiguous evidence origin"
+        retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
         if observation.observation_id != derived_identity and retained is None:
             return f"observation {observation.observation_id} is neither scope-derived nor a retained identity for {observation.requirement_id}"
         if retained is not None:

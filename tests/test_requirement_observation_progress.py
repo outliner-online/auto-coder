@@ -128,6 +128,32 @@ def test_retained_identity_rejects_sibling_scope_and_unjustified_carry_forward()
     )
 
 
+def test_carry_forward_matches_older_evidence_not_latest_scope_record() -> None:
+    requirement = IssueRequirement("#3039/REQ-004", "Retain earlier evidence as history.")
+    old = RequirementObservation(
+        observation_id=_observation_identity(requirement.requirement_id, "publication"),
+        requirement_id=requirement.requirement_id,
+        requirement_text=requirement.text,
+        scope="publication",
+        scope_anchor="publication",
+        outcome="ESTABLISHED",
+        evidence="old execution passed",
+        evidence_source="run-a",
+        observed_head_sha="head-a",
+        observed_base_sha="base-a",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    newer = replace(old, evidence="new execution passed", evidence_source="run-b", observed_head_sha="head-b")
+    submitted = replace(old)
+    arguments = dict(head_sha="head-c", base_sha="base-c", validation_snapshot="snapshot-c", manifest_identity="manifest-a", provenance="review-c")
+    assert _bind_requirement_observations([submitted], [requirement], [old, newer], **arguments) == f"observation {old.observation_id} requires a current carry-forward basis"
+    submitted.carry_forward_basis = "current dependencies inspected and unaffected"
+    assert _bind_requirement_observations([submitted], [requirement], [old, newer], **arguments) is None
+    assert (submitted.observed_head_sha, submitted.observed_base_sha, submitted.validation_snapshot) == ("head-a", "base-a", "snapshot-a")
+    assert submitted.assessment_head_sha == "head-c"
+
+
 def test_registry_reloads_progress_across_provider_transports(tmp_path) -> None:
     path = tmp_path / "reviewers.json"
     registry = ReviewerSessionRegistry(path)
