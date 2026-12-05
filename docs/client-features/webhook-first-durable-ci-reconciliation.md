@@ -71,3 +71,11 @@ two-second quiet/ten-second maximum window; explicit operator actions and pendin
 operational retries retain their existing timing. Every eligible reevaluation
 still obtains current CI evidence and passes the existing merge/security gates.
 
+
+Commit-to-PR correlation selects the repository-bound controller credential with
+`pull_requests:read` on every strict REST page. Pagination is limited to the exact
+GitHub API resource with pagination-only query changes before further credential
+selection. Invalid links or PR targets, partial reads, acquisition errors and
+shared governor deferrals retain the existing durable unresolved obligation;
+complete empty results remain distinct. No additional lookup or watch clock is
+introduced. See `tests/test_ci_commit_correlation_credentials.py`.

@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from urllib.parse import parse_qsl, quote, urlsplit
 
 import httpx
 from ghapi.all import GhApi
@@ -1398,27 +1399,43 @@ class GitHubClient:
     def get_pull_request_numbers_for_commit(self, repo_name: str, commit_sha: str) -> List[int]:
         """Return PR numbers associated with a commit using GitHub's REST API."""
         owner, repo = repo_name.split("/")
-        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        url: Optional[str] = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_sha}/pulls?per_page=100"
+        resource = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/commits/{quote(commit_sha, safe='')}/pulls"
+        url: Optional[str] = f"{resource}?per_page=100"
         numbers: set[int] = set()
         visited_urls: set[str] = set()
         while url:
             if url in visited_urls or len(visited_urls) >= 1000:
                 raise RuntimeError("GitHub associated-PR pagination did not terminate safely")
             visited_urls.add(url)
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            credential = self._credential_for(repo_name, {"pull_requests": "read"})
+            if credential.token:
+                headers["Authorization"] = f"Bearer {credential.token}"
             response = _strict_request("GET", url, headers=headers, follow_redirects=False, timeout=30)
             response.raise_for_status()
             payload = response.json()
             if not isinstance(payload, list):
                 raise RuntimeError(f"GitHub did not return associated PRs for commit {commit_sha}")
-            numbers.update(number for item in payload if isinstance(item, dict) and isinstance((number := item.get("number")), int))
-            next_link = response.links.get("next", {})
-            next_url = next_link.get("url") if isinstance(next_link, dict) else None
-            if next_url is not None and not isinstance(next_url, str):
-                raise RuntimeError("GitHub associated-PR pagination link was invalid")
-            url = next_url
+            for item in payload:
+                number = item.get("number") if isinstance(item, dict) else None
+                if type(number) is not int or number <= 0:
+                    raise RuntimeError("GitHub associated-PR response contained an invalid PR number")
+                numbers.add(number)
+            # httpx's permissive Link parser can silently discard malformed
+            # entries. Validate every target before selecting another credential.
+            links: dict[str, str] = {}
+            if "link" in response.headers:
+                for entry in response.headers["link"].split(","):
+                    match = re.fullmatch(r'\s*<([^<>\s]+)>;\s*rel="(next|prev|first|last)"\s*', entry)
+                    if match is None or match[2] in links:
+                        raise RuntimeError("GitHub associated-PR pagination link was invalid")
+                    target, relation = match.groups()
+                    parsed = urlsplit(target)
+                    query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+                    if target.split("?", 1)[0] != resource or parsed.fragment or "#" in target or not query or len({key for key, _ in query}) != len(query) or any(key not in {"page", "per_page"} or re.fullmatch(r"[1-9][0-9]*", value) is None for key, value in query):
+                        raise RuntimeError("GitHub associated-PR pagination escaped its resource")
+                    links[relation] = target
+            url = links.get("next")
         return sorted(numbers)
 
     @retry_with_backoff()

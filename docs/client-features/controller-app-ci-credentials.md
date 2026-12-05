@@ -29,3 +29,19 @@ not GitHub quota observations, and credentials, signed URLs, and response
 payloads are not diagnostic fields. This integration does not control traffic
 inside Actions jobs, increase quota, add rerun/cancel behavior, or create a
 separate credential-specific request governor.
+
+Deferred CI commit-to-PR correlation uses the strict, cache-bypassing controller
+client with exactly `pull_requests:read` for the bound repository, selected again
+before every page. It retains the existing shared governor and request outcomes.
+App acquisition failure never becomes an anonymous lookup; clients without a
+provider retain their existing static-token or anonymous behavior.
+
+Every associated-PR Link target must retain the exact GitHub API origin and
+`/repos/{owner}/{repo}/commits/{sha}/pulls` resource. Only positive `page` and
+`per_page` query parameters may differ. Foreign origins, alternate resources,
+fragments, malformed links, cyclic pagination and malformed PR numbers fail the
+whole lookup. Partial results never complete a durable correlation obligation.
+This changes neither lookup scheduling/counts nor CI watch behavior, and webhook
+notifications still confer no CI or merge authority. Mocked production-client
+coverage is in `tests/test_ci_commit_correlation_credentials.py`; these fixtures
+do not establish live App permissions.
