@@ -1160,8 +1160,8 @@ def test_idle_invalidation_scheduler_reaches_all_three_checkpoints_without_webho
     no_timer = []
     deadline_reader = engine.invalidations.seconds_until_next_ci
 
-    def expire_existing_timer(repository):
-        delay = deadline_reader(repository)
+    def expire_existing_timer(repository, *, include_correlations=True):
+        delay = deadline_reader(repository, include_correlations=include_correlations)
         if delay is None:
             no_timer.append(True)
             return None

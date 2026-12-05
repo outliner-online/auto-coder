@@ -4760,3 +4760,55 @@ governor deferral, restart recovery, scoped pagination and malformed responses.
 The numeric-alias cases additionally verify durable completion, original-resource
 request URLs, partial-failure retention, cycle rejection and unfollowed redirects.
 These are controlled transport fixtures, not evidence of live installation grants.
+
+## Proposed 300-second CI residual correlation
+
+Known exact repository/full-head watch targets and directly numbered CI events
+retain their existing PR batch timing. Numberless known wakes are stored in the
+separate provisional relation; ordinary association targets appear only after
+complete API enumeration. Materialization preserves applied provisional wakes,
+and distinct delivery evidence prevents a second normal wake or epoch for them.
+Every original numberless receipt retains its independent residual obligation.
+The owner-selected 300-second residual interval is independent of the unchanged
+300-second PR watchdog. Clean residual scopes do not poll the commit API.
+
+These remain existing pre-entity wakes and pending/complete/superseded correlation
+diagnostics. The strict boundary retains all HTTP delivery/outcome facts; no local
+hint, legacy handoff or residual timer emits a CI verdict, new provider route,
+write permission, processing outcome or event schema. Intake's payload-number log
+meaning is unchanged. Durable ordinary/provisional rows distinguish enumerated
+associations from known wakes; no extra renderer or production trace is required.
+
+Normal exact-#3037 rollback now enumerates both known and secondary targets because
+provisional wakes do not satisfy its ordinary-target anti-join. Re-upgrade derives
+only live pending receipts from the scope count and insertion order, retains
+retry/deadline constraints, and does not revive settled-empty generations. A
+compatibility-only redundant fresh observation cannot replay an external effect;
+the unchanged exact identity/claim gates remain mandatory. Arbitrary destructive
+history/schema rewrites or concurrent old/new controllers are outside this contract.
+
+Run `bash scripts/test.sh tests/test_ci_residual_correlation.py tests/test_ci_watch_own_batch.py tests/test_ci_webhook_intake.py` for signed terminal intake,
+real worker 2s/10s progression, second-page discovery, restart, quota failure,
+supersession, materialization before/after known wake, legacy pending backfill and
+native no-double-rerun proof. The offline actual-old-code handoff probe separately
+verifies #3037 association rows and normal rollback/re-upgrade timing and evidence.
+
+Known promotion and notification are now independent of the daemon's single owned
+residual reader, including a known event arriving while an unrelated lookup is
+blocked. This changes scheduling timing, not processing origin or authority:
+the same `_enqueue_pending_invalidations` path creates the normal PR worker
+execution and existing detail-view stages. Correlation remains pre-entity and
+retains its pending/complete/superseded logs and strict HTTP diagnostics. No
+synthetic execution, new outcome, trace field or dashboard renderer is needed.
+The owned reader has an asyncio diagnostic task name; cancellation joins its real
+return/settlement instead of leaving a live executor request untracked.
+
+Run `bash scripts/test.sh tests/test_ci_known_promotion_during_residual.py` for the
+production scheduler/queue plus controlled authenticated HTTP boundary: preexisting
+and late numbered/watch work reaches the ordinary candidate queue before B's
+response, B dispatches after its authoritative read even while C is then blocked,
+and another due SHA does not cause busy polling or a second reader. Per-settlement
+wakes prevent notification from waiting for the entire residual drain. Repeated cancellation and close
+between claim and transmission retain durable obligations. This proves local
+promotion/notification independence; it does not bypass origin-wide pacing for
+the worker's subsequent authoritative GitHub reads.

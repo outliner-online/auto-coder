@@ -3763,23 +3763,50 @@ class AutomationEngine:
     async def _invalidation_loop(self, repo_name: str) -> None:
         """Consume durable invalidations promptly, including delayed Issue work."""
         self._invalidation_wake_event = asyncio.Event()
-        while True:
-            # Clear first so an invalidation arriving during the drain remains
-            # observable instead of being erased by a later clear.
-            self._invalidation_wake_event.clear()
-            await self._drain_ci_webhooks(repo_name)
-            await self._enqueue_pending_invalidations(repo_name)
-            delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ready, repo_name)
-            ci_delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ci, repo_name)
-            if ci_delay is not None:
-                delay = ci_delay if delay is None else min(delay, ci_delay)
-            try:
-                if delay is None:
-                    await self._invalidation_wake_event.wait()
-                else:
-                    await asyncio.wait_for(self._invalidation_wake_event.wait(), timeout=delay)
-            except asyncio.TimeoutError:
-                pass
+        wake = self._invalidation_wake_event
+        stop_reader = threading.Event()
+        residual: Optional[asyncio.Task[None]] = None
+        try:
+            while True:
+                # Clear first: arrivals and reader completion during this pass
+                # remain observable before the next wait.
+                wake.clear()
+                if residual is not None and residual.done():
+                    residual.result()
+                    residual = None
+                if residual is None:
+                    due = await asyncio.to_thread(self.invalidations.seconds_until_next_ci_correlation, repo_name)
+                    if due is not None and due <= 0:
+                        residual = asyncio.create_task(self._drain_ci_webhooks(repo_name, stop_reader), name="github-ci-correlations")
+                        residual.add_done_callback(lambda _task: wake.set())
+                # Known PRs, including arrivals during the network read, never
+                # wait for the residual task or its origin-wide governor permit.
+                await AutomationEngine._promote_ci_batches(self.invalidations, repo_name)
+                await self._enqueue_pending_invalidations(repo_name)
+                delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ready, repo_name)
+                ci_delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ci, repo_name, include_correlations=residual is None)
+                if ci_delay is not None:
+                    delay = ci_delay if delay is None else min(delay, ci_delay)
+                try:
+                    if delay is None:
+                        await wake.wait()
+                    else:
+                        await asyncio.wait_for(wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            # Cancelling asyncio.to_thread cannot stop a transmitted read.
+            # Keep the reader owned through its real return and settlement,
+            # refuse unsent reads, and do not claim another SHA during close.
+            stop_reader.set()
+            if residual is not None:
+                while not residual.done():
+                    try:
+                        await asyncio.shield(residual)
+                    except asyncio.CancelledError:
+                        if residual.cancelled():
+                            raise
+                residual.result()
 
     async def _claude_followup_recovery_loop(self, repo_name: str) -> None:
         """Re-enter authoritative PR evaluation when retained quota waits mature."""
@@ -3816,11 +3843,18 @@ class AutomationEngine:
             except asyncio.TimeoutError:
                 pass
 
-    async def _drain_ci_webhooks(self, repo_name: str) -> None:
-        """Resolve due SHA obligations, then promote quiet CI batches."""
-        while sha := await asyncio.to_thread(self.invalidations.claim_ci_correlation, repo_name):
+    async def _drain_ci_webhooks(self, repo_name: str, stop_requested: Optional[threading.Event] = None) -> None:
+        """Drain residuals once; the daemon promotes known work independently."""
+        while stop_requested is None or not stop_requested.is_set():
+            sha = await asyncio.to_thread(self.invalidations.claim_ci_correlation, repo_name)
+            if sha is None:
+                break
+            if stop_requested is not None and stop_requested.is_set():
+                await asyncio.to_thread(self.invalidations.release_ci_correlation, repo_name, sha, retry_after=0)
+                break
             try:
-                numbers = await asyncio.to_thread(self.github.get_pull_request_numbers_for_commit, repo_name, sha)
+                with cancel_github_reads_when(lambda _context: stop_requested.is_set()) if stop_requested is not None else nullcontext():
+                    numbers = await asyncio.to_thread(self.github.get_pull_request_numbers_for_commit, repo_name, sha)
             except Exception as exc:
                 logger.warning(f"CI correlation pending repository={repo_name} sha={sha[:12]} error={type(exc).__name__}")
                 await asyncio.to_thread(self.invalidations.release_ci_correlation, repo_name, sha)
@@ -3828,13 +3862,22 @@ class AutomationEngine:
             completed = await asyncio.to_thread(self.invalidations.finish_ci_correlation, repo_name, sha, numbers)
             if completed:
                 logger.info(f"CI correlation complete repository={repo_name} sha={sha[:12]} targets={len(numbers)}")
+                # These targets are known now. Notify before the same reader
+                # can block on another SHA, not only when its whole drain ends.
+                if stop_requested is not None and self._invalidation_wake_event is not None:
+                    self._invalidation_wake_event.set()
             else:
                 logger.info(f"CI correlation superseded repository={repo_name} sha={sha[:12]}; retained for reevaluation")
                 # A sustained burst may already have exhausted the bounded
                 # quiet window. Service ready PRs before retrying this SHA.
                 break
-        promoted = await asyncio.to_thread(self.invalidations.promote_due_ci, repo_name)
-        promoted += await asyncio.to_thread(self.invalidations.promote_due_ci_watches, repo_name)
+        await AutomationEngine._promote_ci_batches(self.invalidations, repo_name)
+
+    @staticmethod
+    async def _promote_ci_batches(invalidations: DurableInvalidationQueue, repo_name: str) -> None:
+        """Promote known batches/watches without performing a GitHub read."""
+        promoted = await asyncio.to_thread(invalidations.promote_due_ci, repo_name)
+        promoted += await asyncio.to_thread(invalidations.promote_due_ci_watches, repo_name)
         if promoted:
             logger.info(f"Promoted coalesced CI batches repository={repo_name} count={promoted}")
 
