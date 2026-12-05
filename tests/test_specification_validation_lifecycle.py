@@ -28,6 +28,7 @@ from auto_coder.specification_analyzer import (
 from auto_coder.specification_repair_rounds import AuthoritativeRepairState
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle, _predecessor_evidence
 from auto_coder.util.gh_cache import GitHubClient, OpenGitHubEntities, OpenGitHubIssue
+from tests.objective_submission_fakes import record_legacy_review
 
 BODY = "## Requirements\n- REQ-001: Return the current value."
 FINDING = SpecificationFinding("material_ambiguity", ("REQ-001",), "The current value is undefined.", "Define its source.", "", "")
@@ -556,6 +557,7 @@ def engine_with_gate(tmp_path, github, gate):
     engine.issue_stage_routing = IssueStageRoutingStore(tmp_path / "routing.sqlite3")
     engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult("issue", 1728, "Title", True, ["dispatched"]))
     candidate = Candidate(type="issue", data={"number": 1728, "title": "Title", "body": BODY}, priority=0)
+    record_legacy_review("owner/repo", candidate.data, store=gate.objective_store)
     return engine, candidate
 
 

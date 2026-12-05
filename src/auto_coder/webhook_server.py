@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import time
 from collections.abc import Mapping
+from dataclasses import asdict
 from typing import Any, Dict, Optional
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
@@ -13,9 +14,12 @@ from .dashboard import init_dashboard
 from .dashboard_adjudication import init_dashboard_adjudication
 from .decomposition_validation_lifecycle import DECOMPOSITION_FINDINGS_MARKER
 from .entity_invalidation import ISSUE_STABILIZATION_SECONDS, CIWebhookDelivery, issue_stabilization_deadline
+from .execution_trace import EventKind, Outcome, get_trace_collector
 from .github_ci_observer import accept_and_fence_ci_delivery
 from .label_manager import LEGACY_AUTO_CODER_LABEL
 from .logger_config import get_logger
+from .objective_evidence import ObjectiveEvidenceConflict, ObjectiveScopeReceipt
+from .objective_scope import handle_objective_scope_command
 from .public_api import init_public_api, public_api_enabled
 from .specification_validation_lifecycle import FINDINGS_MARKER_PREFIX
 from .util.gh_cache import evict_github_ci_cache, evict_github_entity_cache
@@ -187,21 +191,57 @@ async def process_sentry_payload(payload: SentryWebhookPayload, engine: Automati
         logger.error(f"Failed to process Sentry payload: {e}")
 
 
+def _apply_objective_scope_command(engine: AutomationEngine, repository: str, issue: dict[str, object], comment: dict[str, object], owner_identity: str) -> ObjectiveScopeReceipt:
+    number = issue.get("number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise ValueError("Objective scope request requires an Issue number")
+    collector = get_trace_collector()
+    with collector.start_execution(repository, "issue", number, "github-objective-scope", stage_id="issue.objective-scope-decision", label="Owner Objective scope decision") as execution:
+        store = engine._get_specification_validator(repository).objective_store
+        receipt = handle_objective_scope_command(store, issue, comment, owner_identity)
+        outcome = Outcome.COMPLETED if receipt.status == "accepted" else Outcome.DEFERRED
+        collector.record_event(
+            EventKind.STAGE_RESULT, "issue.objective-scope-decision", "github-objective-scope", label="Owner Objective scope decision", outcome=outcome, facts={"request_id": receipt.request_id, "reason": f"{receipt.assessment}; preflight={receipt.preflight_identity}", "phase": receipt.status}
+        )
+        execution.set_outcome(outcome)
+        return receipt
+
+
 async def process_github_payload(
     event_type: Optional[str],
     payload: Dict[str, Any],
     engine: AutomationEngine,
     repo_name: str,
     delivery_id: Optional[str] = None,
-) -> None:
+    *,
+    authenticated_delivery: bool = False,
+) -> Optional[ObjectiveScopeReceipt]:
     """Translate relevant webhook notifications into durable entity invalidations."""
     action = payload.get("action")
+    objective_receipt = None
+    comment = payload.get("comment")
+    comment_text = comment.get("body") if isinstance(comment, dict) else None
+    if event_type == "issue_comment" and action == "created" and isinstance(comment_text, str) and comment_text.startswith("/auto-coder objective-"):
+        issue = payload.get("issue")
+        owner_identity = _objective_submitter_identity(engine, payload) if authenticated_delivery else None
+        comment_user = comment.get("user") if isinstance(comment, dict) else None
+        issue_user = issue.get("user") if isinstance(issue, dict) else None
+        if owner_identity is None or not isinstance(comment, dict) or not isinstance(issue, dict) or "pull_request" in issue or not isinstance(comment_user, dict) or not isinstance(issue_user, dict) or comment_user.get("id") != issue_user.get("id"):
+            raise HTTPException(status_code=403, detail="Objective scope decisions require a verified allowlisted Issue owner")
+        try:
+            objective_receipt = await asyncio.to_thread(_apply_objective_scope_command, engine, repo_name, issue, comment, owner_identity)
+        except ObjectiveEvidenceConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Objective scope decision persistence failed") from exc
     recognized_ci = event_type == "status" or event_type in _CI_ACTIONS
     supported_ci = event_type == "status" or (event_type in _CI_ACTIONS and action in _CI_ACTIONS[event_type])
     if recognized_ci:
         if not supported_ci:
             logger.info(f"Ignored unsupported CI webhook event={event_type} action={action}")
-            return
+            return None
         if not delivery_id:
             raise HTTPException(status_code=422, detail="Supported CI delivery requires X-GitHub-Delivery")
         container_name = event_type if event_type in _CI_ACTIONS else None
@@ -251,7 +291,7 @@ async def process_github_payload(
             if wake_event is not None:
                 wake_event.set()
         logger.info(f"{'Accepted' if accepted else 'Duplicate'} CI intake repository={repo_name} delivery={delivery_id} targets={len(numbers)} sha={bool(head_sha)}")
-        return
+        return None
     identities: set[tuple[str, int]] = set()
     dependency_reevaluation = False
     entity_actions = {
@@ -313,7 +353,7 @@ async def process_github_payload(
     changed_label = payload.get("label")
     readiness_submission = event_type == "issues" and action == "labeled" and isinstance(changed_label, Mapping) and changed_label.get("name") == "implementation-ready"
     submitted_issue = payload.get("issue")
-    submitter_identity = _objective_submitter_identity(engine, payload) if readiness_submission else None
+    submitter_identity = _objective_submitter_identity(engine, payload) if readiness_submission and authenticated_delivery else None
     if readiness_submission and isinstance(submitted_issue, dict):
         pending_identity = f"github-webhook:{delivery_id}:issues:labeled:implementation-ready"
         try:
@@ -322,18 +362,12 @@ async def process_github_payload(
             logger.error("Failed pending Objective intake repository={} delivery={}: {}", repo_name, delivery_id, exc)
             raise HTTPException(status_code=503, detail="Pending Objective submission persistence failed") from exc
     if readiness_submission and isinstance(submitted_issue, dict) and submitter_identity is not None:
-        issue_id = submitted_issue.get("id")
-        updated_at = submitted_issue.get("updated_at")
-        preflight_identity = f"objective-preflight:issue-id={issue_id}:updated-at={updated_at}"
-        decision_identity = f"github-webhook:{delivery_id}:{submitter_identity}:objective-confirmation"
         try:
             await asyncio.to_thread(
                 engine.capture_confirmed_issue_objective,
                 repo_name,
                 submitted_issue,
                 f"github-webhook:{delivery_id}:issues:labeled:implementation-ready:{submitter_identity}",
-                decision_identity=decision_identity,
-                preflight_identity=preflight_identity,
             )
         except (OSError, ValueError) as exc:
             logger.error("Failed confirmed Objective intake repository={} delivery={}: {}", repo_name, delivery_id, exc)
@@ -388,6 +422,8 @@ async def process_github_payload(
             await asyncio.to_thread(evict_github_entity_cache, repo_name, entity_type, number)
         logger.info(f"{'Accepted' if accepted else 'Ignored duplicate'} invalidation for {entity_type} #{number}")
 
+    return objective_receipt
+
 
 def create_app(engine: AutomationEngine, repo_name: str, github_secret: Optional[str] = None, sentry_secret: Optional[str] = None) -> FastAPI:
     app = FastAPI(title="Auto-Coder Daemon")
@@ -425,7 +461,9 @@ def create_app(engine: AutomationEngine, repo_name: str, github_secret: Optional
             raise HTTPException(status_code=403, detail="Repository is outside webhook scope")
         # Persistence is part of accepting a delivery, so it must finish before
         # returning 200 rather than being delegated to an in-memory task.
-        await process_github_payload(event_type, payload, engine, repo_name, delivery_id)
+        receipt = await process_github_payload(event_type, payload, engine, repo_name, delivery_id, authenticated_delivery=bool(github_secret))
+        if receipt is not None:
+            return {"status": "received", "objective_decision": asdict(receipt)}
         return {"status": "received"}
 
     init_dashboard(app, engine, repo_name)

@@ -19,6 +19,7 @@ from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authoriza
 from auto_coder.local_job_handoff import ContinuationState, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
 from auto_coder.utils import CommandExecutor
+from tests.objective_submission_fakes import record_legacy_review
 
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_issue_job_workspace import git, repository
@@ -125,6 +126,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     engine.local_job_store = store
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
     snapshot = {"number": 41, "title": "Implement", "body": "initial generation"}
+    record_legacy_review("owner/repo", snapshot, store=engine._get_specification_validator("owner/repo").objective_store)
     candidate = Candidate(type="issue", data=snapshot, priority=1)
     dispatch = DispatchResult(identity, DispatchOutcome.LOCAL_ACCEPTED, "codex", "local", accepted.job_id, claim_incarnation=reserved.claim_incarnation)
     processing = CandidateProcessingResult(type="issue", number=41, success=True, target_outcome=ExplicitTargetOutcome.SUCCESS, dispatch_result=dispatch, actions=["Accepted local implementation job"])

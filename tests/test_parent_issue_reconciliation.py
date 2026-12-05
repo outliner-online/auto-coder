@@ -16,6 +16,7 @@ from src.auto_coder.parent_issue_reconciliation import ParentDeclarationStatus, 
 from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
 from src.auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from src.auto_coder.util.gh_cache import GitHubClient
+from tests.objective_submission_fakes import record_legacy_review
 
 
 class GraphGitHub(GitHubClient):
@@ -343,6 +344,7 @@ def test_webhook_child_reconciles_and_refetches_before_eager_validation(tmp_path
     engine = AutomationEngine(github, AutomationConfig())
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda *_args: events.append("decomposition") or DecompositionAnalysisResult("READY"))
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", lambda *_args: events.append("individual") or SpecificationAnalysisResult("READY"))
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     engine._validate_submitted_parent_generation_for_child("o/r", 2, initial_child)
 
@@ -381,6 +383,7 @@ def test_ordinary_child_validation_discovers_all_declared_siblings(tmp_path: Pat
         tmp_path / "issues.json",
         lambda manifest, *_args: individuals.append(manifest.issue_number) or SpecificationAnalysisResult("READY"),
     )
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     engine._validate_submitted_parent_generation_for_child("o/r", 2, github.issues[2])
 
@@ -499,6 +502,7 @@ def test_explicit_new_parent_waits_for_creation_window_and_uses_latest_body(tmp_
     engine = AutomationEngine(github, AutomationConfig())
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda parent, _children: analyzed.append(parent.body) or DecompositionAnalysisResult("READY"))
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     first = engine._process_single_candidate_unified("o/r", Candidate("issue", dict(issues[1]), 0), engine.config)
     assert first.actions == ["Deferred - readiness submission is in its initial stabilization window"]
@@ -541,6 +545,7 @@ def test_standalone_blocked_completion_cannot_act_after_child_is_added(tmp_path:
 
     engine = AutomationEngine(github, AutomationConfig())
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", block_and_add_child)
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda *_args: analyzed.append("set") or DecompositionAnalysisResult("READY"))
 
     first = engine._process_single_candidate_unified("o/r", Candidate("issue", dict(github.issues[1]), 0), engine.config)
@@ -590,6 +595,7 @@ def test_child_trigger_defers_new_parent_and_later_uses_latest_identity(tmp_path
     engine = AutomationEngine(github, AutomationConfig())
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda parent, _children: analyzed.append(parent.body) or DecompositionAnalysisResult("READY"))
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     engine._validate_submitted_parent_generation_for_child("o/r", 2, dict(issues[2]))
     assert analyzed == []
@@ -815,6 +821,7 @@ def test_late_marker_for_new_ready_parent_defers_until_latest_generation(tmp_pat
         tmp_path / "issues.json",
         lambda manifest, _body: analyzed.append(("individual", manifest.issue_number)) or SpecificationAnalysisResult("READY"),
     )
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     first = engine._process_single_candidate_unified("o/r", Candidate("issue", dict(github.issues[1]), 0), engine.config)
     assert first.actions == ["Deferred - readiness submission is in its initial stabilization window"]
@@ -854,6 +861,7 @@ def test_ready_completion_defers_parent_discovered_during_analysis(tmp_path: Pat
 
     engine = AutomationEngine(github, AutomationConfig())
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", analyze_individual)
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle(
         "o/r",
         "provider/model",
@@ -945,6 +953,7 @@ def test_child_validation_failure_message_includes_issue_number_and_reason(tmp_p
         tmp_path / "issues.json",
         lambda *_args: SpecificationAnalysisResult("ERROR", (), remediation="NONE", error="Specification analyzer returned unparsable JSON"),
     )
+    record_legacy_review("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     with pytest.raises(
         RuntimeError,

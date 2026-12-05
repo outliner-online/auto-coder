@@ -22,6 +22,7 @@ from auto_coder.issue_processor import _apply_issue_actions_directly, _process_i
 from auto_coder.pr_processor import _apply_github_actions_fix, _apply_local_test_fix, _send_codex_cloud_error_feedback
 from auto_coder.shutdown_context import new_work_allowed
 from auto_coder.utils import CommandExecutor
+from tests.objective_submission_fakes import record_legacy_review
 
 
 def test_worker_drain_owns_real_to_thread_operation_until_durable_completion(monkeypatch, tmp_path):
@@ -659,6 +660,7 @@ def test_refill_inherited_validation_error_joins_running_child(monkeypatch, tmp_
     github.get_direct_sub_issues_strict.return_value = []
     github.get_issue_dispatch_snapshot_strict.return_value = child
     engine = AutomationEngine(github, config)
+    record_legacy_review("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     decomposition_started = threading.Event()
     child_started = threading.Event()
     release_decomposition = threading.Event()

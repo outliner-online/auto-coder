@@ -19,6 +19,7 @@ from auto_coder.requirement_contract import build_normative_issue_manifest
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, SpecificationFinding
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle, ValidationDecision
 from auto_coder.validation_scheduler import ValidationScheduler
+from tests.objective_submission_fakes import record_legacy_review
 
 BODY = "## Requirements\n- REQ-001: Return the current value."
 FINDING = SpecificationFinding("material_ambiguity", ("REQ-001",), "The current value is undefined.", "Define its source.", "", "")
@@ -99,6 +100,7 @@ def make_engine_and_candidate(
         data=make_snapshot(number=candidate_number, body=candidate_body),
         priority=0,
     )
+    record_legacy_review(repo_name, candidate.data, store=gate.objective_store)
     return engine, candidate
 
 
@@ -519,7 +521,7 @@ class TestParentChildDecompositionWithDisabledSpecValidation:
             "id": 10,
             "number": 10,
             "title": "Parent",
-            "body": "## Requirements\n- REQ-001: Decomposed feature.",
+            "body": "## Objective\nCoordinate the child feature.",
             "state": "open",
             "labels": [{"name": "implementation-ready"}],
             "sub_issues_summary": {"total": 1},
@@ -562,6 +564,7 @@ class TestParentChildDecompositionWithDisabledSpecValidation:
 
         engine: Any = AutomationEngine(github, config=config)
         engine._specification_validators["owner/repo"] = gate
+        record_legacy_review("owner/repo", parent_snapshot, child_snapshot, store=gate.objective_store)
         engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult("issue", 11, "Child 1", True, ["dispatched"]))
 

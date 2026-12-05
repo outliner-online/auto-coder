@@ -30,6 +30,7 @@ from auto_coder.requirement_contract import build_normative_issue_manifest
 from auto_coder.specification_analyzer import SpecificationAnalysisResult
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle, ValidationDecision
 from auto_coder.util.gh_cache import OpenGitHubEntities, OpenGitHubIssue
+from tests.objective_submission_fakes import record_legacy_review
 
 REPO = "owner/repo"
 
@@ -363,6 +364,7 @@ async def test_family_error_remains_review_pending_through_real_validation_bound
         tmp_path / "individual.json",
         lambda manifest, _body: SpecificationAnalysisResult("ERROR") if manifest.issue_number == 12 else SpecificationAnalysisResult("READY"),
     )
+    record_legacy_review(REPO, *snapshots.values(), store=engine._get_specification_validator(REPO).objective_store)
     worker = asyncio.create_task(engine._worker_loop(REPO, 0, "issue"))
     await engine.invalidate_entity(REPO, "issue", 11)
     await asyncio.wait_for(engine.queue.join(), timeout=5)
@@ -510,6 +512,7 @@ async def test_standalone_ready_from_ordinary_processing_immediately_hands_off(t
     engine, github = _routing_engine(tmp_path, monkeypatch, snapshots, [], config)
     engine._process_single_candidate = AutomationEngine._process_single_candidate.__get__(engine)
     engine._specification_validators[REPO] = SpecificationValidationLifecycle(REPO, "policy", tmp_path / "ready.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_legacy_review(REPO, *snapshots.values(), store=engine._get_specification_validator(REPO).objective_store)
     engine.implementation_slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
     engine._process_single_candidate_reserved = MagicMock(return_value=CandidateProcessingResult(type="issue", number=1, success=True, actions=["stopped after admission"]))
     github.get_issue_comments_strict.return_value = []

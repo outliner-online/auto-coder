@@ -13,6 +13,7 @@ from auto_coder.cloud_manager import CloudManager
 from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_high_score_cloud
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.pr_processor import _resolve_cloud_task_origin
+from tests.objective_submission_fakes import record_legacy_review
 
 
 class TestHighScoreCloudBackendConfig:
@@ -264,6 +265,7 @@ class TestDifficultIssueHandling:
                 "labels": [{"name": "difficult"}],
             },
         )
+        record_legacy_review("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",
@@ -309,6 +311,7 @@ class TestDifficultIssueHandling:
                 "labels": [{"name": "difficult"}],
             },
         )
+        record_legacy_review("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",

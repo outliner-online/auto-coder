@@ -15,6 +15,7 @@ from auto_coder.implementation_slots import ImplementationOwner, ImplementationS
 from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
 from auto_coder.ordinary_issue_adapter import IssueDispatchExecution
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
+from tests.objective_submission_fakes import record_legacy_review
 from tests.test_pending_work_resumption import _admission_deferral, _admitted_issue_engine
 
 
@@ -246,6 +247,7 @@ async def test_wake_preserves_real_common_allow_or_author_refusal(tmp_path, monk
     issue["labels"] = [{"name": "implementation-ready"}]
     issue["updated_at"] = "2026-01-01T00:00:00Z"
     engine.github.get_issue_strict = MagicMock(return_value=dict(issue))
+    record_legacy_review("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
     engine.github.get_issue = MagicMock(return_value=dict(issue))
     engine._reconcile_validation_snapshot.return_value = dict(issue)
     effects = []

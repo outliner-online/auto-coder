@@ -15,6 +15,7 @@ from src.auto_coder.github_ci_observer import accept_and_fence_ci_delivery as re
 from src.auto_coder.github_ci_observer import ci_observation_merge_authority, ci_read_phase, observe_ci
 from src.auto_coder.util.gh_cache import GitHubClient
 from src.auto_coder.webhook_server import create_app
+from tests.objective_submission_fakes import post_webhook
 
 REVIEWER_LOGIN = "auto-coder-reviewer[bot]"
 REVIEWER_APP_ID = 990001
@@ -384,25 +385,14 @@ def test_readiness_webhook_captures_submitted_revision_before_handoff(mock_init_
         "repository": {"full_name": "owner/repo"},
         "sender": {"id": 7001, "login": "issue-owner"},
     }
-    encoded = json.dumps(payload).encode()
-    signature = "sha256=" + hmac.new(secret.encode(), encoded, hashlib.sha256).hexdigest()
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/hooks/github",
-            content=encoded,
-            headers={"Content-Type": "application/json", "X-GitHub-Event": "issues", "X-GitHub-Delivery": "ready-a", "X-Hub-Signature-256": signature},
-        )
+    response = post_webhook(app, payload, "ready-a", secret)
 
     assert response.status_code == 200
     assert engine.confirmed_objective == (
         "owner/repo",
         submitted,
         "github-webhook:ready-a:issues:labeled:implementation-ready:issue-owner:7001:issue-owner",
-        {
-            "decision_identity": "github-webhook:ready-a:issue-owner:7001:issue-owner:objective-confirmation",
-            "preflight_identity": "objective-preflight:issue-id=9001:updated-at=2026-12-04T10:00:00Z",
-        },
+        {},
     )
     assert engine.pending_objective == (
         "owner/repo",
@@ -412,14 +402,15 @@ def test_readiness_webhook_captures_submitted_revision_before_handoff(mock_init_
     assert engine.invalidations == [("owner/repo", "dependency", 1, "ready-a", "issues", "labeled"), ("owner/repo", "issue", 43, "ready-a", "issues", "labeled")]
 
 
+@pytest.mark.parametrize("verified, sender_id", [(True, 7002), (False, 7001)])
 @patch("src.auto_coder.webhook_server.init_dashboard")
-def test_readiness_webhook_without_owner_approval_never_confirms(mock_init_dashboard, tmp_path, monkeypatch):
+def test_readiness_webhook_without_owner_approval_never_confirms(mock_init_dashboard, tmp_path, monkeypatch, verified, sender_id):
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     github = GitHubClient("test-token")
     engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
     secret = "webhook-secret"
-    app = create_app(engine, "owner/repo", github_secret=secret)
+    app = create_app(engine, "owner/repo", github_secret=secret if verified else None)
     payload = {
         "action": "labeled",
         "issue": {
@@ -435,17 +426,9 @@ def test_readiness_webhook_without_owner_approval_never_confirms(mock_init_dashb
         },
         "label": {"name": "implementation-ready"},
         "repository": {"full_name": "owner/repo"},
-        "sender": {"id": 7002, "login": "collaborator"},
+        "sender": {"id": sender_id, "login": "issue-owner" if sender_id == 7001 else "collaborator"},
     }
-    encoded = json.dumps(payload).encode()
-    signature = "sha256=" + hmac.new(secret.encode(), encoded, hashlib.sha256).hexdigest()
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/hooks/github",
-            content=encoded,
-            headers={"Content-Type": "application/json", "X-GitHub-Event": "issues", "X-GitHub-Delivery": "ready-unapproved", "X-Hub-Signature-256": signature},
-        )
+    response = post_webhook(app, payload, "ready-unapproved", secret)
 
     assert response.status_code == 200
     store = engine._get_specification_validator("owner/repo").objective_store

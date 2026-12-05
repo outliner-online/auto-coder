@@ -20,6 +20,7 @@ from src.auto_coder.decomposition_analyzer import DecompositionAnalysisResult
 from src.auto_coder.decomposition_validation_lifecycle import DecompositionValidationLifecycle
 from src.auto_coder.dispatch_claim_store import DispatchClaimStore, DispatchOutcome
 from src.auto_coder.entity_invalidation import CIWebhookDelivery, ClaimedInvalidation, CompletionOutcome, DurableInvalidationQueue, EntityIdentity, GitHubDeliveryMetadata, InvalidationDisposition, ReevaluationOperationConflict
+from tests.objective_submission_fakes import record_legacy_review
 
 
 def test_management_reevaluation_atomically_binds_receipt_and_coalescing(tmp_path: Path) -> None:
@@ -1740,6 +1741,7 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     engine = AutomationEngine(github, config)
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "decomposition.json", lambda *_args: DecompositionAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "individual.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_legacy_review("owner/repo", *resources.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _issue: True)
     dispatches = []
     monkeypatch.setattr(
@@ -1900,6 +1902,7 @@ def test_real_closed_child_webhook_supplies_edited_contract_to_family_review(tmp
         tmp_path / "individual.json",
         lambda manifest, _body: individual_calls.append(manifest.issue_number) or SpecificationAnalysisResult("READY"),
     )
+    record_legacy_review("owner/repo", *resources.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _issue: True)
     engine._process_single_candidate = MagicMock(return_value=CandidateProcessingResult(type="issue", number=11, success=True))
 
@@ -1950,6 +1953,7 @@ def test_child_edit_webhook_validates_submitted_generation_before_eligibility_fi
     engine.implementation_slots = slots
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", lambda manifest, _body: events.append(f"child:{manifest.issue_number}") or SpecificationAnalysisResult("READY"))
+    record_legacy_review("owner/repo", *snapshots.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     owner = ImplementationOwner("issue", 11)
     if child_state == "open":
         execution_id = slots.start_execution(owner)
@@ -2016,6 +2020,7 @@ def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monke
     individual = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", analyze_child)
     engine._decomposition_validators["owner/repo"] = decomposition
     engine._specification_validators["owner/repo"] = individual
+    record_legacy_review("owner/repo", *snapshots.values(), store=engine._get_specification_validator("owner/repo").objective_store)
 
     async def run_attempt(expect_pending: bool) -> None:
         worker = asyncio.create_task(engine._worker_loop("owner/repo", 0))
@@ -2079,6 +2084,7 @@ def test_explicit_child_processing_validates_submitted_generation_before_eligibi
     engine.implementation_slots = slots
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", lambda manifest, _body: events.append(f"child:{manifest.issue_number}") or SpecificationAnalysisResult("READY"))
+    record_legacy_review("owner/repo", *snapshots.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     owner = ImplementationOwner("issue", 11)
     if child_state == "open":
         execution_id = slots.start_execution(owner)

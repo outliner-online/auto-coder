@@ -10,6 +10,7 @@ from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_context import extract_lifecycle_directive_issue_references
 from auto_coder.pr_processor import CloudTaskOriginResolution
+from tests.objective_submission_fakes import record_legacy_review
 from tests.pr_automation_fakes import install_mock_pr_history
 
 NARRATIVE = "Grid: existing closed #5459/REQ-007–008 ... No Issue Requirements or ownership were rewritten"
@@ -145,6 +146,7 @@ def test_unowned_draft_without_backend_defers_before_reservation(tmp_path, monke
     from tests.test_issue_discovery_admission import _issue
 
     issue = {**_issue(5949), "labels": [{"name": "implementation-ready"}]}
+    record_legacy_review("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
     github.get_issue_dispatch_snapshot_strict.return_value = issue
     with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult(type="issue", number=5949, title="Issue 5949", success=True)) as dispatch:
         admitted = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue, priority=0), config)
@@ -435,6 +437,7 @@ def test_reconciliation_after_active_sample_cannot_recreate_unsupported_draft(tm
         process.assert_not_called()
     assert real_active_owners() == ()
     issue = {**_issue(5949), "labels": [{"name": "implementation-ready"}]}
+    record_legacy_review("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
     github.get_issue_dispatch_snapshot_strict.return_value = issue
     with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult(type="issue", number=5949, success=True)) as dispatch:
         admitted = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue, priority=0), config)

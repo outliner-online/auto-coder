@@ -132,7 +132,7 @@ from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
-from .objective_evidence import extract_objective, submission_source_identity
+from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
@@ -2333,9 +2333,6 @@ class AutomationEngine:
         repo_name: str,
         snapshot: Dict[str, Any],
         submission_identity: str,
-        *,
-        decision_identity: Optional[str] = None,
-        preflight_identity: Optional[str] = None,
     ) -> None:
         """Capture the identified owner-approved revision at readiness intake."""
         number = snapshot.get("number")
@@ -2344,21 +2341,9 @@ class AutomationEngine:
         source = submission_source_identity(snapshot, submission_identity)
         store = self._get_specification_validator(repo_name).objective_store
         body = str(snapshot.get("body") or "")
-        submitted = extract_objective(body)
-        original = store.confirmed_original_text(number)
-        if original is not None and submitted.text != original:
-            if not decision_identity or not preflight_identity or submitted.status != "PRESENT":
-                store.capture_submission(number, body, source)
-            else:
-                store.confirm_replacement(
-                    number,
-                    body,
-                    source,
-                    decision_identity=decision_identity,
-                    preflight_identity=preflight_identity,
-                )
-        else:
-            store.capture_submission(number, body, source)
+        # Readiness proves initial submission, not a fresh scope preflight.
+        # Conflicting wording waits for the explicit scope request/decision flow.
+        store.capture_submission(number, body, source)
 
     def mark_issue_objective_submission_pending(self, repo_name: str, snapshot: Dict[str, Any], source_identity: str) -> None:
         """Persist readiness intake without claiming that its actor approved text."""
@@ -2398,6 +2383,30 @@ class AutomationEngine:
             return False
         return True
 
+    def _require_confirmed_issue_objectives(self, repo_name: str, members: Sequence[dict[str, object]]) -> None:
+        """Check durable intake before a review can establish baseline history."""
+        try:
+            for member in members:
+                if self._requires_confirmed_issue_objective(repo_name, member):
+                    self.require_confirmed_issue_objective(repo_name, member)
+        except (OSError, ValueError) as exc:
+            raise ObjectiveSubmissionUnavailable(str(exc)) from exc
+
+    def _review_objectives_available(self, repo_name: str, target_number: int, members: Sequence[dict[str, object]]) -> bool:
+        """Keep resumed review work pending without manufacturing legacy evidence."""
+        try:
+            self._require_confirmed_issue_objectives(repo_name, members)
+        except ObjectiveSubmissionUnavailable:
+            _record_issue_stage_result(
+                target_number,
+                "issue.readiness-admission",
+                f"issue#{target_number} readiness admission",
+                Outcome.DEFERRED,
+                {"reason": "Deferred - confirmed Objective submission requires owner decision"},
+            )
+            return False
+        return True
+
     def _schedule_parent_validations(
         self,
         repo_name: str,
@@ -2413,9 +2422,7 @@ class AutomationEngine:
         """
         parent, children = authoritative_set
         parent_number = int(parent["number"])
-        for member in (parent, *children):
-            if self._requires_confirmed_issue_objective(repo_name, member):
-                self.require_confirmed_issue_objective(repo_name, member)
+        self._require_confirmed_issue_objectives(repo_name, (parent, *children))
         if isinstance(self.github, GitHubClient):
             waiting = False
             for member in [parent, *children]:
@@ -4453,6 +4460,8 @@ class AutomationEngine:
             return self._family_review_descriptors(repo_name, family)
         if not self._is_authoritatively_open_issue(snapshot) or not self._is_issue_specification_validation_enabled(repo_name):
             return ()
+        if not self._review_objectives_available(repo_name, issue_number, (snapshot,)):
+            return ()
         validator = self._get_specification_validator(repo_name)
         title = str(snapshot.get("title") or "")
         body = str(snapshot.get("body") or "")
@@ -4463,6 +4472,8 @@ class AutomationEngine:
         """Describe the decomposition identity plus every enabled child identity."""
         parent, children = authoritative_set
         parent_number = int(parent["number"])
+        if not self._review_objectives_available(repo_name, parent_number, (parent, *children)):
+            return ()
         descriptors: list[Any] = []
         if self._is_issue_decomposition_validation_enabled(repo_name):
             decomposition = self._get_decomposition_validator(repo_name)
@@ -4518,6 +4529,8 @@ class AutomationEngine:
         """
         validator = self._get_specification_validator(repo_name)
         identity = validator.identity(issue_number, title, body, relationship_context)
+        if not self._review_objectives_available(repo_name, issue_number, ({"number": issue_number, "body": body},)):
+            return ValidationDecision(identity, "ERROR", remediation_reason="Objective evidence unavailable: confirmed submission requires owner decision", evaluation_source="local-only"), False
         if getattr(self._lane_context, "implementation", False):
             # This lane only consumes previously persisted authority. Missing
             # evidence remains routed to Review by the authoritative refresh.
@@ -7040,7 +7053,15 @@ class AutomationEngine:
                     # Validation eligibility belongs to the submitted generation,
                     # not to implementation eligibility. Submit the complete set
                     # before closed-child filtering or retained-owner routing.
-                    decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, parent_submission_set, config, scheduler=self.review_scheduler)
+                    try:
+                        decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, parent_submission_set, config, scheduler=self.review_scheduler)
+                    except ObjectiveSubmissionUnavailable as exc:
+                        result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                        result.refill_retry_required = True
+                        _record_issue_stage_result(item_number, "issue.readiness-admission", f"issue#{item_number} readiness admission", Outcome.DEFERRED, {"reason": result.actions[0]})
+                        return result
                     parent_decision, child_decisions = self._join_parent_validations(decomposition_job, child_jobs)
                     _, authoritative_children = parent_submission_set
                     open_children = sorted(

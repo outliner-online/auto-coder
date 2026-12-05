@@ -1873,7 +1873,8 @@ also mount and refresh the detail view from that snapshot.
 | Cached negative Issue admission, before strict refresh or family enumeration | `tests/test_dashboard_observability.py::test_cached_terminal_refusal_reaches_mounted_detail_without_github`; `tests/test_issue_admission_cache.py::test_worker_acknowledges_terminal_refusal_without_strict_refresh_or_validation`; `tests/test_issue_admission_cache.py::test_worker_cancels_waiting_refresh_when_webhook_supplies_refusal` verifies an unsent initial refresh is cancelled when negative evidence arrives, and that evidence removed before acknowledgment cannot authorize or complete work; `tests/test_issue_admission_cache.py::test_completed_contract_refusal_is_reused_until_webhook_then_strictly_refreshed` |
 | Codex Cloud quota acquisition and admission | `tests/test_dashboard_observability.py::test_codex_app_server_failure_remains_deferred_in_detail_view` |
 | Standalone sibling-dependency admission (empty vs nonempty declaration) | `tests/test_dashboard_observability.py::test_standalone_dependency_gate_reaches_mounted_detail_view` |
-| Normal/explicit Issue processing and pre-worker admission | `tests/test_dashboard_observability.py::test_issue_admission_reaches_mounted_detail_view`; `tests/test_dashboard_observability.py::TestNewOriginCoverage::test_explicit_single_target_origin_is_recorded`; `tests/test_issue_production_instrumentation.py::TestPreAdmissionGateVisible::test_author_disallowed_issue_records_skip_without_dispatch` |
+| Explicit owner Objective scope request/decision | `tests/test_objective_scope_workflow.py::test_requested_preflight_and_accepted_decision_reach_mounted_issue_detail` drives verified Issue comments through `github-objective-scope`, the durable preflight/decision store and the mounted detail; pending assessment is DEFERRED and accepted evidence is COMPLETED, without a semantic-review or implementation success claim. |
+| Normal/explicit Issue processing and pre-worker admission | `tests/test_decomposition_validation_lifecycle.py::test_signed_owner_family_resumes_with_member_evidence_before_dispatch` covers confirmed member evidence and a pending Objective reaching the existing readiness stage and mounted detail; `tests/test_dashboard_observability.py::test_issue_admission_reaches_mounted_detail_view`; `tests/test_dashboard_observability.py::TestNewOriginCoverage::test_explicit_single_target_origin_is_recorded`; `tests/test_issue_production_instrumentation.py::TestPreAdmissionGateVisible::test_author_disallowed_issue_records_skip_without_dispatch` |
 | Normal/explicit PR processing | `tests/test_dashboard_observability.py::test_pr_admission_reaches_mounted_detail_view`; `tests/test_pr_production_instrumentation.py::TestPrAdmissionGateVisible::test_author_disallowed_pr_records_skip_without_dispatch`; `tests/test_pr_production_instrumentation.py::TestPrAdmissionGateVisible::test_dependency_bot_pr_admission_records_skip_without_dispatch` (Issue #1995: the common `pr.dependency-bot-admission` gate, reached by every PR-processing origin, not only the `_get_candidates` prefilter) |
 | Individual/decomposition validation jobs | `tests/test_dashboard_observability.py::test_standalone_dependency_gate_reaches_mounted_detail_view` drives the real standalone worker and lifecycle for fresh model evaluation, stored-decision reuse, and a local-only Objective-integrity result; `tests/test_specification_validation_lifecycle.py::test_async_logical_owner_allows_changed_generation_validation` drives retained provider ownership through production reevaluation; `tests/test_specification_validation_lifecycle.py::test_exact_caller_manifest_binding_prevents_same_markdown_reuse_across_restart` proves that distinct caller manifests cannot share an otherwise identical individual-review decision; `tests/test_issue_review_service.py::test_closed_child_is_decomposition_context_but_not_an_individual_review_gate` proves closed children remain in decomposition evidence without creating an individual job; `tests/test_issue_production_instrumentation.py::TestValidationJobsGetTheirOwnExecutionIdentity::test_traced_validation_job_does_not_borrow_ambient_worker_scope`; `tests/test_issue_production_instrumentation.py::TestValidationJobsGetTheirOwnExecutionIdentity::test_disabled_decomposition_validation_is_distinguishable_from_blocked`; `tests/test_dashboard_observability.py::TestOutcomeMatrixCoverage::test_queued_validation_is_distinguishable_from_disabled_and_blocked`; `tests/test_dashboard_observability.py::TestJoinedProductionToView::test_validation_scheduler_job_is_a_distinct_execution_from_the_worker` covers the parent/direct-child scheduler and mounted detail callback. Producers have separate execution identities; caller observations reference the exact decision identity, which now includes the ordered authoritative manifest binding. Reused and local-only lifecycle decisions are labeled by evaluation source, and disabled bypasses remain observations rather than fresh model executions. Closed-subject exclusion occurs before a job exists, so it emits no fabricated review PASS/READY event and requires no dashboard schema or projection change. Evidence is process-local and is not restart-readable review history. |
 | Issue pending-work resumption | `tests/test_issue_production_instrumentation.py::TestDurableResumptionCreatesAnotherExecution::test_resumption_origin_and_identity_differ_from_a_fresh_evaluation` |
@@ -4651,3 +4652,38 @@ unchanged ordinary selectors and authenticated publication fences with doubles.
 Live provider enforcement/availability is not established by these tests. See
 [`management-issue-guidance-correction.md`](client-features/management-issue-guidance-correction.md)
 for configuration and activation prerequisites.
+
+### Confirmed Objective intake and owner scope decisions (#3012)
+
+Verified owner readiness intake retains the exact submission before invalidation;
+unsigned or collaborator intake remains pending. Parent, Review-lane descriptor
+creation and retained-decision observation use the existing
+`issue.readiness-admission` DEFERRED result before history, model work or dispatch.
+No current snapshot becomes new-submission authority.
+
+Explicit owner comments at the existing verified GitHub webhook create a durable
+scope preflight and consume a separate subsequent owner confirmation. The narrow
+`github-objective-scope` origin emits `issue.objective-scope-decision`: request
+assessment is DEFERRED (`phase=pending`), while confirmed evidence is COMPLETED
+(`phase=accepted`). Facts retain `request_id`, `phase` and the assessment plus returned preflight
+identity in `reason`, so the owner can name the completed assessment in the
+confirmation comment.
+This is completion of an Objective decision, never a semantic-review READY or
+implementation completion. Failures remain nonpassing. The existing generic
+stage renderer and event schema require no modification, and the anonymous
+read-only `/api` keeps its existing write prohibition and redacted projections.
+
+Run the production-to-view and functional checks with:
+
+```bash
+bash scripts/test.sh --ci-tests-only tests/test_objective_scope_workflow.py tests/test_objective_evidence.py tests/test_decomposition_validation_lifecycle.py::test_signed_owner_family_resumes_with_member_evidence_before_dispatch tests/test_webhook_server.py::test_readiness_webhook_captures_submitted_revision_before_handoff tests/test_webhook_server.py::test_readiness_webhook_without_owner_approval_never_confirms
+```
+
+`test_requested_preflight_and_accepted_decision_reach_mounted_issue_detail` drives
+both real signed request/confirmation producers and mounted detail outcomes.
+`test_fresh_scope_decision_resumes_real_issue_flow_and_fences_old_reply` covers
+standalone and child processing after restart, plus superseded delivery replay.
+The remaining cases exercise exact revision selection without Requirements,
+missing or conflicting sources, current preflight/owner provenance, expiry,
+predecessor changes, old replies and ordinary edits. The Review-lane and retained
+result regressions prove unconfirmed input cannot create admission history.

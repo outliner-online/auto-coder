@@ -21,6 +21,7 @@ from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.util.github_request_outcome import GitHubRequestContext
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.objective_submission_fakes import record_legacy_review
 from tests.pr_automation_fakes import install_pr_history
 
 """Tests for automation engine functionality."""
@@ -651,6 +652,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         dispatched = CandidateProcessingResult(type="issue", number=1699, title="Ready gate", success=True, actions=["dispatched"])
         engine._process_single_candidate_reserved = Mock(return_value=dispatched)
         candidate = Candidate(type="issue", data={"number": 1699, "title": "Ready gate", "labels": []}, priority=0)
+        record_legacy_review("owner/repo", snapshot)
 
         blocked = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
         snapshot["labels"] = [{"name": "implementation-ready"}]
@@ -694,6 +696,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         engine.implementation_slots = slots
         engine._process_single_candidate_reserved = Mock()
         candidate = Candidate(type="issue", data={"number": 1684, "title": "Invalid contract", "body": body, "labels": []}, priority=0)
+        record_legacy_review("owner/repo", candidate.data)
 
         first = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
         second = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
@@ -738,6 +741,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             data={"number": 1684, "title": "Invalid", "body": "## Requirements\n### 1. Invalid", "labels": []},
             priority=0,
         )
+        record_legacy_review("owner/repo", candidate.data)
 
         first = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
         github.lookup_error = True
@@ -773,6 +777,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         github.get_issue_dispatch_snapshot_strict.return_value = {"number": 1684, "body": issue_body, "labels": [{"name": "implementation-ready"}]}
         github.get_issue_comments_strict.return_value = []
         engine = AutomationEngine(github, config=AutomationConfig())
+        record_legacy_review("owner/repo", {"number": 1684, "body": issue_body})
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine.implementation_slots = slots
         engine._process_single_candidate_reserved = Mock()
@@ -851,6 +856,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         github.get_issue_comments_strict = Mock(return_value=[])
         github.add_comment_to_issue = Mock()
         engine = AutomationEngine(github, config=AutomationConfig())
+        record_legacy_review("owner/repo", raw_issue)
         engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=1684, title="Editable contract", success=True, actions=["dispatched"]))
         label_context = MagicMock()
@@ -896,6 +902,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine.implementation_slots = slots
         candidate = Candidate(type="issue", data={"number": 1684, "title": "Repairable", "body": "## Requirements\n### 1. Invalid", "labels": []}, priority=0)
+        record_legacy_review("owner/repo", candidate.data)
 
         rejected = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
         github.body = "## Requirements\n- REQ-001: Enter normal dispatch."
@@ -916,6 +923,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=1685, title="Legacy", success=True, actions=["dispatched"]))
         candidate = Candidate(type="issue", data={"number": 1685, "title": "Legacy", "body": "## Requirements\nREQ-001: Implement observable behavior.", "labels": []}, priority=0)
+        record_legacy_review("owner/repo", candidate.data)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
 
@@ -941,6 +949,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         assert slots.start_execution(ImplementationOwner("issue", 1)) is not None
         engine.implementation_slots = slots
         candidate = Candidate(type="issue", data={"number": 2, "title": "Emergency", "labels": ["urgent"]}, priority=3)
+        record_legacy_review("owner/repo", candidate.data)
         engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=2, title="Emergency", success=True))
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
@@ -976,6 +985,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
 
         github = GitHubStub()
         engine = AutomationEngine(github, config=AutomationConfig())
+        record_legacy_review("owner/repo", {"number": 2, "body": ""})
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         assert slots.start_execution(ImplementationOwner("issue", 1)) is not None
         engine.implementation_slots = slots
@@ -1306,6 +1316,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             priority=0,
             issue_number=300,
         )
+        record_legacy_review("owner/repo", candidate.data)
 
         mock_ctx = MagicMock()
         mock_ctx.__bool__.return_value = True
