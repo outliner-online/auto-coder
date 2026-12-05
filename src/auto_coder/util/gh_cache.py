@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
 from ghapi.all import GhApi
@@ -1400,6 +1400,10 @@ class GitHubClient:
         """Return PR numbers associated with a commit using GitHub's REST API."""
         owner, repo = repo_name.split("/")
         resource = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/commits/{quote(commit_sha, safe='')}/pulls"
+        # GitHub documents numeric repository aliases in Link headers. No
+        # repository ID is locally bound here; the alias supplies only pagination
+        # controls, never the resource to which credentials or requests are sent.
+        numeric_resource = r"https://api\.github\.com/repositories/[1-9][0-9]*" + re.escape(f"/commits/{quote(commit_sha, safe='')}/pulls")
         url: Optional[str] = f"{resource}?per_page=100"
         numbers: set[int] = set()
         visited_urls: set[str] = set()
@@ -1432,9 +1436,17 @@ class GitHubClient:
                     target, relation = match.groups()
                     parsed = urlsplit(target)
                     query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
-                    if target.split("?", 1)[0] != resource or parsed.fragment or "#" in target or not query or len({key for key, _ in query}) != len(query) or any(key not in {"page", "per_page"} or re.fullmatch(r"[1-9][0-9]*", value) is None for key, value in query):
+                    target_resource = target.split("?", 1)[0]
+                    if (
+                        (target_resource != resource and re.fullmatch(numeric_resource, target_resource) is None)
+                        or parsed.fragment
+                        or "#" in target
+                        or not query
+                        or len({key for key, _ in query}) != len(query)
+                        or any(key not in {"page", "per_page"} or re.fullmatch(r"[1-9][0-9]*", value) is None for key, value in query)
+                    ):
                         raise RuntimeError("GitHub associated-PR pagination escaped its resource")
-                    links[relation] = target
+                    links[relation] = f"{resource}?{urlencode(query)}"
             url = links.get("next")
         return sorted(numbers)
 

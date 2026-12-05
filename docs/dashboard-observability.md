@@ -4701,8 +4701,16 @@ permission. The existing pending/complete correlation logs and durable retry
 path remain unchanged; no dashboard stage, outcome or field changes are needed.
 Malformed HTTP-200 payloads retain a successful HTTP diagnostic while the drain
 retains the unresolved semantic obligation, without promoting partial PRs.
+Documented numeric repository pagination aliases now contribute only validated
+pagination controls to a reconstructed original-resource URL. This remains
+observability-neutral: requests retain the same repository, endpoint, credential
+scope and typed governor outcomes, and complete versus deferred correlations
+still use the existing production logs and durable path. No trace schema or
+dashboard projection changes are required.
 
 Run `bash scripts/test.sh tests/test_ci_commit_correlation_credentials.py tests/test_ci_webhook_intake.py tests/test_ci_watch_own_batch.py` to exercise the
 composed production client, per-page exact read scope and token refresh, shared
 governor deferral, restart recovery, scoped pagination and malformed responses.
+The numeric-alias cases additionally verify durable completion, original-resource
+request URLs, partial-failure retention, cycle rejection and unfollowed redirects.
 These are controlled transport fixtures, not evidence of live installation grants.

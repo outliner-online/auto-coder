@@ -19,6 +19,7 @@ from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubRequ
 
 REPO = "owner/repo"
 RESOURCE = f"https://api.github.com/repos/{REPO}/commits/abc/pulls"
+NUMERIC_RESOURCE = "https://api.github.com/repositories/1300192/commits/abc/pulls"
 
 
 @dataclass
@@ -63,11 +64,12 @@ def wire(tmp_path, monkeypatch):
         governor.close()
 
 
-def test_composed_client_drain_uses_exact_read_credentials_on_every_page(tmp_path, wire):
+@pytest.mark.parametrize("link_resource", [RESOURCE, NUMERIC_RESOURCE])
+def test_composed_client_drain_uses_exact_read_credentials_on_every_page(tmp_path, wire, link_resource):
     provider = ReadProvider()
     client = create_controller_client(REPO, auth_provider=provider)
     assert client.token == ""
-    wire.replies.extend([(200, [{"number": 11}], {"Link": f'<{RESOURCE}?per_page=100&page=2>; rel="next"'}), (200, [{"number": 12}, {"number": 11}], {})])
+    wire.replies.extend([(200, [{"number": 11}], {"Link": f'<{link_resource}?per_page=100&page=2>; rel="next", <{link_resource}?per_page=100&page=2>; rel="last"'}), (200, [{"number": 12}, {"number": 11}], {})])
     queue = DurableInvalidationQueue(tmp_path / "events.sqlite3")
     queue.accept_ci_delivery(CIWebhookDelivery(REPO, "delivery", "check_run", "completed", (), "abc"), now=0)
     engine = SimpleNamespace(github=client, invalidations=queue)
@@ -84,11 +86,12 @@ def test_composed_client_drain_uses_exact_read_credentials_on_every_page(tmp_pat
     assert queue.seconds_until_next_ci(REPO) is None
 
 
+@pytest.mark.parametrize("link_resource", [RESOURCE, NUMERIC_RESOURCE])
 @pytest.mark.parametrize("failure", ["acquisition", "cooldown", "schema", "http", "transport"])
-def test_partial_drain_retains_correlation_across_restart(tmp_path, wire, monkeypatch, failure):
+def test_partial_drain_retains_correlation_across_restart(tmp_path, wire, monkeypatch, failure, link_resource):
     provider = ReadProvider(fail_at=2 if failure == "acquisition" else 0)
     client = create_controller_client(REPO, auth_provider=provider)
-    headers = {"Link": f'<{RESOURCE}?page=2>; rel="next"'}
+    headers = {"Link": f'<{link_resource}?page=2>; rel="next"'}
     if failure == "cooldown":
         headers.update({"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(wire.now[0] + 600))})
     wire.replies.append((200, [{"number": 11}], headers))
@@ -233,8 +236,9 @@ def test_real_app_provider_renews_exact_read_grant_between_pages(tmp_path, wire,
     assert len(wire.observed) == 8
 
 
-def test_pagination_cycle_is_unavailable_without_extra_send(wire):
-    wire.replies.append((200, [{"number": 11}], {"Link": f'<{RESOURCE}?per_page=100>; rel="next"'}))
+@pytest.mark.parametrize("link_resource", [RESOURCE, NUMERIC_RESOURCE])
+def test_pagination_cycle_is_unavailable_without_extra_send(wire, link_resource):
+    wire.replies.append((200, [{"number": 11}], {"Link": f'<{link_resource}?per_page=100>; rel="next"'}))
     provider = ReadProvider()
     with pytest.raises(RuntimeError, match="did not terminate safely"):
         create_controller_client(REPO, auth_provider=provider).get_pull_request_numbers_for_commit(REPO, "abc")
@@ -247,3 +251,45 @@ def test_transport_uncertainty_is_not_replayed(wire):
         create_controller_client(REPO, auth_provider=ReadProvider()).get_pull_request_numbers_for_commit(REPO, "abc")
     assert failure.value.outcome.delivery is DeliveryCertainty.INDETERMINATE
     assert len(wire.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        NUMERIC_RESOURCE.replace("api.github.com", "evil.example"),
+        NUMERIC_RESOURCE.replace("https:", "http:"),
+        NUMERIC_RESOURCE.replace("api.github.com", "user@api.github.com"),
+        NUMERIC_RESOURCE.replace("api.github.com", "api.github.com:444"),
+        NUMERIC_RESOURCE.replace("/1300192/", "/0/"),
+        NUMERIC_RESOURCE.replace("/1300192/", "/owner/repo/"),
+        NUMERIC_RESOURCE.replace("/abc/", "/def/"),
+        NUMERIC_RESOURCE.replace("/pulls", "/issues"),
+        NUMERIC_RESOURCE + "/",
+        NUMERIC_RESOURCE + "?page=2&page=3",
+        NUMERIC_RESOURCE + "?page=2&per_page=0",
+        NUMERIC_RESOURCE + "?page=2&state=open",
+        NUMERIC_RESOURCE + "?page=2#fragment",
+    ],
+)
+@pytest.mark.parametrize("relation", ["next", "last"])
+def test_numeric_alias_rejects_unsafe_controls_before_credentials(wire, target, relation):
+    provider = ReadProvider()
+    target = target if "?" in target else target + "?page=2"
+    wire.replies.append((200, [{"number": 11}], {"Link": f'<{target}>; rel="{relation}"'}))
+    with pytest.raises((RuntimeError, ValueError)):
+        create_controller_client(REPO, auth_provider=provider).get_pull_request_numbers_for_commit(REPO, "abc")
+    assert len(wire.sent) == len(provider.selections) == 1
+
+
+def test_numeric_alias_redirect_is_not_followed(wire):
+    provider = ReadProvider()
+    wire.replies.extend(
+        [
+            (200, [{"number": 11}], {"Link": f'<{NUMERIC_RESOURCE}?page=2>; rel="next"'}),
+            (302, [], {"Location": NUMERIC_RESOURCE + "?page=2"}),
+        ]
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        create_controller_client(REPO, auth_provider=provider).get_pull_request_numbers_for_commit(REPO, "abc")
+    assert [str(request.url) for request in wire.sent] == [RESOURCE + "?per_page=100", RESOURCE + "?page=2"]
+    assert len(provider.selections) == 2

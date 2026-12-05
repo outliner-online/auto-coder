@@ -36,9 +36,16 @@ before every page. It retains the existing shared governor and request outcomes.
 App acquisition failure never becomes an anonymous lookup; clients without a
 provider retain their existing static-token or anonymous behavior.
 
-Every associated-PR Link target must retain the exact GitHub API origin and
-`/repos/{owner}/{repo}/commits/{sha}/pulls` resource. Only positive `page` and
-`per_page` query parameters may differ. Foreign origins, alternate resources,
+Every associated-PR Link target must retain the exact HTTPS GitHub API origin
+and commit/pulls endpoint. Both the original
+`/repos/{owner}/{repo}/commits/{sha}/pulls` resource and GitHub's documented
+`/repositories/{positive_numeric_id}/commits/{sha}/pulls` pagination alias are
+accepted. See [GitHub's pagination examples](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api).
+The client has no locally bound numeric repository ID and makes no additional
+metadata request. An alias supplies only validated positive `page` and
+`per_page` query parameters: every subsequent URL is reconstructed against the
+original owner/repository resource, never sent to a Link destination verbatim.
+Foreign origins, alternate resources,
 fragments, malformed links, cyclic pagination and malformed PR numbers fail the
 whole lookup. Partial results never complete a durable correlation obligation.
 This changes neither lookup scheduling/counts nor CI watch behavior, and webhook
