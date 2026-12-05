@@ -120,7 +120,6 @@ def read_specification_artifact(repository_path: Path, target_repository: str, r
     if not _FULL_COMMIT_ID.fullmatch(reference.commit):
         return _failure(reference, "invalid_reference", "commit must be a lowercase full object identity")
 
-    repository_path = repository_path.resolve()
     try:
         available = _git(repository_path, "rev-parse", "--is-inside-work-tree")
     except OSError as exc:

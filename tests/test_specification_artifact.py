@@ -243,6 +243,16 @@ def test_tree_read_oserror_is_an_explicit_failure(tmp_path: Path, monkeypatch):
     assert "tree read unavailable" in result.detail
 
 
+def test_unresolvable_repository_path_is_an_explicit_failure(tmp_path: Path):
+    repository = tmp_path / "loop"
+    repository.symlink_to(repository)
+
+    result = read_specification_artifact(repository, "owner/project", reference("0" * 40))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "repository_unavailable"
+    assert result.detail
+
+
 def test_rejects_local_repository_with_different_origin(tmp_path: Path):
     repository = make_repository(tmp_path / "other")
     git(repository, "remote", "set-url", "origin", "https://github.com/someone/else.git")
