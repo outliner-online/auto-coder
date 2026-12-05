@@ -1008,12 +1008,13 @@ def _dispatch_issue_candidates(
     else:
         identity = IssueAttemptIdentity(owner, repository, issue_number, str(attempt))
 
-    specification_pair = None
-    # A configured planning repository selects the new managed-work path. Keep
-    # installations that have not cut over on the existing Issue-body path.
     issue_body = issue_data.get("body")
-    intent_only = isinstance(issue_body, str) and "## Objective" in issue_body and "## Requirements" not in issue_body
-    if intent_only or config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None:
+    labels = filter_legacy_auto_coder_label(issue_data.get("labels", []))
+    managed_new_work = "implementation-ready" in labels or (isinstance(issue_body, str) and "## Objective" in issue_body and "## Requirements" not in issue_body) or config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None
+    specification_pair = None
+    if managed_new_work:
+        # This is the managed new-work admission boundary. It must never fall
+        # back to the Issue body when its repository pair is missing/invalid.
         from .specification_repository import SpecificationRepositoryAdmission
 
         admission = SpecificationRepositoryAdmission(github_client).admit(

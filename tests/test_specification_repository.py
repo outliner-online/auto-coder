@@ -2,6 +2,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from auto_coder.automation_config import AutomationConfig
+from auto_coder.execution_trace import get_trace_collector
 from auto_coder.issue_processor import _dispatch_issue_candidates
 from auto_coder.issue_stage_routing import ImplementationRetryRequest
 from auto_coder.specification_repository import SpecificationPairStore, SpecificationRepositoryAdmission, resolve_specification_pair
@@ -214,3 +215,57 @@ def test_intent_only_ordinary_entry_requires_configuration(tmp_path: Path, monke
     assert result.result.outcome.value == "deferred"
     assert "not configured" in result.result.diagnostic
     dispatch.assert_not_called()
+
+
+def test_production_entry_carries_verified_pair_into_downstream_dispatch(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    (config_home / "config.toml").write_text(
+        '[repository."owner/app".specification]\nrepository = "owner/specs"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    collector = get_trace_collector()
+    collector.clear()
+
+    result = _dispatch_issue_candidates(
+        "owner/app",
+        {"number": 27, "body": "## Requirements\nREQ-001: Do the work.\n"},
+        AutomationConfig(repo_name="owner/app"),
+        RepositoryClient(),
+        ["unsupported-provider"],
+    )
+
+    assert result.result.outcome.value == "deferred"
+    selection = [event for event in collector.get_snapshot().events if event.stage_id == "issue.dispatch.selection"]
+    assert len(selection) == 1
+    assert selection[0].facts["implementation_repository"] == "owner/app"
+    assert selection[0].facts["implementation_branch"] == "main"
+    assert selection[0].facts["specification_repository"] == "owner/specs"
+    assert selection[0].facts["specification_branch"] == "trunk"
+    reopened = SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3")
+    assert reopened.read("owner/app", 27, "0") is not None
+
+
+def test_production_entry_without_configuration_never_reaches_downstream_dispatch(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    collector = get_trace_collector()
+    collector.clear()
+
+    result = _dispatch_issue_candidates(
+        "owner/app",
+        {
+            "number": 28,
+            "body": "## Requirements\nREQ-001: Do the work.\n",
+            "labels": [{"name": "implementation-ready"}],
+        },
+        AutomationConfig(repo_name="owner/app"),
+        RepositoryClient(),
+        ["unsupported-provider"],
+    )
+
+    assert result.result.outcome.value == "deferred"
+    assert "not configured" in result.result.diagnostic
+    assert not [event for event in collector.get_snapshot().events if event.stage_id == "issue.dispatch.selection"]
