@@ -451,7 +451,7 @@ def _finalize_caching_failure(observation_hook: ObservationHook | None, failure:
                 pass
 
 
-def _caching_request(client: httpx.Client, method: str, url: str, *, path_template: str, subsystem: str = "ghapi", **kwargs: Any) -> httpx.Response:
+def _caching_request(client: httpx.Client, method: str, url: str, *, path_template: str, subsystem: str = "ghapi", preserve_read_throttle: bool = False, **kwargs: Any) -> httpx.Response:
     """Perform one direct ``get_caching_client()`` request and resolve its reservation.
 
     ``get_ghapi_client()`` finalizes every request it sends through the shared
@@ -473,7 +473,12 @@ def _caching_request(client: httpx.Client, method: str, url: str, *, path_templa
     except BaseException as exc:
         _finalize_caching_failure(observation_hook, exc)
         raise
-    _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    outcome = _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    # Parent reconciliation needs the actual classified response, rather than
+    # a raw HTTPStatusError or an invented definitely-unsent refusal. Other
+    # HTTP errors retain their existing caller-specific handling (notably 404).
+    if preserve_read_throttle and method.upper() == "GET" and outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
+        raise GitHubRequestError(outcome)
     return resp
 
 
@@ -1967,6 +1972,7 @@ class GitHubClient:
                     params={"per_page": 100, "page": page} if paginated else None,
                     timeout=30,
                     subsystem="controller-issue-read",
+                    preserve_read_throttle=relation == "parent",
                     path_template="/repos/{owner}/{repo}/issues/{issue_number}" + (f"/{relation}" if relation else ""),
                     extensions={"auto_coder_invalidate_issue_read": revalidate},
                 )

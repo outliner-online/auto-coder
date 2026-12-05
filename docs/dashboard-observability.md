@@ -1656,7 +1656,7 @@ recorded meaning of an owner, an execution, or an admission flag is
 entirely owned by `implementation_slots.py` and Issue #1992's snapshot
 contract; this panel only renders that already-defined observation.
 
-## Parent relationship transport failure isolation
+## Parent relationship transport failure and throttle isolation
 
 Candidate evaluation retains a typed parent-read transport failure as deferred
 pending Issue work and emits `issue.parent-reconciliation` with `DEFERRED`, the
@@ -1670,6 +1670,20 @@ dispatch, and checks matching stage/execution identity and deferred outcomes in 
 mounted detail view. The candidate boundary and durable certainty are covered by
 `tests/test_pending_work_resumption.py::test_native_parent_transport_failure_defers_candidate_without_dispatch`
 and `test_unwrapped_parent_operational_failure_does_not_stop_candidate_worker`.
+
+Classified transmitted parent GET throttles use this same production stage and
+deferred outcome, with the throttle classification in `reason` and
+`http_response_received` delivery. The parametrized mounted-detail test above
+covers both transport uncertainty and a received primary throttle.
+`tests/test_parent_transmitted_throttle.py::test_transmitted_parent_403_at_capacity_dispatch`
+drives the production cached HTTP boundary and common capacity candidate route
+with a quota-zero 403 and a distinct ordinary forbidden 403, then checks retained
+deadlines and a fresh parent read through pending-work resumption. The existing
+event schema is unchanged; a throttle is visible as unfinished evaluation and
+never as successful relationship evidence or implementation permission.
+The runnable regression includes a repeated received throttle followed by the
+shared governor's longer unsent cooldown, and a secondary throttle whose positive
+remaining quota must not turn the ordinary primary-reset time into a new wait.
 `test_retained_owner_parent_generation_preflight_isolates_transport_failure`
 reproduces the retained-owner generation check through relationship preflight,
 family refresh, and the failing native-parent read, verifying that the existing
@@ -2653,6 +2667,7 @@ Runnable regressions:
 and `tests/test_entity_invalidation.py::test_worker_reports_deferred_pr_with_repair_diagnostic`.
 
 | Parent/dependency reconciliation admission deferral (issue #2302) | `tests/test_pending_work_resumption.py::test_wrapped_reconciliation_admission_deferral_is_durably_retained`, `tests/test_pending_work_resumption.py::test_capacity_refill_durably_retains_wrapped_admission_deferral`, and `tests/test_entity_invalidation.py::test_worker_retains_wrapped_stage_routing_admission_deferral` exercise the production Issue-processing, capacity-refill, and durable-invalidation boundaries. A typed, definitely-not-sent governor refusal wrapped by parent reconciliation is emitted as `Deferred`, with repository, Issue, stage, reason, API origin, retry deadline, and delivery certainty in the existing loguru stream, and is retained by the existing pending-work or invalidation stage. No dashboard schema changes are required: the existing Issue stage outcome remains `Deferred`; this change preserves typed admission evidence and durable resumption rather than introducing a new outcome or event shape. |
+| Received native-parent throttle reconciliation | `tests/test_parent_transmitted_throttle.py::test_transmitted_parent_403_at_capacity_dispatch` drives the real cached HTTP boundary through capacity refill and pending-work resumption. `tests/test_dashboard_observability.py::test_parent_transport_failure_reaches_mounted_detail` verifies the existing `issue.parent-reconciliation` stage reaches the mounted detail view as `Deferred`, with the received throttle reason and original delivery certainty. Primary and secondary throttle responses remain distinct from ordinary forbidden 403 and parent 404; readiness is checked afresh before implementation. No event schema changes are required. |
 
 # Local unresolved-review correction
 

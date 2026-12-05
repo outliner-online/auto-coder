@@ -173,13 +173,14 @@ def test_interrupted_local_repair_recovery_reaches_mounted_detail(mock_ui, tmp_p
 
 
 @patch("auto_coder.dashboard.ui")
-def test_parent_transport_failure_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch):
+@pytest.mark.parametrize("classification,delivery,status", [("transport_failure", "indeterminate_after_possible_send", None), ("primary_throttled", "http_response_received", 403)])
+def test_parent_transport_failure_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch, classification, delivery, status):
     from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome
     from tests.test_pending_work_resumption import _admitted_issue_engine, _github_error
 
     issue = {"id": 70, "number": 7, "title": "T", "body": "Parent-Issue: #6", "labels": [], "state": "open", "user": {"id": 1}}
     engine, _store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    error = _github_error(GitHubApiOutcome.TRANSPORT_FAILURE, delivery=DeliveryCertainty.INDETERMINATE, status=None)
+    error = _github_error(GitHubApiOutcome(classification), delivery=DeliveryCertainty(delivery), status=status)
     engine.github.get_parent_issue_details_strict = MagicMock(side_effect=error)
     engine._reconcile_parent_issue = AutomationEngine._reconcile_parent_issue.__get__(engine)
     with patch.object(engine, "_process_single_candidate_reserved") as implementation:
@@ -194,7 +195,7 @@ def test_parent_transport_failure_reaches_mounted_detail(mock_ui, tmp_path, monk
     assert started.origin == "capacity-refill"
     assert stage.execution_id == finished.execution_id == started.execution_id
     assert stage.outcome == finished.outcome == Outcome.DEFERRED.value
-    assert stage.facts == {"reason": "GitHub request failed: transport_failure", "delivery": DeliveryCertainty.INDETERMINATE.value}
+    assert stage.facts == {"reason": f"GitHub request failed: {classification}", "delivery": delivery}
     diagram = _mounted_detail(mock_ui, "issue", 7)
     _assert_required_stage_visible(diagram, "parent reconciliation")
     assert "outcome: deferred" in diagram
