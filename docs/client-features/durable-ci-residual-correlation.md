@@ -13,6 +13,17 @@ applied state. They do not create ordinary `ci_delivery_targets` before full
 association enumeration. Explicit numbered notifications keep their direct route.
 A provisional pair records only an observation wake, never membership or a result.
 
+The daemon promotes and queues due known PR work independently of its one owned
+residual reader. Both already-due work and notifications arriving during a blocked
+lookup retain their own quiet/watch deadlines. Residual-only deadlines are omitted
+from the known-work wait while that reader is active, preventing zero-delay polling
+on another due SHA. Each authoritative settlement wakes the scheduler before
+the reader can block on its next SHA; reader completion also wakes it to reconsider
+durable deadlines. Cancellation stops further claims, refuses unsent reads through the
+existing read-cancellation boundary, and joins an entered reader through return
+and settlement. Known work still uses the normal queue and authoritative worker;
+its subsequent GitHub reads remain subject to the same shared governor.
+
 Complete, non-superseded authoritative enumeration materializes all returned
 associations, including secondary PRs beyond page one. Materialization carries
 forward a provisional pair's applied state; its already-scheduled wake/epoch is

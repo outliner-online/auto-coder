@@ -958,15 +958,24 @@ class DurableInvalidationQueue:
                 promoted += 1
         return promoted
 
-    def seconds_until_next_ci(self, repository: str) -> Optional[float]:
+    def seconds_until_next_ci_correlation(self, repository: str) -> Optional[float]:
+        """Return the next residual deadline without known-PR watch timers."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT MIN(eligible_at) FROM ci_correlations WHERE repository = ? AND state = 'pending'",
+                (repository,),
+            ).fetchone()
+        return None if not row or row[0] is None else max(0.0, float(row[0]) - time.time())
+
+    def seconds_until_next_ci(self, repository: str, *, include_correlations: bool = True) -> Optional[float]:
         with self._lock:
             row = self._connection.execute(
                 """SELECT MIN(eligible_at) FROM (
                      SELECT eligible_at FROM ci_pending_prs WHERE repository = ?
-                     UNION ALL SELECT eligible_at FROM ci_correlations WHERE repository = ? AND state = 'pending'
+                     UNION ALL SELECT eligible_at FROM ci_correlations WHERE repository = ? AND state = 'pending' AND ?
                      UNION ALL SELECT next_reconcile_at FROM ci_watches
                        WHERE repository = ? AND active = 1 AND operational_block IS NULL)""",
-                (repository, repository, repository),
+                (repository, repository, include_correlations, repository),
             ).fetchone()
         return None if not row or row[0] is None else max(0.0, float(row[0]) - time.time())
 

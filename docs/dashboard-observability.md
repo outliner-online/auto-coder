@@ -4767,3 +4767,23 @@ real worker 2s/10s progression, second-page discovery, restart, quota failure,
 supersession, materialization before/after known wake, legacy pending backfill and
 native no-double-rerun proof. The offline actual-old-code handoff probe separately
 verifies #3037 association rows and normal rollback/re-upgrade timing and evidence.
+
+Known promotion and notification are now independent of the daemon's single owned
+residual reader, including a known event arriving while an unrelated lookup is
+blocked. This changes scheduling timing, not processing origin or authority:
+the same `_enqueue_pending_invalidations` path creates the normal PR worker
+execution and existing detail-view stages. Correlation remains pre-entity and
+retains its pending/complete/superseded logs and strict HTTP diagnostics. No
+synthetic execution, new outcome, trace field or dashboard renderer is needed.
+The owned reader has an asyncio diagnostic task name; cancellation joins its real
+return/settlement instead of leaving a live executor request untracked.
+
+Run `bash scripts/test.sh tests/test_ci_known_promotion_during_residual.py` for the
+production scheduler/queue plus controlled authenticated HTTP boundary: preexisting
+and late numbered/watch work reaches the ordinary candidate queue before B's
+response, B dispatches after its authoritative read even while C is then blocked,
+and another due SHA does not cause busy polling or a second reader. Per-settlement
+wakes prevent notification from waiting for the entire residual drain. Repeated cancellation and close
+between claim and transmission retain durable obligations. This proves local
+promotion/notification independence; it does not bypass origin-wide pacing for
+the worker's subsequent authoritative GitHub reads.
