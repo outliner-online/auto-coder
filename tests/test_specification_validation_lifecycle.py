@@ -9,6 +9,8 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
+
 from auto_coder.automation_config import AutomationConfig, Candidate, CandidateProcessingResult
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.execution_trace import EventKind, Outcome, TraceCollector, get_trace_collector

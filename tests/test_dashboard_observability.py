@@ -28,6 +28,8 @@ from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsSta
 from auto_coder.util.github_request_outcome import GitHubRequestContext, github_http_client
 from auto_coder.webhook_server import process_github_payload
 from tests.ci_observation_fakes import authoritative_ci_status
+
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_pr_lifecycle_contract import _simulated_pr_review_worktree
 

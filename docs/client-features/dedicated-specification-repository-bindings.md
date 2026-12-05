@@ -9,9 +9,9 @@ metadata fails closed before provider dispatch.
 
 The new specification-artifact workflow uses
 `SpecificationRepositoryAdmission` at the ordinary Issue entry before any of its
-drafting or publication effects. Supplying the repository-scoped setting selects
-that managed-work path; unconfigured installations retain the legacy Issue-body
-flow during cutover. The repository-scoped `config.toml` setting is:
+drafting or publication effects. Every ordinary Issue implementation uses this
+managed-work path; missing configuration defers that work rather than falling back
+to an Issue-body contract. The repository-scoped `config.toml` setting is:
 
 ```toml
 [specification]

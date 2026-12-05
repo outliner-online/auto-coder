@@ -1012,30 +1012,30 @@ def _dispatch_issue_candidates(
     else:
         identity = IssueAttemptIdentity(owner, repository, issue_number, str(attempt))
 
-    issue_body = issue_data.get("body")
-    managed_new_work = (isinstance(issue_body, str) and "## Objective" in issue_body and "## Requirements" not in issue_body) or config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None
     specification_pair = None
-    if managed_new_work:
-        # This is the managed new-work admission boundary. It must never fall
-        # back to the Issue body when its repository pair is missing/invalid.
-        from .specification_repository import SpecificationRepositoryAdmission
+    # This is the managed new-work admission boundary. Every ordinary Issue
+    # implementation must have a durable repository pair before any provider
+    # can consume its contract; an Issue-body shape is not a compatibility
+    # switch for bypassing that requirement. Independently admitted PRs do not
+    # enter this Issue-only path.
+    from .specification_repository import SpecificationRepositoryAdmission
 
-        admission = SpecificationRepositoryAdmission(github_client).admit(
-            implementation_repository=repo_name,
-            implementation_branch=config.MAIN_BRANCH,
-            issue_number=issue_number,
-            attempt_id=identity.implementation_attempt_id,
-            specification_repository=config.SPECIFICATION_REPOSITORY,
-            specification_branch=config.SPECIFICATION_TARGET_BRANCH,
-            configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+    admission = SpecificationRepositoryAdmission(github_client).admit(
+        implementation_repository=repo_name,
+        implementation_branch=config.MAIN_BRANCH,
+        issue_number=issue_number,
+        attempt_id=identity.implementation_attempt_id,
+        specification_repository=config.SPECIFICATION_REPOSITORY,
+        specification_branch=config.SPECIFICATION_TARGET_BRANCH,
+        configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+    )
+    if admission.pair is None:
+        diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"
+        return IssueDispatchExecution(
+            DispatchResult(identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic, tracking_complete=True),
+            [diagnostic],
         )
-        if admission.pair is None:
-            diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"
-            return IssueDispatchExecution(
-                DispatchResult(identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic, tracking_complete=True),
-                [diagnostic],
-            )
-        specification_pair = admission.pair
+    specification_pair = admission.pair
 
     return OrdinaryIssueAdapterComposition().dispatch(
         OrdinaryIssueAdapterInput(

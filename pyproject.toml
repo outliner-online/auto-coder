@@ -243,6 +243,7 @@ markers = [
     "pr_lifecycle_contract: maintained production-origin PR lifecycle contract group",
     "pr_repair_contract: maintained production-origin PR repair execution contract group",
     "issue_lifecycle_contract: maintained production-origin Issue lifecycle contract group",
+    "unconfigured_specification_repository: production admission intentionally has no verified specification repository pair",
 ]
 
 [dependency-groups]

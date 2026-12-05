@@ -198,7 +198,7 @@ def test_configured_ordinary_entry_stops_before_dispatch_when_pair_unavailable(t
     dispatch.assert_not_called()
 
 
-def test_intent_only_ordinary_entry_requires_configuration(tmp_path: Path, monkeypatch) -> None:
+def test_requirements_bearing_ordinary_entry_requires_configuration(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
     dispatch = MagicMock()
@@ -206,7 +206,10 @@ def test_intent_only_ordinary_entry_requires_configuration(tmp_path: Path, monke
 
     result = _dispatch_issue_candidates(
         "owner/app",
-        {"number": 25, "body": "## Objective\n\nDeliver the requested behavior.\n"},
+        {
+            "number": 25,
+            "body": "## Objective\n\nDeliver the requested behavior.\n\n## Requirements\n\nREQ-001: Do the work.\n",
+        },
         AutomationConfig(repo_name="owner/app"),
         RepositoryClient(),
         ["codex"],

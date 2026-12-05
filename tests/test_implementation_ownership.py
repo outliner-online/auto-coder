@@ -26,6 +26,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
+
 from auto_coder.automation_config import AutomationConfig, Candidate, CandidateProcessingResult, ExplicitTargetOutcome
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cloud_manager import CloudManager
@@ -796,12 +798,12 @@ def _ready_engine(tmp_path, monkeypatch, snapshots, config):
     return engine, github
 
 
-def test_intent_only_production_entry_stops_before_provider_without_repository_pair(tmp_path, monkeypatch):
-    """Managed intent-only work fails closed at the normal engine admission boundary."""
+@pytest.mark.unconfigured_specification_repository
+def test_managed_production_entry_stops_before_provider_without_repository_pair(tmp_path, monkeypatch):
+    """Ordinary managed work fails closed at the normal engine admission boundary."""
     snapshot = _standalone_snapshot(1, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
-    snapshot["body"] = "## Objective\n\nShip the requested behavior.\n"
     config = AutomationConfig(repo_name=REPO)
-    config.issue_specification_validation = False
+    config.issue_specification_validation = True
     config.issue_decomposition_validation = False
     engine, github = _ready_engine(tmp_path, monkeypatch, {1: snapshot}, config)
     github.get_issue_comments_strict.return_value = []

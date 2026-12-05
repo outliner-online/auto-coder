@@ -140,8 +140,9 @@ class SpecificationPairStore:
 class SpecificationRepositoryAdmission:
     """Admission adapter for the new specification-repository workflow.
 
-    Repository configuration selects this adapter at the ordinary Issue entry;
-    unconfigured installations retain the legacy Issue-body workflow.
+    Every ordinary Issue enters through this adapter; unavailable configuration
+    prevents contract-dependent progress rather than selecting an Issue-body
+    compatibility path.
     """
 
     def __init__(self, github_client: Any, store: Optional[SpecificationPairStore] = None) -> None:
