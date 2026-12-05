@@ -1,6 +1,7 @@
 """Controlled-I/O integration through the real invalidation scheduler and queue."""
 
 import asyncio
+import sqlite3
 import threading
 import time
 
@@ -27,6 +28,7 @@ def test_known_pr_is_queued_while_unrelated_residual_read_is_blocked(tmp_path, m
     entered, release, exited = threading.Event(), threading.Event(), threading.Event()
     c_entered, c_release = threading.Event(), threading.Event()
     original = httpx.HTTPTransport.handle_request
+    replies_by_path = {f"/repos/{REPO}/commits/{head}/pulls": number for head, number in [(B_HEAD, 202), (C_HEAD, 203), ("a" * 40, 101)]}
     calls = []
     active = 0
     maximum = 0
@@ -54,6 +56,9 @@ def test_known_pr_is_queued_while_unrelated_residual_read_is_blocked(tmp_path, m
             elif request.url.path == f"/repos/{REPO}/commits/{C_HEAD}/pulls":
                 c_entered.set()
                 assert c_release.wait(10), "second controlled residual was never released"
+            # Bind membership to the requested SHA, not residual claim order.
+            # A may be enumerated between B and C without waking A twice.
+            wire.replies.append((200, [{"number": replies_by_path[request.url.path]}], {}))
             return original(transport, request)
         finally:
             with lock:
@@ -61,19 +66,22 @@ def test_known_pr_is_queued_while_unrelated_residual_read_is_blocked(tmp_path, m
             exited.set()
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", controlled)
-    wire.replies.extend([(200, [{"number": 202}], {}), (200, [{"number": 203}], {})])
-    if watch:
-        wire.replies.append((200, [{"number": 101}], {}))
     started = time.time()
     engine.invalidations.accept_ci_delivery(CIWebhookDelivery(REPO, "B", "workflow_job", "completed", (), B_HEAD), now=started - 4)
     engine.invalidations.accept_ci_delivery(CIWebhookDelivery(REPO, "C", "workflow_job", "completed", (), C_HEAD), now=started - 3)
     if watch:
         engine.invalidations.ensure_ci_watch(REPO, 101, "a" * 40, now=started + 300)
     if not late:
-        engine.invalidations.accept_ci_delivery(CIWebhookDelivery(REPO, "A", "workflow_run", "completed", () if watch else (101,), "a" * 40), now=started - 3)
+        # Exercise B,A,C deterministically, rather than assuming how SQLite
+        # orders A and C when their residual deadlines are equal.
+        engine.invalidations.accept_ci_delivery(CIWebhookDelivery(REPO, "A", "workflow_run", "completed", () if watch else (101,), "a" * 40), now=started - 3.5)
 
     async def scenario():
         scheduler = asyncio.create_task(engine._invalidation_loop(REPO))
+        # C's SHA-bound reply makes its queued candidate a settlement boundary.
+        # Read committed state independently while residual work continues;
+        # never access the producer's connection outside its lock.
+        observer = sqlite3.connect(f"file:{tmp_path / 'events.sqlite3'}?mode=ro", uri=True, isolation_level=None)
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             if late:
@@ -91,10 +99,10 @@ def test_known_pr_is_queued_while_unrelated_residual_read_is_blocked(tmp_path, m
             assert not release.is_set()
             assert calls == [f"/repos/{REPO}/commits/{B_HEAD}/pulls"]
             assert maximum == 1
-            received = engine.invalidations._connection.execute("SELECT received_at FROM ci_webhook_deliveries WHERE delivery_id = 'A'").fetchone()[0]
+            received = observer.execute("SELECT received_at FROM ci_webhook_deliveries WHERE delivery_id = 'A'").fetchone()[0]
             assert time.time() >= received + 2
-            assert engine.invalidations._connection.execute("SELECT state FROM entity_invalidations WHERE entity_number = 101").fetchone() == ("queued",)
-            assert engine.invalidations._connection.execute("SELECT count(*) FROM ci_delivery_targets WHERE pr_number IN (202, 203)").fetchone() == (0,)
+            assert observer.execute("SELECT state FROM entity_invalidations WHERE entity_number = 101").fetchone() == ("queued",)
+            assert observer.execute("SELECT count(*) FROM ci_delivery_targets WHERE pr_number IN (202, 203)").fetchone() == (0,)
             # C is already due too. It must neither launch a second reader nor
             # spin the known-work scheduler on its zero residual deadline.
             reads_before_wait = timer_reads
@@ -108,13 +116,17 @@ def test_known_pr_is_queued_while_unrelated_residual_read_is_blocked(tmp_path, m
             c_release.set()
             assert (await asyncio.wait_for(engine.queue.get(), timeout=3)).data["number"] == 203
             assert maximum == 1
-            assert engine.invalidations._connection.execute("SELECT count(*) FROM ci_webhook_deliveries WHERE delivery_id IN ('B', 'C') AND correlation_pending = 1").fetchone() == (0,)
+            assert observer.execute("SELECT count(*) FROM ci_webhook_deliveries WHERE delivery_id IN ('B', 'C') AND correlation_pending = 1").fetchone() == (0,)
+            assert observer.execute("SELECT delivery_id, pr_number FROM ci_delivery_targets WHERE delivery_id IN ('B', 'C') ORDER BY delivery_id").fetchall() == [("B", 202), ("C", 203)]
+            expected_heads = [B_HEAD, "a" * 40, C_HEAD] if watch and not late else [B_HEAD, C_HEAD]
+            assert calls[: len(expected_heads)] == [f"/repos/{REPO}/commits/{head}/pulls" for head in expected_heads]
         finally:
             release.set()
             c_release.set()
             scheduler.cancel()
             await asyncio.gather(scheduler, return_exceptions=True)
             assert await asyncio.to_thread(exited.wait, 2)
+            observer.close()
 
     asyncio.run(scenario())
 
