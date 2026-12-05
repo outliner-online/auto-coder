@@ -796,6 +796,29 @@ def _ready_engine(tmp_path, monkeypatch, snapshots, config):
     return engine, github
 
 
+def test_intent_only_production_entry_stops_before_provider_without_repository_pair(tmp_path, monkeypatch):
+    """Managed intent-only work fails closed at the normal engine admission boundary."""
+    snapshot = _standalone_snapshot(1, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
+    snapshot["body"] = "## Objective\n\nShip the requested behavior.\n"
+    config = AutomationConfig(repo_name=REPO)
+    config.issue_specification_validation = False
+    config.issue_decomposition_validation = False
+    engine, github = _ready_engine(tmp_path, monkeypatch, {1: snapshot}, config)
+    github.get_issue_comments_strict.return_value = []
+    provider = MagicMock()
+    monkeypatch.setattr("auto_coder.issue_processor._take_issue_actions", provider)
+    monkeypatch.setattr("auto_coder.issue_processor._ordinary_issue_candidates", lambda _repo: ["codex"])
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    monkeypatch.setattr("auto_coder.automation_engine.resolve_authoritative_item_type", lambda *_args: "issue")
+
+    result = engine._process_single_candidate_unified(REPO, Candidate("issue", dict(snapshot), 0), config, origin="worker")
+
+    assert result.dispatch_result is not None
+    assert result.dispatch_result.outcome is DispatchOutcome.DEFERRED
+    assert "specification repository is not configured" in result.dispatch_result.diagnostic
+    provider.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_duplicate_wake_never_dispatches_twice_for_the_same_generation(tmp_path, monkeypatch):
     """AS-005/REQ-006 at the real admission boundary: a second wake for the same
