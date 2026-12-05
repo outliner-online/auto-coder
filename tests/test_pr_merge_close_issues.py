@@ -220,7 +220,11 @@ class TestCloseLinkedIssues:
     def test_confirmed_managed_role_authorizes_exact_closure_set(self, tmp_path, purpose, members, expected):
         ledger = WorkflowPrBindingRepository("test/repo", tmp_path / "bindings.json")
         qualified_role = (
-            {"implementation_repository": "test/repo"}
+            {
+                "implementation_repository": "test/repo",
+                "specification_repository": "test/spec",
+                "specification_branch": "main",
+            }
             if purpose is WorkflowPrPurpose.IMPLEMENTATION
             else {
                 "implementation_repository": "test/product",
