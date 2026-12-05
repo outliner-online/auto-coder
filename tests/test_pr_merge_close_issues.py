@@ -219,6 +219,16 @@ class TestCloseLinkedIssues:
     )
     def test_confirmed_managed_role_authorizes_exact_closure_set(self, tmp_path, purpose, members, expected):
         ledger = WorkflowPrBindingRepository("test/repo", tmp_path / "bindings.json")
+        qualified_role = (
+            {"implementation_repository": "test/repo"}
+            if purpose is WorkflowPrPurpose.IMPLEMENTATION
+            else {
+                "implementation_repository": "test/product",
+                "specification_repository": "test/repo",
+                "specification_branch": "main",
+                "family_issue": 100 if len(members) > 1 else None,
+            }
+        )
         reserved = ledger.reserve(
             target_branch="main",
             head_repository="test/repo",
@@ -226,6 +236,7 @@ class TestCloseLinkedIssues:
             purpose=purpose,
             members=members,
             publication_attempt=f"attempt-{purpose.value}",
+            **qualified_role,
         )
         assert reserved.binding is not None
         assert (
