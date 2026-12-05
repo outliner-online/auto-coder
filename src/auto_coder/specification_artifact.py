@@ -94,6 +94,10 @@ def _artifact_contract_body(text: str) -> str | None:
         return None
     requirement_heading = requirements[0]
     end = next((heading[0] for heading in headings if heading[0] > requirement_heading[0]), len(text.splitlines()))
+    # Nested headings are section content, not boundaries for the line parser.
+    # They are not requirement entries, so the entire contract is invalid.
+    if any(token.type == "heading_open" and token.level != 0 and token.map and requirement_heading[1] <= token.map[0] < end for token in tokens):
+        return None
     lines = text.splitlines(keepends=True)
     for token in tokens:
         if token.type in {"code_block", "fence"} and token.map:
@@ -137,7 +141,7 @@ def read_specification_artifact(repository_path: Path, target_repository: str, r
     if commit.returncode != 0 or commit.stdout.decode("ascii", errors="replace").strip() != reference.commit:
         return _failure(reference, "commit_unavailable", commit.stderr.decode(errors="replace").strip() or "commit is unavailable")
 
-    entry = _git(repository_path, "ls-tree", "-z", reference.commit, "--", reference.path)
+    entry = _git(repository_path, "ls-tree", "--full-tree", "-z", reference.commit, "--", reference.path)
     if entry.returncode != 0:
         return _failure(reference, "read_failed", entry.stderr.decode(errors="replace").strip() or "Git tree read failed")
     if not entry.stdout:

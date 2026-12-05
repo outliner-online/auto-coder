@@ -71,6 +71,23 @@ def test_reads_original_commit_despite_git_replacement(tmp_path: Path):
     assert [(item.requirement_id, item.text) for item in result.manifest.requirements] == [("REQ-001", "Original.")]
 
 
+def test_subdirectory_lookup_uses_repository_root_path(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    root_text = "## Requirements\nREQ-001: Root contract.\n"
+    commit_spec(repository, root_text, "root contract")
+    nested = repository / "nested" / "changes"
+    nested.mkdir(parents=True)
+    (nested / "17.md").write_text("## Requirements\nREQ-001: Wrong contract.\n")
+    git(repository, "add", "nested/changes/17.md")
+    git(repository, "commit", "-m", "nested contract")
+    commit = git(repository, "rev-parse", "HEAD")
+
+    result = read_specification_artifact(repository / "nested", "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactSuccess)
+    assert result.text == root_text
+    assert [(item.requirement_id, item.text) for item in result.manifest.requirements] == [("REQ-001", "Root contract.")]
+
+
 def test_rejects_cross_repository_path_floating_and_unknown_references(tmp_path: Path):
     repository = make_repository(tmp_path / "one")
     commit = commit_spec(repository, "## Requirements\nREQ-001: Exact.\n", "contract")
@@ -191,6 +208,16 @@ REQ-002: Real second.
         ("REQ-001", "Real first."),
         ("REQ-002", "Real second."),
     ]
+
+
+def test_nested_heading_cannot_hide_invalid_requirements(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    text = "## Requirements\n- REQ-001: First.\n  ## Example\n  REQ-001: Duplicate.\n"
+    commit = commit_spec(repository, text, "nested heading")
+
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "invalid_contract"
 
 
 def test_non_document_tree_entry_is_rejected(tmp_path: Path):
