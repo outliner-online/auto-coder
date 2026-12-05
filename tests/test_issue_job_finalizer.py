@@ -586,6 +586,62 @@ def test_publisher_precreate_candidate_remains_unbound_after_restart(tmp_path: P
     assert _finalizer(store, slots, lambda *_: candidate, publisher)._binding_store("owner/repo").get_by_pr(193).binding is None
 
 
+def test_publisher_failure_before_create_cannot_authorize_later_candidate(
+    tmp_path: Path,
+    monkeypatch,
+    _use_real_commands,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 148)
+    candidate = _pr_snapshot(194, checkpoint.work_branch, 148)
+    github = Mock()
+    github.find_pr_by_head_branch.return_value = None
+    github.get_issue.return_value = {"number": 148, "title": "Issue"}
+    monkeypatch.setattr(
+        "auto_coder.issue_processor.get_ghapi_client",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("credentials unavailable")),
+    )
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_kwargs: "")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
+
+    def publisher(record, summary):
+        return _create_pr_for_issue(
+            record.repository,
+            {"number": record.target_number, "title": "Issue", "body": ""},
+            record.work_branch,
+            "main",
+            summary,
+            github,
+            AutomationConfig(),
+            return_publication_evidence=True,
+        )
+
+    first = _finalizer(store, slots, lambda *_: None, publisher).finalize(checkpoint.job_id)
+    second = _finalizer(
+        LocalJobStore(store.path),
+        slots,
+        lambda *_: candidate,
+        publisher,
+    ).finalize(checkpoint.job_id)
+
+    assert first.disposition == second.disposition == "pending"
+    dispatch = store.get_effect(
+        checkpoint.job_id,
+        checkpoint.execution_incarnation,
+        "pr_dispatch",
+    )
+    assert dispatch is not None
+    assert dispatch.state == "failed"
+    assert "credentials unavailable" in dispatch.evidence
+    github.find_pr_by_head_branch.assert_called_once_with(
+        "owner/repo",
+        checkpoint.work_branch,
+    )
+    binding = _finalizer(store, slots, lambda *_: candidate, publisher)._binding_store("owner/repo").get_by_pr(194)
+    assert binding.binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 148))
+    assert owner.implementation_prs == ()
+
+
 def test_retargeted_pr_does_not_confirm_binding_or_ownership(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 51)
     observed = None

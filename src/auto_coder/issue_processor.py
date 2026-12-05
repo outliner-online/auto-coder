@@ -546,10 +546,10 @@ def _process_issue_codex_cloud_mode(
     issue_title = issue_data.get("title", "Unknown")
     specification_repository = str(issue_data.get("specification_repository", ""))
     specification_branch = str(issue_data.get("specification_branch", ""))
+    if not specification_repository or not specification_branch:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: " "resolved specification repository pair is required before submission"]
     if specification_repository and specification_repository == repo_name:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: specification repository must be distinct"]
-    if bool(specification_repository) != bool(specification_branch):
-        return [f"Deferred Codex Cloud task for issue #{issue_number}: supplied specification repository pair is incomplete"]
     if manual_retry and retry_authority is None:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: durable retry authority is required"]
 
@@ -744,20 +744,19 @@ def _process_issue_codex_cloud_mode(
     )
     from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
-    if specification_repository:
-        publication_role = WorkflowPrBindingRepository(repo_name).reserve(
-            target_branch=config.MAIN_BRANCH,
-            head_repository=repo_name,
-            head_ref=publication_head_ref,
-            purpose=WorkflowPrPurpose.IMPLEMENTATION,
-            members=(issue_number,),
-            publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}",
-            implementation_repository=repo_name,
-            specification_repository=specification_repository,
-            specification_branch=specification_branch,
-        )
-        if publication_role.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
-            return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
+    publication_role = WorkflowPrBindingRepository(repo_name).reserve(
+        target_branch=config.MAIN_BRANCH,
+        head_repository=repo_name,
+        head_ref=publication_head_ref,
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(issue_number,),
+        publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}",
+        implementation_repository=repo_name,
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
+    )
+    if publication_role.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
     from .codex_work_fence import production_codex_issue_fence
 
     try:
@@ -1151,6 +1150,7 @@ def _create_pr_for_issue(
     issue_number = issue_data.get("number", "unknown")
     issue_title = issue_data.get("title", "Unknown")
     issue_body = issue_data.get("body", "")
+    create_request_entered = False
 
     try:
         pr_title: Optional[str] = None
@@ -1243,6 +1243,10 @@ def _create_pr_for_issue(
 
             # Create the PR
             logger.info(f"Creating PR for issue #{issue_number} via GhApi: {pr_title}")
+            # This assignment is the authoritative boundary between a
+            # definitely-unsent preparation failure and an ambiguous provider
+            # result. Nothing before the following call can have created a PR.
+            create_request_entered = True
             pr_response = api.pulls.create(owner, repo, title=pr_title, body=pr_body, head=work_branch, base=base_branch)
 
             # If successful, we get a response dict
@@ -1338,7 +1342,8 @@ def _create_pr_for_issue(
             logger.error(f"Failed to create PR via GhApi for issue #{issue_number}: {e}")
             _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": str(e)})
             message = f"Failed to create PR for issue #{issue_number}: {e}"
-            return PrCreationEvidence("unknown", message) if return_publication_evidence else message
+            disposition = "unknown" if create_request_entered else "definitely_unsent"
+            return PrCreationEvidence(disposition, message) if return_publication_evidence else message
 
     except Exception as e:
         logger.error(f"Error creating PR for issue #{issue_number}: {e}")
