@@ -545,6 +545,26 @@ def test_unknown_create_outcome_does_not_claim_matching_candidate_or_duplicate_c
     assert owner.implementation_prs == ()
 
 
+def test_restart_after_create_before_publisher_returns_reconciles_marker(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 151)
+    observed = None
+    creates = 0
+
+    def create(record, _summary):
+        nonlocal observed, creates
+        creates += 1
+        observed = _pr_snapshot(196, record.work_branch, 151)
+        observed["body"] += "\n" + finalizer_module.publication_attempt_marker(record.job_id)
+        raise SystemExit("process interrupted after provider acceptance")
+
+    with pytest.raises(SystemExit):
+        _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+    result = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+    assert result.disposition == "published", result.diagnostic
+    assert result.pr_number == 196
+    assert creates == 1
+
+
 def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
     tmp_path: Path,
     monkeypatch,

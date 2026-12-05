@@ -36,7 +36,8 @@ attribution can authorize confirmation; an indeterminate outcome cannot be
 promoted merely because a PR later appears with matching visible coordinates.
 The controller includes an opaque, attempt-specific marker in the create
 payload, so a lost receipt may reconcile only to the PR carrying that retained
-operation evidence. The retained indeterminate attempt prevents another create
+operation evidence. A pending dispatch left by interruption after provider
+acceptance can also reconcile using that marker. The retained attempt prevents another create
 while awaiting authoritative attribution. A merely pending pre-send checkpoint or a
 publisher-observed preexisting candidate cannot authorize a binding. An
 unresolved specification repository/branch pair blocks publication before PR

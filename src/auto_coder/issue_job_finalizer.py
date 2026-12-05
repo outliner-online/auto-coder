@@ -330,7 +330,7 @@ class IssueJobFinalizer:
         precreate_candidate = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_precreate_candidate")
         confirmed_replay = reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding.pr_number == pr_number
         attributable_dispatch = dispatch_effect is not None and dispatch_effect.state == "completed"
-        attributable_unknown_dispatch = dispatch_effect is not None and dispatch_effect.state == "indeterminate" and existing is not None and publication_attempt_marker(record.job_id) in str(existing.get("body") or "")
+        attributable_unknown_dispatch = dispatch_effect is not None and dispatch_effect.state in {"pending", "indeterminate"} and existing is not None and publication_attempt_marker(record.job_id) in str(existing.get("body") or "")
         if pr_number is not None and not attributable_dispatch and not attributable_unknown_dispatch and not confirmed_replay:
             return self._pending(
                 claim,
