@@ -695,7 +695,8 @@ backend_type = "codex-cloud"
 
         assert actions == ["Deferred Codex Cloud task for issue #9: resolved specification " "repository pair is required before submission"]
         mock_client_type.assert_not_called()
-        mock_cloud_manager_type.assert_not_called()
+        mock_cloud_manager_type.assert_called_once_with("owner/repo")
+        mock_cloud_manager_type.return_value.read_bindings_strict.assert_called_once_with()
 
         from auto_coder.cloud_run import CloudRunRepository
         from auto_coder.workflow_pr_binding import (
