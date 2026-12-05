@@ -7561,7 +7561,9 @@ def _coordinate_pr_review(
                                     if receipt is None and observed_validation_result is not None:
                                         receipt = observed_validation_result.verification_execution
                                     original_blockers = changes.ordinary_blockers
-                                    reason = changes.refusal_reason or "The reviewer left source edits without a demonstrated input-head blocker"
+                                    reason = changes.refusal_reason or "Source changes in the review workspace left no demonstrated blocker on the original PR head"
+                                    if receipt is not None and receipt.error_stage == "source_after":
+                                        reason = "The review workspace changed during verification, so the result cannot establish behavior on the original PR head"
                                     if original_blockers is not None and (changes.correction_basis is None or not _review_correction_requirements_current(github_client, repo_name, pr_number, changes.correction_basis.to_json())):
                                         original_blockers = None
                                         reason = "The reviewed head or Requirements changed before the findings could be accepted"
