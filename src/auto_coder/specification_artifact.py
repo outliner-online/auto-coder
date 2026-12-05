@@ -70,7 +70,11 @@ def _failure(reference: SpecificationArtifactReference, cause: SpecificationArti
 
 
 def _git(repository_path: Path, *arguments: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", *arguments], cwd=repository_path, capture_output=True, check=False)
+    command = ["git", *arguments]
+    try:
+        return subprocess.run(command, cwd=repository_path, capture_output=True, check=False)
+    except OSError as exc:
+        return subprocess.CompletedProcess(command, 1, b"", str(exc).encode("utf-8", errors="replace"))
 
 
 def _artifact_contract_body(text: str) -> str | None:
@@ -89,7 +93,10 @@ def _artifact_contract_body(text: str) -> str | None:
     requirement_heading = requirements[0]
     end = next((heading[0] for heading in headings if heading[0] > requirement_heading[0]), len(text.splitlines()))
     lines = text.splitlines(keepends=True)
-    return "## Requirements\n" + "".join(lines[requirement_heading[1] : end])
+    section = "".join(lines[requirement_heading[1] : end])
+    # Comments cannot supply normative entries.
+    section = re.sub(r"<!--.*?(?:-->|\Z)", "", section, flags=re.DOTALL)
+    return "## Requirements\n" + section
 
 
 def read_specification_artifact(repository_path: Path, target_repository: str, reference: SpecificationArtifactReference) -> SpecificationArtifactResult:

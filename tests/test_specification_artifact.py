@@ -138,3 +138,30 @@ def test_non_document_tree_entry_is_rejected(tmp_path: Path):
     result = read_specification_artifact(repository, "owner/project", reference(git(repository, "rev-parse", "HEAD")))
     assert isinstance(result, SpecificationArtifactFailure)
     assert result.cause == "artifact_not_document"
+
+
+def test_html_comment_cannot_supply_a_requirement(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    text = "## Requirements\n<!--\nREQ-001: Hidden example.\n-->\n"
+    commit = commit_spec(repository, text, "comment only")
+
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "invalid_contract"
+
+
+def test_tree_read_oserror_is_an_explicit_failure(tmp_path: Path, monkeypatch):
+    repository = make_repository(tmp_path / "repository")
+    commit = commit_spec(repository, "## Requirements\nREQ-001: Real.\n", "contract")
+    original_run = subprocess.run
+
+    def run_with_read_failure(command, **kwargs):
+        if "ls-tree" in command:
+            raise OSError("tree read unavailable")
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_with_read_failure)
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "read_failed"
+    assert "tree read unavailable" in result.detail
