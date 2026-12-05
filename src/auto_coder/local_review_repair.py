@@ -9,9 +9,9 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import Callable, Optional
 
 from .durable_repair_allowance import (
     CompletionAvailability,
@@ -31,9 +31,6 @@ from .pr_automation_guard import assess_local_pr_automation
 from .process_identity import ProcessIdentity, process_is_dead, read_process_identity
 from .review_correction_policy import validate_review_correction_basis_json
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
-
-if TYPE_CHECKING:
-    from .controller_git_identity import ControllerGitIdentity
 
 logger = get_logger(__name__)
 
@@ -88,36 +85,15 @@ class LocalReviewRepairRecord:
     review_correction_basis_json: str = ""
 
 
+def is_reviewer_output(value: LocalReviewRepairRequest | LocalReviewRepairRecord) -> bool:
+    return any(identity.startswith("review-output:") for identity in value.feedback_identities)
+
+
 def review_correction_basis_refusal(value: LocalReviewRepairRequest | LocalReviewRepairRecord) -> str:
     """Require retained pre-edit evidence only for captured reviewer output."""
-    if not any(identity.startswith("review-output:") for identity in value.feedback_identities):
+    if not is_reviewer_output(value):
         return ""
     return validate_review_correction_basis_json(value.review_correction_basis_json, value.head_sha)
-
-
-@dataclass(frozen=True)
-class LocalReviewRepairSupersession:
-    """One immutable evidence-only disposition of a retained correction."""
-
-    attempt_id: str
-    incarnation: int
-    replacement_head: str
-    evidence_json: str
-    settled_at: float
-
-
-@dataclass(frozen=True)
-class ReviewCommitRecovery:
-    """Immutable source and identity evidence for one controller commit entry."""
-
-    attempt_id: str
-    incarnation: int
-    original_record_json: str
-    evidence_json: str
-    identity_json: str
-    phase: str = "started"
-    result_sha: str = ""
-    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -290,19 +266,6 @@ class LocalReviewRepairStore:
                 # Legacy candidate checkpoints do not establish whether a push
                 # was entered. Unknown records may reconcile, but never resend.
                 connection.execute("ALTER TABLE local_review_repair_attempts ADD COLUMN publication_send_state TEXT NOT NULL DEFAULT 'unknown'")
-            connection.execute("""CREATE TABLE IF NOT EXISTS local_review_repair_supersessions (
-                repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
-                attempt_id TEXT NOT NULL, incarnation INTEGER NOT NULL,
-                replacement_head TEXT NOT NULL, evidence_json TEXT NOT NULL,
-                settled_at REAL NOT NULL,
-                PRIMARY KEY(repository, pr_number, attempt_id))""")
-            connection.execute("""CREATE TABLE IF NOT EXISTS local_review_commit_recoveries (
-                repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
-                attempt_id TEXT NOT NULL, incarnation INTEGER NOT NULL,
-                original_record_json TEXT NOT NULL, evidence_json TEXT NOT NULL,
-                identity_json TEXT NOT NULL, phase TEXT NOT NULL,
-                result_sha TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY(repository, pr_number, attempt_id))""")
             connection.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -424,14 +387,14 @@ class LocalReviewRepairStore:
         reason: str = "",
         workspace_path: str = "",
     ) -> bool:
-        if phase == "superseded":
-            return False  # Only evidence settlement may create this disposition.
+        if phase in {"superseded", "review_output_retired"}:
+            return False
         with self._connect() as connection:
             cursor = connection.execute(
                 "UPDATE local_review_repair_attempts SET phase=?, result_sha=?, reason=?, workspace_path=?, "
                 "invocation_entered=CASE WHEN ?='not_started' THEN 0 ELSE invocation_entered END, updated_at=?, "
                 "publication_started=CASE WHEN ?='publication_pending' THEN 1 ELSE publication_started END "
-                "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=? AND phase<>'superseded'",
+                "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=? AND phase NOT IN ('superseded', 'review_output_retired')",
                 (phase, result_sha, reason, workspace_path, phase, time.time(), phase, request.repository, request.pr_number, claim.attempt_id, claim.incarnation),
             )
             return cursor.rowcount == 1
@@ -442,22 +405,6 @@ class LocalReviewRepairStore:
             cursor = connection.execute(
                 "UPDATE local_review_repair_attempts SET invocation_entered=1, updated_at=? " "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=? " "AND phase='executing' AND invocation_entered=0 AND local_job_id=?",
                 (time.time(), request.repository, request.pr_number, claim.attempt_id, claim.incarnation, local_job_id),
-            )
-            return cursor.rowcount == 1
-
-    def checkpoint_pre_push(self, request: LocalReviewRepairRequest, claim: LocalReviewRepairClaim, evidence_json: str) -> bool:
-        """Retain one immutable checkpoint of settled pre-push output."""
-        if not evidence_json or claim.attempt_id != request.attempt_id:
-            return False
-        with self._connect() as connection:
-            cursor = connection.execute(
-                "UPDATE local_review_repair_attempts SET pre_push_evidence_json=?, "
-                "updated_at=CASE WHEN pre_push_evidence_json='' THEN ? ELSE updated_at END "
-                "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=? "
-                "AND phase='executing' AND invocation_entered=1 AND result_sha='' AND publication_started=0 AND publication_send_state<>'entered' "
-                "AND head_sha=? AND head_ref=? AND expected_push_url=? "
-                "AND (pre_push_evidence_json='' OR pre_push_evidence_json=?)",
-                (evidence_json, time.time(), request.repository, request.pr_number, claim.attempt_id, claim.incarnation, request.head_sha, request.head_ref, request.expected_push_url, evidence_json),
             )
             return cursor.rowcount == 1
 
@@ -498,145 +445,23 @@ class LocalReviewRepairStore:
         with self._connect() as connection:
             return self._get_record(connection, request, attempt_id or request.attempt_id)
 
-    def _get_supersession(self, connection: sqlite3.Connection, request: LocalReviewRepairRequest, attempt_id: str) -> Optional[LocalReviewRepairSupersession]:
-        row = connection.execute(
-            "SELECT attempt_id, incarnation, replacement_head, evidence_json, settled_at " "FROM local_review_repair_supersessions WHERE repository=? AND pr_number=? AND attempt_id=?",
-            (request.repository, request.pr_number, attempt_id),
-        ).fetchone()
-        if row is None:
-            return None
-        return LocalReviewRepairSupersession(str(row[0]), int(row[1]), str(row[2]), str(row[3]), float(row[4]))
-
-    def get_supersession(self, request: LocalReviewRepairRequest, attempt_id: Optional[str] = None) -> Optional[LocalReviewRepairSupersession]:
-        """Read provenance without reclassifying or changing retained work."""
-        with self._connect() as connection:
-            return self._get_supersession(connection, request, attempt_id or request.attempt_id)
-
-    def settle_superseded(
-        self,
-        request: LocalReviewRepairRequest,
-        expected_record: LocalReviewRepairRecord,
-        replacement_head: str,
-        evidence_json: str,
-        confirm: Callable[[], bool],
-    ) -> bool:
-        """Atomically release exactly the verified old blocker, retaining evidence.
-
-        The caller supplies the read-only Git/remote evidence confirmation. It
-        runs under the same database write transaction as the final comparison
-        so another evaluator or stale execution cannot replace this attempt.
-        """
-        if (
-            not replacement_head
-            or request.head_repository != request.repository
-            or replacement_head == expected_record.head_sha
-            or not evidence_json
-            or request.attempt_id != expected_record.attempt_id
-            or (request.head_sha, request.head_ref, request.feedback_identities, request.expected_push_url) != (expected_record.head_sha, expected_record.head_ref, expected_record.feedback_identities, expected_record.expected_push_url)
-            or expected_record.phase != "indeterminate"
-            or expected_record.result_sha
-            or expected_record.publication_started
-        ):
+    def retire_unsent_review_output(self, request: LocalReviewRepairRequest, record: LocalReviewRepairRecord) -> bool:
+        """Fence a settled legacy review attempt that durably never entered a push."""
+        if not is_reviewer_output(record) or record.publication_send_state != "not_entered" or record.phase not in {"indeterminate", "publication_pending"}:
             return False
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            current = self._get_record(connection, request, expected_record.attempt_id)
-            prior = self._get_supersession(connection, request, expected_record.attempt_id)
-            if prior is not None:
-                matches = current == replace(expected_record, phase="superseded", updated_at=prior.settled_at) and expected_record.incarnation == prior.incarnation and prior.replacement_head == replacement_head and prior.evidence_json == evidence_json
-                connection.commit()
-                return matches
-            if current != expected_record or not confirm():
-                connection.rollback()
+            if self._get_record(connection, request, record.attempt_id) != record:
                 return False
-            settled_at = time.time()
             connection.execute(
-                "INSERT INTO local_review_repair_supersessions " "(repository, pr_number, attempt_id, incarnation, replacement_head, evidence_json, settled_at) " "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (request.repository, request.pr_number, expected_record.attempt_id, expected_record.incarnation, replacement_head, evidence_json, settled_at),
+                "UPDATE local_review_repair_attempts SET phase='review_output_retired', updated_at=? WHERE repository=? AND pr_number=? AND attempt_id=?",
+                (time.time(), request.repository, request.pr_number, record.attempt_id),
             )
-            connection.execute(
-                "UPDATE local_review_repair_attempts SET phase='superseded', updated_at=? " "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=? AND phase='indeterminate'",
-                (settled_at, request.repository, request.pr_number, expected_record.attempt_id, expected_record.incarnation),
-            )
-            connection.commit()
-            return True
-
-    def _get_commit_recovery(self, connection: sqlite3.Connection, request: LocalReviewRepairRequest) -> Optional[ReviewCommitRecovery]:
-        row = connection.execute(
-            "SELECT attempt_id, incarnation, original_record_json, evidence_json, identity_json, phase, result_sha, reason " "FROM local_review_commit_recoveries WHERE repository=? AND pr_number=? AND attempt_id=?",
-            (request.repository, request.pr_number, request.attempt_id),
-        ).fetchone()
-        return ReviewCommitRecovery(*row) if row is not None else None
-
-    def get_commit_recovery(self, request: LocalReviewRepairRequest) -> Optional[ReviewCommitRecovery]:
-        """Read the original recovery proof without changing attempt ownership."""
-        with self._connect() as connection:
-            return self._get_commit_recovery(connection, request)
-
-    def begin_commit_recovery(
-        self,
-        request: LocalReviewRepairRequest,
-        expected: LocalReviewRepairRecord,
-        evidence_json: str,
-        identity_json: str,
-        confirm: Callable[[], bool],
-    ) -> Optional[ReviewCommitRecovery]:
-        """Persist one commit-entry intent after an exact-attempt comparison."""
-        if expected.phase != "indeterminate" or expected.result_sha or expected.publication_started or expected.publication_send_state == "entered" or request.attempt_id != expected.attempt_id or not evidence_json or not identity_json:
-            return None
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if self._get_record(connection, request, request.attempt_id) != expected or self._get_commit_recovery(connection, request) is not None or not confirm():
-                connection.rollback()
-                return None
-            recovery = ReviewCommitRecovery(
-                request.attempt_id,
-                expected.incarnation,
-                json.dumps(asdict(expected), sort_keys=True, separators=(",", ":")),
-                evidence_json,
-                identity_json,
-            )
-            connection.execute(
-                "INSERT INTO local_review_commit_recoveries " "(repository, pr_number, attempt_id, incarnation, original_record_json, evidence_json, identity_json, phase) " "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (request.repository, request.pr_number, recovery.attempt_id, recovery.incarnation, recovery.original_record_json, recovery.evidence_json, recovery.identity_json, recovery.phase),
-            )
-            connection.commit()
-            return recovery
-
-    def finish_commit_recovery(
-        self,
-        request: LocalReviewRepairRequest,
-        expected: LocalReviewRepairRecord,
-        recovery: ReviewCommitRecovery,
-        *,
-        result_sha: str = "",
-        reason: str = "",
-        confirm: Callable[[], bool],
-    ) -> bool:
-        """Checkpoint a candidate before push, preserving original failure evidence."""
-        if expected.publication_send_state == "entered":
-            return False
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if self._get_record(connection, request, request.attempt_id) != expected or self._get_commit_recovery(connection, request) != recovery or not confirm():
-                connection.rollback()
-                return False
-            phase = "candidate" if result_sha else "failed"
-            connection.execute(
-                "UPDATE local_review_commit_recoveries SET phase=?, result_sha=?, reason=? " "WHERE repository=? AND pr_number=? AND attempt_id=?",
-                (phase, result_sha, reason, request.repository, request.pr_number, request.attempt_id),
-            )
-            if result_sha:
-                connection.execute(
-                    "UPDATE local_review_repair_attempts SET phase='publication_pending', result_sha=?, publication_started=1, publication_send_state='not_entered', updated_at=? " "WHERE repository=? AND pr_number=? AND attempt_id=? AND incarnation=?",
-                    (result_sha, time.time(), request.repository, request.pr_number, request.attempt_id, expected.incarnation),
-                )
-            connection.commit()
             return True
 
     def mark_publication_send_entered(self, request: LocalReviewRepairRequest, expected: LocalReviewRepairRecord) -> bool:
         """Durably consume the sole send entry before invoking Git transport."""
-        if expected.phase != "publication_pending" or not expected.result_sha or expected.publication_send_state != "not_entered":
+        if is_reviewer_output(expected) or expected.phase != "publication_pending" or not expected.result_sha or expected.publication_send_state != "not_entered":
             return False
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -828,15 +653,13 @@ def get_origin_push_url(root: Path) -> str:
     return push_url
 
 
-def _resume_publication(
+def observe_retained_publication(
     request: LocalReviewRepairRequest,
     store: LocalReviewRepairStore,
     record: LocalReviewRepairRecord,
     root: Path,
-    *,
-    publication_authorizer: Optional[Callable[[], bool]] = None,
-) -> LocalReviewRepairOutcome:
-    """Reconcile or publish retained output without rerunning implementation."""
+) -> Optional[LocalReviewRepairOutcome]:
+    """Read back the original branch. None means it still points to the input head."""
     if not record.result_sha:
         return LocalReviewRepairOutcome("indeterminate", "retained correction has no recoverable commit", executed=True)
     if record.expected_push_url:
@@ -846,7 +669,7 @@ def _resume_publication(
             matches_destination = False
         if not matches_destination:
             return LocalReviewRepairOutcome("publication_pending", "origin push destination changed or is unavailable; retained output was not pushed", executed=True)
-    readable, remote_head = _remote_head(root, request.head_ref)
+    readable, remote_head = _remote_head(root, record.head_ref)
     if not readable:
         return LocalReviewRepairOutcome("publication_pending", f"remote branch could not be reconciled: {remote_head}", executed=True)
     if remote_head == record.result_sha:
@@ -855,16 +678,33 @@ def _resume_publication(
             return LocalReviewRepairOutcome("publication_pending", "candidate readback lost attempt ownership before settlement", executed=True)
         return LocalReviewRepairOutcome(
             "awaiting_validation",
-            f"reconciled published {record.result_sha} on {request.head_ref}; independent validation is required",
+            f"reconciled published {record.result_sha} on {record.head_ref}; independent validation is required",
             executed=True,
             published=True,
         )
     if remote_head != record.head_sha:
         return LocalReviewRepairOutcome(
             "publication_pending",
-            f"publication conflict: {request.head_ref} advanced to {remote_head or 'an unavailable ref'}",
+            f"publication conflict: {record.head_ref} advanced to {remote_head or 'an unavailable ref'}",
             executed=True,
         )
+    return None
+
+
+def _resume_publication(
+    request: LocalReviewRepairRequest,
+    store: LocalReviewRepairStore,
+    record: LocalReviewRepairRecord,
+    root: Path,
+    *,
+    publication_authorizer: Optional[Callable[[], bool]] = None,
+) -> LocalReviewRepairOutcome:
+    """Reconcile or publish retained implementer output without rerunning implementation."""
+    if is_reviewer_output(record):
+        return LocalReviewRepairOutcome("publication_pending", "Earlier reviewer output requires readback by the PR review controller")
+    observed = observe_retained_publication(request, store, record, root)
+    if observed is not None:
+        return observed
     if record.publication_send_state != "not_entered":
         return LocalReviewRepairOutcome("publication_pending", f"publication send disposition is {record.publication_send_state}; original-head readback does not authorize another push", executed=True)
     if publication_authorizer is not None:
@@ -886,6 +726,8 @@ def _send_pending_publication(
     publication_authorizer: Optional[Callable[[], bool]] = None,
 ) -> LocalReviewRepairOutcome:
     """Enter one send, retaining ambiguity independently of candidate creation."""
+    if is_reviewer_output(record):
+        return LocalReviewRepairOutcome("publication_pending", "Reviewer output cannot enter Git publication")
     if publication_authorizer is not None:
         try:
             if not publication_authorizer():
@@ -894,9 +736,6 @@ def _send_pending_publication(
             return LocalReviewRepairOutcome("publication_pending", f"publication authority unavailable: {exc}", executed=True)
     if record.publication_send_state != "not_entered":
         return LocalReviewRepairOutcome("publication_pending", f"publication send disposition is {record.publication_send_state}; awaiting authoritative candidate readback without another push", executed=True)
-    basis_refusal = review_correction_basis_refusal(record)
-    if basis_refusal:
-        return LocalReviewRepairOutcome("publication_pending", f"reviewer correction publication refused: {basis_refusal}", executed=True)
     local_guard = assess_local_pr_automation(request.repository, request.pr_number, root, record.head_sha, record.result_sha)
     if local_guard is not None:
         return LocalReviewRepairOutcome("publication_pending", local_guard.reason, executed=True)
@@ -938,24 +777,15 @@ def execute_local_review_repair(
     provider_entry_authorizer: Optional[Callable[[], bool]] = None,
     provider_entry_checkpoint: Optional[Callable[[], bool]] = None,
     root: Optional[Path] = None,
-    allow_commit_repair: bool = True,
-    resume_other_attempts: bool = True,
     publication_authorizer: Optional[Callable[[], bool]] = None,
-    commit_identity_provider: Optional[Callable[[], ControllerGitIdentity]] = None,
 ) -> LocalReviewRepairOutcome:
     """Run one fenced correction in a detached exact-head checkout and publish it."""
     if request.head_repository != request.repository:
         return LocalReviewRepairOutcome("not_admitted", "foreign-head pull requests are not eligible")
     repo_root = (root or Path.cwd()).resolve()
     store = store or LocalReviewRepairStore(local_review_repair_db_path(request.repository))
-    basis_refusal = review_correction_basis_refusal(request)
-    if basis_refusal:
-        retained = store.get_publication_pending(request)
-        if retained is not None and (resume_other_attempts or retained.attempt_id == request.attempt_id):
-            # Legacy attempts can still observe an already published candidate;
-            # the send boundary independently requires the stored basis.
-            return _resume_publication(request, store, retained, repo_root, publication_authorizer=publication_authorizer)
-        return LocalReviewRepairOutcome("not_admitted", f"reviewer correction refused: {basis_refusal}")
+    if is_reviewer_output(request):
+        return LocalReviewRepairOutcome("not_admitted", "Reviewer workspace changes are disposable")
     if executor is None and accepted_claim is None:
         retained = store.get_publication_pending(request)
         if retained is not None:
@@ -969,8 +799,6 @@ def execute_local_review_repair(
             return LocalReviewRepairOutcome("backend_unavailable", str(exc))
     claim = accepted_claim or store.admit(request)
     if not claim.admitted and accepted_claim is None:
-        if not resume_other_attempts and claim.attempt_id != request.attempt_id:
-            return LocalReviewRepairOutcome(claim.phase, "another corrective attempt owns this PR; reviewer output was not published")
         if claim.phase == "publication_pending":
             record = store.get(request, claim.attempt_id)
             if record is not None:
@@ -980,12 +808,6 @@ def execute_local_review_repair(
                 return outcome
         return LocalReviewRepairOutcome(claim.phase, f"retained local correction phase: {claim.phase}")
     assert executor is not None
-    if any(identity.startswith("review-output:") for identity in request.feedback_identities):
-        claimed = store.get(request)
-        basis_refusal = "the retained correction attempt is unavailable" if claimed is None else review_correction_basis_refusal(claimed)
-        if basis_refusal:
-            return LocalReviewRepairOutcome("not_admitted", f"reviewer correction refused: {basis_refusal}")
-
     _ensure_head_commit_available(repo_root, request)
     worktree = tempfile.mkdtemp(prefix=f"auto_coder_review_{request.pr_number}_")
     preserve_worktree = False
@@ -1068,56 +890,8 @@ def execute_local_review_repair(
             store.transition(request, claim, "indeterminate", reason=stage.stderr, workspace_path=worktree)
             preserve_worktree = True
             return LocalReviewRepairOutcome("indeterminate", f"corrective output could not be staged: {stage.stderr}", executed=True)
-        commit_message = f"Fix unresolved review findings for PR #{request.pr_number}"
-        commit_env = None
-        if commit_identity_provider is not None:
-            from .review_publication_recovery import review_commit_message, verified_commit_identity
-
-            commit_message = review_commit_message(request)
-            try:
-                identity = verified_commit_identity(request, commit_identity_provider)
-                commit_env = identity.env()
-            except Exception as exc:
-                from .review_supersession import capture_pre_push_evidence
-
-                reason = f"Controller Git identity unavailable: {exc}"
-                try:
-                    retained = store.get(request)
-                    if retained is not None:
-                        evidence = capture_pre_push_evidence(request, retained, repo_root)
-                        store.checkpoint_pre_push(request, claim, evidence)
-                except Exception as evidence_error:
-                    logger.warning("PR #{} pre-push evidence unavailable: {}", request.pr_number, evidence_error)
-                store.transition(request, claim, "indeterminate", reason=reason, workspace_path=worktree)
-                preserve_worktree = True
-                return LocalReviewRepairOutcome("indeterminate", reason, executed=True)
-        if any(identity.startswith("review-output:") for identity in request.feedback_identities):
-            retained = store.get(request)
-            basis_refusal = "the retained correction attempt is unavailable" if retained is None else review_correction_basis_refusal(retained)
-            if basis_refusal:
-                reason = f"reviewer correction commit refused: {basis_refusal}"
-                store.transition(request, claim, "indeterminate", reason=reason, workspace_path=worktree)
-                preserve_worktree = True
-                return LocalReviewRepairOutcome("indeterminate", reason, executed=True)
-        if commit_env is not None:
-            commit = git_commit_with_retry(commit_message, cwd=worktree, allow_repair=False, commit_env=commit_env)
-        else:
-            commit = git_commit_with_retry(commit_message, cwd=worktree) if allow_commit_repair else git_commit_with_retry(commit_message, cwd=worktree, allow_repair=False)
+        commit = git_commit_with_retry(f"Fix unresolved review findings for PR #{request.pr_number}", cwd=worktree)
         if not commit.success:
-            if not allow_commit_repair and all(identity.startswith("review-output:") for identity in request.feedback_identities):
-                # The captured-output copier has returned and Git staging has
-                # completed. Retain structured evidence only when the failed
-                # commit left this same owned worktree at its original head.
-                from .review_supersession import capture_pre_push_evidence
-
-                try:
-                    retained = store.get(request)
-                    if retained is not None:
-                        evidence = capture_pre_push_evidence(request, retained, repo_root)
-                        if not store.checkpoint_pre_push(request, claim, evidence):
-                            logger.warning("PR #{} pre-push evidence checkpoint lost ownership", request.pr_number)
-                except Exception as exc:
-                    logger.warning("PR #{} pre-push evidence unavailable: {}", request.pr_number, exc)
             store.transition(request, claim, "indeterminate", reason=commit.stderr, workspace_path=worktree)
             preserve_worktree = True
             return LocalReviewRepairOutcome("indeterminate", f"corrective commit failed after execution: {commit.stderr}", executed=True)
@@ -1165,6 +939,8 @@ def recover_confirmed_local_review_repair(
         except Exception as exc:
             return LocalReviewRepairOutcome("publication_pending", f"publication authority unavailable: {exc}", executed=True)
     record = store.get(request)
+    if is_reviewer_output(request) or (record is not None and is_reviewer_output(record)):
+        return LocalReviewRepairOutcome("not_admitted", "Reviewer workspace changes are disposable")
     if record is None or record.phase != "executing" or not record.invocation_entered or not record.workspace_path:
         return LocalReviewRepairOutcome("indeterminate", "retained correction execution is unavailable")
     worktree = Path(record.workspace_path)
@@ -1194,9 +970,6 @@ def recover_confirmed_local_review_repair(
             "local correction completed with no change; independent validation is required",
             executed=True,
         )
-    basis_refusal = review_correction_basis_refusal(record)
-    if basis_refusal:
-        return LocalReviewRepairOutcome("indeterminate", f"reviewer correction commit refused: {basis_refusal}", executed=True)
     stage = subprocess.run(["git", "add", "-A"], cwd=worktree, capture_output=True, text=True)
     if stage.returncode != 0:
         return LocalReviewRepairOutcome("indeterminate", f"corrective output could not be staged: {stage.stderr}")

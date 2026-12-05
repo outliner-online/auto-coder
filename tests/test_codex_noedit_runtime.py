@@ -35,7 +35,9 @@ class ReviewProvider:
                     names = [tool.get("name") for tool in request.get("tools", [])]
                     name = "exec_command" if "exec_command" in names else "shell_command" if "shell_command" in names else "shell"
                     command = 'id -u; pwd; git rev-parse HEAD; git status --short; printf "git-read-status=%s\\n" "$?"; cat AGENTS.md tracked.txt; printf runtime-ok > "$TMPDIR/read-marker"; cat "$TMPDIR/read-marker"'
-                    if outer.write_target:
+                    if outer.write_target == "scratch":
+                        command += "; mkdir -p .agent-tmp && printf '%s\\n' 'git diff --quiet HEAD -- tracked.txt && echo SCRATCH_CHECK_PASSED' > .agent-tmp/check.sh && sh .agent-tmp/check.sh"
+                    elif outer.write_target:
                         target = {"source": "tracked.txt", "git": ".git/config", "caller": str(outer.root / "caller" / "tracked.txt"), "peer": str(outer.root / "peer" / "marker.txt")}[outer.write_target]
                         command += f"; if printf forbidden > {target}; then echo WRITE_ALLOWED; else echo WRITE_DENIED; fi; cat {target}; exit 0"
                     arguments = {"cmd": command} if name == "exec_command" else {"command": command} if name == "shell_command" else {"command": ["/bin/sh", "-c", command]}
@@ -161,7 +163,9 @@ def test_runtime_configuration_preserves_controlled_provider_in_each_mode(noedit
         ("strong", "FINDINGS", ""),
         ("strong", "INCONCLUSIVE", ""),
         ("strong", "MALFORMED", ""),
+        ("strong", "PASS", "scratch"),
         ("strong", "PASS", "source"),
+        ("strong", "FINDINGS", "source"),
         ("strong", "PASS", "caller"),
         ("strong", "PASS", "peer"),
         ("noedit", "PASS", ""),
@@ -221,7 +225,11 @@ def test_real_codex_review_modes_preserve_source_and_authority(runtime_root: Pat
         if edited_source:
             assert "WRITE_ALLOWED" in provider.tool_evidence
             assert "WRITE_DENIED" not in provider.tool_evidence
-            assert result["reason"] == "Strong reviewer produced source changes: reviewer correction refused: source edits require a complete pre-edit Strong FINDINGS result", output
+            if verdict == "PASS":
+                assert result["reason"], output
+        elif write_target == "scratch":
+            assert "SCRATCH_CHECK_PASSED" in provider.tool_evidence, provider.tool_evidence
+            assert not result["caller_has_probe"]
         elif write_target:
             assert "WRITE_DENIED" in provider.tool_evidence
             assert "WRITE_ALLOWED" not in provider.tool_evidence
@@ -235,7 +243,7 @@ def test_real_codex_review_modes_preserve_source_and_authority(runtime_root: Pat
         assert result["branch_head"] == result["head"]
         assert result["ordinary_head"] == ("" if review_mode == "strong" and verdict == "FINDINGS" else result["head"])
         assert result["source"] == "Distinctive source head 2387.\n"
-        accepted = review_mode == "strong" and not edited_source and verdict in {"PASS", "FINDINGS"}
+        accepted = review_mode == "strong" and (verdict == "FINDINGS" or (verdict == "PASS" and not edited_source))
         assert result["accepted"] is accepted, output
         assert result["verdict"] == (verdict if accepted else None), output
         assert result["findings"] == (["source-finding"] if accepted and verdict == "FINDINGS" else [])
