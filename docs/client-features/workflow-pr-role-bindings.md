@@ -48,6 +48,17 @@ runtime never reconstructs or guesses the pair after a restart.
 Codex Cloud dispatch likewise requires the resolved distinct specification pair
 and successfully reserves the implementation role before submitting a task;
 missing authority defers the task without creating a run claim.
+This gate applies to new work, including definitively unsent retries. Recovery
+of an accepted receipt or an ambiguous submission runs first, using the retained
+attempt authority even when current Issue context no longer carries the pair.
+Recovery neither reserves a replacement role nor submits another task; missing
+ownership projections are repaired from the original receipt. Pair selection
+remains outside this publication boundary: positive dispatch fixtures must
+supply the resolved distinct repository and branch explicitly.
+When the supplied pair is absent or invalid, the retry claim transaction itself
+forbids initial creation and reacquisition. A concurrent worker changing a
+retained claim to definitively unsent cannot turn reconciliation into a new
+claim, allocate an attempt, reserve a role, or start dispatch.
 
 Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late

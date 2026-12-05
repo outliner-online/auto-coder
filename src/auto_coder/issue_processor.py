@@ -42,7 +42,7 @@ from .logger_config import get_gh_logger, get_logger
 from .ordinary_issue_adapter import IssueDispatchExecution, OrdinaryIssueAdapterComposition, OrdinaryIssueAdapterEffects, OrdinaryIssueAdapterInput
 from .progress_footer import ProgressStage, newline_progress, set_progress_item
 from .prompt_loader import render_prompt
-from .retry_dispatch import RetryDispatchRepository
+from .retry_dispatch import RetryDispatchCreationBlocked, RetryDispatchRepository
 from .shutdown_context import new_work_allowed
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
@@ -546,10 +546,11 @@ def _process_issue_codex_cloud_mode(
     issue_title = issue_data.get("title", "Unknown")
     specification_repository = str(issue_data.get("specification_repository", ""))
     specification_branch = str(issue_data.get("specification_branch", ""))
+    pair_error = ""
     if not specification_repository or not specification_branch:
-        return [f"Deferred Codex Cloud task for issue #{issue_number}: " "resolved specification repository pair is required before submission"]
-    if specification_repository and specification_repository == repo_name:
-        return [f"Deferred Codex Cloud task for issue #{issue_number}: specification repository must be distinct"]
+        pair_error = "resolved specification repository pair is required before submission"
+    elif specification_repository == repo_name:
+        pair_error = "specification repository must be distinct"
     if manual_retry and retry_authority is None:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: durable retry authority is required"]
 
@@ -570,6 +571,7 @@ def _process_issue_codex_cloud_mode(
                 backend_name,
                 {"base_branch": config.MAIN_BRANCH},
                 predecessor=predecessor,
+                allow_create=not pair_error,
             )
             retry_handoff = retry_dispatch.allocate_numeric_attempt(
                 retry_authority.request_id,
@@ -589,6 +591,8 @@ def _process_issue_codex_cloud_mode(
                         "specification_branch": specification_branch,
                     },
                 )
+        except RetryDispatchCreationBlocked:
+            return [f"Deferred Codex Cloud task for issue #{issue_number}: {pair_error}"]
         except Exception as exc:
             return [f"Deferred Codex Cloud task for issue #{issue_number}: retry dispatch authority is unavailable: {exc}"]
 
@@ -693,6 +697,11 @@ def _process_issue_codex_cloud_mode(
         return [f"Codex Cloud task '{existing_run.task_id}' already running for issue #{issue_number} attempt {attempt}; skipped duplicate dispatch"]
     if csv_binding is not None and not manual_retry and retry_authority is None:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: legacy cloud.csv ownership has no authoritative Issue attempt; operator attention required"]
+
+    # Receipt/run recovery above consumes retained authority without starting work.
+    # Only a new submission needs the currently supplied resolved pair.
+    if pair_error:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: {pair_error}"]
 
     # Extract issue labels, excluding the retired "@auto-coder" legacy label
     # so it never reaches the LLM prompt (FTR-1792).

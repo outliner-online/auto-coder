@@ -1737,6 +1737,22 @@ therefore need no new stage or field for the transport itself.
 `tests/test_quota_selector.py` exercise the new read boundary and its decisions;
 `tests/test_dashboard_observability.py::test_codex_app_server_failure_remains_deferred_in_detail_view` drives the real Cloud admission path from a failed account read to the mounted detail view and asserts that no task or comment is sent.
 
+Codex pair admission gates new submissions after retained receipt/run recovery.
+Recovery without a current pair restores the existing duplicate-suppression
+`issue.dispatch.codex-cloud` / `SKIPPED` event for ordinary accepted runs; retry
+reconciliation keeps its original receipt and structured acceptance outcome.
+This correction adds no origin, provider route, event field or renderer behavior.
+The missing/invalid-pair retry boundary also disables new creation atomically
+inside the claim transaction. Its concurrent-unsent regression in
+`tests/test_codex_cloud_pair_recovery.py` asserts no attempt allocation, role
+reservation or client entry; this guard emits no new trace stage or schema.
+The quota and slot-cleanup detail-view tests above and
+`test_cloud_submission_slot_cleanup_reaches_detail_view` supply an explicit
+resolved pair so their production paths reach the intended submission outcomes.
+Run those two tests plus `tests/test_codex_cloud_pair_recovery.py` for deterministic
+coverage of the existing dashboard contract and no-send recovery. See
+[workflow role bindings](client-features/workflow-pr-role-bindings.md).
+
 ## Production-origin coverage inventory
 
 CI correlation supersession is covered by

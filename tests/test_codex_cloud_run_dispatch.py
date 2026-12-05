@@ -26,7 +26,7 @@ from auto_coder.retry_dispatch import RetryDispatchRepository
 
 
 def _issue_data(number: int = 100) -> dict:
-    return {"number": number, "title": "Fix it", "body": "Please fix", "labels": []}
+    return {"specification_repository": "owner/spec", "specification_branch": "planning", "number": number, "title": "Fix it", "body": "Please fix", "labels": []}
 
 
 class TestCodexCloudDispatchDuplicateProtection:

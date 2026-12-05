@@ -629,6 +629,7 @@ def test_ordinary_local_issue_stays_owned_until_its_published_pr_is_validated_an
 def test_ordinary_cloud_handoff_reopens_accepted_dispatch_and_provider_owner(tmp_path, monkeypatch):
     """Normal cloud entry retains both its accepted receipt and provider owner."""
     snapshot = _standalone_snapshot(1, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
+    snapshot.update(specification_repository="owner/spec", specification_branch="planning")
     config = AutomationConfig(repo_name=REPO)
     config.issue_specification_validation = True
     config.issue_decomposition_validation = False
@@ -986,6 +987,7 @@ def test_retired_jules_history_and_manual_retry_through_restarted_admission(tmp_
 def test_tracking_incomplete_cloud_retry_reentry_retains_receipt_and_exact_settlement(tmp_path, monkeypatch):
     """A production retry re-entry reuses its accepted receipt and caller lifetimes."""
     snapshot = _standalone_snapshot(1, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
+    snapshot.update(specification_repository="owner/spec", specification_branch="planning")
     config = AutomationConfig(repo_name=REPO)
     config.issue_specification_validation = True
     config.issue_decomposition_validation = False

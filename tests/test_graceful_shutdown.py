@@ -1087,7 +1087,7 @@ def test_remote_cloud_ownership_survives_graceful_stop_and_restart(monkeypatch, 
     """Production cloud dispatch remains durable without joining remote work."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    issue = {"number": 1777, "title": "Remote work", "body": "Implement it", "labels": []}
+    issue = {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 1777, "title": "Remote work", "body": "Implement it", "labels": []}
 
     with (
         patch("auto_coder.issue_processor.CloudManager"),
@@ -1125,7 +1125,7 @@ def test_initial_cloud_launch_rechecks_drain_after_prompt_context(monkeypatch, t
     client = MagicMock()
     client.environment_id = "env-test"
     client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task-after-restart")
-    issue = {"number": 1778, "title": "Cloud", "body": "", "labels": []}
+    issue = {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 1778, "title": "Cloud", "body": "", "labels": []}
 
     def context_lookup(**_kwargs):
         entered.set()
