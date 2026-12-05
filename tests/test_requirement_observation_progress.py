@@ -82,7 +82,7 @@ def test_retained_observation_identity_survives_scope_paraphrase() -> None:
     assert parsed.requirement_observations[0].observation_id == retained_id
 
 
-def test_retained_identity_rejects_sibling_scope_and_unjustified_carry_forward() -> None:
+def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_forward() -> None:
     requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct.")
     retained = RequirementObservation(
         observation_id=_observation_identity(requirement.requirement_id, "publication recovery"),
@@ -110,7 +110,11 @@ def test_retained_identity_rejects_sibling_scope_and_unjustified_carry_forward()
             manifest_identity="manifest-a",
             provenance="review-b",
         )
-        == f"observation {retained.observation_id} does not preserve its retained scope anchor"
+        is None
+    )
+    assert sibling.observation_id == _observation_identity(
+        requirement.requirement_id,
+        "reservation recovery",
     )
 
     copied_anchor = replace(
@@ -129,7 +133,11 @@ def test_retained_identity_rejects_sibling_scope_and_unjustified_carry_forward()
             manifest_identity="manifest-a",
             provenance="review-b",
         )
-        == f"observation {retained.observation_id} does not preserve its retained canonical scope"
+        is None
+    )
+    assert copied_anchor.observation_id == _observation_identity(
+        requirement.requirement_id,
+        copied_anchor.scope,
     )
 
     unjustified = replace(
@@ -202,7 +210,7 @@ def test_rephrased_execution_evidence_keeps_its_origin() -> None:
     assert submitted.assessment_head_sha == "head-b"
 
 
-def test_ordinary_review_rejects_sibling_reusing_retained_identity_after_restart(tmp_path) -> None:
+def test_ordinary_review_separates_sibling_reusing_retained_identity_after_restart(tmp_path) -> None:
     requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct across paraphrases.")
     context = AdversarialValidationContext(
         pr_title="Stable observation identity",
@@ -273,17 +281,17 @@ def test_ordinary_review_rejects_sibling_reusing_retained_identity_after_restart
             return_value=_response([sibling], requirement.requirement_id),
         ),
     ):
-        rejected = run_adversarial_validation(
+        separated = run_adversarial_validation(
             "owner/repo",
             {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
             AutomationConfig(),
             backend_manager=second_manager,
             session_registry=ReviewerSessionRegistry(path),
         )
-    assert rejected.result == "ERROR"
-    assert rejected.diagnostic_category == "requirement_observation_admission_failed"
-    assert "does not preserve its retained canonical scope" in rejected.diagnostic_reason
-    assert all(observation.scope != sibling["scope"] for session in ReviewerSessionRegistry(path).sessions_for_pr("owner/repo", 3039) for observation in session.requirement_observations)
+    sibling_id = _observation_identity(requirement.requirement_id, sibling["scope"])
+    assert separated.result == "PASS"
+    assert separated.requirement_observations[0].observation_id == sibling_id
+    assert separated.requirement_observations[0].scope_anchor == sibling["scope"]
 
     paraphrase = {
         **original,
@@ -315,6 +323,34 @@ def test_ordinary_review_rejects_sibling_reusing_retained_identity_after_restart
     assert accepted.requirement_observations[0].observation_id == retained_id
     assert accepted.requirement_observations[0].scope == original_scope
     assert accepted.requirement_observations[0].scope_description == "post-publication recovery"
+
+    final_manager = MagicMock()
+    final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")
+    final_manager._last_session_id = "provider-d"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-d"),
+        ),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([], requirement.requirement_id),
+        ) as final_invoke,
+    ):
+        final = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-d"}, "base": {"sha": "base-d"}},
+            AutomationConfig(),
+            backend_manager=final_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    prompt = final_invoke.call_args.args[0]
+    assert final.result == "PASS"
+    assert retained_id in prompt
+    assert sibling_id in prompt
+    assert "publication restart passed" in prompt
+    assert "reservation restart passed" in prompt
+    assert "post-publication recovery" in prompt
 
 
 def test_registry_reloads_progress_across_provider_transports(tmp_path) -> None:
@@ -628,14 +664,16 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
 def test_inconclusive_ordinary_review_retains_partial_progress_after_restart(tmp_path) -> None:
     requirement = IssueRequirement("#3039/REQ-003", "Persist accepted observations.")
     context = AdversarialValidationContext(
-        pr_title="Partial progress", pr_diff="diff --git a/a.py b/a.py\n+change",
-        all_changed_files=["a.py"], issue_context="Issue #3039",
-        issue_requirements=[requirement], requirement_manifest_mode="explicit",
-        validation_snapshot="snapshot", requirement_manifest_identity="manifest",
+        pr_title="Partial progress",
+        pr_diff="diff --git a/a.py b/a.py\n+change",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot",
+        requirement_manifest_identity="manifest",
     )
-    observation = {"requirement_id": requirement.requirement_id, "requirement_text": requirement.text,
-                   "scope": "reservation recovery", "outcome": "PARTIAL", "evidence": "reservation persisted",
-                   "evidence_source": "trace-a", "remaining_question": "Does offer recover?"}
+    observation = {"requirement_id": requirement.requirement_id, "requirement_text": requirement.text, "scope": "reservation recovery", "outcome": "PARTIAL", "evidence": "reservation persisted", "evidence_source": "trace-a", "remaining_question": "Does offer recover?"}
     response = json.loads(_response([observation]))
     response["result"] = "INCONCLUSIVE"
     response["requirement_coverage"][0]["status"] = "UNVERIFIED"

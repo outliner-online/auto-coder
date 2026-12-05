@@ -473,6 +473,7 @@ def _bind_requirement_observations(
     retained_by_identity: dict[tuple[str, str], list[RequirementObservation]] = {}
     for entry in retained_observations:
         retained_by_identity.setdefault((entry.requirement_id, entry.observation_id), []).append(entry)
+    admitted_identities: set[tuple[str, str]] = set()
     for observation in observations:
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
@@ -488,8 +489,29 @@ def _bind_requirement_observations(
         if len(origins) > 1:
             return f"observation {observation.observation_id} has ambiguous evidence origin"
         retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
+        if retained is not None and observation.scope != retained.scope:
+            # The submitted retained ID belongs to another canonical boundary.
+            # Admit the reported sibling as a new observation instead of
+            # attaching its evidence to the retained observation. A copied old
+            # anchor cannot control the new sibling's identity.
+            retained_anchor = retained.scope_anchor or retained.scope
+            if scope_anchor == retained_anchor:
+                scope_anchor = observation.scope
+                observation.scope_anchor = scope_anchor
+            derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
+            observation.observation_id = derived_identity
+            matches = retained_by_identity.get((observation.requirement_id, derived_identity), [])
+            evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
+            origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
+            if len(origins) > 1:
+                return f"observation {observation.observation_id} has ambiguous evidence origin"
+            retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
         if observation.observation_id != derived_identity and retained is None:
             return f"observation {observation.observation_id} is neither scope-derived nor a retained identity for {observation.requirement_id}"
+        admitted_identity = (observation.requirement_id, observation.observation_id)
+        if admitted_identity in admitted_identities:
+            return f"observation {observation.observation_id} resolves to a duplicate canonical boundary"
+        admitted_identities.add(admitted_identity)
         if retained is not None:
             retained_anchor = retained.scope_anchor or retained.scope
             if scope_anchor != retained_anchor:

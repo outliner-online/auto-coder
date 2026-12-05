@@ -14,9 +14,10 @@ scope anchor. Later reviews copy the retained identity, anchor, and canonical
 scope exactly. They may provide a current human-readable `scope_description` to
 paraphrase that boundary without changing its identity. Because the canonical
 scope is immutable, a sibling boundary cannot borrow the identity by copying the
-anchor and relabeling the scope. An identity that is neither derived from the
-submitted new anchor nor present in the retained record is rejected during
-admission.
+anchor and relabeling the scope. The controller admits that sibling under a new
+scope-derived identity, keeping both evidence records distinguishable. An
+identity that is neither derived from the submitted new anchor nor present in the
+retained record is rejected during admission.
 
 When an accepted review carries prior evidence to different inputs, the retained
 execution remains bound to its original head, base, contract, and validation
