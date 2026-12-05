@@ -90,6 +90,43 @@ def test_invalid_contracts_expose_no_success_or_partial_manifest(tmp_path: Path)
         assert result.cause == "invalid_contract"
 
 
+def test_fenced_example_never_supplies_or_terminates_requirements(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    example_only_text = """## Examples
+```markdown
+## Requirements
+REQ-001: Example only.
+## Implementation notes
+```
+"""
+    example_only_commit = commit_spec(repository, example_only_text, "example only")
+
+    example_only = read_specification_artifact(repository, "owner/project", reference(example_only_commit))
+    assert isinstance(example_only, SpecificationArtifactFailure)
+    assert example_only.cause == "invalid_contract"
+
+    real_contract_text = """## Requirements
+REQ-001: Real first.
+REQ-002: Real second.
+
+## Examples
+```markdown
+## Requirements
+REQ-999: Example only.
+## Implementation notes
+```
+"""
+    real_contract_commit = commit_spec(repository, real_contract_text, "real contract and example")
+
+    real_contract = read_specification_artifact(repository, "owner/project", reference(real_contract_commit))
+    assert isinstance(real_contract, SpecificationArtifactSuccess)
+    assert real_contract.text == real_contract_text
+    assert [(entry.requirement_id, entry.text) for entry in real_contract.manifest.requirements] == [
+        ("REQ-001", "Real first."),
+        ("REQ-002", "Real second."),
+    ]
+
+
 def test_non_document_tree_entry_is_rejected(tmp_path: Path):
     repository = make_repository(tmp_path / "repository")
     (repository / "specs").mkdir()

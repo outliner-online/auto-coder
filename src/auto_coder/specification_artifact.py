@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from markdown_it import MarkdownIt
+
 from .requirement_contract import NormativeIssueManifest, build_normative_issue_manifest
 
 _FULL_COMMIT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-_REQUIREMENTS_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+Requirements\s*#*\s*$")
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,25 @@ def _git(repository_path: Path, *arguments: str) -> subprocess.CompletedProcess[
     return subprocess.run(["git", *arguments], cwd=repository_path, capture_output=True, check=False)
 
 
+def _artifact_contract_body(text: str) -> str | None:
+    """Isolate one real ATX Requirements section using Markdown boundaries."""
+    tokens = MarkdownIt("commonmark").parse(text)
+    headings: list[tuple[int, int, str, str]] = []
+    for index, token in enumerate(tokens):
+        if token.type != "heading_open" or token.map is None:
+            continue
+        content = tokens[index + 1].content if index + 1 < len(tokens) and tokens[index + 1].type == "inline" else ""
+        headings.append((token.map[0], token.map[1], token.markup, content))
+
+    requirements = [heading for heading in headings if heading[2].startswith("#") and heading[3] == "Requirements"]
+    if len(requirements) != 1:
+        return None
+    requirement_heading = requirements[0]
+    end = next((heading[0] for heading in headings if heading[0] > requirement_heading[0]), len(text.splitlines()))
+    lines = text.splitlines(keepends=True)
+    return "## Requirements\n" + "".join(lines[requirement_heading[1] : end])
+
+
 def read_specification_artifact(repository_path: Path, target_repository: str, reference: SpecificationArtifactReference) -> SpecificationArtifactResult:
     """Read and validate ``reference`` without consulting the checkout or another revision."""
     try:
@@ -121,9 +141,10 @@ def read_specification_artifact(repository_path: Path, target_repository: str, r
     if "\0" in text:
         return _failure(reference, "artifact_not_document", "artifact contains non-text bytes")
 
-    if sum(1 for line in text.splitlines() if _REQUIREMENTS_HEADING.fullmatch(line)) != 1:
+    contract_body = _artifact_contract_body(text)
+    if contract_body is None:
         return _failure(reference, "invalid_contract", "artifact must contain exactly one explicit Requirements section")
-    manifest = build_normative_issue_manifest(reference.issue_number, "", text)
+    manifest = build_normative_issue_manifest(reference.issue_number, "", contract_body)
     if not manifest.explicit_contract_valid:
         return _failure(reference, "invalid_contract", manifest.error or "artifact has no usable requirements")
     return SpecificationArtifactSuccess(reference=reference, text=text, manifest=manifest)
