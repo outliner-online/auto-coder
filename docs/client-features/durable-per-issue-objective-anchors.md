@@ -11,8 +11,10 @@ The first valid individual baseline takes precedence for legacy migration;
 otherwise the first admitted current snapshot wins atomically.
 New readiness submissions with an identified GitHub revision are captured from
 the readiness-label webhook at intake, before the asynchronous invalidation
-handoff or validation work is scheduled. A later dispatch snapshot is never
-promoted to submission evidence. Once readiness intake has identified a new
+handoff or validation work is scheduled. The signed delivery must identify the
+allowlisted Issue author as both the Issue owner and the actor applying readiness;
+a collaborator's label change remains pending rather than confirming the current
+body. A later dispatch snapshot is never promoted to submission evidence. Once readiness intake has identified a new
 submission, missing member evidence (including a child without its own confirmed
 revision) defers for owner confirmation; pre-intake legacy work retains the
 existing first-valid-baseline migration only when its durable history positively
@@ -24,6 +26,10 @@ be mistaken for the submitted purpose. Replaying the same submission is
 idempotent. Conflicting attributable submissions stop before drafting and ask
 for the exact owner decision; a confirmed replacement also records its fresh
 preflight, user-decision identity, and complete predecessor anchor.
+An owner applying readiness to a changed, identified revision is the supported
+replacement decision: its delivery identity and revision-bound preflight are
+persisted together. Replays are idempotent only while that decision remains
+current; an older decision cannot replace a subsequently confirmed purpose.
 Anchored text and explicit legacy absence survive edits, relationship changes,
 concurrent review work, and restart. Individual and decomposition prompts receive
 the immutable original state separately from the current structural extraction,

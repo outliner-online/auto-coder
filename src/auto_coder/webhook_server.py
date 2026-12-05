@@ -89,6 +89,25 @@ def _is_reviewer_app_findings_echo(engine: AutomationEngine, event_type: Optiona
     return bool(identity.matches_login(login))
 
 
+def _objective_submitter_identity(engine: AutomationEngine, payload: Dict[str, Any]) -> Optional[str]:
+    """Return verified Issue-owner identity for a readiness submission."""
+    issue = payload.get("issue")
+    sender = payload.get("sender")
+    if not isinstance(issue, dict):
+        return None
+    issue_user = issue.get("user")
+    if not isinstance(sender, Mapping) or not isinstance(issue_user, Mapping):
+        return None
+    sender_id = sender.get("id")
+    owner_id = issue_user.get("id")
+    sender_login = sender.get("login")
+    if not isinstance(sender_id, int) or isinstance(sender_id, bool) or sender_id != owner_id or not isinstance(sender_login, str) or not sender_login:
+        return None
+    if not engine._is_issue_author_allowed(issue):
+        return None
+    return f"issue-owner:{sender_id}:{sender_login}"
+
+
 class SentryWebhookPayload(BaseModel):
     message: Optional[str] = None
     project_name: Optional[str] = None
@@ -294,13 +313,20 @@ async def process_github_payload(
     changed_label = payload.get("label")
     readiness_submission = event_type == "issues" and action == "labeled" and isinstance(changed_label, Mapping) and changed_label.get("name") == "implementation-ready"
     submitted_issue = payload.get("issue")
-    if readiness_submission and isinstance(submitted_issue, dict):
+    submitter_identity = _objective_submitter_identity(engine, payload) if readiness_submission else None
+    if readiness_submission and isinstance(submitted_issue, dict) and submitter_identity is not None:
+        issue_id = submitted_issue.get("id")
+        updated_at = submitted_issue.get("updated_at")
+        preflight_identity = f"objective-preflight:issue-id={issue_id}:updated-at={updated_at}"
+        decision_identity = f"github-webhook:{delivery_id}:{submitter_identity}:objective-confirmation"
         try:
             await asyncio.to_thread(
                 engine.capture_confirmed_issue_objective,
                 repo_name,
                 submitted_issue,
-                f"github-webhook:{delivery_id}:issues:labeled:implementation-ready",
+                f"github-webhook:{delivery_id}:issues:labeled:implementation-ready:{submitter_identity}",
+                decision_identity=decision_identity,
+                preflight_identity=preflight_identity,
             )
         except (OSError, ValueError) as exc:
             logger.error("Failed confirmed Objective intake repository={} delivery={}: {}", repo_name, delivery_id, exc)

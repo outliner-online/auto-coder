@@ -132,7 +132,7 @@ from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
-from .objective_evidence import submission_source_identity
+from .objective_evidence import extract_objective, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
@@ -2333,17 +2333,32 @@ class AutomationEngine:
         repo_name: str,
         snapshot: Dict[str, Any],
         submission_identity: str,
+        *,
+        decision_identity: Optional[str] = None,
+        preflight_identity: Optional[str] = None,
     ) -> None:
         """Capture the identified owner-approved revision at readiness intake."""
         number = snapshot.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
             raise ValueError("Objective submission is missing its Issue number")
         source = submission_source_identity(snapshot, submission_identity)
-        self._get_specification_validator(repo_name).objective_store.capture_submission(
-            number,
-            str(snapshot.get("body") or ""),
-            source,
-        )
+        store = self._get_specification_validator(repo_name).objective_store
+        body = str(snapshot.get("body") or "")
+        submitted = extract_objective(body)
+        original = store.confirmed_original_text(number)
+        if original is not None and submitted.text != original:
+            if not decision_identity or not preflight_identity or submitted.status != "PRESENT":
+                store.capture_submission(number, body, source)
+            else:
+                store.confirm_replacement(
+                    number,
+                    body,
+                    source,
+                    decision_identity=decision_identity,
+                    preflight_identity=preflight_identity,
+                )
+        else:
+            store.capture_submission(number, body, source)
 
     def require_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> None:
         """Require intake evidence without treating a later dispatch read as submission."""

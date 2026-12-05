@@ -258,6 +258,7 @@ def test_real_readiness_intake_survives_edit_restart_and_refuses_unconfirmed_chi
         "created_at": "2026-12-04T10:00:00Z",
         "updated_at": "2026-12-04T12:00:00Z",
         "labels": [{"name": "implementation-ready"}],
+        "user": {"id": 7001, "login": "issue-owner"},
     }
     first_engine = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
     with patch("auto_coder.webhook_server.init_dashboard"):
@@ -270,6 +271,7 @@ def test_real_readiness_intake_survives_edit_restart_and_refuses_unconfirmed_chi
                 "issue": submitted,
                 "label": {"name": "implementation-ready"},
                 "repository": {"full_name": "owner/repo"},
+                "sender": {"id": 7001, "login": "issue-owner"},
             },
             headers={"X-GitHub-Event": "issues", "X-GitHub-Delivery": "ready-83"},
         )
@@ -291,7 +293,7 @@ def test_real_readiness_intake_survives_edit_restart_and_refuses_unconfirmed_chi
     )
     assert anchor.original_text == "Revision A"
     assert anchor.current.text == "Revision B"
-    assert anchor.source_identity == ("github-webhook:ready-83:issues:labeled:implementation-ready:" "issue-id=8300:updated-at=2026-12-04T12:00:00Z")
+    assert anchor.source_identity == ("github-webhook:ready-83:issues:labeled:implementation-ready:issue-owner:7001:issue-owner:" "issue-id=8300:updated-at=2026-12-04T12:00:00Z")
 
     draft_calls = []
     restarted._is_issue_author_allowed = MagicMock(return_value=True)
@@ -336,6 +338,7 @@ def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, 
         "created_at": "2026-12-04T10:00:00Z",
         "updated_at": "2026-12-04T12:00:00Z",
         "labels": [{"name": "implementation-ready"}],
+        "user": {"id": 7001, "login": "issue-owner"},
     }
     github = GitHubClient("test-token")
     engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
@@ -351,6 +354,7 @@ def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, 
                     "issue": submitted,
                     "label": {"name": "implementation-ready"},
                     "repository": {"full_name": "owner/repo"},
+                    "sender": {"id": 7001, "login": "issue-owner"},
                 },
                 headers={"X-GitHub-Event": "issues", "X-GitHub-Delivery": "ready-85"},
             )
@@ -412,3 +416,53 @@ def test_conflicting_submission_waits_for_owner_and_replacement_keeps_linkage(tm
         )
         == replacement
     )
+
+
+def test_owner_readiness_confirmation_replaces_after_restart_and_rejects_stale_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+
+    def submit(engine, objective, updated_at, delivery):
+        issue_snapshot = {
+            "id": 8700,
+            "number": 87,
+            "title": "Owner-confirmed scope",
+            "body": body(objective),
+            "state": "open",
+            "created_at": "2026-12-04T10:00:00Z",
+            "updated_at": updated_at,
+            "labels": [{"name": "implementation-ready"}],
+            "user": {"id": 7001, "login": "issue-owner"},
+        }
+        with patch("auto_coder.webhook_server.init_dashboard"):
+            app = create_app(engine, "owner/repo")
+        with TestClient(app) as client:
+            return client.post(
+                "/hooks/github",
+                json={
+                    "action": "labeled",
+                    "issue": issue_snapshot,
+                    "label": {"name": "implementation-ready"},
+                    "repository": {"full_name": "owner/repo"},
+                    "sender": {"id": 7001, "login": "issue-owner"},
+                },
+                headers={"X-GitHub-Event": "issues", "X-GitHub-Delivery": delivery},
+            )
+
+    first_engine = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
+    assert submit(first_engine, "Revision A", "2026-12-04T12:00:00Z", "ready-87-a").status_code == 200
+    first_store = first_engine._get_specification_validator("owner/repo").objective_store
+    with pytest.raises(ObjectiveEvidenceConflict):
+        first_store.capture_submission(87, body("Revision B"), "attributable-source:pending-conflict")
+
+    restarted = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
+    assert submit(restarted, "Revision B", "2026-12-04T12:10:00Z", "ready-87-b").status_code == 200
+    store = restarted._get_specification_validator("owner/repo").objective_store
+    assert store.require_confirmed_submission(87, body("Revision B")).original_text == "Revision B"
+    assert submit(restarted, "Revision C", "2026-12-04T12:20:00Z", "ready-87-c").status_code == 200
+
+    stale = submit(restarted, "Revision B", "2026-12-04T12:10:00Z", "ready-87-b")
+    assert stale.status_code == 503
+    confirmed = store.require_confirmed_submission(87, body("Revision C"))
+    assert confirmed.original_text == "Revision C"
+    assert confirmed.source_identity.startswith("github-webhook:ready-87-c:")

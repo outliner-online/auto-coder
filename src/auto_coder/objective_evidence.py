@@ -285,6 +285,20 @@ class ObjectiveAnchorStore:
                 raise ValueError(f"Invalid Objective submission sources for Issue #{issue_number}")
             return bool(sources)
 
+    def confirmed_original_text(self, issue_number: int) -> Optional[str]:
+        """Return confirmed text without treating pending conflicts as decisions."""
+        with self._locked():
+            raw = self._read().get(str(issue_number))
+            if not isinstance(raw, dict):
+                return None
+            saved = raw.get("objective_anchor")
+            if not isinstance(saved, dict) or not saved.get("submission_sources"):
+                return None
+            original = saved.get("original_text")
+            if not isinstance(original, str):
+                raise ValueError(f"Invalid confirmed Objective submission for Issue #{issue_number}")
+            return original
+
     def is_legacy_migration_eligible(self, issue_number: int) -> bool:
         """Return whether durable pre-intake evidence permits legacy migration."""
         with self._locked():
@@ -333,6 +347,9 @@ class ObjectiveAnchorStore:
                 if isinstance(existing, dict) and existing.get("decision_identity") == decision_identity:
                     if existing.get("original_text") != submitted.text or existing.get("source_identity") != source_identity or existing.get("preflight_identity") != preflight_identity:
                         raise ObjectiveEvidenceConflict("A user decision identity cannot authorize two Objective replacements")
+                    current = raw["objective_anchor"]
+                    if not isinstance(current, dict) or current.get("decision_identity") != decision_identity:
+                        raise ObjectiveEvidenceConflict("A stale Objective decision cannot replace the current purpose")
                     raw["objective_anchor"] = existing
                     state[key] = raw
                     self._write(state)
