@@ -494,6 +494,8 @@ def _bind_requirement_observations(
             retained_anchor = retained.scope_anchor or retained.scope
             if scope_anchor != retained_anchor:
                 return f"observation {observation.observation_id} does not preserve its retained scope anchor"
+            if observation.scope != retained.scope and not observation.scope_equivalence_basis:
+                return f"observation {observation.observation_id} requires a current scope-equivalence basis"
             reuses_evidence = bool(observation.evidence_source) and observation.evidence_source == retained.evidence_source
             inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
             if reuses_evidence and inputs_changed:
@@ -2155,6 +2157,7 @@ def parse_adversarial_validation_response(
                     requirement_text = str(item.get("requirement_text", "")).strip()
                     scope = str(item.get("scope", "")).strip()
                     scope_anchor = str(item.get("scope_anchor", "")).strip() or scope
+                    scope_equivalence_basis = str(item.get("scope_equivalence_basis", "")).strip()
                     outcome = str(item.get("outcome", "")).strip().upper()
                     evidence = str(item.get("evidence", "")).strip()
                     evidence_source = str(item.get("evidence_source", "")).strip()
@@ -2183,6 +2186,7 @@ def parse_adversarial_validation_response(
                             requirement_text=requirement_text,
                             scope=scope,
                             scope_anchor=scope_anchor,
+                            scope_equivalence_basis=scope_equivalence_basis,
                             outcome=outcome,
                             evidence=evidence,
                             evidence_source=evidence_source,

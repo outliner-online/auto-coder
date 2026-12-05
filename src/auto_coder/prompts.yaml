@@ -1077,6 +1077,7 @@ pr:
           "requirement_text": "<exact complete authoritative Requirement text>",
           "scope": "<human-readable distinguishable behavior boundary, subcondition, or invariant>",
           "scope_anchor": "<for a new observation, a stable exact clause/boundary anchor; for a retained observation, copy its exact scope_anchor even when paraphrasing scope>",
+          "scope_equivalence_basis": "<required when a retained scope is reworded: current evidence that the new wording denotes the same boundary rather than a sibling subcondition>",
           "outcome": "ESTABLISHED" | "PARTIAL" | "UNINSPECTED" | "UNDECIDED" | "VIOLATED",
           "evidence": "<specific scoped evidence; required except for UNINSPECTED>",
           "evidence_source": "<code, test, execution, or other provenance; required except for UNINSPECTED>",

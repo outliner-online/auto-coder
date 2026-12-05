@@ -67,6 +67,7 @@ def test_retained_observation_identity_survives_scope_paraphrase() -> None:
         "requirement_text": "Persist accepted observations.",
         "scope": "between publication and settlement, recovery succeeds",
         "scope_anchor": original_scope,
+        "scope_equivalence_basis": "Both wordings describe recovery after publication and before settlement.",
         "outcome": "ESTABLISHED",
         "evidence": "the publication restart test passed",
         "evidence_source": "tests/test_recovery.py::test_publication_restart",
@@ -112,7 +113,26 @@ def test_retained_identity_rejects_sibling_scope_and_unjustified_carry_forward()
         == f"observation {retained.observation_id} does not preserve its retained scope anchor"
     )
 
-    unjustified = replace(retained, scope="post-publication recovery")
+    copied_anchor = replace(retained, scope="recovery after reservation")
+    assert (
+        _bind_requirement_observations(
+            [copied_anchor],
+            [requirement],
+            [retained],
+            head_sha="head-a",
+            base_sha="base-a",
+            validation_snapshot="snapshot-a",
+            manifest_identity="manifest-a",
+            provenance="review-b",
+        )
+        == f"observation {retained.observation_id} requires a current scope-equivalence basis"
+    )
+
+    unjustified = replace(
+        retained,
+        scope="post-publication recovery",
+        scope_equivalence_basis="Both wordings identify recovery after publication.",
+    )
     assert (
         _bind_requirement_observations(
             [unjustified],
@@ -230,7 +250,9 @@ def test_ordinary_review_rejects_sibling_reusing_retained_identity_after_restart
         **original,
         "observation_id": retained_id,
         "scope": "recovery after reservation before offer",
-        "scope_anchor": "reservation recovery",
+        # Copying the retained controller anchor must not be sufficient to
+        # relabel a different sibling boundary with the retained identity.
+        "scope_anchor": original_scope,
         "evidence": "reservation restart passed",
         "evidence_source": "test_reservation_restart@head-b",
     }
@@ -256,13 +278,14 @@ def test_ordinary_review_rejects_sibling_reusing_retained_identity_after_restart
         )
     assert rejected.result == "ERROR"
     assert rejected.diagnostic_category == "requirement_observation_admission_failed"
-    assert "does not preserve its retained scope anchor" in rejected.diagnostic_reason
+    assert "requires a current scope-equivalence basis" in rejected.diagnostic_reason
     assert all(observation.scope != sibling["scope"] for session in ReviewerSessionRegistry(path).sessions_for_pr("owner/repo", 3039) for observation in session.requirement_observations)
 
     paraphrase = {
         **original,
         "observation_id": retained_id,
         "scope": "post-publication recovery",
+        "scope_equivalence_basis": "Both wordings describe recovery immediately after publication.",
         "carry_forward_basis": "the current diff, tests, runtime configuration, and shared ordering do not affect publication recovery",
     }
     third_manager = MagicMock()
@@ -507,6 +530,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
             "observation_id": _observation_identity(requirement.requirement_id, first_observations[0]["scope"]),
             "scope": "recovery in the unchanged publication-to-settlement boundary",
             "scope_anchor": first_observations[0]["scope"],
+            "scope_equivalence_basis": "Both wordings identify the unchanged publication boundary.",
             "evidence": "the publication restart succeeded",
             "carry_forward_basis": "the current diff and shared runtime ordering do not affect publication recovery",
         },
@@ -515,6 +539,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
             "observation_id": _observation_identity(requirement.requirement_id, first_observations[1]["scope"]),
             "scope": "recovery after reservation but before the offer",
             "scope_anchor": first_observations[1]["scope"],
+            "scope_equivalence_basis": "Both wordings identify the reservation-to-offer boundary.",
             "outcome": "VIOLATED",
             "evidence": "offer recovery lost the reservation",
             "evidence_source": "trace-offer@head-b",

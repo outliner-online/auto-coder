@@ -19,6 +19,7 @@ class RequirementObservation:
     requirement_text: str = ""
     scope: str = ""
     scope_anchor: str = ""
+    scope_equivalence_basis: str = ""
     outcome: str = "UNINSPECTED"
     evidence: str = ""
     evidence_source: str = ""

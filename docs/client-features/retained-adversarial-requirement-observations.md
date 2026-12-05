@@ -11,9 +11,10 @@ transports.
 The controller derives the identity of a newly reported boundary from its stable
 scope anchor. Later reviews copy both that anchor and the retained identity, so
 clarifying or paraphrasing the human-readable scope does not create a second
-observation, while a sibling boundary cannot borrow the identity. An identity
-that is neither derived from the submitted new anchor nor present in the retained
-record is rejected during admission.
+observation. A reworded retained scope also supplies a current equivalence basis;
+copying an identity and anchor alone cannot silently relabel a sibling boundary.
+An identity that is neither derived from the submitted new anchor nor present in
+the retained record is rejected during admission.
 
 When an accepted review carries prior evidence to different inputs, the retained
 execution remains bound to its original head, base, contract, and validation
