@@ -29,6 +29,7 @@ def make_repository(path: Path) -> Path:
     git(path, "init", "-q")
     git(path, "config", "user.email", "tests@example.com")
     git(path, "config", "user.name", "Tests")
+    git(path, "remote", "add", "origin", "https://github.com/owner/project.git")
     return path
 
 
@@ -197,3 +198,44 @@ def test_tree_read_oserror_is_an_explicit_failure(tmp_path: Path, monkeypatch):
     assert isinstance(result, SpecificationArtifactFailure)
     assert result.cause == "read_failed"
     assert "tree read unavailable" in result.detail
+
+
+def test_rejects_local_repository_with_different_origin(tmp_path: Path):
+    repository = make_repository(tmp_path / "other")
+    git(repository, "remote", "set-url", "origin", "https://github.com/someone/else.git")
+    commit = commit_spec(repository, "## Requirements\nREQ-001: Other repository.\n", "contract")
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "repository_mismatch"
+
+
+def test_indented_code_cannot_supply_requirement(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    commit = commit_spec(repository, "## Requirements\n\n    REQ-001: Example only.\n", "code example")
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "invalid_contract"
+
+
+def test_rejects_noninteger_issue_number(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    (repository / "specs").mkdir()
+    (repository / "specs" / "17.5.md").write_text("## Requirements\nREQ-001: Real.\n")
+    git(repository, "add", "specs/17.5.md")
+    git(repository, "commit", "-m", "noninteger path")
+    commit = git(repository, "rev-parse", "HEAD")
+    result = read_specification_artifact(repository, "owner/project", reference(commit, issue_number=17.5, path="specs/17.5.md"))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "invalid_reference"
+
+
+def test_setext_requirements_heading_is_a_section(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    commit = commit_spec(repository, "Requirements\n------------\nREQ-001: Real.\n", "setext heading")
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactSuccess)
+    assert [(item.requirement_id, item.text) for item in result.manifest.requirements] == [("REQ-001", "Real.")]
+    commit = commit_spec(repository, "## Requirements\nREQ-001: First.\n\nRequirements\n------------\nREQ-002: Second.\n", "ambiguous")
+    result = read_specification_artifact(repository, "owner/project", reference(commit))
+    assert isinstance(result, SpecificationArtifactFailure)
+    assert result.cause == "invalid_contract"

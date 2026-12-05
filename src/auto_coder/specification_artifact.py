@@ -10,6 +10,7 @@ from typing import Literal
 
 from markdown_it import MarkdownIt
 
+from .git_info import parse_github_repo_from_url
 from .requirement_contract import NormativeIssueManifest, build_normative_issue_manifest
 
 _FULL_COMMIT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -60,7 +61,7 @@ SpecificationArtifactResult = SpecificationArtifactSuccess | SpecificationArtifa
 
 def canonical_specification_path(issue_number: int) -> str:
     """Return the only artifact path admitted for a positive Issue number."""
-    if isinstance(issue_number, bool) or issue_number <= 0:
+    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
         raise ValueError("issue number must be a positive integer")
     return f"specs/{issue_number}.md"
 
@@ -78,7 +79,7 @@ def _git(repository_path: Path, *arguments: str) -> subprocess.CompletedProcess[
 
 
 def _artifact_contract_body(text: str) -> str | None:
-    """Isolate one real ATX Requirements section using Markdown boundaries."""
+    """Isolate one real Requirements section using Markdown boundaries."""
     tokens = MarkdownIt("commonmark").parse(text)
     headings: list[tuple[int, int, str, str]] = []
     for index, token in enumerate(tokens):
@@ -87,12 +88,16 @@ def _artifact_contract_body(text: str) -> str | None:
         content = tokens[index + 1].content if index + 1 < len(tokens) and tokens[index + 1].type == "inline" else ""
         headings.append((token.map[0], token.map[1], token.markup, content))
 
-    requirements = [heading for heading in headings if heading[2].startswith("#") and heading[3] == "Requirements"]
+    requirements = [heading for heading in headings if heading[3] == "Requirements"]
     if len(requirements) != 1:
         return None
     requirement_heading = requirements[0]
     end = next((heading[0] for heading in headings if heading[0] > requirement_heading[0]), len(text.splitlines()))
     lines = text.splitlines(keepends=True)
+    for token in tokens:
+        if token.type in {"code_block", "fence"} and token.level == 0 and token.map:
+            for line in range(token.map[0], token.map[1]):
+                lines[line] = "\n"
     section = "".join(lines[requirement_heading[1] : end])
     # Comments cannot supply normative entries.
     section = re.sub(r"<!--.*?(?:-->|\Z)", "", section, flags=re.DOTALL)
@@ -120,6 +125,11 @@ def read_specification_artifact(repository_path: Path, target_repository: str, r
     if available.returncode != 0 or available.stdout.strip() != b"true":
         detail = available.stderr.decode(errors="replace").strip() or "path is not an available Git repository"
         return _failure(reference, "repository_unavailable", detail)
+
+    origin = _git(repository_path, "remote", "get-url", "origin")
+    origin_name = parse_github_repo_from_url(origin.stdout.decode("utf-8", errors="replace").strip()) if origin.returncode == 0 else None
+    if origin_name is None or origin_name.lower() != target_repository.lower():
+        return _failure(reference, "repository_mismatch", "checkout origin does not match the target repository")
 
     commit = _git(repository_path, "rev-parse", "--verify", f"{reference.commit}^{{commit}}")
     if commit.returncode != 0 or commit.stdout.decode("ascii", errors="replace").strip() != reference.commit:
