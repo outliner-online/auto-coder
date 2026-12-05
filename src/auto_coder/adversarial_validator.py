@@ -5438,7 +5438,7 @@ def run_adversarial_validation(
     if used_backend:
         incomplete_lifecycle_diagnostics = {"incomplete_evidence_coverage", "incomplete_requirement_coverage"}
         lifecycle_completed = result.result in {"PASS", "NEEDS_FIX", "NEEDS_TESTS"} and result.diagnostic_category not in incomplete_lifecycle_diagnostics
-        accepted_observations = result.requirement_observations if lifecycle_completed else []
+        accepted_observations = result.requirement_observations if result.result in {"PASS", "NEEDS_FIX", "NEEDS_TESTS", "INCONCLUSIVE"} and not verification_terminal and not result.is_exhausted else []
         # A proven exact-thread closure is authoritative for that gap even
         # when an unrelated gate (for example change provenance) keeps the
         # overall verdict inconclusive. Persist the semantic transition before

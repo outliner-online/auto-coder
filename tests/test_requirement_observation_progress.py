@@ -623,3 +623,37 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
     assert '"assessment_head_sha": "head-b"' in prompt
     assert '"assessment_validation_snapshot": "snapshot-b"' in prompt
     assert '"assessment_requirement_manifest_identity": "manifest-a"' in prompt
+
+
+def test_inconclusive_ordinary_review_retains_partial_progress_after_restart(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-003", "Persist accepted observations.")
+    context = AdversarialValidationContext(
+        pr_title="Partial progress", pr_diff="diff --git a/a.py b/a.py\n+change",
+        all_changed_files=["a.py"], issue_context="Issue #3039",
+        issue_requirements=[requirement], requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot", requirement_manifest_identity="manifest",
+    )
+    observation = {"requirement_id": requirement.requirement_id, "requirement_text": requirement.text,
+                   "scope": "reservation recovery", "outcome": "PARTIAL", "evidence": "reservation persisted",
+                   "evidence_source": "trace-a", "remaining_question": "Does offer recover?"}
+    response = json.loads(_response([observation]))
+    response["result"] = "INCONCLUSIVE"
+    response["requirement_coverage"][0]["status"] = "UNVERIFIED"
+    response["decision_critical_evidence_gaps"] = [{"requirement_id": requirement.requirement_id, "evidence_needed": "Offer recovery trace", "recovery_attempts": ["Trace unavailable"]}]
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("first", "codex", "model")
+    manager._last_session_id = "provider"
+    path = tmp_path / "sessions.json"
+    pr = {"number": 12, "head": {"sha": "head"}, "base": {"sha": "base"}}
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(response)):
+        result = run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=ReviewerSessionRegistry(path))
+    assert result.result == "INCONCLUSIVE"
+    next_manager = MagicMock()
+    next_manager.get_current_backend_identity.return_value = ("second", "codex", "model")
+    next_manager._last_session_id = "other"
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([])) as invoke:
+        run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=next_manager, session_registry=ReviewerSessionRegistry(path))
+    prompt = invoke.call_args.args[0]
+    assert "reservation persisted" in prompt
+    assert "Does offer recover?" in prompt
+    assert '"observed_head_sha": "head"' in prompt

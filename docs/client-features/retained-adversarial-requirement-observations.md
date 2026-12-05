@@ -6,7 +6,8 @@ its exact Requirement, a stable behavior boundary, its outcome, evidence source,
 originating head/base and specification snapshot, and any precise question that
 remains open. Provider conversation continuity is not required: the next ordinary
 review receives the durable PR-scoped projection assembled across reviewer
-transports.
+transports. Valid scoped progress from an inconclusive review is retained while
+the aggregate review remains inconclusive.
 
 The controller derives the identity of a newly reported boundary from its stable
 scope anchor. Later reviews copy the retained identity, anchor, and canonical
