@@ -11,8 +11,9 @@ the aggregate review remains inconclusive.
 
 The controller derives the identity of a newly reported boundary from its stable
 scope anchor. Later reviews copy the retained identity, anchor, and canonical
-scope exactly. They may provide a current human-readable `scope_description` to
-paraphrase that boundary without changing its identity. Because the canonical
+scope anchor exactly. Changed scope wording with that anchor is retained as the
+current human-readable `scope_description` without changing the canonical scope
+or identity. Because the canonical
 scope is immutable, a sibling boundary cannot borrow the identity by copying the
 anchor and relabeling the scope. The controller admits that sibling under a new
 scope-derived identity, keeping both evidence records distinguishable. An

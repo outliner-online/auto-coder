@@ -119,8 +119,7 @@ def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_
 
     copied_anchor = replace(
         retained,
-        scope="recovery after reservation",
-        scope_description="recovery after publication",
+        scope="post-publication recovery",
     )
     assert (
         _bind_requirement_observations(
@@ -135,10 +134,9 @@ def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_
         )
         is None
     )
-    assert copied_anchor.observation_id == _observation_identity(
-        requirement.requirement_id,
-        copied_anchor.scope,
-    )
+    assert copied_anchor.observation_id == retained.observation_id
+    assert copied_anchor.scope == retained.scope
+    assert copied_anchor.scope_description == "post-publication recovery"
 
     unjustified = replace(
         retained,
@@ -261,10 +259,7 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
         **original,
         "observation_id": retained_id,
         "scope": "recovery after reservation before offer",
-        # Copying the retained controller anchor must not be sufficient to
-        # relabel a different sibling boundary with the retained identity.
-        "scope_anchor": original_scope,
-        "scope_equivalence_basis": "This assertion must not authorize relabeling the canonical boundary.",
+        "scope_anchor": "reservation-to-offer recovery",
         "evidence": "reservation restart passed",
         "evidence_source": "test_reservation_restart@head-b",
     }
@@ -288,15 +283,16 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
             backend_manager=second_manager,
             session_registry=ReviewerSessionRegistry(path),
         )
-    sibling_id = _observation_identity(requirement.requirement_id, sibling["scope"])
+    sibling_id = _observation_identity(requirement.requirement_id, sibling["scope_anchor"])
     assert separated.result == "PASS"
     assert separated.requirement_observations[0].observation_id == sibling_id
-    assert separated.requirement_observations[0].scope_anchor == sibling["scope"]
+    assert separated.requirement_observations[0].scope_anchor == sibling["scope_anchor"]
 
     paraphrase = {
         **original,
         "observation_id": retained_id,
-        "scope_description": "post-publication recovery",
+        "scope": "post-publication recovery",
+        "scope_anchor": original_scope,
         "carry_forward_basis": "the current diff, tests, runtime configuration, and shared ordering do not affect publication recovery",
     }
     third_manager = MagicMock()
@@ -323,6 +319,37 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
     assert accepted.requirement_observations[0].observation_id == retained_id
     assert accepted.requirement_observations[0].scope == original_scope
     assert accepted.requirement_observations[0].scope_description == "post-publication recovery"
+
+    conflict = {
+        **original,
+        "observation_id": retained_id,
+        "outcome": "VIOLATED",
+        "evidence": "current publication trace contradicts the earlier successful execution",
+        "evidence_source": "trace_publication_failure@head-c",
+    }
+    conflict_manager = MagicMock()
+    conflict_manager.get_current_backend_identity.return_value = ("conflict", "codex", "strong")
+    conflict_manager._last_session_id = "provider-conflict"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([conflict], requirement.requirement_id),
+        ),
+    ):
+        conflicted = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=conflict_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert conflicted.result == "PASS"
+    assert conflicted.requirement_observations[0].observation_id == retained_id
+    assert conflicted.requirement_observations[0].outcome == "VIOLATED"
 
     final_manager = MagicMock()
     final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")
@@ -351,6 +378,9 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
     assert "publication restart passed" in prompt
     assert "reservation restart passed" in prompt
     assert "post-publication recovery" in prompt
+    assert "current publication trace contradicts the earlier successful execution" in prompt
+    assert '"outcome": "ESTABLISHED"' in prompt
+    assert '"outcome": "VIOLATED"' in prompt
 
 
 def test_registry_reloads_progress_across_provider_transports(tmp_path) -> None:
