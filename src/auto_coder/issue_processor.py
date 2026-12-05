@@ -1046,6 +1046,7 @@ def _dispatch_issue_candidates(
         specification_repository=config.SPECIFICATION_REPOSITORY,
         specification_branch=config.SPECIFICATION_TARGET_BRANCH,
         configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+        configured_ownership=config.SPECIFICATION_REPOSITORY_ASSIGNMENTS,
     )
     if admission.pair is None:
         diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"

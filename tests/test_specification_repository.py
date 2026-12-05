@@ -12,10 +12,12 @@ class RepositoryClient:
     def __init__(self) -> None:
         self.repositories = {
             "owner/app": {"id": 1, "full_name": "owner/app", "default_branch": "main"},
+            "other/app": {"id": 4, "full_name": "other/app", "default_branch": "main"},
             "owner/specs": {"id": 2, "full_name": "owner/specs", "default_branch": "trunk"},
+            "owner/specs-alias": {"id": 2, "full_name": "owner/specs", "default_branch": "trunk"},
             "other/specs": {"id": 3, "full_name": "other/specs", "default_branch": "next"},
         }
-        self.branches = {("owner/app", "main"), ("owner/specs", "trunk"), ("other/specs", "next")}
+        self.branches = {("owner/app", "main"), ("other/app", "main"), ("owner/specs", "trunk"), ("other/specs", "next")}
 
     def get_repository(self, name: str):
         return self.repositories[name]
@@ -82,6 +84,54 @@ def test_retry_attempt_recovers_active_issue_pair_after_configuration_change(tmp
     )
 
     assert retry == original
+
+
+def test_retry_recovers_pair_when_repository_name_casing_changes(tmp_path: Path) -> None:
+    store = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    admission = SpecificationRepositoryAdmission(RepositoryClient(), store)
+    original = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=45,
+        attempt_id="0",
+        specification_repository="owner/specs",
+    )
+
+    recovered = admission.admit(
+        implementation_repository="OWNER/APP",
+        implementation_branch="changed",
+        issue_number=45,
+        attempt_id="1",
+        specification_repository=None,
+    )
+
+    assert recovered == original
+
+
+def test_canonical_specification_alias_cannot_be_bound_to_another_implementation(tmp_path: Path) -> None:
+    admission = SpecificationRepositoryAdmission(RepositoryClient(), SpecificationPairStore(tmp_path / "bindings.sqlite3"))
+    configured_ownership = (("owner/app", "owner/specs-alias"), ("other/app", "owner/specs"))
+    first = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=46,
+        attempt_id="0",
+        specification_repository="owner/specs-alias",
+        configured_ownership=configured_ownership,
+    )
+    conflicting = admission.admit(
+        implementation_repository="other/app",
+        implementation_branch="main",
+        issue_number=47,
+        attempt_id="0",
+        specification_repository="owner/specs",
+        configured_ownership=configured_ownership,
+    )
+
+    assert not first.available
+    assert not conflicting.available
+    assert "assigned to both" in first.diagnostic
+    assert conflicting.diagnostic == first.diagnostic
 
 
 def test_same_issue_number_in_different_implementation_repositories_isolated(tmp_path: Path) -> None:
@@ -196,6 +246,27 @@ def test_configured_ordinary_entry_stops_before_dispatch_when_pair_unavailable(t
     assert result.result.outcome.value == "deferred"
     assert "unavailable" in result.result.diagnostic
     dispatch.assert_not_called()
+
+
+def test_production_admission_rejects_canonical_specification_alias_shared_by_two_repositories(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    (config_home / "config.toml").write_text(
+        '[repository."owner/app".specification]\nrepository = "owner/specs-alias"\n' '[repository."other/app".specification]\nrepository = "owner/specs"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    dispatch = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+    client = RepositoryClient()
+
+    _dispatch_issue_candidates("owner/app", {"number": 48}, AutomationConfig(repo_name="owner/app"), client, ["codex"])
+    conflicting = _dispatch_issue_candidates("other/app", {"number": 49}, AutomationConfig(repo_name="other/app"), client, ["codex"])
+
+    assert dispatch.call_count == 0
+    assert conflicting.result.outcome.value == "deferred"
+    assert "assigned to both" in conflicting.result.diagnostic
 
 
 def test_requirements_bearing_ordinary_entry_requires_configuration(tmp_path: Path, monkeypatch) -> None:

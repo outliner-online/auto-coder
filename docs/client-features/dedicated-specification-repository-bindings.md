@@ -26,6 +26,12 @@ immutable pair, so later configuration or default-branch changes affect only new
 Issues. Ordinary independently admitted pull requests do not pass through this
 Issue-only binding gate.
 
+Repository ownership is checked after GitHub resolves configured names to canonical
+names and stable repository IDs. Consequently, two different configured aliases for
+the same specification repository cannot assign it to different implementation
+repositories. Recorded implementation names are matched case-insensitively on
+restart and retry, so a casing-only variation cannot bypass the immutable binding.
+
 The verified pair is also delivered to the selected implementation consumer as
 explicit repository-and-branch identity. This handoff is identity evidence only:
 it does not establish contract adoption, PR ownership, publication permission,

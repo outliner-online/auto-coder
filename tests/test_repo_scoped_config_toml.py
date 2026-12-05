@@ -16,6 +16,7 @@ from auto_coder.llm_backend_config import (
     get_pr_allowlist_from_config,
     get_pr_review_allowlist_from_config,
     get_review_adjudicator_allowlist_from_config,
+    get_specification_repository_assignments_from_config,
     get_specification_repository_conflict_from_config,
     get_specification_repository_from_config,
     load_app_config_data,
@@ -31,6 +32,7 @@ def test_specification_repository_setting_and_conflict(tmp_path: Path) -> None:
 
     assert get_specification_repository_from_config(str(config_path), "owner/app") == "owner/specs"
     assert "assigned to both" in (get_specification_repository_conflict_from_config(str(config_path), "owner/app") or "")
+    assert get_specification_repository_assignments_from_config(str(config_path)) == (("owner/app", "owner/specs"), ("other/app", "owner/specs"))
 
 
 def test_inherited_specification_repository_conflict_is_detected(tmp_path: Path) -> None:
