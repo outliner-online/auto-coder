@@ -326,7 +326,8 @@ def test_real_readiness_intake_survives_edit_restart_and_refuses_unconfirmed_chi
     assert draft_calls == []
 
 
-def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failing_write", [1, 2])
+def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, monkeypatch, failing_write):
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     submitted = {
@@ -349,7 +350,7 @@ def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, 
     def fail_confirmed_write(state):
         nonlocal write_calls
         write_calls += 1
-        if write_calls == 2:
+        if write_calls == failing_write:
             raise OSError("disk unavailable")
         write(state)
 
@@ -387,13 +388,16 @@ def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, 
     assert result.target_outcome == ExplicitTargetOutcome.DEFERRED
     assert result.actions == ["Deferred - confirmed Objective submission requires owner decision"]
     assert objective_store.has_confirmed_submission(85) is False
-    assert objective_store.has_pending_submission(85) is True
+    assert objective_store.has_pending_submission(85) is (failing_write == 2)
     assert objective_store.is_legacy_migration_eligible(85) is False
     draft.assert_not_called()
 
     legacy = {**edited, "id": 8600, "number": 86, "body": body("Known legacy purpose")}
     objective_store.capture(86, legacy["body"], "individual-current-snapshot:v1")
     assert engine._requires_confirmed_issue_objective("owner/repo", legacy) is False
+
+    with pytest.raises(ValueError, match="unavailable for Issue #85"):
+        engine._schedule_parent_validations("owner/repo", (legacy, [edited]))
 
 
 def test_conflicting_submission_waits_for_owner_and_replacement_keeps_linkage(tmp_path):
@@ -472,6 +476,8 @@ def test_owner_readiness_confirmation_replaces_after_restart_and_rejects_stale_r
     assert store.require_confirmed_submission(87, body("Revision B")).original_text == "Revision B"
     assert submit(restarted, "Revision C", "2026-12-04T12:20:00Z", "ready-87-c").status_code == 200
 
+    stale_original = submit(restarted, "Revision A", "2026-12-04T12:00:00Z", "ready-87-a")
+    assert stale_original.status_code == 503
     stale = submit(restarted, "Revision B", "2026-12-04T12:10:00Z", "ready-87-b")
     assert stale.status_code == 503
     confirmed = store.require_confirmed_submission(87, body("Revision C"))

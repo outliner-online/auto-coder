@@ -388,6 +388,11 @@ class ObjectiveAnchorStore:
                     break
             else:
                 previous = raw["objective_anchor"]
+                ancestor = previous
+                while isinstance(ancestor, dict):
+                    if source_identity in ancestor.get("submission_sources", []):
+                        raise ObjectiveEvidenceConflict("A stale Objective submission cannot replace the current purpose")
+                    ancestor = ancestor.get("predecessor")
                 replacement = {
                     "repository": self.repository,
                     "issue_number": issue_number,

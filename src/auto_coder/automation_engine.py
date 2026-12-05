@@ -2396,7 +2396,7 @@ class AutomationEngine:
             return True
         if store.is_legacy_migration_eligible(number):
             return False
-        return False
+        return True
 
     def _schedule_parent_validations(
         self,
@@ -2413,8 +2413,8 @@ class AutomationEngine:
         """
         parent, children = authoritative_set
         parent_number = int(parent["number"])
-        if self._requires_confirmed_issue_objective(repo_name, parent):
-            for member in (parent, *children):
+        for member in (parent, *children):
+            if self._requires_confirmed_issue_objective(repo_name, member):
                 self.require_confirmed_issue_objective(repo_name, member)
         if isinstance(self.github, GitHubClient):
             waiting = False
@@ -7431,16 +7431,16 @@ class AutomationEngine:
                 parent_snapshot, child_snapshots = authoritative_set
                 # Every member needs its own intake evidence before a validation
                 # job can draft, summarize, or correct its text.
-                if self._requires_confirmed_issue_objective(repo_name, parent_snapshot):
-                    try:
-                        for member in (parent_snapshot, *child_snapshots):
+                try:
+                    for member in (parent_snapshot, *child_snapshots):
+                        if self._requires_confirmed_issue_objective(repo_name, member):
                             self.require_confirmed_issue_objective(repo_name, member)
-                    except (OSError, ValueError) as exc:
-                        result.error = f"Confirmed Objective submission is unavailable: {exc}"
-                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
-                        result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
-                        result.refill_retry_required = True
-                        return result
+                except (OSError, ValueError) as exc:
+                    result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                    result.refill_retry_required = True
+                    return result
                 if self._defer_initial_issue_stabilization(repo_name, parent_snapshot):
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.actions = ["Deferred - readiness submission is in its initial stabilization window"]
