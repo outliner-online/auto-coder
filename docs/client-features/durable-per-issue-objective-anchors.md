@@ -15,8 +15,9 @@ handoff or validation work is scheduled. A later dispatch snapshot is never
 promoted to submission evidence. Once readiness intake has identified a new
 submission, missing member evidence (including a child without its own confirmed
 revision) defers for owner confirmation; pre-intake legacy work retains the
-existing first-valid-baseline migration instead of being retroactively classified
-as a new submission. The durable record includes the
+existing first-valid-baseline migration only when its durable history positively
+identifies it as pre-intake work. Missing evidence is never inferred to be legacy
+evidence. The durable record includes the
 repository-scoped store, Issue number, exact Objective text, and attributable
 submission/revision identity, so a later body edit or process restart cannot
 be mistaken for the submitted purpose. Replaying the same submission is

@@ -2362,6 +2362,20 @@ class AutomationEngine:
             raise ValueError("Objective submission is missing its Issue number")
         return self._get_specification_validator(repo_name).objective_store.has_confirmed_submission(number)
 
+    def _requires_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> bool:
+        """Fail closed for production Issues without positive legacy evidence."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        store = self._get_specification_validator(repo_name).objective_store
+        if store.has_confirmed_submission(number):
+            return True
+        if store.is_legacy_migration_eligible(number):
+            return False
+        # Minimal test/local adapters predate attributable webhook intake.  A
+        # production GitHub client must never infer legacy status from absence.
+        return isinstance(self.github, GitHubClient)
+
     def _schedule_parent_validations(
         self,
         repo_name: str,
@@ -2377,7 +2391,7 @@ class AutomationEngine:
         """
         parent, children = authoritative_set
         parent_number = int(parent["number"])
-        if self.has_confirmed_issue_objective(repo_name, parent):
+        if self._requires_confirmed_issue_objective(repo_name, parent):
             for member in (parent, *children):
                 self.require_confirmed_issue_objective(repo_name, member)
         if isinstance(self.github, GitHubClient):
@@ -7380,7 +7394,7 @@ class AutomationEngine:
                 _record_issue_stage_result(item_number, "issue.readiness-admission", f"issue#{item_number} readiness admission", Outcome.SKIPPED, {"reason": result.actions[0]})
                 return result
 
-            if independently_ready and self.has_confirmed_issue_objective(repo_name, current_issue):
+            if independently_ready and self._requires_confirmed_issue_objective(repo_name, current_issue):
                 try:
                     self.require_confirmed_issue_objective(repo_name, current_issue)
                 except (OSError, ValueError) as exc:
@@ -7395,7 +7409,7 @@ class AutomationEngine:
                 parent_snapshot, child_snapshots = authoritative_set
                 # Every member needs its own intake evidence before a validation
                 # job can draft, summarize, or correct its text.
-                if self.has_confirmed_issue_objective(repo_name, parent_snapshot):
+                if self._requires_confirmed_issue_objective(repo_name, parent_snapshot):
                     try:
                         for member in (parent_snapshot, *child_snapshots):
                             self.require_confirmed_issue_objective(repo_name, member)

@@ -285,6 +285,26 @@ class ObjectiveAnchorStore:
                 raise ValueError(f"Invalid Objective submission sources for Issue #{issue_number}")
             return bool(sources)
 
+    def is_legacy_migration_eligible(self, issue_number: int) -> bool:
+        """Return whether durable pre-intake evidence permits legacy migration."""
+        with self._locked():
+            raw = self._read().get(str(issue_number))
+            if raw is None:
+                return False
+            if not isinstance(raw, dict):
+                raise ValueError(f"Invalid individual-review history for Issue #{issue_number}")
+            if "baseline" in raw:
+                return True
+            saved = raw.get("objective_anchor")
+            if saved is None:
+                return False
+            if not isinstance(saved, dict):
+                raise ValueError(f"Invalid Objective anchor for Issue #{issue_number}")
+            sources = saved.get("submission_sources")
+            if sources is not None and not isinstance(sources, list):
+                raise ValueError(f"Invalid Objective submission sources for Issue #{issue_number}")
+            return not sources
+
     def confirm_replacement(
         self,
         issue_number: int,
