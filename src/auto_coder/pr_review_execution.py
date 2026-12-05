@@ -22,7 +22,7 @@ from .logger_config import get_logger
 from .pr_review_cycle import ContractSnapshot, Finding, StrongPolicyIdentity
 from .prompt_loader import render_prompt
 from .requirement_contract import parse_requirement_contract
-from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker
+from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
 from .security_utils import redact_string
 from .utils import CommandExecutor, bind_command_execution_cwd, reset_command_execution_cwd
 
@@ -155,7 +155,9 @@ def execute_review(
         basis, refusal = _review_correction_basis(review_input, result)
         try:
             assert_review_workspace_unchanged(basis, refusal)
-        except ReviewChangesProduced:
+        except ReviewChangesProduced as changes:
+            if basis is not None:
+                changes.strong_findings = result
             session_id = getattr(backend_manager, "_last_session_id", None)
             if isinstance(session_id, str) and session_id:
                 backend_manager.release_local_session(session_id)
@@ -170,13 +172,13 @@ def _review_correction_basis(
     review_input: ReviewExecutionInput,
     result: ReviewExecutionResult,
 ) -> tuple[Optional[ReviewCorrectionBasis], str]:
-    """Bind a Strong correction to findings about the admitted input revision."""
+    """Validate findings about the admitted revision when a reviewer leaves edits."""
     if review_input.mode is not ReviewMode.STRONG_AUDIT or not result.is_complete or result.verdict != "FINDINGS" or not result.findings:
         return None, "source edits require a complete pre-edit Strong FINDINGS result"
     declarations: dict[str, list[str]] = {}
     for issue_id in review_input.contract.issue_ids:
         if not re.fullmatch(r"#\d+", issue_id) or issue_id in declarations:
-            return None, "Strong correction has no valid explicit Requirements snapshot"
+            return None, "The Strong report has no valid explicit Requirements snapshot"
         declarations[issue_id] = []
     for line in review_input.contract.requirements_text.splitlines():
         if not line.strip():
@@ -187,37 +189,35 @@ def _review_correction_basis(
         elif len(declarations) == 1 and not line.startswith("Issue "):
             next(iter(declarations.values())).append(line)
         else:
-            return None, "Strong correction Requirement declarations are ambiguous"
+            return None, "The Strong report Requirement declarations are ambiguous"
     manifest: dict[str, str] = {}
     for issue_id, lines in declarations.items():
         if not lines:
             continue
         parsed = parse_requirement_contract(int(issue_id[1:]), "## Requirements\n" + "\n".join(lines))
         if parsed.error or not parsed.entries:
-            return None, "Strong correction has no valid explicit Requirements snapshot"
+            return None, "The Strong report has no valid explicit Requirements snapshot"
         manifest.update((f"{issue_id}/{requirement_id}", text) for requirement_id, text in parsed.entries)
     if not manifest:
-        return None, "Strong correction has no valid explicit Requirements snapshot"
+        return None, "The Strong report has no valid explicit Requirements snapshot"
     blockers = []
     for finding in result.findings:
         if len(set(finding.requirement_ids)) != len(finding.requirement_ids):
-            return None, "Strong correction repeats a Requirement binding"
+            return None, "The Strong report repeats a Requirement binding"
         for requirement_id, text in zip(finding.requirement_ids, finding.requirement_texts):
             authoritative_text = manifest.get(requirement_id)
             if authoritative_text is None:
-                return None, "Strong correction does not match a current explicit Requirement"
+                return None, "The Strong report does not match a current explicit Requirement"
             requirement_body = " ".join(authoritative_text.split())
             declaration = f"{requirement_id.rsplit('/', 1)[1]}: {requirement_body}"
             if " ".join(text.split()) not in {requirement_body, declaration}:
-                return None, "Strong correction does not match a current explicit Requirement"
+                return None, "The Strong report does not match a current explicit Requirement"
         evidence = finding.evidence
         if finding.is_regression_gap:
             evidence += f"\nPlausible incorrect implementation: {finding.plausible_incorrect_implementation}" f"\nWhy current tests admit it: {finding.why_tests_admit_it}" f"\nMaterial consequence: {finding.material_consequence}"
         blockers.append(
             ReviewCorrectionBlocker(
                 requirement_ids=finding.requirement_ids,
-                # Preserve the portable finding while retaining authoritative bodies
-                # for the independent publication and recovery Requirements check.
                 requirement_texts=tuple(manifest[requirement_id] for requirement_id in finding.requirement_ids),
                 boundary=finding.affected_boundary,
                 evidence=evidence,
@@ -228,7 +228,9 @@ def _review_correction_basis(
                 kind="TEST_ORACLE" if finding.is_regression_gap else "IMPLEMENTATION",
             )
         )
-    return ReviewCorrectionBasis(review_input.head_sha, review_input.contract.identity, result.verdict, tuple(blockers)), ""
+    basis = ReviewCorrectionBasis(review_input.head_sha, review_input.contract.identity, result.verdict, tuple(blockers))
+    refusal = validate_review_correction_basis_json(basis.to_json(), review_input.head_sha)
+    return (None, refusal) if refusal else (basis, "")
 
 
 def _bounded_review_preview(response: str) -> str:

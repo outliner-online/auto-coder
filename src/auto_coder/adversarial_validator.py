@@ -2952,7 +2952,7 @@ def _remaining_unverified_paths(result: AdversarialValidationResult, context: Ad
 
 def _assert_reviewer_workspace(
     backend_manager: Optional[BackendManager],
-    correction_basis_provider: Optional[Callable[[], tuple[Optional[ReviewCorrectionBasis], str]]] = None,
+    blocker_evidence: Optional[Callable[[], tuple[Optional[ReviewCorrectionBasis], str, Optional[AdversarialValidationResult]]]] = None,
 ) -> None:
     """Separate edits from a verdict and retain only validated input-head evidence."""
     try:
@@ -2961,15 +2961,14 @@ def _assert_reviewer_workspace(
         session_id = getattr(backend_manager, "_last_session_id", None)
         if isinstance(session_id, str) and session_id and backend_manager is not None:
             backend_manager.release_local_session(session_id)
-        basis = None
-        refusal = "Source changed outside a completed reviewer response"
-        if correction_basis_provider is not None:
+        changed.refusal_reason = "Source changed outside a completed reviewer response"
+        if blocker_evidence is not None:
             try:
-                basis, refusal = correction_basis_provider()
+                changed.correction_basis, changed.refusal_reason, changed.ordinary_blockers = blocker_evidence()
             except Exception as exc:
-                logger.warning("Could not validate reviewer correction evidence: {}", exc)
-                refusal = "The current response's pre-edit correction evidence could not be validated"
-        raise ReviewChangesProduced(changed.snapshot, basis, refusal) from changed
+                logger.warning("Could not validate input-head blocker evidence: {}", exc)
+                changed.refusal_reason = "The current response's pre-edit blocker evidence could not be validated"
+        raise
 
 
 def _continue_reviewer_session(
@@ -3686,7 +3685,7 @@ def _parse_reviewer_response(
     return result
 
 
-def _ordinary_review_correction_basis(
+def _ordinary_input_head_blockers(
     response: str,
     context: AdversarialValidationContext,
     head_sha: str,
@@ -3694,15 +3693,15 @@ def _ordinary_review_correction_basis(
     claimed_review_threads: Sequence["ClaimedReviewThread"] = (),
     accepted_projection: Optional[AcceptedFindingProjection] = None,
     lifecycle_session: Optional[ReviewerSession] = None,
-) -> tuple[Optional[ReviewCorrectionBasis], str]:
+) -> tuple[Optional[ReviewCorrectionBasis], str, Optional[AdversarialValidationResult]]:
     """Validate this response's pre-edit blockers without authorizing its edited tree."""
     result = parse_adversarial_validation_response(response, recorded_gaps)
     raw_verdict = result.raw_model_result.strip().upper()
     if raw_verdict not in {"NEEDS_FIX", "NEEDS_TESTS"}:
-        return None, "Retained reviewer edits require a pre-edit NEEDS_FIX or NEEDS_TESTS response; PASS and uncertainty do not authorize changes"
+        return None, "A modified review tree requires pre-edit NEEDS_FIX or NEEDS_TESTS evidence to report a blocker", None
     requirements = {requirement.requirement_id: requirement.text for requirement in context.issue_requirements if context.requirement_manifest_mode in {"explicit-contract", "mixed"} and re.fullmatch(r"#[1-9]\d*/REQ-\d{3}", requirement.requirement_id)}
     if not head_sha or not requirements or context.requirement_manifest_error or context.evidence_retrieval_error:
-        return None, "The reviewed head and authoritative Requirements could not be established"
+        return None, "The reviewed head and authoritative Requirements could not be established", None
 
     upheld = _upheld_test_oracle_gap_evidence(result, claimed_review_threads, recorded_gaps, accepted_projection)
     current_gaps = {gap.gap_id: gap for gap in result.current_test_oracle_gaps}
@@ -3720,9 +3719,11 @@ def _ordinary_review_correction_basis(
     evidence_context = replace(context, accepted_upheld_gap_ids=context.accepted_known_gap_ids & current_gap_ids)
     result = _enforce_coverage_and_verdict_precedence(result, evidence_context)
     if result.result not in {"NEEDS_FIX", "NEEDS_TESTS"}:
-        return None, result.diagnostic_reason or "The current response did not establish an eligible pre-edit blocker"
+        return None, result.diagnostic_reason or "The current response did not establish an eligible pre-edit blocker", None
 
     blockers: list[ReviewCorrectionBlocker] = []
+    findings = []
+    gaps = []
     for finding in result.findings:
         ids = tuple(finding.all_requirement_ids)
         if not ids or any(requirement_id not in requirements for requirement_id in ids):
@@ -3730,6 +3731,7 @@ def _ordinary_review_correction_basis(
         evidence = finding.evidence
         if finding.finding_identity in upheld:
             evidence = f"{upheld[finding.finding_identity]}\nRecorded scope: {evidence}"
+        findings.append(replace(finding, evidence=evidence))
         regression = finding.suggested_regression_scenario
         if regression == "Add regression test covering counterexample":
             regression = finding.counterexample
@@ -3748,7 +3750,7 @@ def _ordinary_review_correction_basis(
     for gap in result.open_test_oracle_gaps:
         # Scope normalization can convert a missing-test allegation into a gap,
         # but that conversion does not supply the material-gap evidence required
-        # to retain edits. The reviewer must have actually reported or upheld it.
+        # to report it from a modified workspace. Only take a reported or upheld gap.
         if gap.requirement_id not in requirements or (gap.gap_id not in current_gaps and gap.gap_id not in upheld):
             continue
         if any(not getattr(gap, name).strip() for name in _TEST_ORACLE_GAP_REQUIRED_FIELDS):
@@ -3756,6 +3758,7 @@ def _ordinary_review_correction_basis(
         evidence = gap.why_tests_still_pass
         if gap.gap_id in upheld:
             evidence = f"{upheld[gap.gap_id]}\nRecorded scope: {evidence}"
+        gaps.append(replace(gap, why_tests_still_pass=evidence))
         blockers.append(
             ReviewCorrectionBlocker(
                 requirement_ids=(gap.requirement_id,),
@@ -3770,11 +3773,30 @@ def _ordinary_review_correction_basis(
             )
         )
     if not blockers:
-        return None, "No current demonstrated Requirement violation or material test-oracle gap authorizes the retained edits"
+        return None, "No current demonstrated Requirement violation or material test-oracle gap was established against the reviewed head", None
     manifest_identity = context.validation_snapshot or context.requirement_manifest_identity or hashlib.sha256(json.dumps(sorted(requirements.items()), separators=(",", ":")).encode()).hexdigest()
     basis = ReviewCorrectionBasis(head_sha, manifest_identity, raw_verdict, tuple(blockers))
     refusal = validate_review_correction_basis_json(basis.to_json(), head_sha)
-    return (None, refusal) if refusal else (basis, "")
+    if refusal:
+        return None, refusal, None
+    # Keep the coverage bindings the implementer needs for these blockers.
+    # Unrelated coverage, closure and session state cannot come from this tree.
+    cited = {requirement_id for blocker in blockers for requirement_id in blocker.requirement_ids}
+    negative = AdversarialValidationResult(
+        result="NEEDS_FIX" if findings else "NEEDS_TESTS",
+        summary="The reviewer demonstrated the following blockers on the original PR head.",
+        findings=findings,
+        requirement_coverage=[entry for entry in result.requirement_coverage if entry.requirement_id in cited],
+        specification_gaps=result.specification_gaps,
+        unexplained_changes=result.unexplained_changes,
+        test_oracle_gaps=gaps,
+        current_test_oracle_gaps=gaps,
+        accepted_finding_projection=accepted_projection,
+        correction_reference_context=context.correction_reference_context,
+        raw_model_result=raw_verdict,
+        review_input_context_identity=validation_input_identity(context),
+    )
+    return basis, "", negative
 
 
 def _apply_coverage_and_verdict_precedence(
@@ -4519,7 +4541,7 @@ def run_adversarial_validation(
         gaps = recorded_gaps if recorded_gaps is not None else lifecycle_session.test_oracle_gaps if lifecycle_session else ()
         _assert_reviewer_workspace(
             backend_manager,
-            lambda: _ordinary_review_correction_basis(response, context, head_sha, gaps, claimed_review_threads, accepted_projection, lifecycle_session),
+            lambda: _ordinary_input_head_blockers(response, context, head_sha, gaps, claimed_review_threads, accepted_projection, lifecycle_session),
         )
 
     # 4. Invoke the strong model

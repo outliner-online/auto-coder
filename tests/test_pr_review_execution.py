@@ -65,26 +65,19 @@ def test_strong_prompt_is_independent_and_role_tagged() -> None:
 def test_editable_review_prompt_preserves_scope_and_independent_approval(mode: ReviewMode) -> None:
     with bind_pr_review_designation():
         prompt = build_review_prompt(_input(mode))
-    assert "permits edits in its private PR review workspace" in prompt
-    assert "add focused regression tests" in prompt
-    assert "including setup, dependency installation, builds, and formatting" in prompt
-    assert "Do not run the full repository suite" in prompt
-    assert "Do not change branches or HEAD, stage, commit, push, merge" in prompt
-    assert "independent review and CI for the new candidate before merge" in prompt
-    assert "Do not continue a prior conversation" in prompt
+    for rule in (
+        "write and run verification code",
+        "discards experimental edits",
+        "Deliver findings and evidence to the implementer",
+        "A passing check after an experimental fix cannot approve that commit",
+        "Do not run the full repository suite",
+        "stage, commit, push, merge, or mutate GitHub",
+        "Do not continue a prior conversation",
+    ):
+        assert rule in prompt
     assert "strictly read-only" not in prompt
     assert "Do not execute test wrappers" not in prompt
     assert "$review_permissions" not in prompt
-    for rule in (
-        "Before any retained edit",
-        "stop with PASS and no source edits",
-        "optional test expansion",
-        "INCONCLUSIVE permits bounded investigation",
-        "admitted pre-edit",
-        "Strong Audit uses FINDINGS",
-        "before publication; PASS, INCONCLUSIVE or malformed output is not edit authority",
-    ):
-        assert rule in prompt
 
 
 @pytest.mark.parametrize("mode", list(ReviewMode))
