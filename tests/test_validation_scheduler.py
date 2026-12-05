@@ -17,7 +17,7 @@ from auto_coder.decomposition_validation_lifecycle import DecompositionValidatio
 from auto_coder.specification_analyzer import SpecificationAnalysisResult
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.validation_scheduler import ValidationScheduler
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class Activity:
@@ -41,7 +41,7 @@ class Activity:
 
 def issue(number: int, state: str = "open") -> dict[str, object]:
     labels = [{"name": "implementation-ready"}] if number == 10 else []
-    return {"id": 1000 + number, "number": number, "title": f"Issue {number}", "body": f"## Requirements\n- REQ-001: Validate {number}.", "state": state, "labels": labels}
+    return {"id": 1000 + number, "number": number, "title": f"Issue {number}", "body": f"## Objective\n\nValidate issue {number}.\n\n## Requirements\n- REQ-001: Validate {number}.", "state": state, "labels": labels}
 
 
 def configured_engine(tmp_path: Path, activity: Activity) -> AutomationEngine:
@@ -66,7 +66,7 @@ def configured_engine(tmp_path: Path, activity: Activity) -> AutomationEngine:
 
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "individual.json", individual)
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", decomposition)
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         *snapshots.values(),
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -196,7 +196,7 @@ def test_executor_preserves_repository_context_through_real_analyzer_factories(t
         policy = configured_provider_identity()
         engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", policy, tmp_path / "sets.json")
         engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", policy, tmp_path / "individual.json")
-        record_legacy_review(
+        record_owner_submission(
             "owner/repo",
             *snapshots.values(),
             store=engine._specification_validators["owner/repo"].objective_store,
@@ -251,7 +251,7 @@ def test_all_closed_parent_processing_uses_shared_validation_capacity(tmp_path: 
         tmp_path / "individual.json",
         lambda *_args: SpecificationAnalysisResult("READY"),
     )
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         *snapshots.values(),
         store=engine._specification_validators["owner/repo"].objective_store,

@@ -26,7 +26,7 @@ from auto_coder.specification_validation_lifecycle import SpecificationValidatio
 from auto_coder.utils import _COMMAND_EXECUTION_CWD, bind_command_execution_cwd, reset_command_execution_cwd
 from auto_coder.validation_scheduler import ValidationScheduler
 from auto_coder.worktree_utils import get_current_local_workspace
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_legacy_review, record_owner_submission
 from tests.test_issue_review_service import FakeGitHub
 from tests.test_muse_msp import _host, _repository
 
@@ -117,7 +117,7 @@ def review_runtime(tmp_path, monkeypatch, _use_real_commands, _use_real_sleep):
 
     monkeypatch.setattr("auto_coder.cli_helpers.create_adversarial_validation_backend_manager", manager_for)
 
-    def engine_for(repository, number=1):
+    def engine_for(repository, number=1, *, submitted=True):
         directory = tmp_path / repository.replace("/", "-")
         directory.mkdir(exist_ok=True)
         client = MuseClient(alias)
@@ -129,11 +129,12 @@ def review_runtime(tmp_path, monkeypatch, _use_real_commands, _use_real_sleep):
         engine.review_scheduler.shutdown()
         engine.review_scheduler = ValidationScheduler(1)
         engine._specification_validators[repository] = SpecificationValidationLifecycle(repository, "fixture-policy", directory / "decisions.json")
-        record_legacy_review(
-            repository,
-            github.issues[number],
-            store=engine._specification_validators[repository].objective_store,
-        )
+        if submitted:
+            record_owner_submission(
+                repository,
+                github.issues[number],
+                store=engine._specification_validators[repository].objective_store,
+            )
         engines.append(engine)
         return engine
 
@@ -182,6 +183,24 @@ def test_ordinary_intake_reaches_real_muse_from_non_git_controller(tmp_path, rev
     assert not launch.worktree.exists()
     assert Path.cwd() == controller and not (controller / ".git").exists()
     assert _COMMAND_EXECUTION_CWD.get() is None and current_invocation_target() is None
+    assert_unchanged(checkout, head)
+
+
+@pytest.mark.parametrize("historical_observation", [False, True])
+def test_missing_submission_defers_before_ordinary_checkout(tmp_path, review_runtime, historical_observation):
+    engine_for, launches, _, _, _ = review_runtime
+    repository = "owner/unsubmitted"
+    checkout = checkout_for(tmp_path / "unsubmitted", repository)
+    head = git(checkout, "rev-parse", "HEAD")
+    configure(repository, str(checkout))
+    engine = engine_for(repository, 17, submitted=False)
+    store = engine._get_specification_validator(repository).objective_store
+    if historical_observation:
+        record_legacy_review(repository, engine.github.issues[17], store=store)
+
+    assert pump(engine, repository, 17) is None
+    assert not store.has_confirmed_submission(17)
+    assert launches == []
     assert_unchanged(checkout, head)
 
 

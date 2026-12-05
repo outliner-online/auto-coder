@@ -19,7 +19,7 @@ from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authoriza
 from auto_coder.local_job_handoff import ContinuationState, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
 from auto_coder.utils import CommandExecutor
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_issue_job_workspace import git, repository
@@ -125,8 +125,9 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     traces.clear()
     engine.local_job_store = store
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
-    snapshot = {"number": 41, "title": "Implement", "body": "initial generation"}
-    record_legacy_review("owner/repo", snapshot, store=engine._get_specification_validator("owner/repo").objective_store)
+    submitted_body = "## Objective\nImplement the requested behavior.\n\n## Context\ninitial generation"
+    snapshot = {"number": 41, "title": "Implement", "body": submitted_body}
+    record_owner_submission("owner/repo", snapshot, store=engine._get_specification_validator("owner/repo").objective_store)
     candidate = Candidate(type="issue", data=snapshot, priority=1)
     dispatch = DispatchResult(identity, DispatchOutcome.LOCAL_ACCEPTED, "codex", "local", accepted.job_id, claim_incarnation=reserved.claim_incarnation)
     processing = CandidateProcessingResult(type="issue", number=41, success=True, target_outcome=ExplicitTargetOutcome.SUCCESS, dispatch_result=dispatch, actions=["Accepted local implementation job"])
@@ -142,7 +143,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
         monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _snapshot: True)
         monkeypatch.setattr(engine, "_authorize_stale_jules_dispatch", lambda _repo, _number, current: current)
         monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_args: None)
-        monkeypatch.setattr(engine, "_compute_implementation_generation", lambda _repo, current, _family: "generation" if current["body"] == "initial generation" else "new-generation")
+        monkeypatch.setattr(engine, "_compute_implementation_generation", lambda _repo, current, _family: "generation" if current["body"] == submitted_body else "new-generation")
         monkeypatch.setattr("auto_coder.issue_local_job.get_current_attempt", lambda *_args: 0)
     monkeypatch.setattr("auto_coder.util.github_action.check_and_handle_closed_state", lambda *_args: None)
     entered, release = Event(), Event()
@@ -237,7 +238,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     try:
         if behavior == "newer_generation":
             assert preparation_finished.wait(10)
-            snapshot["body"] = "newer generation"
+            snapshot["body"] = submitted_body.replace("initial generation", "newer generation")
             release_preparation.set()
         elif behavior not in {"refused", "fetch_failed"}:
             assert entered.wait(10)

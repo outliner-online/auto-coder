@@ -19,9 +19,9 @@ from auto_coder.requirement_contract import build_normative_issue_manifest
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, SpecificationFinding
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle, ValidationDecision
 from auto_coder.validation_scheduler import ValidationScheduler
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
-BODY = "## Requirements\n- REQ-001: Return the current value."
+BODY = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Return the current value."
 FINDING = SpecificationFinding("material_ambiguity", ("REQ-001",), "The current value is undefined.", "Define its source.", "", "")
 REVIEWER_LOGIN = "auto-coder-reviewer[bot]"
 REVIEWER_APP_ID = 990001
@@ -100,7 +100,7 @@ def make_engine_and_candidate(
         data=make_snapshot(number=candidate_number, body=candidate_body),
         priority=0,
     )
-    record_legacy_review(repo_name, candidate.data, store=gate.objective_store)
+    record_owner_submission(repo_name, candidate.data, store=gate.objective_store)
     return engine, candidate
 
 
@@ -402,7 +402,7 @@ class TestAS006ReEnableAfterSpecificationEdit:
         assert analyzer.call_count == 1
 
         # 2. Issue body is edited to Generation 2
-        edited_body = "## Requirements\n- REQ-001: Return the updated clarified value."
+        edited_body = BODY.replace("Return the current value.", "Return the updated clarified value.")
 
         # 3. Re-enabled validation processes Generation 2
         enabled_config = AutomationConfig(repo_name="owner/repo")
@@ -530,7 +530,7 @@ class TestParentChildDecompositionWithDisabledSpecValidation:
             "id": 11,
             "number": 11,
             "title": "Child 1",
-            "body": "Parent-Issue: #10\n\n## Requirements\n- REQ-001: Sub feature 1.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n- REQ-001: Sub feature 1.",
             "state": "open",
             "labels": [{"name": "implementation-ready"}],
             "sub_issues_summary": {"total": 0},
@@ -564,7 +564,7 @@ class TestParentChildDecompositionWithDisabledSpecValidation:
 
         engine: Any = AutomationEngine(github, config=config)
         engine._specification_validators["owner/repo"] = gate
-        record_legacy_review("owner/repo", parent_snapshot, child_snapshot, store=gate.objective_store)
+        record_owner_submission("owner/repo", parent_snapshot, child_snapshot, store=gate.objective_store)
         engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult("issue", 11, "Child 1", True, ["dispatched"]))
 
@@ -585,7 +585,7 @@ class TestParentChildDecompositionWithDisabledSpecValidation:
 
         candidate = Candidate(
             type="issue",
-            data={**child_snapshot, "parent_issue_number": 10},
+            data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n- REQ-001: Sub feature 1.", **child_snapshot, "parent_issue_number": 10},
             priority=0,
             issue_number=11,
         )

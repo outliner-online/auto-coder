@@ -25,7 +25,7 @@ from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.dashboard import init_dashboard
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotSnapshotUnavailable
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
 REPO = "owner/repo"
 
@@ -574,7 +574,7 @@ def test_real_controller_admission_origin_reaches_mounted_page(mock_ui, tmp_path
     engine.implementation_slots = slots
     analyzer = MagicMock(return_value=SpecificationAnalysisResult("READY"))
     engine._specification_validators[REPO] = SpecificationValidationLifecycle(REPO, "test/model", tmp_path / "spec.json", analyzer)
-    record_legacy_review("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
+    record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
 
     with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult("issue", 9001, issue["title"], True, ["implementation reached"])):
         result = engine._process_single_candidate_unified(REPO, Candidate("issue", dict(issue), 0), config)

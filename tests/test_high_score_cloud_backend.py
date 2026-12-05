@@ -13,7 +13,7 @@ from auto_coder.cloud_manager import CloudManager
 from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_high_score_cloud
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.pr_processor import _resolve_cloud_task_origin
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class TestHighScoreCloudBackendConfig:
@@ -248,7 +248,7 @@ class TestDifficultIssueHandling:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
@@ -260,12 +260,13 @@ class TestDifficultIssueHandling:
             type="issue",
             priority=100,
             data={
+                "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
                 "number": 101,
                 "title": "Difficult problem",
                 "labels": [{"name": "difficult"}],
             },
         )
-        record_legacy_review("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",
@@ -294,7 +295,7 @@ class TestDifficultIssueHandling:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
@@ -306,12 +307,13 @@ class TestDifficultIssueHandling:
             type="issue",
             priority=100,
             data={
+                "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
                 "number": 101,
                 "title": "Difficult problem",
                 "labels": [{"name": "difficult"}],
             },
         )
-        record_legacy_review("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",

@@ -16,7 +16,7 @@ from auto_coder.cli_commands_main import process_issues
 from auto_coder.deployment_channel import DeploymentChannelError, assign_repository, validate_repository_ownership
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.update_manager import maybe_run_auto_update
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
 RELEASE_SHA = "a" * 40
 EXPECTED_DIGEST = "sha256:" + "1" * 64
@@ -223,7 +223,7 @@ def test_running_old_channel_cannot_dispatch_after_idle_reassignment(monkeypatch
     class GitHubStub:
         def get_issue_dispatch_snapshot_strict(self, repo_name, number):
             assert (repo_name, number) == ("owner/repo", 101)
-            return {"number": number, "body": "## Requirements\nREQ-001: Preserve channel dispatch.", "labels": [{"name": "implementation-ready"}]}
+            return {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve channel dispatch.", "labels": [{"name": "implementation-ready"}]}
 
         def get_item_type_strict(self, repo_name, number):
             assert (repo_name, number) == ("owner/repo", 101)
@@ -232,9 +232,9 @@ def test_running_old_channel_cannot_dispatch_after_idle_reassignment(monkeypatch
     beta = AutomationEngine(GitHubStub(), config=AutomationConfig())
     beta.implementation_slots = ImplementationSlotRepository("owner/repo", 1)
     beta._process_single_candidate_reserved = lambda *_args: pytest.fail("revoked beta dispatched work")
-    candidate = Candidate(type="issue", data={"number": 101, "title": "New work", "author_id": 1}, priority=0)
+    candidate = Candidate(type="issue", data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve channel dispatch.", "number": 101, "title": "New work", "author_id": 1}, priority=0)
 
-    record_legacy_review("owner/repo", candidate.data, store=beta._get_specification_validator("owner/repo").objective_store)
+    record_owner_submission("owner/repo", candidate.data, store=beta._get_specification_validator("owner/repo").objective_store)
     assign_repository("owner/repo", "release", ownership, tmp_path / "runtime")
 
     with pytest.raises(DeploymentChannelError, match="release.*refuses to dispatch"):
@@ -247,7 +247,7 @@ def test_running_old_channel_cannot_dispatch_after_idle_reassignment(monkeypatch
     release.implementation_slots = ImplementationSlotRepository("owner/repo", 1)
     release._process_single_candidate_reserved = lambda *_args: CandidateProcessingResult(type="issue", number=101, title="New work", success=True)
 
-    record_legacy_review("owner/repo", candidate.data, store=release._get_specification_validator("owner/repo").objective_store)
+    record_owner_submission("owner/repo", candidate.data, store=release._get_specification_validator("owner/repo").objective_store)
     result = release._process_single_candidate_unified("owner/repo", candidate, release.config)
     assert result.success is True
     assert release.implementation_slots.storage_path != beta.implementation_slots.storage_path

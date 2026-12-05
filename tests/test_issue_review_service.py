@@ -25,7 +25,7 @@ from auto_coder.parent_issue_reconciliation import ParentOperationalError
 from auto_coder.specification_analyzer import SpecificationAnalysisResult, SpecificationFinding
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.validation_scheduler import ValidationScheduler
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
 REPO = "owner/repo"
 BODY = "## Objective\n\nShip the widget.\n\n## Requirements\n- REQ-001: Return the current value."
@@ -112,7 +112,7 @@ def engine_with_lane(tmp_path: Path, github, spec_analyzer, decomp_analyzer=None
     engine = AutomationEngine(github, config=config)
     engine._specification_validators[REPO] = spec_lifecycle(tmp_path, spec_analyzer)
     engine._decomposition_validators[REPO] = decomp_lifecycle(tmp_path, decomp_analyzer or Mock(return_value=DecompositionAnalysisResult("READY")))
-    record_legacy_review(REPO, *github.issues.values(), store=engine._specification_validators[REPO].objective_store)
+    record_owner_submission(REPO, *github.issues.values(), store=engine._specification_validators[REPO].objective_store)
     return engine
 
 

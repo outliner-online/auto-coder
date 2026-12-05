@@ -11,7 +11,7 @@ from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
 from src.auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from src.auto_coder.util.gh_cache import GitHubClient
 from src.auto_coder.util.github_action import GitHubActionsStatusResult
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class TestGitHubClientREST:
@@ -219,7 +219,7 @@ class TestGitHubClientREST:
         issue = {
             "number": 1742,
             "title": "Eligible Issue",
-            "body": "## Requirements\n- REQ-001: Preserve discovery.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve discovery.",
             "state": "open",
             "labels": [{"name": label} for label in labels],
             "assignees": [],
@@ -255,7 +255,7 @@ class TestGitHubClientREST:
             tmp_path / "specification-validations.json",
             lambda _manifest, _body: SpecificationAnalysisResult("READY"),
         )
-        record_legacy_review("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
+        record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         if labels == ["urgent"]:
             assert slots.start_execution(ImplementationOwner("issue", 99)) is not None

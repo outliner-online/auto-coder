@@ -28,9 +28,9 @@ from auto_coder.specification_analyzer import (
 from auto_coder.specification_repair_rounds import AuthoritativeRepairState
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle, _predecessor_evidence
 from auto_coder.util.gh_cache import GitHubClient, OpenGitHubEntities, OpenGitHubIssue
-from tests.objective_submission_fakes import record_legacy_review
+from tests.objective_submission_fakes import record_owner_submission
 
-BODY = "## Requirements\n- REQ-001: Return the current value."
+BODY = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Return the current value."
 FINDING = SpecificationFinding("material_ambiguity", ("REQ-001",), "The current value is undefined.", "Define its source.", "", "")
 
 
@@ -460,7 +460,7 @@ def test_production_blocked_publication_never_consumes_repair_rounds(tmp_path):
         engine.github = GitHubFlow([snapshot(body=body)] * 20)
         candidate = Candidate(type="issue", data={"number": 1728, "title": "Title", "body": body}, priority=0)
         if generation == 0:
-            record_legacy_review("owner/repo", candidate.data, store=gate.objective_store)
+            record_owner_submission("owner/repo", candidate.data, store=gate.objective_store)
         result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
         assert result.actions == ["Rejected - blocked specification"]
         assert gate.repair_rounds.count("individual", 1728) == 0
@@ -559,7 +559,7 @@ def engine_with_gate(tmp_path, github, gate):
     engine.issue_stage_routing = IssueStageRoutingStore(tmp_path / "routing.sqlite3")
     engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult("issue", 1728, "Title", True, ["dispatched"]))
     candidate = Candidate(type="issue", data={"number": 1728, "title": "Title", "body": BODY}, priority=0)
-    record_legacy_review("owner/repo", candidate.data, store=gate.objective_store)
+    record_owner_submission("owner/repo", candidate.data, store=gate.objective_store)
     return engine, candidate
 
 
@@ -643,7 +643,7 @@ def test_real_refill_continues_from_parent_with_open_child_to_eligible_issue(tmp
     engine = AutomationEngine(github, config=AutomationConfig())
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
     engine._specification_validators["owner/repo"] = lifecycle(tmp_path, "READY")
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         *issues.values(),
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -682,7 +682,7 @@ def test_specification_error_keeps_real_refill_pending_then_admits(tmp_path):
     engine = AutomationEngine(github, config=AutomationConfig())
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "validator", tmp_path / "retry.json", decisions)
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         issue,
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -714,7 +714,7 @@ def test_refill_builds_metadata_hierarchy_and_continues_past_younger_sibling(tmp
     engine = AutomationEngine(github, config=AutomationConfig())
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "metadata-slots.json")
     engine._specification_validators["owner/repo"] = lifecycle(tmp_path, "READY", policy="metadata-validator")
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         *issues.values(),
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -789,7 +789,7 @@ def test_real_refill_graph_uses_all_open_issues_and_native_precedence(tmp_path, 
     engine = AutomationEngine(github, config=config)
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / f"graph-{child_state}-{child_author}-{native_parent}.json")
     engine._specification_validators["owner/repo"] = lifecycle(tmp_path, "READY", policy=f"graph-{child_state}-{child_author}-{native_parent}")
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         *issues.values(),
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -1149,7 +1149,7 @@ def test_completed_local_generation_owner_is_retired_before_changed_validation(t
         return SpecificationAnalysisResult("READY")
 
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "validator", tmp_path / "local.json", analyze)
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         {"number": 1728, "body": current["body"]},
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -1200,7 +1200,7 @@ def test_real_local_pr_creation_preserves_capacity_across_issue_edit(tmp_path):
         tmp_path / "local-pr.json",
         lambda _manifest, body: analyzed.append(body) or SpecificationAnalysisResult("READY"),
     )
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         {"number": 1728, "body": current["body"]},
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -1279,7 +1279,7 @@ def test_cloud_fallback_pr_preserves_capacity_across_issue_edit(tmp_path, route)
         tmp_path / f"{route}-validations.json",
         lambda _manifest, body: analyzed.append(body) or SpecificationAnalysisResult("READY"),
     )
-    record_legacy_review(
+    record_owner_submission(
         "owner/repo",
         {"number": 1728, "body": current["body"]},
         store=engine._specification_validators["owner/repo"].objective_store,
@@ -2294,7 +2294,7 @@ def test_resolved_retained_payload_must_remain_complete(tmp_path, changed_curren
 @pytest.mark.parametrize("changed_current", [False, True])
 @pytest.mark.parametrize("corruption", ["baseline", "original-objective", "current-objective", "prior-applied-outcomes", "missing-input-digest"])
 def test_optional_retained_immutable_evidence_matches_independent_history(tmp_path, changed_current, corruption):
-    body = "## Objective\nPreserve the anchored contract.\n\n" + BODY
+    body = BODY.replace("Preserve the tested issue behavior.", "Preserve the anchored contract.")
     gate = lifecycle(tmp_path, "READY")
     first = gate.decide(build_normative_issue_manifest(1734, "Title", body), "Title", body)
     history_before = gate.history_store.path.read_bytes()
