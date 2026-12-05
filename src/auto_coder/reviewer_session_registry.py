@@ -193,7 +193,19 @@ class ReviewerSessionRegistry:
             return
         with self._lock:
             data = self._load()
-            data[self._key(session.repository, session.pr_number, session.backend_name, session.backend_type, session.model_name)] = asdict(session)
+            key = self._key(session.repository, session.pr_number, session.backend_name, session.backend_type, session.model_name)
+            previous = self.get(session.repository, session.pr_number, session.backend_name, session.backend_type, session.model_name)
+            record = asdict(session)
+            observations = []
+            seen = set()
+            for observation in (previous.requirement_observations if previous else []) + session.requirement_observations:
+                item = asdict(observation)
+                identity = tuple((name, value) for name, value in item.items() if name != "provenance")
+                if identity not in seen:
+                    seen.add(identity)
+                    observations.append(item)
+            record["requirement_observations"] = observations
+            data[key] = record
             self._write(data)
 
     def _write(self, data: dict[str, dict[str, object]]) -> None:
