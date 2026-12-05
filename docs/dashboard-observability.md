@@ -2778,6 +2778,31 @@ Witness retention is internal accounting evidence and adds no dashboard event or
 new provider authority. Indeterminate ownership and cancellation-only evidence
 cannot start work.
 
+A new CI request following one proven bundled non-CI send uses the existing
+`pr.ci-repair-request` production emission and mounted dashboard projection.
+This admission requires complete native history and one accepted durable send
+whose exact membership, payload, baseline, owner and repair scope verify all
+logical receipts; receipt count alone is not physical send count. Final authority
+rechecks the group and the distinct CI request. A verified historical review may
+remain bound to head A while the freshly authorized CI request targets head B on
+the same repository, PR, owner incarnation and branches. The event's `head_sha`
+identifies B; the historical receipt and provenance retain A unchanged.
+`test_new_ci_after_review_head_advance_preserves_historical_scope` exercises both
+single-member and bundled real sender receipts and asserts this trace binding;
+`test_review_head_advance_retains_scope_and_final_authority_guards` blocks foreign
+scope, invalid historical SHAs and a head change at the final fence.
+No event fields or renderer change
+is needed: `ci_request_identity` and `native_request_identity` identify the new CI
+request, `recovery_of` and `failed_turn_id` are empty, and `new_request_sent` is
+true for its acceptance and false for receipt reuse. `attempt_started=null` and
+`ci_success=false` still prevent a delivery receipt from claiming execution or
+green CI. Refused ambiguous groups emit no accepted delivery event.
+`tests/test_codex_ci_failed_execution_recovery.py::test_new_ci_after_verified_bundled_review_sends_once`
+drives the production sender, trace and mounted detail for acceptance and reentry;
+`test_bundled_review_predecessor_fails_closed` asserts zero accepted trace events
+and zero additional outbound calls for damaged provenance and stale final
+authority. Both run with the focused command above using controlled local facts.
+
 Normal and startup reclamation now consume that same reconstructed accounting,
 fresh Codex/PR observations, and guarded settlement certificates before removing
 active capacity. This is observability-neutral: it introduces no processing

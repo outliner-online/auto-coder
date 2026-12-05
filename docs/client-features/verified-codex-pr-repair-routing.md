@@ -40,3 +40,31 @@ current-task and terminal-PR retirement checks. The same trace adds `effect=fail
 `native_request_identity`, `recovery_of`, `failed_turn_id` and `new_request_sent`
 while retaining the original CI identity and delivery-only outcome. A consumed
 recovery is reused across restart and cannot start an automatic recovery chain.
+
+For an independently authorized new CI request, multiple logical receipts may
+identify one failed non-CI follow-up rather than multiple physical sends. Complete
+native history must tie every member to the same current failed user/assistant
+pair. The consumer requires one accepted durable accounting operation whose
+`CodexSendProvenance` lists exactly those members, with the same payload
+fingerprint, causal baseline, acceptance time, current owner and recorded repair
+scope. The historical receipt and provenance must agree on their valid recorded
+head SHA; a distinct CI request may target a newer head on the same repository,
+PR, owner incarnation, head branch and base branch. The new request requires its
+own fresh head authority, including the final recheck. Matching text or receipt
+metadata alone never proves grouping. Missing
+members or provenance, conflicting scope, mixed CI/non-CI members and multiple
+credible accepted or uncertain sends remain blocked. A settled, explicitly
+proven nondelivery is not another acceptance; unknown outcomes remain ambiguous.
+Legacy records are never backfilled to manufacture this proof.
+
+The proven non-CI group keeps the ordinary non-CI policy. It grants no recovery
+attempt or failure witness and never replays its review payload or a historical
+CI payload. The distinct CI request still needs fresh authorization, a matching
+usable transport baseline and the existing final owner/head fence. That fence
+rechecks the same complete group and current failed pair before reservation.
+Accepted reentry reuses the new CI receipt without another POST. The existing
+`pr.ci-repair-request` trace remains a delivery-only event: `new_request_sent`
+distinguishes the first acceptance from receipt reuse, with no recovery identity
+or assertion of execution success. The mounted dashboard displays these existing
+fields. Controlled regressions live in
+`tests/test_codex_ci_failed_execution_recovery.py`.
