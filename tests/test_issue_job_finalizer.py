@@ -93,7 +93,7 @@ def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp
     assert (source / ".auto-coder" / "context.md").read_text() == "tracked context\n"
 
 
-def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path, _use_real_commands) -> None:
+def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Path, _use_real_commands) -> None:
     source, remote, store, slots, checkpoint = _completed_job(tmp_path)
     observed: dict[str, object] = {}
     creates = 0
@@ -101,11 +101,11 @@ def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path,
     def lookup(_repository: str, branch: str):
         return observed.get(branch)
 
-    def create(record, _summary: str) -> None:
+    def create(record, _summary: str) -> PrCreationEvidence:
         nonlocal creates
         creates += 1
         observed[record.work_branch] = _pr_snapshot(91, record.work_branch, record.target_number)
-        raise TimeoutError("response lost after remote creation")
+        return PrCreationEvidence("accepted", "provider accepted create", 91)
 
     finalizer = _finalizer(store, slots, lookup, create)
     result = finalizer.finalize(checkpoint.job_id)
@@ -131,6 +131,30 @@ def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path,
     assert replay.disposition == "published"
     assert replay.pr_number == 91
     assert creates == 1
+
+
+def test_missing_specification_pair_blocks_before_pr_publication(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 54)
+    lookups = 0
+    creates = 0
+
+    def lookup(*_args):
+        nonlocal lookups
+        lookups += 1
+        return None
+
+    def create(*_args):
+        nonlocal creates
+        creates += 1
+
+    result = IssueJobFinalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+
+    assert result.disposition == "pending"
+    assert "specification repository pair is required" in result.diagnostic
+    assert lookups == creates == 0
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_binding").state == "indeterminate"  # type: ignore[union-attr]
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 54))
+    assert owner.implementation_prs == ()
 
 
 def test_matching_preexisting_pr_without_create_evidence_is_not_claimed(tmp_path: Path, _use_real_commands) -> None:
@@ -446,7 +470,7 @@ def test_post_checkpoint_workspace_drift_is_rejected(tmp_path: Path, mutation: s
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit") is None
 
 
-def test_unknown_pr_creation_is_reconciled_without_second_create(tmp_path: Path, _use_real_commands) -> None:
+def test_unknown_pr_creation_does_not_claim_later_matching_candidate(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 47)
     creates = 0
 
@@ -463,8 +487,12 @@ def test_unknown_pr_creation_is_reconciled_without_second_create(tmp_path: Path,
 
     assert first.disposition == second.disposition == "pending"
     assert creates == 1
-    assert recovered.disposition == "published"
-    assert recovered.pr_number == 93
+    assert recovered.disposition == "pending"
+    assert "predates durable publication-attempt evidence" in recovered.diagnostic
+    assert creates == 1
+    assert _finalizer(store, slots, lambda *_: closed, create)._binding_store("owner/repo").get_by_pr(93).binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 47))
+    assert owner.implementation_prs == ()
 
 
 def test_publisher_precreate_candidate_remains_unbound_after_restart(tmp_path: Path, monkeypatch, _use_real_commands) -> None:

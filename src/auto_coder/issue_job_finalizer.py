@@ -286,8 +286,14 @@ class IssueJobFinalizer:
         # immutable publication attempt, so replay and concurrent finalizers
         # converge on this same reservation rather than creating another PR.
         binding_store = self._binding_store(record.repository)
-        reservation = None
-        if self._specification_repository and self._specification_branch:
+        if not self._specification_repository or not self._specification_branch:
+            return self._pending(
+                claim,
+                "pr_binding",
+                "resolved specification repository pair is required before PR publication",
+                "indeterminate",
+            )
+        try:
             reservation = binding_store.reserve(
                 target_branch=self._target_branch(record.source_ref),
                 head_repository=record.repository,
@@ -299,7 +305,9 @@ class IssueJobFinalizer:
                 specification_repository=self._specification_repository,
                 specification_branch=self._specification_branch,
             )
-        if reservation is not None and (reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or reservation.binding is None):
+        except ValueError as exc:
+            return self._pending(claim, "pr_binding", str(exc), "indeterminate")
+        if reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or reservation.binding is None:
             return self._pending(claim, "pr_binding", reservation.diagnostic or "implementation PR role could not be reserved", "indeterminate")
 
         try:
@@ -310,9 +318,11 @@ class IssueJobFinalizer:
         if existing is not None and pr_number is None:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
         prior_pr_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr")
+        dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
         precreate_candidate = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_precreate_candidate")
-        confirmed_replay = reservation is not None and reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding is not None and reservation.binding.pr_number == pr_number
-        if pr_number is not None and prior_pr_effect is None and not confirmed_replay:
+        confirmed_replay = reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding.pr_number == pr_number
+        attributable_dispatch = dispatch_effect is not None and dispatch_effect.state == "completed"
+        if pr_number is not None and not attributable_dispatch and not confirmed_replay:
             return self._pending(
                 claim,
                 "pr_candidate",
@@ -337,6 +347,7 @@ class IssueJobFinalizer:
             if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
             self._store.record_effect(claim, "pr", "pending", "create requested")
+            self._store.record_effect(claim, "pr_dispatch", "pending", "publisher entered before provider disposition")
             try:
                 create_result = self._create_pr(record, str(manifest.get("output", "")))
                 if isinstance(create_result, PrCreationEvidence):
@@ -347,24 +358,37 @@ class IssueJobFinalizer:
                             "completed",
                             create_result.diagnostic,
                         )
+                        self._store.record_effect(claim, "pr_dispatch", "failed", "publisher observed a candidate before send")
                         self._store.record_effect(claim, "pr", "indeterminate", create_result.diagnostic)
                         return IssuePublicationResult(job_id, "pending", diagnostic=create_result.diagnostic)
                     if create_result.disposition == "definitely_unsent":
                         raise PrCreationDefinitelyUnsent(create_result.diagnostic)
                     if create_result.disposition == "accepted":
+                        if not isinstance(create_result.pr_number, int) or isinstance(create_result.pr_number, bool) or create_result.pr_number <= 0:
+                            self._store.record_effect(claim, "pr_dispatch", "indeterminate", "provider acceptance omitted an attributable PR number")
+                            return IssuePublicationResult(job_id, "pending", diagnostic="provider acceptance omitted an attributable PR number")
+                        self._store.record_effect(claim, "pr_dispatch", "completed", f"accepted:{create_result.pr_number}")
                         self._store.record_effect(
                             claim,
                             "pr",
                             "pending",
                             f"provider accepted create for PR #{create_result.pr_number}",
                         )
+                    elif create_result.disposition == "unknown":
+                        self._store.record_effect(claim, "pr_dispatch", "indeterminate", create_result.diagnostic or "provider send outcome is unknown")
+                else:
+                    # Lightweight adapters that return normally have crossed
+                    # their create boundary. Production adapters return the
+                    # structured provider disposition above.
+                    self._store.record_effect(claim, "pr_dispatch", "completed", "publisher returned after create boundary")
                 if isinstance(create_result, str) and create_result.startswith("Validation failed for issue PR:"):
                     raise PrCreationDefinitelyUnsent(create_result)
             except PrCreationDefinitelyUnsent as exc:
+                self._store.record_effect(claim, "pr_dispatch", "failed", str(exc))
                 self._store.record_effect(claim, "pr", "failed", str(exc))
                 return IssuePublicationResult(job_id, "pending", diagnostic=f"PR creation was definitely unsent: {exc}")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._store.record_effect(claim, "pr_dispatch", "indeterminate", f"publisher outcome unknown: {type(exc).__name__}")
             try:
                 existing = self._lookup_pr(record.repository, record.work_branch)
             except Exception as exc:
@@ -372,20 +396,24 @@ class IssueJobFinalizer:
             pr_number = self._attributable_pr(existing, record)
             if pr_number is None:
                 return self._pending(claim, "pr", "PR creation is not authoritatively confirmed", "indeterminate")
+            dispatch_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_dispatch")
+            if dispatch_effect is None or dispatch_effect.state != "completed":
+                return self._pending(claim, "pr_candidate", f"PR #{pr_number} has no attributable provider dispatch evidence", "indeterminate")
+            if dispatch_effect.evidence.startswith("accepted:") and dispatch_effect.evidence != f"accepted:{pr_number}":
+                return self._pending(claim, "pr_candidate", f"PR #{pr_number} contradicts the accepted provider receipt", "indeterminate")
         observed_identity = self._observed_pr_identity(existing)
         if observed_identity is None:
             return self._pending(claim, "pr_binding", f"PR #{pr_number} identity is incomplete", "indeterminate")
-        if reservation is not None and reservation.binding is not None:
-            confirmed_binding = binding_store.confirm(
-                reservation.binding.binding_id,
-                pr_number,
-                repository=observed_identity[0],
-                target_branch=observed_identity[1],
-                head_repository=observed_identity[2],
-                head_ref=observed_identity[3],
-            )
-            if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
-                return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
+        confirmed_binding = binding_store.confirm(
+            reservation.binding.binding_id,
+            pr_number,
+            repository=observed_identity[0],
+            target_branch=observed_identity[1],
+            head_repository=observed_identity[2],
+            head_ref=observed_identity[3],
+        )
+        if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
+            return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
         self._store.record_effect(claim, "pr", "completed", str(pr_number))

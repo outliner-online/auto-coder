@@ -52,6 +52,7 @@ class WorkflowPrBinding:
     specification_repository: str = ""
     specification_branch: str = ""
     family_issue: Optional[int] = None
+    member_family_issues: tuple[tuple[int, int], ...] = ()
 
     @property
     def closing_members(self) -> tuple[int, ...]:
@@ -89,7 +90,13 @@ class WorkflowPrBindingRepository:
     def _binding(raw: object) -> WorkflowPrBinding:
         if not isinstance(raw, dict):
             raise ValueError("invalid workflow PR binding")
-        return WorkflowPrBinding(**{**raw, "members": tuple(raw.get("members", ()))})
+        return WorkflowPrBinding(
+            **{
+                **raw,
+                "members": tuple(raw.get("members", ())),
+                "member_family_issues": tuple(tuple(pair) for pair in raw.get("member_family_issues", ())),
+            }
+        )
 
     def _write(self, value: dict[str, object]) -> None:
         temporary = self.path.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -130,6 +137,7 @@ class WorkflowPrBindingRepository:
         specification_repository: Optional[str] = None,
         specification_branch: Optional[str] = None,
         family_issue: Optional[int] = None,
+        member_family_issues: tuple[tuple[int, int], ...] = (),
     ) -> WorkflowBindingResult:
         """Reserve all member/purpose keys before attempting GitHub publication."""
         normalized = tuple(sorted(set(members)))
@@ -150,21 +158,32 @@ class WorkflowPrBindingRepository:
         else:
             if (self.repository, target_branch) != (specification_repository, specification_branch):
                 raise ValueError("specification and cleanup PRs must target the specification pair")
+        normalized_family_evidence = tuple(sorted(set(member_family_issues)))
         if purpose is WorkflowPrPurpose.SPECIFICATION and len(normalized) > 1:
             if family_issue is None or isinstance(family_issue, bool) or family_issue <= 0:
                 raise ValueError("grouped specification members require one tracking family")
+            if len(normalized_family_evidence) != len(normalized) or tuple(member for member, _family in normalized_family_evidence) != normalized or any(family != family_issue for _member, family in normalized_family_evidence):
+                raise ValueError("every grouped specification member must have authoritative evidence for the tracking family")
         elif family_issue is not None:
             raise ValueError("a tracking family is valid only for grouped specification members")
+        elif normalized_family_evidence:
+            raise ValueError("member family evidence is valid only for grouped specification members")
 
         def operation(value):
             records = value["bindings"]
             assert isinstance(records, dict)
             existing_attempt = [self._binding(raw) for raw in records.values() if self._binding(raw).publication_attempt == publication_attempt]
-            pair = (implementation_repository, specification_repository or "", specification_branch or "", family_issue)
+            pair = (implementation_repository, specification_repository or "", specification_branch or "", family_issue, normalized_family_evidence)
             identity = (self.repository, target_branch, head_repository, head_ref, purpose.value, normalized, pair)
             if existing_attempt:
                 current = existing_attempt[0]
-                current_pair = (current.implementation_repository, current.specification_repository, current.specification_branch, current.family_issue)
+                current_pair = (
+                    current.implementation_repository,
+                    current.specification_repository,
+                    current.specification_branch,
+                    current.family_issue,
+                    current.member_family_issues,
+                )
                 current_identity = (current.repository, current.target_branch, current.head_repository, current.head_ref, current.purpose, current.members, current_pair)
                 if current_identity == identity:
                     return WorkflowBindingResult(WorkflowBindingDisposition(current.state), current), False
@@ -194,6 +213,7 @@ class WorkflowPrBindingRepository:
                 specification_repository or "",
                 specification_branch or "",
                 family_issue,
+                normalized_family_evidence,
             )
             records[binding.binding_id] = asdict(binding)
             value["revision"] = revision

@@ -7,7 +7,8 @@ actual PR repository, base and head identities, implementation repository,
 distinct specification repository/branch pair, publication attempt, purpose,
 and the complete participating Issue set. Implementation and cleanup bindings
 have exactly one owning Issue; a grouped specification binding additionally
-identifies one tracking family shared by all selected members.
+identifies one tracking family and retains authoritative per-member family
+evidence proving that every selected member belongs to that family.
 Cancellation-cleanup and specification bindings never confer implementation
 ownership or request Issue closure.
 
@@ -21,9 +22,13 @@ An otherwise matching PR found before the attempt has durable create evidence
 is not claimed; visible coordinates and Issue text alone cannot attribute a
 pre-existing contributor PR to the controller's publication attempt.
 The production publisher reports whether it observed a candidate before send,
-received an accepted-create receipt, or lost the outcome after dispatch. That
-attempt evidence is persisted before reconciliation, so a candidate discovered
-inside the publisher cannot be mistaken for a controller-created PR.
+received an accepted-create receipt, or lost the outcome after dispatch. The
+controller persists the resulting provider disposition separately from its
+pre-send checkpoint. Only a completed attributable dispatch (or an already
+confirmed binding) can authorize confirmation; an unknown outcome remains
+pending and cannot claim a later matching candidate. An unresolved
+specification repository/branch pair blocks publication before PR lookup or
+creation.
 
 Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late

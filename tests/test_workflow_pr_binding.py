@@ -23,6 +23,7 @@ def _reserve(store, attempt, members=(10,), purpose=WorkflowPrPurpose.IMPLEMENTA
             "specification_repository": "owner/repo",
             "specification_branch": "main",
             "family_issue": 9 if len(members) > 1 else None,
+            "member_family_issues": tuple((member, 9) for member in members) if len(members) > 1 else (),
         }
     return store.reserve(
         target_branch="main",
@@ -46,6 +47,7 @@ def test_grouped_specification_is_atomic_and_non_closing_after_restart(tmp_path)
     assert reserved.binding.implementation_repository == "owner/product"
     assert reserved.binding.specification_repository == "owner/repo"
     assert reserved.binding.family_issue == 9
+    assert reserved.binding.member_family_issues == ((10, 9), (11, 9))
     assert reserved.binding.closing_members == ()
 
     confirmed = store.confirm(
@@ -142,6 +144,20 @@ def test_role_targets_and_qualified_group_ownership_are_enforced(tmp_path):
             implementation_repository="owner/product",
             specification_repository="owner/spec",
             specification_branch="planning",
+        )
+    with pytest.raises(ValueError, match="authoritative evidence"):
+        specification.reserve(
+            target_branch="planning",
+            head_repository="owner/spec",
+            head_ref="spec-10",
+            purpose=WorkflowPrPurpose.SPECIFICATION,
+            members=(10, 11),
+            publication_attempt="mixed-family",
+            implementation_repository="owner/product",
+            specification_repository="owner/spec",
+            specification_branch="planning",
+            family_issue=9,
+            member_family_issues=((10, 9), (11, 8)),
         )
     with pytest.raises(ValueError, match="exactly one"):
         specification.reserve(
