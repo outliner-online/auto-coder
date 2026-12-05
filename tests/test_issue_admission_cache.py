@@ -12,6 +12,7 @@ from auto_coder.issue_admission_cache import IssueAdmissionCache
 from auto_coder.reissue_required_store import ReissueRequiredStore
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.webhook_server import process_github_payload
+from tests.objective_submission_fakes import record_owner_submission
 
 
 def issue(number=2000, body="Parent-Issue: #1999", updated_at="2026-09-12T08:00:00Z"):
@@ -137,7 +138,7 @@ class StandaloneGitHub:
     """In-memory external GitHub boundary for real admission-path tests."""
 
     def __init__(self):
-        self.current = {**issue(body="## Requirements\n- Missing a requirement ID"), "user": {"id": 1}}
+        self.current = {**issue(body="## Objective\nPreserve the tested issue behavior.\n\n## Requirements\n- Missing a requirement ID"), "user": {"id": 1}}
         self.reads = 0
         self.comments = []
 
@@ -167,6 +168,7 @@ def test_completed_contract_refusal_is_reused_until_webhook_then_strictly_refres
     config.ISSUE_ALLOWLIST = [1]
     engine = AutomationEngine(github, config)
     candidate = Candidate(type="issue", data=deepcopy(github.current), priority=0)
+    record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
     first = engine._process_single_candidate_unified("owner/repo", candidate, config)
     assert first.target_outcome is ExplicitTargetOutcome.BLOCKED
     assert first.blocked_cacheable is True

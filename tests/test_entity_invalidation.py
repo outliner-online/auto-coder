@@ -20,6 +20,7 @@ from src.auto_coder.decomposition_analyzer import DecompositionAnalysisResult
 from src.auto_coder.decomposition_validation_lifecycle import DecompositionValidationLifecycle
 from src.auto_coder.dispatch_claim_store import DispatchClaimStore, DispatchOutcome
 from src.auto_coder.entity_invalidation import CIWebhookDelivery, ClaimedInvalidation, CompletionOutcome, DurableInvalidationQueue, EntityIdentity, GitHubDeliveryMetadata, InvalidationDisposition, ReevaluationOperationConflict
+from tests.objective_submission_fakes import record_owner_submission
 
 
 def test_management_reevaluation_atomically_binds_receipt_and_coalescing(tmp_path: Path) -> None:
@@ -1711,7 +1712,7 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
         "id": 110,
         "number": 11,
         "title": "Child",
-        "body": "Parent-Issue: #10\n\n## Requirements\n\nREQ-001: Ship child.",
+        "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n\nREQ-001: Ship child.",
         "state": "open",
         "created_at": created_at,
         "labels": [],
@@ -1740,6 +1741,7 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     engine = AutomationEngine(github, config)
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "decomposition.json", lambda *_args: DecompositionAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "individual.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", *resources.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _issue: True)
     dispatches = []
     monkeypatch.setattr(
@@ -1868,8 +1870,8 @@ def test_real_closed_child_webhook_supplies_edited_contract_to_family_review(tmp
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
     created_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     parent = {"id": 100, "number": 10, "title": "Parent", "body": "## Objective\n\nCoordinate.", "state": "open", "created_at": created_at, "labels": [{"name": "implementation-ready"}], "user": {"id": 1, "login": "owner"}}
-    closed_child = {"id": 110, "number": 11, "title": "Closed", "body": "Parent-Issue: #10\n\n## Requirements\n\nREQ-001: New contract.", "state": "closed", "created_at": created_at, "labels": [], "user": {"id": 1, "login": "owner"}}
-    sibling = {"id": 120, "number": 12, "title": "Sibling", "body": "Parent-Issue: #10\n\n## Requirements\n\nREQ-001: Sibling contract.", "state": "open", "created_at": created_at, "labels": [], "user": {"id": 1, "login": "owner"}}
+    closed_child = {"id": 110, "number": 11, "title": "Closed", "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n\nREQ-001: New contract.", "state": "closed", "created_at": created_at, "labels": [], "user": {"id": 1, "login": "owner"}}
+    sibling = {"id": 120, "number": 12, "title": "Sibling", "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n\nREQ-001: Sibling contract.", "state": "open", "created_at": created_at, "labels": [], "user": {"id": 1, "login": "owner"}}
     resources = {10: parent, 11: closed_child, 12: sibling}
     github = GitHubClient("test-token")
 
@@ -1900,6 +1902,7 @@ def test_real_closed_child_webhook_supplies_edited_contract_to_family_review(tmp
         tmp_path / "individual.json",
         lambda manifest, _body: individual_calls.append(manifest.issue_number) or SpecificationAnalysisResult("READY"),
     )
+    record_owner_submission("owner/repo", *resources.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _issue: True)
     engine._process_single_candidate = MagicMock(return_value=CandidateProcessingResult(type="issue", number=11, success=True))
 
@@ -1926,7 +1929,7 @@ def test_real_closed_child_webhook_supplies_edited_contract_to_family_review(tmp
 def test_child_edit_webhook_validates_submitted_generation_before_eligibility_filter(tmp_path: Path, monkeypatch, child_state: str):
     """A child-only webhook reaches set validation despite ownership or closure."""
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    body = "## Requirements\n- REQ-001: Preserve the edited behavior."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the edited behavior."
     parent = {"id": 100, "number": 10, "title": "Parent", "body": body, "state": "open", "labels": [{"name": "implementation-ready"}], "user": {"id": 1}}
     child = {
         "id": 110,
@@ -1950,6 +1953,7 @@ def test_child_edit_webhook_validates_submitted_generation_before_eligibility_fi
     engine.implementation_slots = slots
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", lambda manifest, _body: events.append(f"child:{manifest.issue_number}") or SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", *snapshots.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     owner = ImplementationOwner("issue", 11)
     if child_state == "open":
         execution_id = slots.start_execution(owner)
@@ -1981,7 +1985,7 @@ def test_child_edit_webhook_validates_submitted_generation_before_eligibility_fi
 def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monkeypatch):
     """A closed child edit refreshes decomposition without individual review work."""
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    body = "## Requirements\n- REQ-001: Preserve the edited behavior."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the edited behavior."
     parent = {"id": 100, "number": 10, "title": "Parent", "body": body, "state": "open", "labels": [{"name": "implementation-ready"}], "user": {"id": 1}}
     child = {
         "id": 110,
@@ -2016,6 +2020,7 @@ def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monke
     individual = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", analyze_child)
     engine._decomposition_validators["owner/repo"] = decomposition
     engine._specification_validators["owner/repo"] = individual
+    record_owner_submission("owner/repo", *snapshots.values(), store=engine._get_specification_validator("owner/repo").objective_store)
 
     async def run_attempt(expect_pending: bool) -> None:
         worker = asyncio.create_task(engine._worker_loop("owner/repo", 0))
@@ -2051,7 +2056,7 @@ def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monke
 @pytest.mark.parametrize("child_state", ["open", "closed"])
 def test_explicit_child_processing_validates_submitted_generation_before_eligibility_filter(tmp_path: Path, child_state: str):
     """The operator entry point validates a child's set before implementation filters."""
-    body = "## Requirements\n- REQ-001: Preserve the edited behavior."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the edited behavior."
     parent = {"id": 100, "number": 10, "title": "Parent", "body": body, "state": "open", "labels": [{"name": "implementation-ready"}], "user": {"id": 1}}
     child = {
         "id": 110,
@@ -2079,6 +2084,7 @@ def test_explicit_child_processing_validates_submitted_generation_before_eligibi
     engine.implementation_slots = slots
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", lambda manifest, _body: events.append(f"child:{manifest.issue_number}") or SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", *snapshots.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     owner = ImplementationOwner("issue", 11)
     if child_state == "open":
         execution_id = slots.start_execution(owner)

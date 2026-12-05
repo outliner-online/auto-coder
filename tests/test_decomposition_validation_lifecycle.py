@@ -19,9 +19,10 @@ from auto_coder.specification_analyzer import SpecificationAnalysisResult, Speci
 from auto_coder.specification_repair_rounds import AuthoritativeRepairState
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.util.gh_cache import GitHubClient, is_implementation_ready
+from tests.objective_submission_fakes import record_owner_submission
 
 PARENT_BODY = "## Objective\nCoordinate the tracked child behaviors."
-CHILD_BODY = "## Requirements\n- REQ-001: Deliver the first behavior."
+CHILD_BODY = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Deliver the first behavior."
 SET_FINDING = DecompositionFinding(
     "missing_requirement_ownership",
     (AffectedIssue(10, ("REQ-001",)),),
@@ -249,6 +250,7 @@ def test_parent_submission_reaches_set_then_child_validation_before_dispatch(tmp
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", analyze_set)
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", analyze_child)
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     dispatched = CandidateProcessingResult("issue", 11, "Child", True, ["dispatched"], None)
 
     with patch.object(engine, "_process_single_candidate_reserved", side_effect=lambda *_args, **_kwargs: order.append("dispatch") or dispatched):
@@ -273,6 +275,7 @@ def test_daemon_parent_queues_all_open_children_without_inline_dispatch(tmp_path
     children = [issue(5541, "Completed", CHILD_BODY, state="closed"), issue(5542, "Next", CHILD_BODY), issue(5543, "Dependent", CHILD_BODY)]
     github = relationship_github(parent, children)
     engine = configured_engine(tmp_path, github, lambda *_args: DecompositionAnalysisResult("READY"), lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
     candidate = Candidate("issue", parent, 0, issue_number=5540)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch, patch("auto_coder.automation_engine._record_issue_stage_result") as trace:
         for _ in range(2):
@@ -304,6 +307,7 @@ def test_explicit_parent_adapter_preserves_membership_and_never_dispatches_paren
         lambda *_args: order.append("set") or DecompositionAnalysisResult("READY"),
         lambda manifest, _body: order.append(f"individual:{manifest.issue_number}") or SpecificationAnalysisResult("READY"),
     )
+    record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
     normalized = GitHubClient.get_issue_details(github, parent)
     assert normalized["sub_issues_summary"] == {"total": 2}
     with patch.object(
@@ -324,6 +328,7 @@ def test_labeled_child_cannot_bypass_current_set_block(tmp_path):
     github = relationship_github(parent, [child])
     individual = Mock(return_value=SpecificationAnalysisResult("READY"))
     engine = configured_engine(tmp_path, github, lambda *_args: DecompositionAnalysisResult("BLOCKED", (SET_FINDING,)), individual)
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     normalized = GitHubClient.get_issue_details(github, child)
     assert normalized["parent_issue_number"] == 10
     github.remove_labels.side_effect = RuntimeError("label unavailable")
@@ -343,6 +348,7 @@ def test_stale_candidate_without_parent_hint_obeys_live_set_block(tmp_path):
     github = relationship_github(parent, [child])
     individual = Mock(return_value=SpecificationAnalysisResult("READY"))
     engine = configured_engine(tmp_path, github, lambda *_args: DecompositionAnalysisResult("BLOCKED", (SET_FINDING,)), individual)
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", candidate, 0, issue_number=11), engine.config)
     assert "blocked parent/child decomposition" in result.actions[0]
@@ -357,6 +363,7 @@ def test_parent_routing_labeled_child_cannot_bypass_current_set_block(tmp_path):
     github = relationship_github(parent, [child])
     individual = Mock(return_value=SpecificationAnalysisResult("READY"))
     engine = configured_engine(tmp_path, github, lambda *_args: DecompositionAnalysisResult("BLOCKED", (SET_FINDING,)), individual)
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", GitHubClient.get_issue_details(github, parent), 0, issue_number=10), engine.config)
     assert "blocked parent/child decomposition" in result.actions[0]
@@ -377,6 +384,7 @@ def test_stale_empty_parent_membership_hint_cannot_authorize_standalone_dispatch
         lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"),
         lambda manifest, _body: events.append(f"individual:{manifest.issue_number}") or SpecificationAnalysisResult("READY"),
     )
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(
         engine,
         "_process_single_candidate_reserved",
@@ -410,6 +418,7 @@ def test_contract_free_standalone_parent_fails_before_relationship_mutation(tmp_
         lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"),
         analyze_individual,
     )
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     candidate = Candidate("issue", GitHubClient.get_issue_details(github, parent), 0, issue_number=10)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         first = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
@@ -454,6 +463,7 @@ def test_daemon_normalization_with_closed_children_routes_parent_submission(tmp_
         lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"),
         lambda *_args: events.append("individual") or SpecificationAnalysisResult("READY"),
     )
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", normalized[0], 0, issue_number=10), engine.config)
     assert result.actions == ["Deferred - container parent completion requires retry"]
@@ -471,6 +481,7 @@ def test_explicit_independent_later_sibling_dispatches_after_set_validation(tmp_
     order = []
     child_analysis = Mock(return_value=SpecificationAnalysisResult("READY"))
     engine = configured_engine(tmp_path, github, lambda *_args: order.append("set") or DecompositionAnalysisResult("READY"), child_analysis)
+    record_owner_submission("owner/repo", parent, first, later, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", GitHubClient.get_issue_details(github, later), 0, issue_number=12), engine.config)
     assert order == ["set"]
@@ -491,6 +502,7 @@ def test_reopened_independent_sibling_does_not_revoke_later_admission(tmp_path):
         return SpecificationAnalysisResult("READY")
 
     engine = configured_engine(tmp_path, github, set_analysis, analyze_child)
+    record_owner_submission("owner/repo", parent, first, later, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", GitHubClient.get_issue_details(github, later), 0, issue_number=12), engine.config)
     dispatch.assert_called_once()
@@ -507,6 +519,7 @@ def test_set_blocked_comment_failure_still_withdraws_parent(tmp_path):
     github = relationship_github(parent, [child])
     github.publish_issue_review_comment.side_effect = RuntimeError("comment unavailable")
     engine = configured_engine(tmp_path, github, lambda *_args: DecompositionAnalysisResult("BLOCKED", (SET_FINDING,)), lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", GitHubClient.get_issue_details(github, child), 0, issue_number=11), engine.config)
     github.remove_labels.assert_called_once_with("owner/repo", 10, ["implementation-ready"], item_type="issue")
@@ -526,6 +539,7 @@ def test_inherited_child_blocked_comment_failure_preserves_parent(tmp_path):
         lambda *_args: DecompositionAnalysisResult("READY"),
         lambda *_args: SpecificationAnalysisResult("BLOCKED", (CHILD_FINDING,)),
     )
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", GitHubClient.get_issue_details(github, child), 0, issue_number=11), engine.config)
     github.remove_labels.assert_not_called()
@@ -547,6 +561,7 @@ def test_stale_set_block_during_comment_lookup_has_no_effect_and_revalidates(tmp
 
     github.get_issue_comments_strict.side_effect = edit_sibling
     engine = configured_engine(tmp_path, github, calls, lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", parent, child, sibling, store=engine._get_specification_validator("owner/repo").objective_store)
     candidate = Candidate("issue", GitHubClient.get_issue_details(github, child), 0, issue_number=11)
     first = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
     assert "blocked" in first.actions[0]
@@ -580,6 +595,7 @@ def test_stale_child_block_during_comment_lookup_cannot_withdraw_revised_set(tmp
         lambda *_args: DecompositionAnalysisResult("READY"),
         lambda *_args: SpecificationAnalysisResult("BLOCKED", (CHILD_FINDING,)),
     )
+    record_owner_submission("owner/repo", parent, child, sibling, store=engine._get_specification_validator("owner/repo").objective_store)
     result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", GitHubClient.get_issue_details(github, child), 0, issue_number=11), engine.config)
     assert "blocked specification" in result.actions[0]
     github.add_comment_to_issue.assert_not_called()
@@ -679,6 +695,7 @@ def test_parent_readiness_removed_during_final_check_prevents_child_dispatch(tmp
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", lambda *_args: DecompositionAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "children.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", child, 0, issue_number=11), engine.config)
 
@@ -717,6 +734,7 @@ def test_parent_relationship_added_during_individual_validation_blocks_standalon
 
     set_analysis = Mock(return_value=DecompositionAnalysisResult("BLOCKED", (SET_FINDING,)))
     engine = configured_engine(tmp_path, github, set_analysis, analyze_child)
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     set_gate = engine._decomposition_validators["owner/repo"]
     parent_input, child_inputs = decomposition_issues(parent, [child])
     blocked_identity = set_gate.identity(parent, [child])
@@ -751,6 +769,7 @@ def test_parent_generation_validates_despite_retained_first_child_owner(tmp_path
         lambda *_args: events.append("set") or DecompositionAnalysisResult("READY"),
         lambda manifest, _body: events.append(f"child:{manifest.issue_number}") or SpecificationAnalysisResult("READY"),
     )
+    record_owner_submission("owner/repo", parent, first, second, store=engine._get_specification_validator("owner/repo").objective_store)
     assert engine.implementation_slots is not None
     owner = ImplementationOwner("issue", 11)
     execution_id = engine.implementation_slots.start_execution(owner)
@@ -908,6 +927,7 @@ def test_blocked_sibling_prevents_ready_child_dispatch(tmp_path, blocked_sibling
         lambda *_args: DecompositionAnalysisResult("READY"),
         analyze_child,
     )
+    record_owner_submission("owner/repo", parent, ready_child, blocked_child, store=engine._get_specification_validator("owner/repo").objective_store)
     candidate = Candidate(type="issue", data=dict(ready_child), priority=0, issue_number=11)
     result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
 
@@ -1157,3 +1177,69 @@ def test_repair_round_reconstruction_preserves_publication_receipt(tmp_path):
     assert saved.publication_schema_version == 1
     assert saved.publication_receipt == receipt
     github.publish_issue_review_comment.assert_not_called()
+
+
+@pytest.mark.parametrize("confirm_child", [False, True])
+def test_signed_owner_family_resumes_with_member_evidence_before_dispatch(tmp_path, monkeypatch, confirm_child):
+    """Parent readiness never supplies a missing child's owner submission."""
+    from auto_coder.execution_trace import Outcome, TraceCollector, get_trace_collector
+    from auto_coder.webhook_server import create_app
+    from tests.objective_submission_fakes import post_webhook
+    from tests.test_dashboard_observability import _mounted_detail
+
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    parent = issue(10, "Parent", PARENT_BODY, ready=True)
+    child = issue(11, "Child", CHILD_BODY)
+    parent["sub_issues_summary"] = {"total": 1}
+    for member in (parent, child):
+        member.update(user={"id": 7001, "login": "issue-owner"}, updated_at="2026-12-04T10:00:00Z")
+    calls = []
+    github = relationship_github(parent, [child])
+    engine = configured_engine(
+        tmp_path,
+        github,
+        lambda *_args: calls.append("set") or DecompositionAnalysisResult("READY"),
+        lambda *_args: calls.append("child") or SpecificationAnalysisResult("READY"),
+    )
+    with patch("auto_coder.webhook_server.init_dashboard"):
+        app = create_app(engine, "owner/repo", github_secret="fixture-secret")
+    for member in ((parent, child) if confirm_child else (parent,)):
+        response = post_webhook(
+            app,
+            {
+                "action": "labeled",
+                "issue": {**member, "labels": [{"name": "implementation-ready"}]},
+                "label": {"name": "implementation-ready"},
+                "repository": {"full_name": "owner/repo"},
+                "sender": {"id": 7001, "login": "issue-owner"},
+            },
+            f"family-{member['number']}",
+            "fixture-secret",
+        )
+        assert response.status_code == 200
+    # Reopen production lifecycles without fabricating legacy review history.
+    resumed = configured_engine(tmp_path, github, engine._decomposition_validators["owner/repo"].analyzer, engine._specification_validators["owner/repo"].analyzer)
+    with patch.object(
+        resumed,
+        "_process_single_candidate_reserved",
+        side_effect=lambda *_args, **_kwargs: calls.append("dispatch") or CandidateProcessingResult("issue", 11, "Child", True, ["dispatched"]),
+    ) as dispatch:
+        result = resumed._process_single_candidate_unified("owner/repo", Candidate("issue", parent, 0, issue_number=10), resumed.config)
+    if confirm_child:
+        assert result.actions == ["dispatched"]
+        assert set(calls[:2]) == {"set", "child"}
+        assert calls[-1] == "dispatch"
+        dispatch.assert_called_once()
+        assert dispatch.call_args.args[1].data["number"] == 11
+    else:
+        assert result.actions == ["Deferred - confirmed Objective submission requires owner decision"]
+        assert calls == []
+        dispatch.assert_not_called()
+        trace = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=10)
+        event = next(event for event in trace.events if event.stage_id == "issue.readiness-admission")
+        assert event.outcome == Outcome.DEFERRED.value
+        assert event.facts["reason"] == result.actions[0]
+        with patch("auto_coder.dashboard.ui") as mock_ui:
+            diagram = _mounted_detail(mock_ui, "issue", 10)
+        assert "readiness admission" in diagram
+        assert "outcome: deferred" in diagram

@@ -16,6 +16,7 @@ from src.auto_coder.parent_issue_reconciliation import ParentDeclarationStatus, 
 from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
 from src.auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from src.auto_coder.util.gh_cache import GitHubClient
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class GraphGitHub(GitHubClient):
@@ -327,7 +328,7 @@ def test_parser_rejects_every_malformed_or_ambiguous_candidate(body: str):
 
 def test_webhook_child_reconciles_and_refetches_before_eager_validation(tmp_path: Path):
     """The supported invalidation origin preserves reconciliation ordering."""
-    body = "## Requirements\n- REQ-001: Keep the graph authoritative."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Keep the graph authoritative."
     initial_child = graph_issue(2, body + "\n\n## Context\nParent-Issue: #1")
     parent = graph_issue(1, body, ready=True)
     github = GraphGitHub({1: parent, 2: initial_child}, {}, {})
@@ -343,6 +344,7 @@ def test_webhook_child_reconciles_and_refetches_before_eager_validation(tmp_path
     engine = AutomationEngine(github, AutomationConfig())
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda *_args: events.append("decomposition") or DecompositionAnalysisResult("READY"))
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", lambda *_args: events.append("individual") or SpecificationAnalysisResult("READY"))
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     engine._validate_submitted_parent_generation_for_child("o/r", 2, initial_child)
 
@@ -353,7 +355,7 @@ def test_webhook_child_reconciles_and_refetches_before_eager_validation(tmp_path
 
 def test_ordinary_child_validation_discovers_all_declared_siblings(tmp_path: Path):
     """A first child invalidation cannot admit a repeatedly stable native subset."""
-    body = "## Requirements\n- REQ-001: Keep the graph authoritative."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Keep the graph authoritative."
     github = GraphGitHub(
         {
             1: graph_issue(1, body, ready=True),
@@ -361,7 +363,7 @@ def test_ordinary_child_validation_discovers_all_declared_siblings(tmp_path: Pat
             3: graph_issue(3, body + "\n\n## Context\nparent_issue: 1"),
             4: graph_issue(4, body + "\n\n## Context\nPARENT ISSUE: #1"),
             5: graph_issue(5, body, state="closed"),
-            99: graph_issue(99, "Parent-Issue: invalid"),
+            99: graph_issue(99, "## Objective\nKeep unrelated work separate.\n\nParent-Issue: invalid"),
         },
         {2: 1, 5: 1},
         {1: [2, 5]},
@@ -381,6 +383,7 @@ def test_ordinary_child_validation_discovers_all_declared_siblings(tmp_path: Pat
         tmp_path / "issues.json",
         lambda manifest, *_args: individuals.append(manifest.issue_number) or SpecificationAnalysisResult("READY"),
     )
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     engine._validate_submitted_parent_generation_for_child("o/r", 2, github.issues[2])
 
@@ -491,7 +494,7 @@ def test_fresh_authoritative_marker_is_reconciled_before_stale_candidate_validat
 
 
 def test_explicit_new_parent_waits_for_creation_window_and_uses_latest_body(tmp_path: Path, monkeypatch):
-    body = "## Requirements\n- REQ-001: Initial."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Initial."
     created = datetime.now(timezone.utc)
     issues = {1: graph_issue(1, body, ready=True, created_at=created.isoformat()), 2: graph_issue(2, body, state="closed")}
     github = GraphGitHub(issues, {2: 1}, {1: [2]})
@@ -499,6 +502,7 @@ def test_explicit_new_parent_waits_for_creation_window_and_uses_latest_body(tmp_
     engine = AutomationEngine(github, AutomationConfig())
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda parent, _children: analyzed.append(parent.body) or DecompositionAnalysisResult("READY"))
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     first = engine._process_single_candidate_unified("o/r", Candidate("issue", dict(issues[1]), 0), engine.config)
     assert first.actions == ["Deferred - readiness submission is in its initial stabilization window"]
@@ -526,7 +530,7 @@ def test_ready_native_leaf_under_unready_parent_starts_no_analyzer(tmp_path: Pat
 
 
 def test_standalone_blocked_completion_cannot_act_after_child_is_added(tmp_path: Path):
-    body = "## Requirements\n- REQ-001: Preserve the graph."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the graph."
     github = GraphGitHub({1: graph_issue(1, body, ready=True), 2: graph_issue(2, body, state="closed")}, {}, {})
     analyzed = []
 
@@ -541,6 +545,7 @@ def test_standalone_blocked_completion_cannot_act_after_child_is_added(tmp_path:
 
     engine = AutomationEngine(github, AutomationConfig())
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", block_and_add_child)
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda *_args: analyzed.append("set") or DecompositionAnalysisResult("READY"))
 
     first = engine._process_single_candidate_unified("o/r", Candidate("issue", dict(github.issues[1]), 0), engine.config)
@@ -582,7 +587,7 @@ def test_ambiguous_422_is_operational_and_preserves_submission(monkeypatch):
 
 
 def test_child_trigger_defers_new_parent_and_later_uses_latest_identity(tmp_path: Path, monkeypatch):
-    body = "## Requirements\n- REQ-001: Initial."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Initial."
     created = datetime.now(timezone.utc)
     issues = {1: graph_issue(1, body, ready=True, created_at=created.isoformat()), 2: graph_issue(2, body)}
     github = GraphGitHub(issues, {2: 1}, {1: [2]})
@@ -590,6 +595,7 @@ def test_child_trigger_defers_new_parent_and_later_uses_latest_identity(tmp_path
     engine = AutomationEngine(github, AutomationConfig())
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle("o/r", "provider/model", tmp_path / "sets.json", lambda parent, _children: analyzed.append(parent.body) or DecompositionAnalysisResult("READY"))
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", lambda *_args: SpecificationAnalysisResult("READY"))
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     engine._validate_submitted_parent_generation_for_child("o/r", 2, dict(issues[2]))
     assert analyzed == []
@@ -778,7 +784,7 @@ def test_late_individual_validation_snapshot_is_reconciled(tmp_path: Path, owned
 
 
 def test_late_marker_for_new_ready_parent_defers_until_latest_generation(tmp_path: Path, monkeypatch):
-    body = "## Requirements\n- REQ-001: Preserve the graph."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the graph."
     created = datetime.now(timezone.utc)
 
     class LateNewParentGraph(GraphGitHub):
@@ -815,6 +821,7 @@ def test_late_marker_for_new_ready_parent_defers_until_latest_generation(tmp_pat
         tmp_path / "issues.json",
         lambda manifest, _body: analyzed.append(("individual", manifest.issue_number)) or SpecificationAnalysisResult("READY"),
     )
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     first = engine._process_single_candidate_unified("o/r", Candidate("issue", dict(github.issues[1]), 0), engine.config)
     assert first.actions == ["Deferred - readiness submission is in its initial stabilization window"]
@@ -834,7 +841,7 @@ def test_late_marker_for_new_ready_parent_defers_until_latest_generation(tmp_pat
 
 def test_ready_completion_defers_parent_discovered_during_analysis(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    body = "## Requirements\n- REQ-001: Preserve the graph."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the graph."
     created = datetime.now(timezone.utc)
     github = GraphGitHub(
         {
@@ -854,6 +861,7 @@ def test_ready_completion_defers_parent_discovered_during_analysis(tmp_path: Pat
 
     engine = AutomationEngine(github, AutomationConfig())
     engine._specification_validators["o/r"] = SpecificationValidationLifecycle("o/r", "provider/model", tmp_path / "issues.json", analyze_individual)
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
     engine._decomposition_validators["o/r"] = DecompositionValidationLifecycle(
         "o/r",
         "provider/model",
@@ -932,7 +940,7 @@ def test_child_validation_failure_message_includes_issue_number_and_reason(tmp_p
     from src.auto_coder.decomposition_validation_lifecycle import DecompositionAnalysisResult, DecompositionValidationLifecycle
     from src.auto_coder.specification_validation_lifecycle import SpecificationAnalysisResult, SpecificationValidationLifecycle
 
-    body = "## Requirements\n- REQ-001: Keep the graph authoritative."
+    body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Keep the graph authoritative."
     child = graph_issue(2054, body + "\n\n## Context\nParent-Issue: #1")
     parent = graph_issue(1, body, ready=True)
     github = GraphGitHub({1: parent, 2054: child}, {2054: 1}, {1: [2054]})
@@ -945,6 +953,7 @@ def test_child_validation_failure_message_includes_issue_number_and_reason(tmp_p
         tmp_path / "issues.json",
         lambda *_args: SpecificationAnalysisResult("ERROR", (), remediation="NONE", error="Specification analyzer returned unparsable JSON"),
     )
+    record_owner_submission("o/r", *github.issues.values(), store=engine._get_specification_validator("o/r").objective_store)
 
     with pytest.raises(
         RuntimeError,

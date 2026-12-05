@@ -133,6 +133,7 @@ from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
+from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
 from .pr_automation_guard import PRAutomationRefused
@@ -2356,6 +2357,78 @@ class AutomationEngine:
         )
         return decision
 
+    def capture_confirmed_issue_objective(
+        self,
+        repo_name: str,
+        snapshot: Dict[str, Any],
+        submission_identity: str,
+    ) -> None:
+        """Capture the identified owner-approved revision at readiness intake."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        source = submission_source_identity(snapshot, submission_identity)
+        store = self._get_specification_validator(repo_name).objective_store
+        body = str(snapshot.get("body") or "")
+        # Readiness proves initial submission, not a fresh scope preflight.
+        # Conflicting wording waits for the explicit scope request/decision flow.
+        store.capture_submission(number, body, source)
+
+    def mark_issue_objective_submission_pending(self, repo_name: str, snapshot: Dict[str, Any], source_identity: str) -> None:
+        """Persist readiness intake without claiming that its actor approved text."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        self._get_specification_validator(repo_name).objective_store.mark_submission_pending(number, source_identity)
+
+    def require_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> None:
+        """Require intake evidence without treating a later dispatch read as submission."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        self._get_specification_validator(repo_name).objective_store.require_confirmed_submission(
+            number,
+            str(snapshot.get("body") or ""),
+        )
+
+    def has_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> bool:
+        """Return whether this Issue belongs to a captured readiness submission."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        return self._get_specification_validator(repo_name).objective_store.has_confirmed_submission(number)
+
+    def _requires_confirmed_issue_objective(self, repo_name: str, snapshot: Dict[str, Any]) -> bool:
+        """Require attributable submission evidence, including for legacy work."""
+        number = snapshot.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise ValueError("Objective submission is missing its Issue number")
+        return True
+
+    def _require_confirmed_issue_objectives(self, repo_name: str, members: Sequence[dict[str, object]]) -> None:
+        """Check durable intake before a review can establish baseline history."""
+        try:
+            for member in members:
+                if self._requires_confirmed_issue_objective(repo_name, member):
+                    self.require_confirmed_issue_objective(repo_name, member)
+        except (OSError, ValueError) as exc:
+            raise ObjectiveSubmissionUnavailable(str(exc)) from exc
+
+    def _review_objectives_available(self, repo_name: str, target_number: int, members: Sequence[dict[str, object]]) -> bool:
+        """Keep resumed review work pending without manufacturing legacy evidence."""
+        try:
+            self._require_confirmed_issue_objectives(repo_name, members)
+        except ObjectiveSubmissionUnavailable:
+            _record_issue_stage_result(
+                target_number,
+                "issue.readiness-admission",
+                f"issue#{target_number} readiness admission",
+                Outcome.DEFERRED,
+                {"reason": "Deferred - confirmed Objective submission requires owner decision"},
+            )
+            return False
+        return True
+
     def _schedule_parent_validations(
         self,
         repo_name: str,
@@ -2371,6 +2444,7 @@ class AutomationEngine:
         """
         parent, children = authoritative_set
         parent_number = int(parent["number"])
+        self._require_confirmed_issue_objectives(repo_name, (parent, *children))
         if isinstance(self.github, GitHubClient):
             waiting = False
             for member in [parent, *children]:
@@ -4451,6 +4525,8 @@ class AutomationEngine:
             return self._family_review_descriptors(repo_name, family)
         if not self._is_authoritatively_open_issue(snapshot) or not self._is_issue_specification_validation_enabled(repo_name):
             return ()
+        if not self._review_objectives_available(repo_name, issue_number, (snapshot,)):
+            return ()
         validator = self._get_specification_validator(repo_name)
         title = str(snapshot.get("title") or "")
         body = str(snapshot.get("body") or "")
@@ -4461,6 +4537,8 @@ class AutomationEngine:
         """Describe the decomposition identity plus every enabled child identity."""
         parent, children = authoritative_set
         parent_number = int(parent["number"])
+        if not self._review_objectives_available(repo_name, parent_number, (parent, *children)):
+            return ()
         descriptors: list[Any] = []
         if self._is_issue_decomposition_validation_enabled(repo_name):
             decomposition = self._get_decomposition_validator(repo_name)
@@ -4516,6 +4594,8 @@ class AutomationEngine:
         """
         validator = self._get_specification_validator(repo_name)
         identity = validator.identity(issue_number, title, body, relationship_context)
+        if not self._review_objectives_available(repo_name, issue_number, ({"number": issue_number, "body": body},)):
+            return ValidationDecision(identity, "ERROR", remediation_reason="Objective evidence unavailable: confirmed submission requires owner decision", evaluation_source="local-only"), False
         if getattr(self._lane_context, "implementation", False):
             # This lane only consumes previously persisted authority. Missing
             # evidence remains routed to Review by the authoritative refresh.
@@ -7055,7 +7135,15 @@ class AutomationEngine:
                     # Validation eligibility belongs to the submitted generation,
                     # not to implementation eligibility. Submit the complete set
                     # before closed-child filtering or retained-owner routing.
-                    decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, parent_submission_set, config, scheduler=self.review_scheduler)
+                    try:
+                        decomposition_job, child_jobs = self._schedule_parent_validations(repo_name, parent_submission_set, config, scheduler=self.review_scheduler)
+                    except ObjectiveSubmissionUnavailable as exc:
+                        result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                        result.refill_retry_required = True
+                        _record_issue_stage_result(item_number, "issue.readiness-admission", f"issue#{item_number} readiness admission", Outcome.DEFERRED, {"reason": result.actions[0]})
+                        return result
                     parent_decision, child_decisions = self._join_parent_validations(decomposition_job, child_jobs)
                     _, authoritative_children = parent_submission_set
                     open_children = sorted(
@@ -7431,9 +7519,31 @@ class AutomationEngine:
                 _record_issue_stage_result(item_number, "issue.readiness-admission", f"issue#{item_number} readiness admission", Outcome.SKIPPED, {"reason": result.actions[0]})
                 return result
 
+            if independently_ready and self._requires_confirmed_issue_objective(repo_name, current_issue):
+                try:
+                    self.require_confirmed_issue_objective(repo_name, current_issue)
+                except (OSError, ValueError) as exc:
+                    result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                    result.refill_retry_required = True
+                    return result
+
             if inherited_ready:
                 assert authoritative_set is not None
                 parent_snapshot, child_snapshots = authoritative_set
+                # Every member needs its own intake evidence before a validation
+                # job can draft, summarize, or correct its text.
+                try:
+                    for member in (parent_snapshot, *child_snapshots):
+                        if self._requires_confirmed_issue_objective(repo_name, member):
+                            self.require_confirmed_issue_objective(repo_name, member)
+                except (OSError, ValueError) as exc:
+                    result.error = f"Confirmed Objective submission is unavailable: {exc}"
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.actions = ["Deferred - confirmed Objective submission requires owner decision"]
+                    result.refill_retry_required = True
+                    return result
                 if self._defer_initial_issue_stabilization(repo_name, parent_snapshot):
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.actions = ["Deferred - readiness submission is in its initial stabilization window"]

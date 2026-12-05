@@ -28,6 +28,7 @@ from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsSta
 from auto_coder.util.github_request_outcome import GitHubRequestContext, github_http_client
 from auto_coder.webhook_server import process_github_payload
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.objective_submission_fakes import record_owner_submission
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_pr_lifecycle_contract import _simulated_pr_review_worktree
 
@@ -108,7 +109,7 @@ def test_pending_label_worker_pause_reaches_mounted_detail(mock_ui, tmp_path, mo
 def test_daemon_parent_child_handoff_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch):
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     parent = {"number": 5540, "title": "Tracking", "body": "## Objective\nCoordinate child work.", "state": "open", "labels": [{"name": "implementation-ready"}], "created_at": "2020-01-01T00:00:00Z"}
-    child = {"number": 5542, "title": "Projection", "body": "Parent-Issue: #5540\nBlocked-By:\n## Requirements\nREQ-001: Project the query result.", "state": "open", "labels": [], "created_at": "2020-01-01T00:00:00Z"}
+    child = {"number": 5542, "title": "Projection", "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #5540\nBlocked-By:\n## Requirements\nREQ-001: Project the query result.", "state": "open", "labels": [], "created_at": "2020-01-01T00:00:00Z"}
     github = MagicMock()
     github.get_direct_sub_issues_strict.side_effect = lambda _repo, number: [child] if number == 5540 else []
     github.get_parent_issue_details_strict.return_value = None
@@ -117,6 +118,7 @@ def test_daemon_parent_child_handoff_reaches_mounted_detail(mock_ui, tmp_path, m
     config.issue_specification_validation = False
     config.issue_decomposition_validation = False
     engine = AutomationEngine(github, config)
+    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", parent, 0), config, origin="durable-invalidation-worker")
         dispatch.assert_not_called()
@@ -980,13 +982,14 @@ class TestOutcomeMatrixCoverage:
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
         issue_number = 2901 if backend_type == "claude-routine" else 2902
-        candidate = Candidate(type="issue", priority=100, data={"number": issue_number, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": issue_number, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         with (
             patch(dispatch_target, return_value=[f"{backend_type} handoff accepted"]) as mock_dispatch,
@@ -1161,7 +1164,7 @@ def test_cloud_submission_slot_cleanup_reaches_detail_view(mock_ui, tmp_path, mo
     labels = [{"name": "implementation-ready"}]
     if route == "high-score-cloud":
         labels.append({"name": "difficult"})
-    issue = {"number": 1982, "title": "Implement", "body": "## Requirements\nREQ-001: Return a value.", "state": "open", "labels": labels}
+    issue = {"number": 1982, "title": "Implement", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Return a value.", "state": "open", "labels": labels}
     github = MagicMock(token="token")
     github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_: dict(issue)
     github.get_item_type_strict.return_value = "issue"
@@ -1178,6 +1181,7 @@ def test_cloud_submission_slot_cleanup_reaches_detail_view(mock_ui, tmp_path, mo
     slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
     engine.implementation_slots = slots
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "test", tmp_path / "spec.json", lambda *_: SpecificationAnalysisResult("READY"))
+    record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
     backend_config = LLMBackendConfiguration(
         backends={"codex-cloud": BackendConfig(name="codex-cloud", backend_type="codex-cloud", environment_id="env-test")},
         backend_order=["codex-cloud"],
@@ -1277,6 +1281,7 @@ def test_standalone_dependency_gate_reaches_mounted_detail_view(mock_ui, tmp_pat
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
     analyzer = Mock(return_value=SpecificationAnalysisResult("READY"))
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "test/model", tmp_path / "spec.json", analyzer)
+    record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
     with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult("issue", 1998, issue["title"], True, ["implementation reached"])) as dispatch:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), config)
 

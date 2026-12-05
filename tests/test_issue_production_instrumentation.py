@@ -25,6 +25,7 @@ from auto_coder.automation_engine import (
 from auto_coder.execution_trace import EventKind, Outcome, TraceCollector, get_trace_collector
 from auto_coder.github_pending_work import PendingObligation, PendingReason, WorkIdentity
 from auto_coder.llm_backend_config import LLMBackendConfiguration
+from tests.objective_submission_fakes import record_owner_submission
 
 
 @pytest.fixture(autouse=True)
@@ -98,14 +99,15 @@ class TestDispatchRouteRecorded:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 601, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 601, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=True)
 
@@ -133,14 +135,15 @@ class TestDispatchRouteRecorded:
         mock_github.get_item_type_strict.return_value = "issue"
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
             "number": number,
-            "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
             "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
         }
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 604, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 604, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
 
@@ -165,12 +168,13 @@ class TestDispatchRouteRecorded:
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 602, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 602, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         cloud_config = LLMBackendConfiguration.load_from_dict(
             {
@@ -205,12 +209,13 @@ class TestDispatchRouteRecorded:
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
-        candidate = Candidate(type="issue", priority=100, data={"number": 603, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 603, "title": "Simple bug", "labels": [{"name": "bug"}]})
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
 
@@ -321,8 +326,9 @@ class TestValidationJobsGetTheirOwnExecutionIdentity:
         engine = AutomationEngine(MagicMock(), config)
         engine._is_issue_decomposition_validation_enabled = Mock(return_value=False)  # type: ignore[method-assign]
         engine._is_issue_specification_validation_enabled = Mock(return_value=False)  # type: ignore[method-assign]
-        parent = {"number": 950, "title": "Parent", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior."}
-        children = [{"number": 951, "title": "Child", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior."}]
+        parent = {"number": 950, "title": "Parent", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior."}
+        children = [{"number": 951, "title": "Child", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior."}]
+        record_owner_submission("owner/repo", parent, *children, store=engine._get_specification_validator("owner/repo").objective_store)
 
         with get_trace_collector().start_execution("owner/repo", "issue", 950, origin="worker"):
             engine._schedule_parent_validations("owner/repo", (parent, children), config)
