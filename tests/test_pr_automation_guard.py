@@ -215,7 +215,6 @@ def test_saved_correction_and_final_merge_share_the_latch(monkeypatch) -> None:
     retained, stop = pr_processor._resume_closure_before_admission(client, "owner/repo", pr_data, "head", True, actions, status, AutomationConfig())
     assert retained is None and stop and status.outcome is PRProcessingOutcome.BLOCKED
     assert not pr_processor._merge_pr("owner/repo", 42, {}, AutomationConfig(), github_client=client)
-    assert not pr_processor._review_publication_authorized(client, "owner/repo", 42, "head", "branch")
     effects.assert_not_called()
     assert client.get_pr_automation_history_strict.call_count == 1
 

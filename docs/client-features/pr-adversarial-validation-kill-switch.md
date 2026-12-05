@@ -9,10 +9,9 @@ their respective worktrees.
 
 Controller-designated editable reviews also compare the source-file snapshot,
 including uncommitted additions, deletions, contents, modes, and symlinks. A
-matching HEAD alone does not certify an edited checkout. Source changes stop
-verdict consumption and enter controller-owned correction publication followed
-by independent new-head review and CI; see
-[Editable PR reviewers](editable-pr-reviewers.md).
+matching HEAD alone cannot certify checks performed against experimental files.
+Review workspace edits are disposable. See
+[Editable PR review workspaces](editable-pr-reviewers.md).
 
 Linked-worktree fetch, registration and removal use the same cross-thread and
 cross-process lease keyed by the physical Git common-directory identity. Linked
