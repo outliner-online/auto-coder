@@ -23,6 +23,8 @@ from auto_coder.issue_processor import _process_issue_claude_routine_mode, _proc
 
 def _issue_data(issue_number: int, raw_labels: list) -> dict:
     return {
+        "specification_repository": "owner/spec",
+        "specification_branch": "planning",
         "number": issue_number,
         "title": "Cloud dispatch legacy label regression",
         "body": "Verifying the retired legacy processing-lock label stays inert in cloud dispatch prompts.",

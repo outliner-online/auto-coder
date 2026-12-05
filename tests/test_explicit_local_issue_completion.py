@@ -15,6 +15,7 @@ from auto_coder.execution_trace import get_trace_collector
 from auto_coder.implementation_skip_diagnostic import explain_already_owned
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import CandidateHandoff, DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authorization_ports
 from auto_coder.local_job_handoff import ContinuationState, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
@@ -97,7 +98,17 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     assert execution
     identity = IssueAttemptIdentity("owner", "repo", 41, attempt)
     reserved = guard.reserve(identity, CandidateHandoff("codex", "local"))
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, attempt, "codex", "implement", execution)
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        "owner/repo",
+        41,
+        attempt,
+        "codex",
+        "implement",
+        execution,
+        "owner/spec",
+        "planning",
+    )
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted
     # An unrelated earlier job must remain untouched by --only.
@@ -203,10 +214,18 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     github.find_pr_by_head_branch_strict.side_effect = lambda *_args: published[0] if published else None
     github.get_issue.return_value = candidate.data
 
-    def create(_repo, _issue, branch, *_args):
+    def create(_repo, _issue, branch, *_args, **_kwargs):
         if behavior == "publication_pending":
             raise RuntimeError("publication unavailable")
-        published.append({"number": 91, "head": {"ref": branch}, "body": "Closes #41"})
+        published.append(
+            {
+                "number": 91,
+                "head": {"ref": branch, "repo": {"full_name": "owner/repo"}},
+                "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+                "body": "Closes #41",
+            }
+        )
+        return PrCreationEvidence("accepted", "provider accepted create", 91)
 
     monkeypatch.setattr("auto_coder.issue_processor._create_pr_for_issue", create)
     results = []
@@ -258,7 +277,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     assert not thread.is_alive()
     assert len(results) == 1
     expected = "success" if behavior in {"published", "no_change"} else "failed" if behavior in {"failed", "cannot_fix", "fetch_failed"} else "deferred"
-    assert results[0]["target_outcome"] == expected
+    assert results[0]["target_outcome"] == expected, results[0]["target_reason"]
     assert results[0]["target_type"] == "issue"
     assert results[0]["target_number"] == 41
     assert calls == ([] if behavior in {"refused", "newer_generation", "fetch_failed"} else ["implement"])

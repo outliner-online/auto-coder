@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from .cloud_run import CloudRun, CloudRunRepository
 from .runtime_locks import ensure_lock_directory, lock_path
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
 class AttributionDisposition(str, Enum):
@@ -225,6 +226,50 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
     if not unique:
         return existing if existing.disposition is AttributionDisposition.VERIFIED else AttributionResult(AttributionDisposition.UNRESOLVED, boundary="no coherent accepted task and qualifying PR publication proof")
     run, evidence = next(iter(unique.values()))
+    # Runs created by the role-aware publisher carry all four immutable
+    # publication coordinates and must reconcile their pre-send reservation.
+    # Historical runs lacking those coordinates retain legacy attribution but
+    # cannot thereby acquire a workflow role.
+    if run.base_branch and run.publication_head_repository and run.publication_head_ref and run.specification_repository and run.specification_branch:
+        workflow_binding = WorkflowPrBindingRepository(repository).reserve(
+            target_branch=run.base_branch,
+            head_repository=run.publication_head_repository,
+            head_ref=run.publication_head_ref,
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(run.issue_number,),
+            publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
+            implementation_repository=run.repo_name,
+            specification_repository=run.specification_repository,
+            specification_branch=run.specification_branch,
+        )
+        if workflow_binding.disposition is WorkflowBindingDisposition.UNAVAILABLE:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic)
+        if workflow_binding.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or workflow_binding.binding is None:
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary=workflow_binding.diagnostic or "workflow PR role conflicts with an active binding")
+        base = pr.get("base")
+        raw_base_repo = base.get("repo") if isinstance(base, dict) else None
+        graph_base_repo = pr.get("baseRepository")
+        if isinstance(raw_base_repo, dict):
+            observed_base_repository = raw_base_repo.get("full_name")
+        elif isinstance(graph_base_repo, dict):
+            observed_base_repository = graph_base_repo.get("nameWithOwner")
+        else:
+            observed_base_repository = None
+        observed_base_ref = base.get("ref") if isinstance(base, dict) else pr.get("baseRefName")
+        if not isinstance(observed_base_repository, str) or not observed_base_repository or not isinstance(observed_base_ref, str) or not observed_base_ref or not isinstance(head_repo, str) or not head_repo or not isinstance(head_ref, str) or not head_ref:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary="authoritative PR base/head coordinates are unavailable")
+        confirmed_role = WorkflowPrBindingRepository(repository).confirm(
+            workflow_binding.binding.binding_id,
+            number,
+            repository=observed_base_repository,
+            target_branch=observed_base_ref,
+            head_repository=head_repo,
+            head_ref=head_ref,
+        )
+        if confirmed_role.disposition is WorkflowBindingDisposition.UNAVAILABLE:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=confirmed_role.diagnostic)
+        if confirmed_role.disposition is not WorkflowBindingDisposition.CONFIRMED:
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary=confirmed_role.diagnostic or "workflow PR role could not be confirmed")
     origin = CodexPrOrigin(repository, number, run.issue_number, run.provider, run.task_id, run.backend_name, run.attempt, run.launch_identity, evidence, 0)
     if existing.disposition is AttributionDisposition.VERIFIED and existing.origin is not None:
         established = existing.origin

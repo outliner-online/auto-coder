@@ -71,6 +71,8 @@ class CloudRun:
     launch_identity: str = ""
     publication_head_repository: str = ""
     publication_head_ref: str = ""
+    specification_repository: str = ""
+    specification_branch: str = ""
 
     def add_pull_request(self, pr_number: int) -> None:
         """Associate a pull request with this run, preserving prior associations."""
@@ -93,6 +95,8 @@ class CloudRun:
             "launch_identity": self.launch_identity,
             "publication_head_repository": self.publication_head_repository,
             "publication_head_ref": self.publication_head_ref,
+            "specification_repository": self.specification_repository,
+            "specification_branch": self.specification_branch,
         }
 
     @staticmethod
@@ -112,6 +116,8 @@ class CloudRun:
             launch_identity=str(data.get("launch_identity", "")),
             publication_head_repository=str(data.get("publication_head_repository", "")),
             publication_head_ref=str(data.get("publication_head_ref", "")),
+            specification_repository=str(data.get("specification_repository", "")),
+            specification_branch=str(data.get("specification_branch", "")),
         )
 
 

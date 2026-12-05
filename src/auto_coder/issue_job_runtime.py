@@ -28,13 +28,23 @@ class IssueJobRuntime:
         lookup_pr: Callable[[str, str], Optional[Mapping[str, object]]],
         create_pr: Callable[[object, str], object],
         publication_observer: Callable[[IssuePublicationResult, str, bool], None],
+        *,
+        specification_repository: str = "",
+        specification_branch: str = "",
     ) -> None:
         self.repository = repository
         self.store = store
         self.slots = slots
         self._invocation_gate = invocation_gate
         self._adapter = IssueLocalJobAdapter(ports, repository, store, slots, repository_path)
-        self._finalizer = IssueJobFinalizer(store, slots, lookup_pr, create_pr)
+        self._finalizer = IssueJobFinalizer(
+            store,
+            slots,
+            lookup_pr,
+            create_pr,
+            specification_repository=specification_repository,
+            specification_branch=specification_branch,
+        )
         self._publication_observer = publication_observer
 
     def new_runner(

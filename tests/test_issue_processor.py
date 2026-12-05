@@ -8,6 +8,7 @@ import pytest
 
 from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.execution_trace import TraceCollector
+from src.auto_coder.issue_context import extract_lifecycle_directive_issue_references
 from src.auto_coder.issue_processor import _apply_issue_actions_directly, _create_pr_for_issue
 
 
@@ -278,7 +279,17 @@ class TestPRMessageGeneration:
 
         return result
 
-    def test_create_pr_with_simple_json_response(self):
+    @pytest.mark.parametrize(
+        ("generated_body", "expected_non_closing"),
+        (
+            (
+                "This closes #999 inline. FIXES owner/repo#998. " "Closes #123.\n\nRefs #997",
+                ("Refs #999", "Refs owner/repo#998", "Refs #997"),
+            ),
+            ("Closes #123\n\nOwner-only generated body", ()),
+        ),
+    )
+    def test_create_pr_with_simple_json_response(self, generated_body, expected_non_closing):
         """Test PR creation with a simple JSON response."""
         repo_name = "owner/repo"
         issue_number = 123
@@ -299,7 +310,7 @@ class TestPRMessageGeneration:
         github_client.find_pr_by_head_branch.return_value = None
 
         # Simple JSON response
-        json_response = '{"title": "Fix bug", "body": "This fixes the bug"}'
+        json_response = json.dumps({"title": "Fix bug", "body": generated_body})
 
         # Mock gh pr create
         # Mock gh pr create
@@ -316,6 +327,59 @@ class TestPRMessageGeneration:
             mock_api.pulls.create.assert_called_once()
             kwargs = mock_api.pulls.create.call_args[1]
             assert kwargs["title"] == "Fix bug"
+            assert kwargs["body"].count("Closes #123") == 1
+            assert "closes #999" not in kwargs["body"].lower()
+            assert "fixes owner/repo#998" not in kwargs["body"].lower()
+            for reference in expected_non_closing:
+                assert reference in kwargs["body"]
+
+    def test_non_owner_closing_directive_is_normalized_at_create_boundary(self):
+        """Only the owning Issue reaches GitHub as a closing directive."""
+        repo_name = "owner/repo"
+        issue_data = {
+            "number": 41,
+            "title": "Owning Issue",
+            "body": "Test body",
+            "labels": [],
+        }
+        github_client = Mock()
+        github_client.get_issue.side_effect = lambda _repo, number: {
+            "number": number,
+            "title": f"Issue {number}",
+        }
+        github_client.get_pr_closing_issues.return_value = [41]
+        github_client.find_pr_by_head_branch.return_value = None
+        response = json.dumps(
+            {
+                "title": "Implement Issue 41",
+                "body": "Implementation details. Closes #42.",
+            }
+        )
+
+        with patch("src.auto_coder.issue_processor.get_ghapi_client") as get_api:
+            api = Mock()
+            get_api.return_value = api
+            api.pulls.create.return_value = {
+                "number": 456,
+                "html_url": f"https://github.com/{repo_name}/pull/456",
+            }
+
+            result = self._create_pr_with_message_response(
+                repo_name,
+                issue_data,
+                "issue-41",
+                "main",
+                response,
+                github_client,
+                AutomationConfig(),
+            )
+
+        assert "Successfully created PR" in result
+        api.pulls.create.assert_called_once()
+        outgoing_body = api.pulls.create.call_args.kwargs["body"]
+        assert extract_lifecycle_directive_issue_references(outgoing_body) == [(None, 41)]
+        assert "Closes #42" not in outgoing_body
+        assert "Refs #42" in outgoing_body
 
     def test_create_pr_with_conversation_history(self):
         """Test PR creation with conversation history (list of messages)."""
