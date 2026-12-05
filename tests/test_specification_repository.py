@@ -228,16 +228,26 @@ def test_production_entry_carries_verified_pair_into_downstream_dispatch(tmp_pat
     monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
     collector = get_trace_collector()
     collector.clear()
+    observed = []
+
+    def controlled_provider(*_args, **kwargs):
+        observed.append(kwargs["specification_pair"])
+        return []
+
+    monkeypatch.setattr("auto_coder.issue_processor._process_issue_codex_cloud_mode", controlled_provider)
 
     result = _dispatch_issue_candidates(
         "owner/app",
         {"number": 27, "body": "## Requirements\nREQ-001: Do the work.\n"},
         AutomationConfig(repo_name="owner/app"),
         RepositoryClient(),
-        ["unsupported-provider"],
+        ["codex-cloud"],
     )
 
-    assert result.result.outcome.value == "deferred"
+    assert result.result.outcome.value == "indeterminate"
+    assert len(observed) == 1
+    assert observed[0].specification.canonical_name == "owner/specs"
+    assert observed[0].specification.target_branch == "trunk"
     selection = [event for event in collector.get_snapshot().events if event.stage_id == "issue.dispatch.selection"]
     assert len(selection) == 1
     assert selection[0].facts["implementation_repository"] == "owner/app"

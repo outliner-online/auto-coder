@@ -49,6 +49,7 @@ from .worktree_utils import LocalPreparationNotStartedError
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobStore
+    from .specification_repository import ResolvedSpecificationPair
 
 logger = get_logger(__name__)
 cmd = CommandExecutor()
@@ -183,6 +184,7 @@ def _take_issue_actions(
     retry_authority: Optional[ImplementationRetryRequest] = None,
     implementation_attempt: Optional[str] = None,
     raise_on_failure: bool = False,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Take actions on an issue using direct LLM CLI analysis and implementation.
 
@@ -297,6 +299,7 @@ def _process_issue_claude_routine_mode(
     manual_retry: bool = False,
     retry_authority: Optional[ImplementationRetryRequest] = None,
     acceptance_observer: Optional[Callable[["AdapterOutcome"], None]] = None,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Process an issue using Claude Routine for cloud-based AI routine execution.
 
@@ -515,6 +518,7 @@ def _process_issue_codex_cloud_mode(
     manual_retry: bool = False,
     retry_authority: Optional[ImplementationRetryRequest] = None,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Submit an issue to Codex Cloud and persist its task identifier.
 
