@@ -64,6 +64,7 @@ from .github_pending_work import (
     StageOutcome,
     WorkIdentity,
     get_pending_work_store,
+    is_current_pending_work_claim,
     repository_ownership_key,
 )
 from .github_request_governor import GitHubRequestDeferred, GitHubRequestGovernor, GovernorStateError
@@ -266,8 +267,14 @@ STARTUP_RECONCILIATION_EFFECT = "startup-scan"
 # the equivalent PR-side stage.
 ISSUE_PROCESSING_STAGE = "issue-processing"
 ISSUE_PROCESSING_REFRESH_EFFECT = "authoritative-refresh"
+ISSUE_PARENT_RECONCILIATION_EFFECT = "authoritative-parent-reconciliation"
 CODEX_RETRY_HANDOFF_STAGE = "codex-retry-handoff"
 CODEX_RETRY_HANDOFF_EFFECT = "joined-bookkeeping"
+
+
+def _is_issue_reconciliation_wait(obligation: PendingObligation) -> bool:
+    """Limit intake gating to admission waits and received-parent reconciliation."""
+    return obligation.reason is PendingReason.ADMISSION_DEFERRED or (obligation.reason is PendingReason.THROTTLED and ISSUE_PARENT_RECONCILIATION_EFFECT in obligation.unfinished_effects)
 
 
 def _issue_content_revision(issue_data: Dict[str, Any]) -> str:
@@ -4551,7 +4558,7 @@ class AutomationEngine:
                         continue
                     pending_identity = WorkIdentity(repo_name, f"issue:{observed.number}", ISSUE_PROCESSING_STAGE, _issue_content_revision(snapshot))
                     pending_reconciliation = get_pending_work_store(repo_name).get(pending_identity)
-                    if pending_reconciliation is not None and pending_reconciliation.reason in {PendingReason.ADMISSION_DEFERRED, PendingReason.THROTTLED}:
+                    if pending_reconciliation is not None and _is_issue_reconciliation_wait(pending_reconciliation):
                         blocked_issue_numbers.add(observed.number)
                         continue
                     if isinstance(self.github, GitHubClient) and isinstance(snapshot.get("id"), int) and parse_parent_declaration(snapshot.get("body")).status is not ParentDeclarationStatus.ABSENT:
@@ -8648,6 +8655,7 @@ class AutomationEngine:
         *,
         revision_known: bool = True,
         governor_deadline: float | None = None,
+        unfinished_effects: tuple[str, ...] = (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE),
     ) -> CandidateProcessingResult:
         """Retain an Issue hierarchy/readiness evaluation interrupted by GitHub.
 
@@ -8665,7 +8673,7 @@ class AutomationEngine:
         obligation = get_pending_work_store(repo_name).defer(
             identity,
             error,
-            (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE),
+            unfinished_effects,
             governor_deadline=governor_deadline,
         )
         logger.warning(
@@ -8706,6 +8714,7 @@ class AutomationEngine:
         if deferred is None:
             return None
         throttle_deadline = None
+        effects: tuple[str, ...] = (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE)
         if deferred.outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
             # Retain the server reset and a local floor even without Retry-After.
             # Every resumed read still passes the shared governor, which can
@@ -8713,7 +8722,8 @@ class AutomationEngine:
             metadata = deferred.outcome.metadata
             reset = metadata.rate_limit_reset if metadata.rate_limit_remaining == 0 else None
             throttle_deadline = max(time.time() + 60, reset or 0)
-        result = self._defer_issue_evaluation(repo_name, item_number, issue_data, deferred, result, governor_deadline=throttle_deadline)
+            effects += (ISSUE_PARENT_RECONCILIATION_EFFECT,)
+        result = self._defer_issue_evaluation(repo_name, item_number, issue_data, deferred, result, governor_deadline=throttle_deadline, unfinished_effects=effects)
         if isinstance(deferred, GitHubRequestDeferred) or deferred.outcome.classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
             result.failure = deferred
         if deferred.outcome.classification is not GitHubApiOutcome.REFUSED:
@@ -8976,7 +8986,7 @@ class AutomationEngine:
         now = time.time()
         entity = f"issue:{issue_number}"
         for obligation in get_pending_work_store(repo_name).all_pending():
-            if obligation.identity.entity == entity and obligation.identity.stage == ISSUE_PROCESSING_STAGE and obligation.reason in {PendingReason.ADMISSION_DEFERRED, PendingReason.THROTTLED} and obligation.not_before > now:
+            if obligation.identity.entity == entity and obligation.identity.stage == ISSUE_PROCESSING_STAGE and _is_issue_reconciliation_wait(obligation) and obligation.not_before > now and not is_current_pending_work_claim(obligation):
                 return obligation
         return None
 

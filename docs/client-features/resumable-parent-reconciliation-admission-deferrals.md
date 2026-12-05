@@ -100,6 +100,17 @@ which may impose a later deadline. Duplicate worker and refill wakes respect
 this retained deadline. Once due, the normal pending-work handler refreshes the
 Issue and repeats relationship and readiness admission. A review-ready Issue
 does not thereby become implementation-ready.
+Received-parent waits carry the durable unfinished effect
+`authoritative-parent-reconciliation`. The throttle intake guard applies only
+to those reconciliation obligations, not to every Issue-processing obligation
+whose generic pending reason is `throttled`.
+During a scheduler-admitted handler, the unchanged claimed obligation is already
+eligible under that scheduler's due-selection clock or interrupted-recovery
+evidence. The common intake guard does not re-test that same claim against wall
+time. The claim is confined to its handler context and exact durable obligation;
+it does not admit another Issue, repository, revision or newly retained wait.
+All subsequent GitHub sends still require normal governor admission and all
+implementation still requires fresh readiness.
 If another received throttle or an ensuing local governor refusal interrupts
 resumption, the handler preserves the newly retained pending record and deadline.
 It neither spends the same received throttle twice nor replaces that timed wait

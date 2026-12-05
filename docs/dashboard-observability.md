@@ -1684,6 +1684,16 @@ never as successful relationship evidence or implementation permission.
 The runnable regression includes a repeated received throttle followed by the
 shared governor's longer unsent cooldown, and a secondary throttle whose positive
 remaining quota must not turn the ordinary primary-reset time into a new wait.
+
+Scheduler-admitted due work retains its claim through common admission instead of
+being rejected again against wall time. The duplicate throttle intake guard is
+limited to durable parent-reconciliation work, leaving generic repository pending
+work under its normal scheduler. This adds no trace schema or stage: a resumed
+evaluation uses the existing current-readiness outcome rather than a fabricated
+`evaluation_failed` from clock disagreement. Runnable coverage is in
+`tests/test_repository_pending_work_adoption.py::test_default_routing_places_each_obligation_in_its_own_store_only`
+and `tests/test_parent_throttle_pending_claims.py`, including reopened-store due
+claims, interrupted recovery, unclaimed-origin controls and scope isolation.
 `test_retained_owner_parent_generation_preflight_isolates_transport_failure`
 reproduces the retained-owner generation check through relationship preflight,
 family refresh, and the failing native-parent read, verifying that the existing
