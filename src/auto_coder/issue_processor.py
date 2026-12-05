@@ -544,6 +544,12 @@ def _process_issue_codex_cloud_mode(
 
     issue_number = issue_data["number"]
     issue_title = issue_data.get("title", "Unknown")
+    specification_repository = str(issue_data.get("specification_repository", ""))
+    specification_branch = str(issue_data.get("specification_branch", ""))
+    if specification_repository and specification_repository == repo_name:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: specification repository must be distinct"]
+    if bool(specification_repository) != bool(specification_branch):
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: supplied specification repository pair is incomplete"]
     if manual_retry and retry_authority is None:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: durable retry authority is required"]
 
@@ -579,6 +585,8 @@ def _process_issue_codex_cloud_mode(
                         "base_branch": config.MAIN_BRANCH,
                         "publication_head_repository": repo_name,
                         "publication_head_ref": f"issue-{issue_number}-attempt-{attempt}-codex-cloud",
+                        "specification_repository": specification_repository,
+                        "specification_branch": specification_branch,
                     },
                 )
         except Exception as exc:
@@ -610,6 +618,8 @@ def _process_issue_codex_cloud_mode(
                     launch_identity=retry_authority.request_id,
                     publication_head_repository=str(retained_config.get("publication_head_repository", "")),
                     publication_head_ref=str(retained_config.get("publication_head_ref", "")),
+                    specification_repository=str(retained_config.get("specification_repository", "")),
+                    specification_branch=str(retained_config.get("specification_branch", "")),
                 )
                 try:
                     cloud_run_repo.repair_accepted(recovered)
@@ -704,6 +714,8 @@ def _process_issue_codex_cloud_mode(
         base_branch=config.MAIN_BRANCH,
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
         commit_log=get_commit_log(base_branch=config.MAIN_BRANCH) or "(No commit history)",
         parent_issue_number=issue_data.get("parent_issue_number"),
         parent_issue_title=issue_data.get("parent_issue_title", ""),
@@ -727,19 +739,25 @@ def _process_issue_codex_cloud_mode(
         launch_identity=launch_identity,
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
     )
     from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
-    publication_role = WorkflowPrBindingRepository(repo_name).reserve(
-        target_branch=config.MAIN_BRANCH,
-        head_repository=repo_name,
-        head_ref=publication_head_ref,
-        purpose=WorkflowPrPurpose.IMPLEMENTATION,
-        members=(issue_number,),
-        publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}",
-    )
-    if publication_role.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
-        return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
+    if specification_repository:
+        publication_role = WorkflowPrBindingRepository(repo_name).reserve(
+            target_branch=config.MAIN_BRANCH,
+            head_repository=repo_name,
+            head_ref=publication_head_ref,
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(issue_number,),
+            publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}",
+            implementation_repository=repo_name,
+            specification_repository=specification_repository,
+            specification_branch=specification_branch,
+        )
+        if publication_role.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+            return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
     from .codex_work_fence import production_codex_issue_fence
 
     try:

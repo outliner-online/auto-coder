@@ -140,19 +140,21 @@ class WorkflowPrBindingRepository:
             raise ValueError("an implementation or cleanup PR must have exactly one owning Issue")
         if not implementation_repository:
             raise ValueError("implementation repository is required")
+        if not specification_repository or not specification_branch:
+            raise ValueError("specification repository pair is required")
+        if specification_repository == implementation_repository:
+            raise ValueError("specification repository must be distinct")
         if purpose is WorkflowPrPurpose.IMPLEMENTATION:
             if self.repository != implementation_repository:
                 raise ValueError("implementation PR must target the implementation repository")
         else:
-            if not specification_repository or not specification_branch:
-                raise ValueError("specification repository pair is required")
-            if specification_repository == implementation_repository:
-                raise ValueError("specification repository must be distinct")
             if (self.repository, target_branch) != (specification_repository, specification_branch):
                 raise ValueError("specification and cleanup PRs must target the specification pair")
         if purpose is WorkflowPrPurpose.SPECIFICATION and len(normalized) > 1:
             if family_issue is None or isinstance(family_issue, bool) or family_issue <= 0:
                 raise ValueError("grouped specification members require one tracking family")
+        elif family_issue is not None:
+            raise ValueError("a tracking family is valid only for grouped specification members")
 
         def operation(value):
             records = value["bindings"]

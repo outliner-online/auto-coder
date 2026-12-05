@@ -230,7 +230,7 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
     # publication coordinates and must reconcile their pre-send reservation.
     # Historical runs lacking those coordinates retain legacy attribution but
     # cannot thereby acquire a workflow role.
-    if run.base_branch and run.publication_head_repository and run.publication_head_ref:
+    if run.base_branch and run.publication_head_repository and run.publication_head_ref and run.specification_repository and run.specification_branch:
         workflow_binding = WorkflowPrBindingRepository(repository).reserve(
             target_branch=run.base_branch,
             head_repository=run.publication_head_repository,
@@ -238,6 +238,9 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
             purpose=WorkflowPrPurpose.IMPLEMENTATION,
             members=(run.issue_number,),
             publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
+            implementation_repository=run.repo_name,
+            specification_repository=run.specification_repository,
+            specification_branch=run.specification_branch,
         )
         if workflow_binding.disposition is WorkflowBindingDisposition.UNAVAILABLE:
             return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic)

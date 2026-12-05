@@ -58,11 +58,16 @@ class IssueJobFinalizer:
         slots: ImplementationSlotRepository,
         lookup_pr: Callable[[str, str], Optional[Mapping[str, object]]],
         create_pr: Callable[[LocalJobRecord, str], object],
+        *,
+        specification_repository: str = "",
+        specification_branch: str = "",
     ) -> None:
         self._store = store
         self._slots = slots
         self._lookup_pr = lookup_pr
         self._create_pr = create_pr
+        self._specification_repository = specification_repository
+        self._specification_branch = specification_branch
 
     @staticmethod
     def _git(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -281,15 +286,20 @@ class IssueJobFinalizer:
         # immutable publication attempt, so replay and concurrent finalizers
         # converge on this same reservation rather than creating another PR.
         binding_store = self._binding_store(record.repository)
-        reservation = binding_store.reserve(
-            target_branch=self._target_branch(record.source_ref),
-            head_repository=record.repository,
-            head_ref=record.work_branch,
-            purpose=WorkflowPrPurpose.IMPLEMENTATION,
-            members=(record.target_number,),
-            publication_attempt=record.job_id,
-        )
-        if reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or reservation.binding is None:
+        reservation = None
+        if self._specification_repository and self._specification_branch:
+            reservation = binding_store.reserve(
+                target_branch=self._target_branch(record.source_ref),
+                head_repository=record.repository,
+                head_ref=record.work_branch,
+                purpose=WorkflowPrPurpose.IMPLEMENTATION,
+                members=(record.target_number,),
+                publication_attempt=record.job_id,
+                implementation_repository=record.repository,
+                specification_repository=self._specification_repository,
+                specification_branch=self._specification_branch,
+            )
+        if reservation is not None and (reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or reservation.binding is None):
             return self._pending(claim, "pr_binding", reservation.diagnostic or "implementation PR role could not be reserved", "indeterminate")
 
         try:
@@ -301,7 +311,7 @@ class IssueJobFinalizer:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
         prior_pr_effect = self._store.get_effect(record.job_id, record.execution_incarnation, "pr")
         precreate_candidate = self._store.get_effect(record.job_id, record.execution_incarnation, "pr_precreate_candidate")
-        confirmed_replay = reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding.pr_number == pr_number
+        confirmed_replay = reservation is not None and reservation.disposition is WorkflowBindingDisposition.CONFIRMED and reservation.binding is not None and reservation.binding.pr_number == pr_number
         if pr_number is not None and prior_pr_effect is None and not confirmed_replay:
             return self._pending(
                 claim,
@@ -365,16 +375,17 @@ class IssueJobFinalizer:
         observed_identity = self._observed_pr_identity(existing)
         if observed_identity is None:
             return self._pending(claim, "pr_binding", f"PR #{pr_number} identity is incomplete", "indeterminate")
-        confirmed_binding = binding_store.confirm(
-            reservation.binding.binding_id,
-            pr_number,
-            repository=observed_identity[0],
-            target_branch=observed_identity[1],
-            head_repository=observed_identity[2],
-            head_ref=observed_identity[3],
-        )
-        if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
-            return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
+        if reservation is not None and reservation.binding is not None:
+            confirmed_binding = binding_store.confirm(
+                reservation.binding.binding_id,
+                pr_number,
+                repository=observed_identity[0],
+                target_branch=observed_identity[1],
+                head_repository=observed_identity[2],
+                head_ref=observed_identity[3],
+            )
+            if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
+                return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
         self._store.record_effect(claim, "pr", "completed", str(pr_number))

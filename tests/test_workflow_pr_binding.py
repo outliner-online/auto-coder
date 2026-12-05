@@ -12,7 +12,11 @@ from auto_coder.workflow_pr_binding import (
 
 
 def _reserve(store, attempt, members=(10,), purpose=WorkflowPrPurpose.IMPLEMENTATION, successor_of=None):
-    extra = {}
+    extra = {
+        "implementation_repository": "owner/repo",
+        "specification_repository": "owner/spec",
+        "specification_branch": "planning",
+    }
     if purpose is not WorkflowPrPurpose.IMPLEMENTATION:
         extra = {
             "implementation_repository": "owner/product",
@@ -76,6 +80,53 @@ def test_implementation_has_one_owner_and_conflicting_evidence_fails_closed(tmp_
     assert conflict.disposition is WorkflowBindingDisposition.CONFLICT
     assert "contradicts" in conflict.diagnostic
     assert store.get_by_pr(71).disposition is WorkflowBindingDisposition.NOT_FOUND
+
+
+def test_implementation_requires_and_persists_distinct_specification_pair(tmp_path):
+    path = tmp_path / "bindings.json"
+    store = WorkflowPrBindingRepository("owner/product", path)
+    with pytest.raises(ValueError, match="specification repository pair"):
+        store.reserve(
+            target_branch="main",
+            head_repository="owner/product",
+            head_ref="issue-10",
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(10,),
+            publication_attempt="missing-pair",
+            implementation_repository="owner/product",
+        )
+    with pytest.raises(ValueError, match="must be distinct"):
+        store.reserve(
+            target_branch="main",
+            head_repository="owner/product",
+            head_ref="issue-10",
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(10,),
+            publication_attempt="same-pair",
+            implementation_repository="owner/product",
+            specification_repository="owner/product",
+            specification_branch="main",
+        )
+
+    reserved = store.reserve(
+        target_branch="main",
+        head_repository="owner/product",
+        head_ref="issue-10",
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(10,),
+        publication_attempt="qualified",
+        implementation_repository="owner/product",
+        specification_repository="owner/spec",
+        specification_branch="planning",
+    )
+    assert reserved.binding is not None
+    reopened = WorkflowPrBindingRepository("owner/product", path).get_active(10, WorkflowPrPurpose.IMPLEMENTATION)
+    assert reopened.binding is not None
+    assert (
+        reopened.binding.implementation_repository,
+        reopened.binding.specification_repository,
+        reopened.binding.specification_branch,
+    ) == ("owner/product", "owner/spec", "planning")
 
 
 def test_role_targets_and_qualified_group_ownership_are_enforced(tmp_path):
@@ -163,6 +214,8 @@ def test_cloud_publication_reconciles_role_before_attribution(tmp_path, monkeypa
         launch_identity="launch-2",
         publication_head_repository="owner/repo",
         publication_head_ref="issue-10-attempt-2-codex-cloud",
+        specification_repository="owner/spec",
+        specification_branch="planning",
     )
     runs = CloudRunRepository("owner/repo", tmp_path / "runs.json")
     assert runs.save(run)
@@ -197,6 +250,8 @@ def test_cloud_reconciliation_rejects_retargeted_pr_and_recovers_after_restart(t
         launch_identity="launch-3",
         publication_head_repository="owner/repo",
         publication_head_ref="issue-11-attempt-3-codex-cloud",
+        specification_repository="owner/spec",
+        specification_branch="planning",
     )
     runs_path = tmp_path / "runs.json"
     attribution_path = tmp_path / "attribution.json"
