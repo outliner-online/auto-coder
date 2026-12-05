@@ -20,6 +20,7 @@ import jwt
 
 from .auth_utils import get_github_token
 from .github_quota_identity import observe_user_identity, register_app_quota_identity, register_credential_role
+from .github_request_governor import GitHubRequestDeferred
 from .llm_backend_config import deep_merge_config_dict, resolve_repo_override_path
 from .util.github_request_outcome import instrument_github_client
 
@@ -190,6 +191,7 @@ class GitHubAppControllerAuth:
         self.repository, self.config, self._client, self.api_origin, self._clock = repository, config, client, api_origin.rstrip("/"), clock
         self._lock = threading.Lock()
         self._credential: Optional[ControllerCredential] = None
+        self._credentials: dict[tuple[tuple[str, str], ...], ControllerCredential] = {}
         self._identity: Optional[ControllerIdentity] = None
 
     def _bound(self, repo_name: str) -> None:
@@ -221,6 +223,11 @@ class GitHubAppControllerAuth:
             body = response.json()
             if not isinstance(body, dict):
                 raise ValueError
+        except GitHubRequestDeferred:
+            # Local admission says nothing about credential validity. Preserve
+            # its definitely-unsent outcome and retry deadline for the caller.
+            token = ""
+            raise
         except Exception:
             failed = True
             body = {}
@@ -270,9 +277,11 @@ class GitHubAppControllerAuth:
         listing: dict = {}
         try:
             with self._lock:
-                if self._credential and self._credential.permissions == scope and self._credential.expires_at and self._credential.expires_at.timestamp() - self._clock() > 60:
-                    register_app_quota_identity(self._credential.token, self.config.app_id, "controller", self.api_origin, self._credential.installation_id)
-                    return self._credential
+                cached = self._credentials.get(scope)
+                if cached and cached.expires_at and cached.expires_at.timestamp() - self._clock() > 60:
+                    register_app_quota_identity(cached.token, self.config.app_id, "controller", self.api_origin, cached.installation_id)
+                    self._credential = cached
+                    return cached
                 app_jwt = self._jwt()
                 self._identity = self._verify_identity(app_jwt)
                 installation = self._request("GET", f"/repos/{repo_name}/installation", app_jwt)
@@ -308,6 +317,7 @@ class GitHubAppControllerAuth:
                     raise ControllerAuthError("token", "insufficient_lifetime")
                 authority = hashlib.sha256(json.dumps(["app", self.api_origin, self.config.app_id, installation_id, repo_name, scope]).encode()).hexdigest()
                 self._credential = ControllerCredential(token, "app", self.api_origin, repo_name, scope, authority, expires, self.config.app_id, installation_id, uuid.uuid4().hex)
+                self._credentials[scope] = self._credential
                 return self._credential
         finally:
             app_jwt = ""
@@ -338,6 +348,9 @@ class GitHubAppControllerAuth:
 
     def invalidate(self, credential: ControllerCredential) -> None:
         with self._lock:
+            cached = self._credentials.get(credential.permissions)
+            if cached and cached.snapshot_id == credential.snapshot_id:
+                del self._credentials[credential.permissions]
             if self._credential and self._credential.snapshot_id == credential.snapshot_id:
                 self._credential = None
 
@@ -346,7 +359,7 @@ def select_controller_auth(repo_name: str, *, provided_token: Optional[str] = No
     """Select App mode when configured, otherwise preserve personal-token precedence."""
     base_home = home or Path.home()
     config = _load_controller_config(repo_name, config_path, base_home)
-    transport = instrument_github_client(client or httpx.Client(timeout=30), subsystem="controller-auth", api_origin=api_origin)
+    transport = instrument_github_client(client or httpx.Client(timeout=30), subsystem="controller-auth", api_origin=api_origin, resolve_boundary_at_send=True)
     if config is not None:
         return GitHubAppControllerAuth(repo_name, config, transport, api_origin, clock)
     token = provided_token or get_github_token()

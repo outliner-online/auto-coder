@@ -31,6 +31,7 @@ from ..ci_observation import CheckObservation, CIConclusion, CIObservationSnapsh
 from ..dispatch_claim_store import DispatchOutcome
 from ..execution_trace import EventKind, Outcome, get_trace_collector
 from ..github_ci_observer import approve_waiting_deployment, end_ci_read_phase, observe_ci
+from ..github_request_governor import GitHubRequestDeferred
 from ..logger_config import get_logger
 from ..pr_automation_guard import PRGuardDecision, assess_pr_automation
 from ..security_utils import redact_string
@@ -493,6 +494,8 @@ def _check_github_actions_status(repo_name: str, pr_data: Dict[str, Any], config
     try:
         api = _ci_api_for(client, repo_name, required_permissions=permissions, extra_headers={"Cache-Control": "no-cache"}, subsystem="github-ci-observer")
         authority_key = _ci_authority_key(client, repo_name, required_permissions=permissions)
+    except GitHubRequestDeferred:
+        raise
     except Exception as exc:
         return GitHubActionsStatusResult(success=False, error=f"GitHub credential is unavailable: {exc}")
     snapshot = observe_ci(api, authority_key, repo_name, pr_number, head_sha)
