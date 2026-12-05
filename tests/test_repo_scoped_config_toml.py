@@ -33,6 +33,17 @@ def test_specification_repository_setting_and_conflict(tmp_path: Path) -> None:
     assert "assigned to both" in (get_specification_repository_conflict_from_config(str(config_path), "owner/app") or "")
 
 
+def test_inherited_specification_repository_conflict_is_detected(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[specification]\nrepository = "owner/shared-specs"\n' '[repository."owner/app"]\n' '[repository."other/app"]\n',
+        encoding="utf-8",
+    )
+
+    assert get_specification_repository_from_config(str(config_path), "owner/app") == "owner/shared-specs"
+    assert "assigned to both" in (get_specification_repository_conflict_from_config(str(config_path), "owner/app") or "")
+
+
 def test_auto_update_enabled_defaults_to_true(tmp_path: Path):
     config_path = tmp_path / "config.toml"
     config_path.write_text("[jules]\nenabled = false\n", encoding="utf-8")

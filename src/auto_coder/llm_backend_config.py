@@ -2070,17 +2070,21 @@ def get_specification_target_branch_from_config(config_path: Optional[str] = Non
 
 
 def get_specification_repository_conflict_from_config(config_path: Optional[str] = None, repo_name: Optional[str] = None) -> Optional[str]:
-    """Diagnose duplicate inline planning-repository assignments owned here."""
+    """Diagnose duplicate effective planning-repository assignments owned here."""
     data = load_app_config_data(config_path=config_path, repo_name=None)
     repositories = data.get("repository", {})
     if not isinstance(repositories, dict):
         return None
+    global_specification = data.get("specification", {})
+    inherited = global_specification.get("repository") if isinstance(global_specification, dict) else None
     owners: dict[str, str] = {}
     for implementation, settings in repositories.items():
         if not isinstance(implementation, str) or not isinstance(settings, dict):
             continue
         specification = settings.get("specification", {})
         selected = specification.get("repository") if isinstance(specification, dict) else None
+        if not isinstance(selected, str) or not selected.strip():
+            selected = inherited
         if not isinstance(selected, str) or not selected.strip():
             continue
         canonical = selected.strip().casefold()

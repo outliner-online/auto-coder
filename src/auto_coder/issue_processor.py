@@ -1011,7 +1011,9 @@ def _dispatch_issue_candidates(
     specification_pair = None
     # A configured planning repository selects the new managed-work path. Keep
     # installations that have not cut over on the existing Issue-body path.
-    if config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None:
+    issue_body = issue_data.get("body")
+    intent_only = isinstance(issue_body, str) and "## Objective" in issue_body and "## Requirements" not in issue_body
+    if intent_only or config.SPECIFICATION_REPOSITORY is not None or config.SPECIFICATION_REPOSITORY_CONFLICT is not None:
         from .specification_repository import SpecificationRepositoryAdmission
 
         admission = SpecificationRepositoryAdmission(github_client).admit(

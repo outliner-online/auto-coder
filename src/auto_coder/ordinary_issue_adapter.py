@@ -76,6 +76,12 @@ class OrdinaryIssueAdapterComposition:
         from .worktree_utils import LocalPreparationNotStartedError
 
         issue_number = request.identity.issue_number
+        pair = request.specification_pair
+        if pair is not None and pair.implementation.canonical_name.casefold() != request.repo_name.casefold():
+            return IssueDispatchExecution(
+                DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic="recorded specification pair does not match the implementation repository"),
+                ["Deferred issue dispatch: recorded specification pair does not match the implementation repository"],
+            )
         llm_config = get_llm_config(repo_name=request.repo_name)
         candidates: List[CandidateHandoff] = []
         for name in request.candidate_names:
@@ -121,7 +127,21 @@ class OrdinaryIssueAdapterComposition:
                 "issue.dispatch.selection",
                 f"issue#{issue_number} dispatch candidate selected",
                 Outcome.UNKNOWN,
-                {"candidate_pool": "cloud" if backend_type in self._REMOTE_TYPES else "local", "backend_type": backend_type, "backend_name": candidate.backend_name},
+                {
+                    "candidate_pool": "cloud" if backend_type in self._REMOTE_TYPES else "local",
+                    "backend_type": backend_type,
+                    "backend_name": candidate.backend_name,
+                    **(
+                        {
+                            "implementation_repository": pair.implementation.canonical_name,
+                            "implementation_branch": pair.implementation.target_branch,
+                            "specification_repository": pair.specification.canonical_name,
+                            "specification_branch": pair.specification.target_branch,
+                        }
+                        if pair is not None
+                        else {}
+                    ),
+                },
                 kind=EventKind.STAGE_STARTED,
             )
             try:

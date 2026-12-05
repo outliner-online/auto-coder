@@ -21,7 +21,7 @@ repository = "outliner-online/auto-coder-specs"
 
 The example is illustrative; Auto-Coder does not create the repository, grant
 permissions, or infer a companion repository. A verified pair is stored against
-the Issue implementation attempt before downstream work. Restart and retry read
-that immutable pair, so later configuration or default-branch changes affect only
-new work. Ordinary independently admitted pull requests do not pass through this
+the managed Issue before downstream work. Restart and every retry attempt read that
+immutable pair, so later configuration or default-branch changes affect only new
+Issues. Ordinary independently admitted pull requests do not pass through this
 Issue-only binding gate.

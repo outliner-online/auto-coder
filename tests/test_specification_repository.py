@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.issue_processor import _dispatch_issue_candidates
+from auto_coder.issue_stage_routing import ImplementationRetryRequest
 from auto_coder.specification_repository import SpecificationPairStore, SpecificationRepositoryAdmission, resolve_specification_pair
 
 
@@ -56,6 +57,30 @@ def test_store_keeps_original_pair_when_configuration_changes(tmp_path: Path) ->
     reopened = SpecificationPairStore(tmp_path / "bindings.sqlite3")
     assert reopened.read("owner/app", 42, "0") == original
     assert reopened.bind(43, "0", changed) == changed
+
+
+def test_retry_attempt_recovers_active_issue_pair_after_configuration_change(tmp_path: Path) -> None:
+    client = RepositoryClient()
+    store = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    admission = SpecificationRepositoryAdmission(client, store)
+    original = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=44,
+        attempt_id="0",
+        specification_repository="owner/specs",
+    )
+
+    retry = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="changed",
+        issue_number=44,
+        attempt_id="1",
+        specification_repository="other/specs",
+        specification_branch="next",
+    )
+
+    assert retry == original
 
 
 def test_same_issue_number_in_different_implementation_repositories_isolated(tmp_path: Path) -> None:
@@ -127,6 +152,32 @@ def test_configured_ordinary_entry_binds_and_exposes_pair_after_restart(tmp_path
     assert reopened.read("owner/app", 23, "0") == observed[0]
 
 
+def test_production_retry_entry_keeps_original_pair_across_attempt_id(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    config_path = config_home / "config.toml"
+    config_path.write_text('[repository."owner/app".specification]\nrepository = "owner/specs"\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    observed = []
+
+    def dispatch(_composition, request):
+        observed.append(request.specification_pair)
+        return MagicMock()
+
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+    _dispatch_issue_candidates("owner/app", {"number": 26}, AutomationConfig(repo_name="owner/app"), RepositoryClient(), ["codex"])
+    config_path.write_text('[repository."owner/app".specification]\nrepository = "other/specs"\ntarget_branch = "next"\n', encoding="utf-8")
+    retry = ImplementationRetryRequest("request-1", "owner/app", 26, "generation-1", "retry-1", "owned", "execution-1")
+    monkeypatch.setattr("auto_coder.issue_processor._durable_retry_authority", lambda *_args: retry)
+
+    _dispatch_issue_candidates("owner/app", {"number": 26}, AutomationConfig(repo_name="owner/app"), RepositoryClient(), ["codex"], retry_authority=retry)
+
+    assert observed[1] == observed[0]
+    assert observed[1].specification.canonical_name == "owner/specs"
+    assert observed[1].specification.target_branch == "trunk"
+
+
 def test_configured_ordinary_entry_stops_before_dispatch_when_pair_unavailable(tmp_path: Path, monkeypatch) -> None:
     config_home = tmp_path / ".auto-coder"
     config_home.mkdir()
@@ -143,4 +194,23 @@ def test_configured_ordinary_entry_stops_before_dispatch_when_pair_unavailable(t
 
     assert result.result.outcome.value == "deferred"
     assert "unavailable" in result.result.diagnostic
+    dispatch.assert_not_called()
+
+
+def test_intent_only_ordinary_entry_requires_configuration(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    dispatch = MagicMock()
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+
+    result = _dispatch_issue_candidates(
+        "owner/app",
+        {"number": 25, "body": "## Objective\n\nDeliver the requested behavior.\n"},
+        AutomationConfig(repo_name="owner/app"),
+        RepositoryClient(),
+        ["codex"],
+    )
+
+    assert result.result.outcome.value == "deferred"
+    assert "not configured" in result.result.diagnostic
     dispatch.assert_not_called()

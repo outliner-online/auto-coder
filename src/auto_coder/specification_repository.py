@@ -83,7 +83,7 @@ def default_binding_db_path() -> Path:
 
 
 class SpecificationPairStore:
-    """Immutable per-work bindings, keyed by the managed Issue attempt."""
+    """Immutable per-work bindings, keyed by the managed Issue identity."""
 
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = path or default_binding_db_path()
@@ -102,12 +102,9 @@ class SpecificationPairStore:
 
     def bind(self, issue_number: int, attempt_id: str, pair: ResolvedSpecificationPair) -> ResolvedSpecificationPair:
         with self._connect() as connection:
-            existing = connection.execute(
-                "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? AND issue_number=? AND attempt_id=?",
-                (pair.implementation.canonical_name, issue_number, attempt_id),
-            ).fetchone()
+            existing = self._read_connection(connection, pair.implementation.canonical_name, issue_number)
             if existing is not None:
-                return self._from_row(existing)
+                return existing
             connection.execute(
                 "INSERT INTO specification_repository_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pair.implementation.canonical_name, issue_number, attempt_id, pair.implementation.repository_id, pair.implementation.target_branch, pair.specification.canonical_name, pair.specification.repository_id, pair.specification.target_branch, pair.configured_specification_repository),
@@ -116,11 +113,20 @@ class SpecificationPairStore:
 
     def read(self, implementation_repository: str, issue_number: int, attempt_id: str) -> Optional[ResolvedSpecificationPair]:
         with self._connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? AND issue_number=? AND attempt_id=?",
-                (implementation_repository, issue_number, attempt_id),
-            ).fetchone()
-        return self._from_row(row) if row is not None else None
+            return self._read_connection(connection, implementation_repository, issue_number)
+
+    @classmethod
+    def _read_connection(cls, connection: sqlite3.Connection, implementation_repository: str, issue_number: int) -> Optional[ResolvedSpecificationPair]:
+        rows = connection.execute(
+            "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? AND issue_number=?",
+            (implementation_repository, issue_number),
+        ).fetchall()
+        if not rows:
+            return None
+        pairs = [cls._from_row(row) for row in rows]
+        if any(pair != pairs[0] for pair in pairs[1:]):
+            raise ValueError(f"conflicting recorded specification repository pairs for {implementation_repository}#{issue_number}")
+        return pairs[0]
 
     @staticmethod
     def _from_row(row: sqlite3.Row) -> ResolvedSpecificationPair:
@@ -154,7 +160,10 @@ class SpecificationRepositoryAdmission:
         configuration_conflict: Optional[str] = None,
     ) -> PairResolution:
         """Recover or resolve and durably bind one managed work identity."""
-        recorded = self._store.read(implementation_repository, issue_number, attempt_id)
+        try:
+            recorded = self._store.read(implementation_repository, issue_number, attempt_id)
+        except ValueError as exc:
+            return PairResolution(diagnostic=str(exc))
         if recorded is not None:
             return PairResolution(pair=recorded)
         if configuration_conflict:
