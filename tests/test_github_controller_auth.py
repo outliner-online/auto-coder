@@ -1,3 +1,5 @@
+import json
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -129,6 +131,113 @@ def app_provider(tmp_path: Path, handler, clock=lambda: 1_800_000_000.0):
     config = tmp_path / "config.toml"
     config.write_text(f'[github-app-auto-coder-controller]\napp_id = 123\nprivate_key_path = "{key_path}"\n')
     return select_controller_auth(REPO, config_path=config, home=tmp_path, clock=clock, client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+@pytest.fixture
+def scoped_app(tmp_path):
+    """Real provider with recording, exclusively synthetic GitHub HTTP replies."""
+    now = [1_800_000_000.0]
+    requests = []
+    scopes = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/app":
+            return httpx.Response(200, json={"id": 123, "slug": "controller"})
+        if request.url.path == f"/repos/{REPO}/installation":
+            return httpx.Response(200, json={"id": 456})
+        if request.url.path.endswith("/access_tokens"):
+            body = json.loads(request.content)
+            assert body["repositories"] == ["project"]
+            scopes.append(body["permissions"])
+            return httpx.Response(201, json={"token": f"scoped-{len(scopes)}", "expires_at": datetime.fromtimestamp(now[0] + 3600, timezone.utc).isoformat(), "permissions": body["permissions"], "repository_selection": "selected", "repositories": [{"full_name": REPO}]})
+        if request.url.path == "/users/controller[bot]":
+            return httpx.Response(200, json={"login": "controller[bot]", "id": 98765})
+        return httpx.Response(200, json={})
+
+    return app_provider(tmp_path, handler, lambda: now[0]), now, requests, scopes, handler
+
+
+def test_retained_client_alternating_scopes_reuses_exact_credentials(scoped_app):
+    from auto_coder.util.gh_cache import GitHubClient
+
+    provider, _, requests, scopes, _ = scoped_app
+    client = GitHubClient(auth_provider=provider, repository=REPO)
+    actions = {"actions": "read"}
+    checks = {"checks": "read"}
+    keys = set()
+    for _ in range(98):
+        keys.add(client.authority_key_for(REPO, required_permissions=actions))
+        keys.add(client.authority_key_for(REPO, required_permissions=checks))
+    assert len(keys) == 2
+    assert scopes == [actions, checks]
+    assert Counter(requests) == Counter({("GET", "/app"): 2, ("GET", f"/repos/{REPO}/installation"): 2, ("POST", "/app/installations/456/access_tokens"): 2})
+    identity = provider.identity_for(REPO)
+    assert (identity.login, identity.account_id, identity.app_id) == ("controller[bot]", 98765, 123)
+
+
+def test_scope_cache_expiry_and_snapshot_invalidation_are_independent(scoped_app):
+    provider, now, _, scopes, _ = scoped_app
+    read = {"actions": "read"}
+    write = {"actions": "write"}
+    first = provider.credential_for(REPO, read)
+    now[0] += 100
+    other = provider.credential_for(REPO, write)
+    empty = provider.credential_for(REPO, {})
+    assert len({first.token, other.token, empty.token}) == 3
+    provider.invalidate(first)
+    replacement = provider.credential_for(REPO, read)
+    provider.invalidate(first)
+    assert provider.credential_for(REPO, read) is replacement
+    assert provider.credential_for(REPO, write) is other
+    assert provider.credential_for(REPO, {}) is empty
+    now[0] += 3540  # Exactly 60 seconds remaining in the later snapshots.
+    renewed = provider.credential_for(REPO, read)
+    assert renewed.token != replacement.token
+    assert renewed.permissions == replacement.permissions == (("actions", "read"),)
+    assert renewed.authority_key == replacement.authority_key
+    assert scopes == [read, write, {}, read, read]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_scope_cache_and_auth_http_remain_governed_during_cooldown(scoped_app, tmp_path, monkeypatch, warm):
+    from auto_coder.github_request_governor import GitHubRequestDeferred, GitHubRequestGovernor
+    from auto_coder.util.gh_cache import GitHubClient
+    from auto_coder.util.github_request_outcome import github_http_client, instrument_github_client
+
+    provider, _, requests, scopes, handler = scoped_app
+    if warm:
+        for scope in ({"actions": "read"}, {"checks": "read"}):
+            provider.credential_for(REPO, scope)
+    initial_requests = list(requests)
+    governor = GitHubRequestGovernor(store_path=tmp_path / "governor.sqlite3")
+    configure_github_request_boundary(governor.admit_blocking, governor.observe)
+
+    def throttle(request):
+        return httpx.Response(429, headers={"Retry-After": "600"}, json={"message": "rate limited"})
+
+    try:
+        with github_http_client(subsystem="synthetic-throttle", transport=httpx.MockTransport(throttle)) as trigger:
+            assert trigger.get("https://api.github.com/synthetic-throttle").status_code == 429
+        business = instrument_github_client(httpx.Client(transport=httpx.MockTransport(handler)), subsystem="synthetic-business")
+        monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda *args, **kwargs: business)
+        client = GitHubClient(auth_provider=provider, repository=REPO)
+        for scope in ({"actions": "read"}, {"checks": "read"}) * 3:
+            if warm:
+                with pytest.raises(GitHubRequestDeferred) as deferred:
+                    client.api_for(REPO, required_permissions=scope)(f"/repos/{REPO}/actions/runs")
+                assert deferred.value.reason == "rate_limit_cooldown"
+            else:
+                with pytest.raises(ControllerAuthError, match="github_api/rejected_or_malformed"):
+                    client.api_for(REPO, required_permissions=scope)(f"/repos/{REPO}/actions/runs")
+        # A cold scope also cannot send authentication HTTP through the gate.
+        with pytest.raises(ControllerAuthError, match="github_api/rejected_or_malformed"):
+            provider.credential_for(REPO, {"issues": "read"})
+        assert requests == initial_requests
+        assert scopes == ([{"actions": "read"}, {"checks": "read"}] if warm else [])
+    finally:
+        configure_github_request_boundary()
+        governor.close()
 
 
 def test_contradictory_mint_scope_is_rejected_without_fallback(tmp_path: Path) -> None:

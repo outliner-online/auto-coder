@@ -482,14 +482,22 @@ def _access_response_detail(response: httpx.Response, base: GitHubRequestOutcome
 class DiagnosticTransport(httpx.BaseTransport):
     """Instrument each actual send below hishel's caching controller."""
 
-    def __init__(self, transport: httpx.BaseTransport | None = None, admission_hook: AdmissionHook | None = None, observation_hook: ObservationHook | None = None, subsystem: str = "ghapi", api_origin: str = "https://api.github.com") -> None:
+    def __init__(self, transport: httpx.BaseTransport | None = None, admission_hook: AdmissionHook | None = None, observation_hook: ObservationHook | None = None, subsystem: str = "ghapi", api_origin: str = "https://api.github.com", *, resolve_boundary_at_send: bool = False) -> None:
         self._transport = transport or httpx.HTTPTransport()
         self._admission_hook = admission_hook
         self._observation_hook = observation_hook
         self._subsystem = subsystem
         self._api_origin = normalize_api_origin(api_origin)
+        self._resolve_boundary_at_send = resolve_boundary_at_send
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self._resolve_boundary_at_send:
+            # Authentication clients can predate engine/governor construction.
+            # Capture one pair per attempt, including its later body observation.
+            admission, observation = boundary_hooks()
+            response = DiagnosticTransport(self._transport, admission, observation, self._subsystem, self._api_origin).handle_request(request)
+            response.extensions["auto_coder_observation_hook"] = observation
+            return response
         origin, endpoint, repository, item = _safe_endpoint(request.url)
         # Redirected artifact bytes are not GitHub API traffic.  httpx removes
         # Authorization on cross-origin redirects; bypassing here also prevents
@@ -629,30 +637,32 @@ def instrument_github_client(
     *,
     subsystem: str,
     api_origin: str = "https://api.github.com",
+    resolve_boundary_at_send: bool = False,
 ) -> httpx.Client:
     """Instrument an already-created client while retaining its wire adapter."""
     transport = getattr(client, "_transport", None)
     if transport is None or not hasattr(transport, "handle_request"):
         return client
     admission, observation = boundary_hooks()
-    client._transport = DiagnosticTransport(transport, admission, observation, subsystem, api_origin)  # type: ignore[attr-defined]
+    client._transport = DiagnosticTransport(transport, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send)  # type: ignore[attr-defined]
     # httpx may install environment-proxy transports as URL mounts.  They are
     # equally real wire routes and therefore must not bypass admission.
     for pattern, mounted in list(getattr(client, "_mounts", {}).items()):
         if mounted is not None and hasattr(mounted, "handle_request"):
-            client._mounts[pattern] = DiagnosticTransport(mounted, admission, observation, subsystem, api_origin)  # type: ignore[attr-defined]
+            client._mounts[pattern] = DiagnosticTransport(mounted, admission, observation, subsystem, api_origin, resolve_boundary_at_send=resolve_boundary_at_send)  # type: ignore[attr-defined]
 
     def observe(response: httpx.Response) -> None:
         outcomes = _wire_outcomes()
         if not outcomes:
             return
         base = outcomes.pop()
+        response_observation = response.extensions.pop("auto_coder_observation_hook", observation)
         try:
             response.read()
         except Exception as exc:
-            finalize_read_failure(response, base, observation, exc)
+            finalize_read_failure(response, base, response_observation, exc)
             raise
-        finalize_response(response, base, observation)
+        finalize_response(response, base, response_observation)
 
     client.event_hooks["response"].append(observe)
     return client

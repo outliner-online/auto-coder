@@ -1856,6 +1856,21 @@ diagnostics and the SQLite state are the appropriate evidence. The production-bo
 regressions are `tests/test_github_request_governor.py`, while
 `tests/test_entity_invalidation.py::test_worker_persists_real_strict_refresh_deferral_without_candidate_error`
 continues to cover the unchanged trace handoff.
+
+Controller authentication clients selected before engine construction now resolve the
+current governor at each send. Exact-scope credential reuse avoids repeated successful
+App verification/installation/mint diagnostics when CI and PR reads alternate scopes;
+it does not create entity progress or certify any business read. Cold authentication
+requests refused during cooldown retain the existing secret-safe HTTP/governor diagnostics
+and sanitized controller-authentication failure. Cached credentials still reach the
+ordinary business-request gate and its typed `rate_limit_cooldown` deferral. No entity
+trace event, dashboard outcome, projection field or durable-resumption schema changes:
+the change closes an HTTP admission timing gap rather than introducing a processing stage.
+The production-to-view contract therefore needs no new dashboard emission. Runnable
+mocked-HTTP coverage (including refusal without a wire send and response/failure settlement)
+is `bash scripts/test.sh --ci-tests-only tests/test_github_controller_auth.py tests/test_github_request_outcomes.py`;
+specifically `test_scope_cache_and_auth_http_remain_governed_during_cooldown` and
+`test_late_bound_auth_transport_keeps_each_attempt_observation_pair`.
 The short first-use initialization lock and same-instance contention retry are likewise
 trace-neutral: they occur inside the existing HTTP governor boundary and neither create
 an entity execution nor alter the typed pending-work handoff. The runnable production

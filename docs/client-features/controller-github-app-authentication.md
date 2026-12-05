@@ -26,6 +26,21 @@ seconds remain. `invalidate` affects only the exact returned snapshot, so it can
 newer concurrent credential and never replays a consumer operation. Authentication failures
 contain only a nonsecret stage and category.
 
+Each retained provider caches credentials separately for the exact normalized permission
+tuple. Alternating Actions, Checks, Issue or PR scopes reuses their independently verified
+snapshots; it never substitutes a superset credential. Expiry and snapshot invalidation
+apply independently to each scope. Creating another provider still creates a separate
+memory cache; no process-global credential sharing or broader-credential fallback is added.
+
+Authentication clients resolve the current process-wide request boundary at each wire
+attempt, including clients selected before the engine installs its governor. The admitting
+boundary also receives that attempt's response or failure even if configuration changes
+while it is in flight. During cooldown, warm scopes require no authentication HTTP, and
+cold scopes cannot send App verification, installation lookup or mint requests past the
+governor. Cold authentication failures retain their existing sanitized error contract.
+Bot account identity still requires the canonical numeric account lookup after a fresh
+App identity verification; cached tokens do not manufacture identity evidence.
+
 The provider verifies App identity, installation, permissions, expiry, and an exact singleton
 repository grant before publishing a credential. Its stable authority key contains no token.
 App identity is obtained with the App JWT; personal identity uses authenticated `GET /user`.
