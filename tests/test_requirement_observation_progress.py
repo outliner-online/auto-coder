@@ -19,12 +19,12 @@ from auto_coder.reviewer_session_registry import (
 )
 
 
-def _response(observations: list[dict[str, str]]) -> str:
+def _response(observations: list[dict[str, str]], requirement_id: str = "#3039/REQ-003") -> str:
     return json.dumps(
         {
             "result": "PASS",
             "summary": "scoped review complete",
-            "requirement_coverage": [{"requirement_id": "#3039/REQ-003", "status": "VERIFIED", "evidence": "current production path"}],
+            "requirement_coverage": [{"requirement_id": requirement_id, "status": "VERIFIED", "evidence": "current production path"}],
             "requirement_observations": observations,
             "findings": [],
             "test_oracle_gaps": [],
@@ -152,6 +152,117 @@ def test_carry_forward_matches_older_evidence_not_latest_scope_record() -> None:
     assert _bind_requirement_observations([submitted], [requirement], [old, newer], **arguments) is None
     assert (submitted.observed_head_sha, submitted.observed_base_sha, submitted.validation_snapshot) == ("head-a", "base-a", "snapshot-a")
     assert submitted.assessment_head_sha == "head-c"
+
+
+def test_ordinary_review_rejects_sibling_reusing_retained_identity_after_restart(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct across paraphrases.")
+    context = AdversarialValidationContext(
+        pr_title="Stable observation identity",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    original_scope = "recovery after publication"
+    retained_id = _observation_identity(requirement.requirement_id, original_scope)
+    original = {
+        "requirement_id": requirement.requirement_id,
+        "requirement_text": requirement.text,
+        "scope": original_scope,
+        "scope_anchor": original_scope,
+        "outcome": "ESTABLISHED",
+        "evidence": "publication restart passed",
+        "evidence_source": "test_publication_restart@head-a",
+        "remaining_question": "",
+        "limiting_condition": "",
+        "carry_forward_basis": "",
+    }
+    path = tmp_path / "sessions.json"
+
+    first_manager = MagicMock()
+    first_manager.get_current_backend_identity.return_value = ("first", "codex", "strong")
+    first_manager._last_session_id = "provider-a"
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([original], requirement.requirement_id),
+        ),
+    ):
+        first = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=first_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert first.result == "PASS"
+
+    sibling = {
+        **original,
+        "observation_id": retained_id,
+        "scope": "recovery after reservation before offer",
+        "scope_anchor": "reservation recovery",
+        "evidence": "reservation restart passed",
+        "evidence_source": "test_reservation_restart@head-b",
+    }
+    second_manager = MagicMock()
+    second_manager.get_current_backend_identity.return_value = ("second", "codex", "strong")
+    second_manager._last_session_id = "provider-b"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-b"),
+        ),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([sibling], requirement.requirement_id),
+        ),
+    ):
+        rejected = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
+            AutomationConfig(),
+            backend_manager=second_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert rejected.result == "ERROR"
+    assert rejected.diagnostic_category == "requirement_observation_admission_failed"
+    assert "does not preserve its retained scope anchor" in rejected.diagnostic_reason
+    assert all(observation.scope != sibling["scope"] for session in ReviewerSessionRegistry(path).sessions_for_pr("owner/repo", 3039) for observation in session.requirement_observations)
+
+    paraphrase = {
+        **original,
+        "observation_id": retained_id,
+        "scope": "post-publication recovery",
+        "carry_forward_basis": "the current diff, tests, runtime configuration, and shared ordering do not affect publication recovery",
+    }
+    third_manager = MagicMock()
+    third_manager.get_current_backend_identity.return_value = ("third", "codex", "strong")
+    third_manager._last_session_id = "provider-c"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([paraphrase], requirement.requirement_id),
+        ),
+    ):
+        accepted = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=third_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert accepted.result == "PASS"
+    assert accepted.requirement_observations[0].observation_id == retained_id
+    assert accepted.requirement_observations[0].scope == "post-publication recovery"
 
 
 def test_registry_reloads_progress_across_provider_transports(tmp_path) -> None:
