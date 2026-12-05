@@ -17,6 +17,7 @@ from auto_coder.decomposition_validation_lifecycle import DecompositionValidatio
 from auto_coder.specification_analyzer import SpecificationAnalysisResult
 from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from auto_coder.validation_scheduler import ValidationScheduler
+from tests.objective_submission_fakes import record_legacy_review
 
 
 class Activity:
@@ -65,6 +66,11 @@ def configured_engine(tmp_path: Path, activity: Activity) -> AutomationEngine:
 
     engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "individual.json", individual)
     engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "sets.json", decomposition)
+    record_legacy_review(
+        "owner/repo",
+        *snapshots.values(),
+        store=engine._specification_validators["owner/repo"].objective_store,
+    )
     return engine
 
 
@@ -190,6 +196,11 @@ def test_executor_preserves_repository_context_through_real_analyzer_factories(t
         policy = configured_provider_identity()
         engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", policy, tmp_path / "sets.json")
         engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", policy, tmp_path / "individual.json")
+        record_legacy_review(
+            "owner/repo",
+            *snapshots.values(),
+            store=engine._specification_validators["owner/repo"].objective_store,
+        )
         authoritative = engine._fetch_authoritative_decomposition_set("owner/repo", 10)
         assert authoritative is not None
         set_job, child_jobs = engine._schedule_parent_validations("owner/repo", authoritative)
@@ -239,6 +250,11 @@ def test_all_closed_parent_processing_uses_shared_validation_capacity(tmp_path: 
         "provider/model",
         tmp_path / "individual.json",
         lambda *_args: SpecificationAnalysisResult("READY"),
+    )
+    record_legacy_review(
+        "owner/repo",
+        *snapshots.values(),
+        store=engine._specification_validators["owner/repo"].objective_store,
     )
 
     blocker = engine.validation_scheduler.submit(

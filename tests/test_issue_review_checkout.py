@@ -26,6 +26,7 @@ from auto_coder.specification_validation_lifecycle import SpecificationValidatio
 from auto_coder.utils import _COMMAND_EXECUTION_CWD, bind_command_execution_cwd, reset_command_execution_cwd
 from auto_coder.validation_scheduler import ValidationScheduler
 from auto_coder.worktree_utils import get_current_local_workspace
+from tests.objective_submission_fakes import record_legacy_review
 from tests.test_issue_review_service import FakeGitHub
 from tests.test_muse_msp import _host, _repository
 
@@ -128,6 +129,11 @@ def review_runtime(tmp_path, monkeypatch, _use_real_commands, _use_real_sleep):
         engine.review_scheduler.shutdown()
         engine.review_scheduler = ValidationScheduler(1)
         engine._specification_validators[repository] = SpecificationValidationLifecycle(repository, "fixture-policy", directory / "decisions.json")
+        record_legacy_review(
+            repository,
+            github.issues[number],
+            store=engine._specification_validators[repository].objective_store,
+        )
         engines.append(engine)
         return engine
 

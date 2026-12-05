@@ -1009,6 +1009,14 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
                 return {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
 
         engine = AutomationEngine(GitHubStub(), config=AutomationConfig())
+        record_legacy_review(
+            "owner/repo",
+            {
+                "number": 1680,
+                "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            },
+            store=engine._get_specification_validator("owner/repo").objective_store,
+        )
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         owner = ImplementationOwner("issue", 1680)
         execution_id = slots.start_execution(owner, allow_urgent_emergency=True)
