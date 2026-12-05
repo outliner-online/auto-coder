@@ -7,7 +7,10 @@ and uses the specification repository's verified default branch unless an explic
 target branch is configured. Missing, inaccessible, same-repository, or invalid
 metadata fails closed before provider dispatch.
 
-The repository-scoped `config.toml` setting is:
+The new specification-artifact workflow uses
+`SpecificationRepositoryAdmission` before any of its drafting or publication
+effects. The legacy Issue-body implementation flow remains unchanged until the
+final workflow cutover. The repository-scoped `config.toml` setting is:
 
 ```toml
 [specification]

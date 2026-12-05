@@ -129,3 +129,43 @@ class SpecificationPairStore:
             ResolvedRepositoryIdentity(str(row["specification_repository"]), row["specification_id"], str(row["specification_branch"])),
             str(row["configured_repository"]),
         )
+
+
+class SpecificationRepositoryAdmission:
+    """Admission adapter for the new specification-repository workflow.
+
+    The existing Issue-body workflow deliberately does not call this adapter:
+    final cutover is owned by the workflow that consumes versioned artifacts.
+    """
+
+    def __init__(self, github_client: Any, store: Optional[SpecificationPairStore] = None) -> None:
+        self._github_client = github_client
+        self._store = store or SpecificationPairStore()
+
+    def admit(
+        self,
+        *,
+        implementation_repository: str,
+        implementation_branch: str,
+        issue_number: int,
+        attempt_id: str,
+        specification_repository: Optional[str],
+        specification_branch: Optional[str] = None,
+        configuration_conflict: Optional[str] = None,
+    ) -> PairResolution:
+        """Recover or resolve and durably bind one managed work identity."""
+        recorded = self._store.read(implementation_repository, issue_number, attempt_id)
+        if recorded is not None:
+            return PairResolution(pair=recorded)
+        if configuration_conflict:
+            return PairResolution(diagnostic=configuration_conflict)
+        resolution = resolve_specification_pair(
+            self._github_client,
+            implementation_repository,
+            implementation_branch,
+            specification_repository,
+            specification_branch,
+        )
+        if resolution.pair is None:
+            return resolution
+        return PairResolution(pair=self._store.bind(issue_number, attempt_id, resolution.pair))

@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from auto_coder.specification_repository import SpecificationPairStore, resolve_specification_pair
+from auto_coder.specification_repository import SpecificationPairStore, SpecificationRepositoryAdmission, resolve_specification_pair
 
 
 class RepositoryClient:
@@ -62,3 +62,38 @@ def test_same_issue_number_in_different_implementation_repositories_isolated(tmp
     store.bind(7, "0", first)
 
     assert store.read("other/app", 7, "0") is None
+
+
+def test_admission_fails_before_binding_and_recovers_original_pair(tmp_path: Path) -> None:
+    client = RepositoryClient()
+    store = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    admission = SpecificationRepositoryAdmission(client, store)
+
+    unavailable = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=9,
+        attempt_id="0",
+        specification_repository=None,
+    )
+    assert not unavailable.available
+    assert store.read("owner/app", 9, "0") is None
+
+    accepted = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=9,
+        attempt_id="0",
+        specification_repository="owner/specs",
+    )
+    assert accepted.available
+
+    recovered = SpecificationRepositoryAdmission(client, SpecificationPairStore(tmp_path / "bindings.sqlite3")).admit(
+        implementation_repository="owner/app",
+        implementation_branch="changed-after-admission",
+        issue_number=9,
+        attempt_id="0",
+        specification_repository="other/specs",
+        configuration_conflict="new configuration conflict",
+    )
+    assert recovered == accepted
