@@ -57,6 +57,28 @@ def test_parser_retains_partial_question_and_rejects_forged_identity() -> None:
     assert (rejected.result, rejected.diagnostic_category) == ("ERROR", "schema_error")
 
 
+def test_retained_observation_identity_survives_scope_paraphrase() -> None:
+    original_scope = "recovery after publication before settlement"
+    retained_id = _observation_identity("#3039/REQ-003", original_scope)
+    paraphrased = {
+        "observation_id": retained_id,
+        "requirement_id": "#3039/REQ-003",
+        "requirement_text": "Persist accepted observations.",
+        "scope": "between publication and settlement, recovery succeeds",
+        "outcome": "ESTABLISHED",
+        "evidence": "the publication restart test passed",
+        "evidence_source": "tests/test_recovery.py::test_publication_restart",
+        "remaining_question": "",
+        "limiting_condition": "",
+        "carry_forward_basis": "implementation and runtime dependencies are unchanged",
+    }
+
+    parsed = parse_adversarial_validation_response(_response([paraphrased]))
+
+    assert parsed.result == "PASS"
+    assert parsed.requirement_observations[0].observation_id == retained_id
+
+
 def test_registry_reloads_progress_across_provider_transports(tmp_path) -> None:
     path = tmp_path / "reviewers.json"
     registry = ReviewerSessionRegistry(path)
@@ -271,6 +293,8 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
     contrary_observation = [
         {
             **first_observations[1],
+            "observation_id": _observation_identity(requirement.requirement_id, first_observations[1]["scope"]),
+            "scope": "recovery after reservation but before the offer",
             "outcome": "VIOLATED",
             "evidence": "offer recovery lost the reservation",
             "evidence_source": "trace-offer@head-b",
@@ -341,6 +365,8 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
     assert "test_publication_restart@head-a" in prompt
     assert "Does offer recovery preserve the reservation?" in prompt
     assert "offer recovery lost the reservation" in prompt
+    assert "recovery after reservation but before the offer" in prompt
+    assert _observation_identity(requirement.requirement_id, "affected reservation boundary") in prompt
     assert '"observed_head_sha": "head-a"' in prompt
     assert '"observed_head_sha": "head-b"' in prompt
     assert '"observed_base_sha": "base-a"' in prompt

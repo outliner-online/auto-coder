@@ -460,6 +460,7 @@ def _observation_identity(requirement_id: str, scope: str) -> str:
 def _bind_requirement_observations(
     observations: Sequence[RequirementObservation],
     requirements: Sequence[IssueRequirement],
+    retained_observations: Sequence[RequirementObservation] = (),
     *,
     head_sha: str,
     base_sha: str,
@@ -469,12 +470,16 @@ def _bind_requirement_observations(
 ) -> Optional[str]:
     """Bind model evidence to controller inputs or return its admission error."""
     manifest = {entry.requirement_id: entry.text for entry in requirements}
+    retained_identities = {(entry.requirement_id, entry.observation_id) for entry in retained_observations}
     for observation in observations:
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
             return f"unknown observation requirement {observation.requirement_id}"
         if observation.requirement_text != authoritative_text:
             return f"observation {observation.observation_id} does not quote its authoritative requirement text exactly"
+        derived_identity = _observation_identity(observation.requirement_id, observation.scope)
+        if observation.observation_id != derived_identity and (observation.requirement_id, observation.observation_id) not in retained_identities:
+            return f"observation {observation.observation_id} is neither scope-derived nor a retained identity for {observation.requirement_id}"
         observation.observed_head_sha = head_sha
         observation.observed_base_sha = base_sha
         observation.validation_snapshot = validation_snapshot
@@ -2122,8 +2127,8 @@ def parse_adversarial_validation_response(
                     remaining_question = str(item.get("remaining_question", "")).strip()
                     limiting_condition = str(item.get("limiting_condition", "")).strip()
                     carry_forward_basis = str(item.get("carry_forward_basis", "")).strip()
-                    observation_id = _observation_identity(requirement_id, scope)
                     supplied_id = str(item.get("observation_id", "")).strip()
+                    observation_id = supplied_id or _observation_identity(requirement_id, scope)
                     if (
                         not requirement_id
                         or not requirement_text
@@ -2131,9 +2136,9 @@ def parse_adversarial_validation_response(
                         or outcome not in valid_observation_outcomes
                         or (outcome != "UNINSPECTED" and (not evidence or not evidence_source))
                         or (outcome in {"PARTIAL", "UNDECIDED"} and not remaining_question)
-                        or (supplied_id and supplied_id != observation_id)
+                        or (supplied_id and re.fullmatch(r"obs_[0-9a-f]{20}", supplied_id) is None)
                     ):
-                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a stable scope-derived identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
+                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a valid new or retained stable identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
                     if observation_id in seen_observation_ids:
                         return _parse_error(raw_response, "schema_error", "Duplicate requirement observation", f"observation {observation_id} appears more than once")
                     seen_observation_ids.add(observation_id)
@@ -5368,6 +5373,7 @@ def run_adversarial_validation(
     observation_admission_error = _bind_requirement_observations(
         result.requirement_observations,
         context.issue_requirements,
+        retained_observations,
         head_sha=head_sha,
         base_sha=projection_target.base_sha,
         validation_snapshot=context.validation_snapshot,

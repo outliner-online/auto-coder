@@ -8,6 +8,12 @@ remains open. Provider conversation continuity is not required: the next ordinar
 review receives the durable PR-scoped projection assembled across reviewer
 transports.
 
+The controller derives the identity of a newly reported boundary from its initial
+scope description. Later reviews copy that retained identity, so clarifying or
+paraphrasing the human-readable scope does not create a second observation. An
+identity that is neither derived from the submitted new scope nor present in the
+retained record is rejected during admission.
+
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery
 is deduplicated. Evidence from an older head or contract remains historical until
