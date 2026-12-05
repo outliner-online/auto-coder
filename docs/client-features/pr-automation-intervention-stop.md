@@ -53,6 +53,9 @@ new publication once it observes the stop. The controller cannot retroactively
 cancel accepted work or guarantee an absolute remote branch length of 30. It
 issues no new continuation or merge after it observes the stop.
 
+To pause a PR until its label is removed, use the independent
+[`pending` PR label](pending-pr-label.md).
+
 ## Inspection and external intervention
 
 `auto-coder pr-safety status --repo owner/repo --pr 42` displays retained evidence

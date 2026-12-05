@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import json
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -6,11 +9,13 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
+from src.auto_coder.automation_config import AutomationConfig, Candidate, ExplicitTargetOutcome
 from src.auto_coder.automation_engine import AutomationEngine
 from src.auto_coder.github_ci_observer import accept_and_fence_ci_delivery as real_accept_and_fence_ci_delivery
 from src.auto_coder.github_ci_observer import ci_observation_merge_authority, ci_read_phase, observe_ci
 from src.auto_coder.util.gh_cache import GitHubClient
 from src.auto_coder.webhook_server import create_app
+from tests.objective_submission_fakes import post_webhook
 
 REVIEWER_LOGIN = "auto-coder-reviewer[bot]"
 REVIEWER_APP_ID = 990001
@@ -65,6 +70,15 @@ class MockEngine:
     async def invalidate_entity(self, repo_name, entity_type, number, delivery_id=None, event_type=None, action=None, not_before=None, **kwargs):
         self.invalidations.append((repo_name, entity_type, number, delivery_id, event_type, action))
         return True
+
+    def _is_issue_author_allowed(self, issue):
+        return issue.get("user", {}).get("id") == 7001
+
+    def capture_confirmed_issue_objective(self, repo_name, snapshot, submission_identity, **decision):
+        self.confirmed_objective = (repo_name, snapshot, submission_identity, decision)
+
+    def mark_issue_objective_submission_pending(self, repo_name, snapshot, source_identity):
+        self.pending_objective = (repo_name, snapshot, source_identity)
 
 
 @patch("src.auto_coder.webhook_server.init_dashboard")
@@ -158,6 +172,8 @@ def test_github_pr_webhook(mock_init_dashboard):
     ("event_type", "payload", "expected_type"),
     [
         ("pull_request", {"action": "synchronize", "pull_request": {"number": 7}}, "pr"),
+        ("pull_request", {"action": "labeled", "label": {"name": "pending"}, "pull_request": {"number": 7}}, "pr"),
+        ("pull_request", {"action": "unlabeled", "label": {"name": "pending"}, "pull_request": {"number": 7}}, "pr"),
         ("pull_request_review_thread", {"action": "resolved", "pull_request": {"number": 8}}, "pr"),
         ("pull_request_review", {"action": "submitted", "pull_request": {"number": 9}}, "pr"),
         ("pull_request_review_comment", {"action": "created", "pull_request": {"number": 10}}, "pr"),
@@ -347,6 +363,96 @@ def test_near_miss_label_changes_still_invalidate(mock_init_dashboard, label_nam
         )
     assert response.status_code == 200
     assert engine.invalidations == [("owner/repo", "issue", 43, f"delivery-{label_name}", "issues", "labeled")]
+
+
+@patch("src.auto_coder.webhook_server.init_dashboard")
+def test_readiness_webhook_captures_submitted_revision_before_handoff(mock_init_dashboard):
+    engine = MockEngine()
+    secret = "webhook-secret"
+    app = create_app(engine, "owner/repo", github_secret=secret)
+    submitted = {
+        "id": 9001,
+        "number": 43,
+        "title": "Submitted purpose",
+        "body": "## Objective\nRevision A",
+        "state": "open",
+        "updated_at": "2026-12-04T10:00:00Z",
+        "labels": [{"name": "implementation-ready"}],
+        "user": {"id": 7001, "login": "issue-owner"},
+    }
+    payload = {
+        "action": "labeled",
+        "issue": submitted,
+        "label": {"name": "implementation-ready"},
+        "repository": {"full_name": "owner/repo"},
+        "sender": {"id": 7001, "login": "issue-owner"},
+    }
+    response = post_webhook(app, payload, "ready-a", secret)
+
+    assert response.status_code == 200
+    assert engine.confirmed_objective == (
+        "owner/repo",
+        submitted,
+        "github-webhook:ready-a:issues:labeled:implementation-ready:issue-owner:7001:issue-owner",
+        {},
+    )
+    assert engine.pending_objective == (
+        "owner/repo",
+        submitted,
+        "github-webhook:ready-a:issues:labeled:implementation-ready",
+    )
+    assert engine.invalidations == [("owner/repo", "dependency", 1, "ready-a", "issues", "labeled"), ("owner/repo", "issue", 43, "ready-a", "issues", "labeled")]
+
+
+@pytest.mark.parametrize("verified, sender_id", [(True, 7002), (False, 7001)])
+@patch("src.auto_coder.webhook_server.init_dashboard")
+def test_readiness_webhook_without_owner_approval_never_confirms(mock_init_dashboard, tmp_path, monkeypatch, verified, sender_id):
+    monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+    github = GitHubClient("test-token")
+    engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
+    secret = "webhook-secret"
+    app = create_app(engine, "owner/repo", github_secret=secret if verified else None)
+    payload = {
+        "action": "labeled",
+        "issue": {
+            "id": 9002,
+            "number": 44,
+            "title": "Unapproved scope",
+            "body": "## Objective\nUnapproved snapshot",
+            "state": "open",
+            "created_at": "2026-12-04T09:00:00Z",
+            "updated_at": "2026-12-04T10:00:00Z",
+            "labels": [{"name": "implementation-ready"}],
+            "user": {"id": 7001, "login": "issue-owner"},
+        },
+        "label": {"name": "implementation-ready"},
+        "repository": {"full_name": "owner/repo"},
+        "sender": {"id": sender_id, "login": "issue-owner" if sender_id == 7001 else "collaborator"},
+    }
+    response = post_webhook(app, payload, "ready-unapproved", secret)
+
+    assert response.status_code == 200
+    store = engine._get_specification_validator("owner/repo").objective_store
+    assert store.has_confirmed_submission(44) is False
+    assert store.has_pending_submission(44) is True
+    persisted = json.loads(store.path.read_text())["44"]
+    assert "objective_anchor" not in persisted
+    assert persisted["objective_submission_pending"] == ["github-webhook:ready-unapproved:issues:labeled:implementation-ready"]
+    github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=payload["issue"])
+    github.get_direct_sub_issues_strict = MagicMock(return_value=[])
+    github.get_parent_issue_details_strict = MagicMock(return_value=None)
+    engine._is_issue_author_allowed = MagicMock(return_value=True)
+    draft = MagicMock()
+    with patch("src.auto_coder.specification_validation_lifecycle.analyze_issue_specification", draft):
+        result = engine._process_single_candidate_unified(
+            "owner/repo",
+            Candidate(type="issue", data=payload["issue"], priority=0, issue_number=44),
+            engine.config,
+            generation_serialized=True,
+        )
+    assert result.target_outcome == ExplicitTargetOutcome.DEFERRED
+    draft.assert_not_called()
 
 
 @patch("src.auto_coder.webhook_server.init_dashboard")

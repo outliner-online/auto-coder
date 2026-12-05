@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -97,7 +98,7 @@ def test_unknown_schema_and_corrupt_baseline_defer(tmp_path) -> None:
         PRGuardStore(path)
 
 
-def _strict_client(monkeypatch, count: int, *, fail_page: int = 0, change_head: bool = False):
+def _strict_client(monkeypatch, count: int, *, fail_page: int = 0, change_head: bool = False, metadata_labels=lambda: {"labels": []}):
     client = GitHubClient("test-token")
     complete = history(count)
     reads: list[tuple[str, int]] = []
@@ -115,7 +116,7 @@ def _strict_client(monkeypatch, count: int, *, fail_page: int = 0, change_head: 
         else:
             metadata_reads += 1
             reads.append(("metadata", metadata_reads))
-            payload = {"number": 42, "head": {"sha": "different" if change_head and metadata_reads > 1 else complete.head_sha}, "base": {"sha": "base"}, "commits": count}
+            payload = {"number": 42, "head": {"sha": "different" if change_head and metadata_reads > 1 else complete.head_sha}, "base": {"sha": "base"}, "commits": count, **metadata_labels()}
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
 
     monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", request)
@@ -130,6 +131,49 @@ def test_real_strict_reader_paginates_and_rechecks_before_allowing(monkeypatch) 
     assert client.get_pr_automation_history_strict("owner/repo", 42) == observed
     assert reads[-1] == ("metadata", 3)
     assert len(reads) == 5
+
+
+def test_live_labels_gate_forced_processing_even_with_unchanged_cached_history(tmp_path, monkeypatch) -> None:
+    metadata = {"labels": [{"name": "pending-review"}]}
+    client, reads = _strict_client(monkeypatch, 1, metadata_labels=lambda: metadata)
+    assert assess_pr_automation(client, "owner/repo", 42).allowed
+    metadata["labels"] = [{"name": "PENDING"}]
+    ingress = Mock(side_effect=AssertionError("paused PR reached ordinary processing"))
+    monkeypatch.setattr(pr_processor, "evaluate_retired_jules_ingress", ingress)
+    stale_listing = {"number": 42, "labels": []}
+    result = pr_processor.process_pull_request(client, AutomationConfig(), "owner/repo", stale_listing, force_adversarial_validation=True)
+    assert result.outcome is PRProcessingOutcome.BLOCKED
+    assert result.target_reason == "Paused by user (pending label)"
+    ingress.assert_not_called()
+
+    # A new client and ledger instance observe the same operator selection.
+    restarted, _ = _strict_client(monkeypatch, 1, metadata_labels=lambda: metadata)
+    assert assess_pr_automation(restarted, "owner/repo", 42, store=PRGuardStore()).paused
+    metadata.clear()
+    assert assess_pr_automation(restarted, "owner/repo", 42).disposition == "deferred"
+    metadata["labels"] = [{"name": 123}]
+    assert assess_pr_automation(restarted, "owner/repo", 42).disposition == "deferred"
+    metadata["labels"] = []
+    assert assess_pr_automation(restarted, "owner/repo", 42).allowed
+    assert PRGuardStore().events("owner/repo", 42) == []
+    assert reads == [("metadata", 1), ("commits", 1), ("metadata", 2), ("metadata", 3)]
+
+
+def test_label_changes_and_safety_acknowledgement_are_independent(tmp_path) -> None:
+    store = PRGuardStore(tmp_path / "guard.sqlite3")
+    original = history(2)
+    client = reader(replace(original, pending=True))
+    assert assess_pr_automation(client, "owner/repo", 42, store=store).paused
+    advanced = history(3, revert=3)
+    client.get_pr_automation_history_strict.return_value = replace(advanced, pending=True)
+    assert assess_pr_automation(client, "owner/repo", 42, store=store).stopped
+    client.get_pr_automation_history_strict.return_value = advanced
+    assert assess_pr_automation(client, "owner/repo", 42, store=store).stopped
+    client.get_pr_automation_history_strict.return_value = replace(advanced, pending=True)
+    store.resume("owner/repo", 42, advanced, expected_head=advanced.head_sha, reason="Reviewed revert", expected_stop_generation=store.stop_generation("owner/repo", 42))
+    assert assess_pr_automation(client, "owner/repo", 42, store=store).paused
+    client.get_pr_automation_history_strict.return_value = advanced
+    assert assess_pr_automation(client, "owner/repo", 42, store=store).allowed
 
 
 @pytest.mark.parametrize("failure", ["page", "changed-head"])
@@ -171,7 +215,6 @@ def test_saved_correction_and_final_merge_share_the_latch(monkeypatch) -> None:
     retained, stop = pr_processor._resume_closure_before_admission(client, "owner/repo", pr_data, "head", True, actions, status, AutomationConfig())
     assert retained is None and stop and status.outcome is PRProcessingOutcome.BLOCKED
     assert not pr_processor._merge_pr("owner/repo", 42, {}, AutomationConfig(), github_client=client)
-    assert not pr_processor._review_publication_authorized(client, "owner/repo", 42, "head", "branch")
     effects.assert_not_called()
     assert client.get_pr_automation_history_strict.call_count == 1
 
@@ -223,7 +266,7 @@ def test_complete_history_cache_is_invalidated_by_base_change(monkeypatch) -> No
             commits = original.commits if base == "base-a" else (PRCommit("b" * 40, 'Revert "previous base change"'), original.commits[-1])
             payload = [{"sha": item.sha, "commit": {"message": item.message}} for item in commits]
         else:
-            payload = {"number": 42, "head": {"sha": original.head_sha}, "base": {"sha": base}, "commits": 2}
+            payload = {"number": 42, "head": {"sha": original.head_sha}, "base": {"sha": base}, "commits": 2, "labels": []}
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
 
     monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", request)
@@ -312,7 +355,7 @@ def test_pr_safety_uses_operator_credentials_without_permission_fallback(monkeyp
         requests.append(url)
         if status == 403:
             return httpx.Response(403, json={"message": "Forbidden"}, request=httpx.Request(method, url))
-        payload = [{"sha": commit.sha, "commit": {"message": commit.message}} for commit in current.commits] if url.endswith("/commits") else {"number": 42, "head": {"sha": current.head_sha}, "base": {"sha": "b" * 40}, "commits": 2}
+        payload = [{"sha": commit.sha, "commit": {"message": commit.message}} for commit in current.commits] if url.endswith("/commits") else {"number": 42, "head": {"sha": current.head_sha}, "base": {"sha": "b" * 40}, "commits": 2, "labels": []}
         return httpx.Response(200, json=payload, request=httpx.Request(method, url))
 
     monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", request)
@@ -337,14 +380,16 @@ def test_pr_safety_uses_operator_credentials_without_permission_fallback(monkeyp
     app_credentials.assert_not_called()
 
 
-def test_stopped_open_pr_preserves_linked_issue_exclusion_and_unrelated_work(monkeypatch, mock_github_client) -> None:
+@pytest.mark.parametrize("operator_pause", [False, True])
+def test_stopped_open_pr_preserves_linked_issue_exclusion_and_unrelated_work(monkeypatch, mock_github_client, operator_pause) -> None:
     from contextlib import nullcontext
 
     from auto_coder.automation_config import EmptyPRResult, StaleJulesPRResult
     from tests.ci_observation_fakes import authoritative_ci_status
 
     client = mock_github_client
-    client.get_pr_automation_history_strict.side_effect = lambda _repo, number: history(2, revert=2) if number == 42 else history(1)
+    denied = replace(history(1), pending=True) if operator_pause else history(2, revert=2)
+    client.get_pr_automation_history_strict.side_effect = lambda _repo, number: denied if number == 42 else history(1)
     client.get_open_prs_json.return_value = [
         {"number": number, "title": "Existing PR", "body": "<!-- auto-coder:local-llm -->" if number == 43 else "", "created_at": "2023-01-01T00:00:00Z", "labels": [], "user": {"login": "developer"}, "head": {"ref": "feature", "sha": history(1).head_sha}, "mergeable": True} for number in (42, 43)
     ]
@@ -368,7 +413,7 @@ def test_stopped_open_pr_preserves_linked_issue_exclusion_and_unrelated_work(mon
     candidates = engine._get_candidates("owner/repo")
     assert {(candidate.type, candidate.data["number"]) for candidate in candidates} == {("pr", 43), ("issue", 11)}
     assert cleanup_calls == [43]
-    assert PRGuardStore().status("owner/repo", 42).stopped
+    assert PRGuardStore().status("owner/repo", 42).stopped is (not operator_pause)
     assert PRGuardStore().status("owner/repo", 43).allowed
 
 
@@ -435,7 +480,7 @@ def test_strict_reader_rejects_missing_base_even_with_cached_history(monkeypatch
     client, reads = _strict_client(monkeypatch, 1)
     assert client.get_pr_automation_history_strict("owner/repo", 42).complete
     count = len(reads)
-    monkeypatch.setattr(client, "get_pull_request_metadata_strict", lambda *_: {"number": 42, "head": {"sha": history(1).head_sha}, "commits": 1, "base": {"sha": base}})
+    monkeypatch.setattr(client, "get_pull_request_metadata_strict", lambda *_: {"number": 42, "head": {"sha": history(1).head_sha}, "commits": 1, "labels": [], "base": {"sha": base}})
     with pytest.raises(ValueError, match="base identity"):
         client.get_pr_automation_history_strict("owner/repo", 42)
     assert len(reads) == count

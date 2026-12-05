@@ -14,6 +14,7 @@ from auto_coder.implementation_slots import ImplementationOwner, ImplementationS
 from auto_coder.issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposition, IssueRetryOrigin
 from auto_coder.retry_dispatch import RetryDispatchRepository
 from auto_coder.util.gh_cache import OpenGitHubEntities, OpenGitHubIssue
+from tests.objective_submission_fakes import record_owner_submission
 
 
 def test_reclamation_propagates_provider_store_construction_failure(tmp_path):
@@ -477,14 +478,14 @@ def test_nested_child_fault_preserves_child_pause_and_sibling_progress(monkeypat
     child = {
         "number": 11,
         "title": "Child",
-        "body": "Parent-Issue: #10\n## Requirements\nREQ-001: Implement child.",
+        "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n## Requirements\nREQ-001: Implement child.",
         "state": "open",
         "labels": [],
     }
     sibling = {
         "number": 12,
         "title": "Independent",
-        "body": "## Requirements\nREQ-001: Implement sibling.",
+        "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Implement sibling.",
         "state": "open",
         "labels": [{"name": "implementation-ready"}],
     }
@@ -495,6 +496,7 @@ def test_nested_child_fault_preserves_child_pause_and_sibling_progress(monkeypat
     github.get_issue_details.side_effect = lambda value: value
     github.get_open_entities_strict.return_value = OpenGitHubEntities(issues=[OpenGitHubIssue(11), OpenGitHubIssue(12)])
     engine = AutomationEngine(github, AutomationConfig())
+    record_owner_submission("owner/repo", *snapshots.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     engine.implementation_slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json")
     engine._is_issue_author_allowed = MagicMock(return_value=True)
     engine._defer_initial_issue_stabilization = MagicMock(return_value=False)

@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -9,6 +10,7 @@ from src.auto_coder.github_controller_auth import ControllerIdentity
 from src.auto_coder.pr_processor import PRActionList, ProcessedPRResult, PRProcessingOutcome, _handle_pr_merge
 from src.auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.pr_automation_fakes import install_pr_history, single_commit_history
 
 
 def _client():
@@ -107,9 +109,12 @@ class TestPRProcessorLocalOverride:
         assert any("Checked out PR #123 branch" in action for action in actions)
 
 
-@pytest.mark.parametrize("disposition", [RepairDisposition.NO_UPDATE_NEEDED, RepairDisposition.FAILED, RepairDisposition.QUALITY_REFUSED])
+@pytest.mark.parametrize(
+    ("disposition", "pause_during_update"),
+    [(RepairDisposition.NO_UPDATE_NEEDED, False), (RepairDisposition.FAILED, False), (RepairDisposition.QUALITY_REFUSED, False), (RepairDisposition.QUALITY_REFUSED, True)],
+)
 @pytest.mark.parametrize("include_degrading_flag", [False, True])
-def test_ci_base_update_consumer_ignores_identical_misleading_actions(disposition, include_degrading_flag):
+def test_ci_base_update_consumer_ignores_identical_misleading_actions(disposition, include_degrading_flag, pause_during_update):
     """REQ-003: the CI repair transition is authorized only by typed evidence."""
     repo_name = "test/repo"
     pr_data = {"number": 2540, "head": {"ref": "feature", "sha": "head"}, "base": {"ref": "main"}}
@@ -122,6 +127,14 @@ def test_ci_base_update_consumer_ignores_identical_misleading_actions(dispositio
     produced.repair_result = PRRepairResult(disposition, reason="comparison failed")
     status = ProcessedPRResult(pr_data=pr_data, actions_taken=[], priority="fix", analysis=None)
     client = _client()
+    head = pr_data["head"]["sha"]
+    history_reader = install_pr_history(client, head)
+
+    def finish_update(*args, **kwargs):
+        if pause_during_update:
+            history_reader.side_effect = None
+            history_reader.return_value = replace(single_commit_history(head), pending=True)
+        return produced
 
     with (
         patch("src.auto_coder.pr_processor.GitHubClient.get_instance", return_value=client),
@@ -137,7 +150,7 @@ def test_ci_base_update_consumer_ignores_identical_misleading_actions(dispositio
         patch("src.auto_coder.pr_processor._is_local_llm_pr", return_value=True),
         patch("src.auto_coder.pr_processor._checkout_pr_branch", return_value=True),
         patch("src.auto_coder.pr_processor.BranchManager", return_value=nullcontext()),
-        patch("src.auto_coder.pr_processor._update_with_base_branch", return_value=produced) as update,
+        patch("src.auto_coder.pr_processor._update_with_base_branch", side_effect=finish_update) as update,
         patch("src.auto_coder.pr_processor._is_automatic_test_fix_enabled", return_value=True),
         patch("src.auto_coder.pr_processor._get_github_actions_logs", return_value="logs"),
         patch("src.auto_coder.pr_processor._apply_github_actions_fix", return_value=[]) as fix,
@@ -148,6 +161,12 @@ def test_ci_base_update_consumer_ignores_identical_misleading_actions(dispositio
 
     update.assert_called_once()
     merge.assert_not_called()
+    if pause_during_update:
+        client.close_pr.assert_not_called()
+        fix.assert_not_called()
+        assert status.outcome is PRProcessingOutcome.BLOCKED
+        assert status.target_reason == "Paused by user (pending label)"
+        return
     if disposition is RepairDisposition.QUALITY_REFUSED:
         client.close_pr.assert_called_once()
         fix.assert_not_called()

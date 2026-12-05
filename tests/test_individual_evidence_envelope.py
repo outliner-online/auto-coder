@@ -55,7 +55,7 @@ def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evid
     if role == "child":
         github.issues[1] = github.snapshot(1, title="Parent", body="## Objective\nCoordinate the bounded family.")
         for number in range(100, 125):
-            github.issues[number] = github.snapshot(number, title=f"Closed sibling {number}", state="closed", body=f"## Requirements\nREQ-001: Preserve member {number}.\n\n## Context\n" + f"Complete member {number} evidence 日本語.\r\n" * 100)
+            github.issues[number] = github.snapshot(number, title=f"Closed sibling {number}", state="closed", body=f"## Objective\nPreserve member {number}.\n\n## Requirements\nREQ-001: Preserve member {number}.\n\n## Context\n" + f"Complete member {number} evidence 日本語.\r\n" * 100)
     captured = []
 
     def model_transport(prompt):

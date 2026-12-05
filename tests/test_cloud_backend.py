@@ -32,6 +32,7 @@ from auto_coder.llm_backend_config import (
 from auto_coder.local_job_handoff import LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
 from auto_coder.quota_selector import BackendQuotaEvaluation
+from tests.objective_submission_fakes import record_owner_submission
 
 
 class TestCloudBackendConfig:
@@ -880,7 +881,7 @@ backend_type = "codex-cloud"
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()
@@ -890,11 +891,13 @@ backend_type = "codex-cloud"
             type="issue",
             priority=100,
             data={
+                "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
                 "number": 105,
                 "title": "Non difficult issue",
                 "labels": [{"name": "enhancement"}],
             },
         )
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",

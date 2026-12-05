@@ -935,7 +935,14 @@ def test_actual_source_rejection_keeps_completed_receipt_in_processor_and_view(t
     assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
     assert receipt["verification_phase"] == "evidence_verification"
     assert scenario.reviewer.calls == ["fresh"]
-    assert not scenario.published_results
+    assert len(scenario.published_results) == 1
+    published = scenario.published_results[0]
+    assert published.result == "INCONCLUSIVE" and not published.allows_auto_merge
+    assert published.diagnostic_category == "review_workspace_changed"
+    assert "changed during verification" in published.summary
+    assert not published.findings and not published.open_test_oracle_gaps
+    assert published.verification_execution.error_stage == receipt["error_stage"] == "source_after"
+    assert any(event.outcome == "blocked" and event.facts["diagnostic_category"] == published.diagnostic_category for event in events)
     assert any("verification_completed: true" in row["facts"] and "verification_phase: evidence_verification" in row["facts"] for row in rows)
 
 
@@ -1003,15 +1010,14 @@ def test_unavailable_native_ci_logs_reach_metadata_report_and_real_trace_rows(tm
     assert api.downloads == [100]
     assert payload["ci_review_evidence_history"][0]["runs"][0]["jobs"][0]["disposition"] == "unavailable"
     assert any("ci_job_log_dispositions: unavailable=1" in row["facts"] for row in rows)
+    assert len(reports) == 1
+    assert "job log dispositions: unavailable=1" in reports[0] and "observation=known" in reports[0]
     if source_rejection:
-        assert not reports
+        assert "review_workspace_changed" in reports[0] and "started=true; completed=true; exit=0" in reports[0]
         receipt = record.native_report["verification_execution"]
         assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 0
         assert receipt["verification_phase"] == "evidence_verification"
         assert scenario.reviewer.calls == ["fresh"]
-    else:
-        assert reports and "job log dispositions: unavailable=1" in reports[-1]
-        assert "observation=known" in reports[-1]
 
 
 def test_post_return_context_failure_does_not_become_source_rejection(tmp_path, monkeypatch, audit_store):

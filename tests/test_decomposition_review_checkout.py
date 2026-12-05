@@ -21,6 +21,7 @@ from auto_coder.muse_client import MuseClient
 from auto_coder.utils import _COMMAND_EXECUTION_CWD
 from auto_coder.validation_scheduler import ValidationScheduler
 from auto_coder.worktree_utils import get_current_local_workspace
+from tests.objective_submission_fakes import record_owner_submission
 from tests.test_issue_decomposition_validation_kill_switch import DecompositionGitHubFlow, make_child, make_parent
 from tests.test_issue_review_checkout import Launch, assert_unchanged, checkout_for, configure, git
 from tests.test_muse_msp import _host
@@ -32,6 +33,7 @@ class StoppedBeforeProvider(RuntimeError):
 
 @pytest.fixture
 def decomposition_runtime(tmp_path, monkeypatch, _use_real_commands, _use_real_sleep):
+    monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation-state"))
     controller = tmp_path / "controller"
     controller.mkdir()
     monkeypatch.chdir(controller)
@@ -99,6 +101,7 @@ def decomposition_runtime(tmp_path, monkeypatch, _use_real_commands, _use_real_s
         engine.review_scheduler.shutdown()
         engine.review_scheduler = ValidationScheduler(1)
         engine._decomposition_validators[repository] = DecompositionValidationLifecycle(repository, "fixture-policy", tmp_path / repository.replace("/", "-") / "sets.json")
+        record_owner_submission(repository, parent, child, store=engine._get_specification_validator(repository).objective_store)
         engines.append(engine)
         return engine
 

@@ -1,5 +1,13 @@
 # Auto-Coder Dashboard
 
+Ordinary PR CI waiting remains `DEFERRED`. It retains a durable 300-second
+missed-event fallback from the last reconciliation attempt, including across
+restart. Relevant CI webhooks wake evaluation through the existing two-second
+quiet/ten-second maximum window; explicit operator actions and operational
+retries retain their timing. These wakes request fresh evaluation and confer no
+CI, merge or security authorization. The existing outcome and action message
+remain unchanged; no dashboard refresh initiates CI reads.
+
 > **Issue-stage routing note:** durable Review and Implementation lane records
 > are currently scheduling evidence only. Until their respective workers consume
 > them, the dashboard intentionally does not present those records as active

@@ -9,6 +9,7 @@ from auto_coder.automation_engine import AutomationEngine
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.objective_submission_fakes import record_owner_submission
 from tests.pr_automation_fakes import install_mock_pr_history
 
 
@@ -28,7 +29,7 @@ def _issue(number: int, *, labels: list[str] | None = None) -> dict:
     return {
         "number": number,
         "title": f"Issue {number}",
-        "body": "## Requirements\n- REQ-001: Implement the requested behavior.",
+        "body": "## Objective\nImplement the requested behavior.\n\n## Requirements\n- REQ-001: Implement the requested behavior.",
         "labels": labels or [],
         "created_at": "2024-02-01T00:00:00Z",
         "has_open_sub_issues": False,
@@ -59,6 +60,7 @@ def _collect(github: MagicMock, prs: list[dict], issues: list[dict]):
     install_mock_pr_history(github, "a" * 40)
     github.get_open_issues_json.return_value = issues
     engine = AutomationEngine(github, config=AutomationConfig(env_override=False))
+    record_owner_submission("owner/repo", *issues, store=engine._get_specification_validator("owner/repo").objective_store)
     return engine, engine._get_candidates("owner/repo")
 
 

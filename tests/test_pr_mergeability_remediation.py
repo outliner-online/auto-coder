@@ -498,6 +498,7 @@ def test_start_remediation_closes_only_for_typed_quality_refusal(mock_update, _c
     mock_api_factory.return_value = api
     client = mock_github.get_instance.return_value
     client.token = "token"
+    install_pr_history(client, "admitted-2041-head")
     produced = PRActionList(("ordinary diagnostic",))
     produced.repair_result = PRRepairResult(RepairDisposition.QUALITY_REFUSED, reason="quality degradation")
     mock_update.return_value = produced
