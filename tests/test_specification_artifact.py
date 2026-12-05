@@ -127,6 +127,38 @@ REQ-999: Example only.
     ]
 
 
+def test_quoted_heading_never_supplies_or_terminates_requirements(tmp_path: Path):
+    repository = make_repository(tmp_path / "repository")
+    quoted_only_text = """> ## Requirements
+
+REQ-001: Context only.
+"""
+    quoted_only_commit = commit_spec(repository, quoted_only_text, "quoted only")
+
+    quoted_only = read_specification_artifact(repository, "owner/project", reference(quoted_only_commit))
+    assert isinstance(quoted_only, SpecificationArtifactFailure)
+    assert quoted_only.cause == "invalid_contract"
+
+    real_contract_text = """## Requirements
+REQ-001: Real first.
+REQ-002: Real second.
+
+## Examples
+> ## Requirements
+>
+> REQ-999: Quoted example only.
+"""
+    real_contract_commit = commit_spec(repository, real_contract_text, "real contract and quoted example")
+
+    real_contract = read_specification_artifact(repository, "owner/project", reference(real_contract_commit))
+    assert isinstance(real_contract, SpecificationArtifactSuccess)
+    assert real_contract.text == real_contract_text
+    assert [(entry.requirement_id, entry.text) for entry in real_contract.manifest.requirements] == [
+        ("REQ-001", "Real first."),
+        ("REQ-002", "Real second."),
+    ]
+
+
 def test_non_document_tree_entry_is_rejected(tmp_path: Path):
     repository = make_repository(tmp_path / "repository")
     (repository / "specs").mkdir()

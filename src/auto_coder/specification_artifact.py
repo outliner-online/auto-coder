@@ -82,7 +82,7 @@ def _artifact_contract_body(text: str) -> str | None:
     tokens = MarkdownIt("commonmark").parse(text)
     headings: list[tuple[int, int, str, str]] = []
     for index, token in enumerate(tokens):
-        if token.type != "heading_open" or token.map is None:
+        if token.type != "heading_open" or token.map is None or token.level != 0:
             continue
         content = tokens[index + 1].content if index + 1 < len(tokens) and tokens[index + 1].type == "inline" else ""
         headings.append((token.map[0], token.map[1], token.markup, content))
