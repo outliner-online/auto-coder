@@ -256,15 +256,27 @@ def _take_issue_actions(
             implementation_attempt=notification_attempt,
             github_client=github_client,
         ):
-            if implementation_slots is None:
-                if raise_on_failure:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, raise_on_failure=True, specification_pair=specification_pair)
+            if specification_pair is None:
+                if implementation_slots is None:
+                    if raise_on_failure:
+                        action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, raise_on_failure=True)
+                    else:
+                        action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager)
+                elif raise_on_failure:
+                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, raise_on_failure=True)
                 else:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, specification_pair=specification_pair)
-            elif raise_on_failure:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, raise_on_failure=True, specification_pair=specification_pair)
+                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots)
             else:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, specification_pair=specification_pair)
+                action_results = _apply_issue_actions_directly(
+                    repo_name,
+                    issue_data,
+                    config,
+                    github_client,
+                    backend_manager=backend_manager,
+                    implementation_slots=implementation_slots,
+                    raise_on_failure=raise_on_failure,
+                    specification_pair=specification_pair,
+                )
         actions.extend(action_results)
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(
