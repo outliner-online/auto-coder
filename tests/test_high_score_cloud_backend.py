@@ -166,6 +166,7 @@ class TestDifficultIssueHandling:
         assert reconstructed.options == ["--profile=a"]
 
     @patch("auto_coder.issue_processor._process_issue_claude_routine_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_high_score_cloud_delegates_to_routine(self, mock_routine_mode):
         """Test _process_issue_high_score_cloud delegates to routine mode when configured."""
         mock_routine_mode.return_value = ["Fired routine"]
@@ -202,9 +203,11 @@ class TestDifficultIssueHandling:
             backend_name="claude-opus-routine",
             label_context=None,
             acceptance_observer=ANY,
+            specification_pair=ANY,
         )
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_high_score_cloud_delegates_to_codex_cloud(self, mock_codex_cloud_mode):
         """Codex Cloud uses the asynchronous task path instead of local LLM execution."""
         mock_codex_cloud_mode.return_value = ["Started task"]
@@ -233,6 +236,7 @@ class TestDifficultIssueHandling:
             mock_github,
             backend_name="codex-cloud",
             label_context=None,
+            specification_pair=ANY,
         )
 
     @patch("auto_coder.automation_engine.LabelManager")

@@ -188,6 +188,7 @@ def test_message_manager_never_constructs_inherited_cloud_candidate(monkeypatch)
     assert built.call_args.kwargs["primary_backend"] == "local-b"
 
 
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_ordinary_dispatch_runs_opencode_before_later_codex(monkeypatch, tmp_path):
     from unittest.mock import MagicMock
 
@@ -224,6 +225,7 @@ def test_ordinary_dispatch_runs_opencode_before_later_codex(monkeypatch, tmp_pat
     assert built == [["local-open"]]
 
 
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_ordinary_dispatch_reaches_candidate_when_binding_is_attributed_to_another_attempt(monkeypatch, tmp_path):
     """Issue #2285: a legacy binding already owned by another attempt must not
     refuse an independently authorized ordinary dispatch for this attempt."""

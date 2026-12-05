@@ -1124,6 +1124,7 @@ def test_unrecognized_conflict_retains_accepted_receipt_as_incomplete(mock_clien
 
 
 @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_ordinary_retry_dispatch_prefers_exact_receipt_over_predecessor_pointer(mock_client_type, tmp_path, monkeypatch):
     """The logical retry result and replay retain T2 when CSV still names T1."""
     monkeypatch.setenv("HOME", str(tmp_path))
