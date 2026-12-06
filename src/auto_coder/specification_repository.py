@@ -249,12 +249,18 @@ class SpecificationRepositoryAdmission:
     ) -> PairResolution:
         """Recover or resolve and durably bind one managed work identity."""
         try:
+            recorded_by_name = self._store.read(implementation_repository, issue_number, attempt_id)
+        except ValueError as exc:
+            return PairResolution(diagnostic=str(exc))
+        try:
             implementation = _identity(
                 self._github_client.get_repository(implementation_repository),
                 implementation_repository,
                 implementation_branch,
             )
-        except Exception:
+        except Exception as exc:
+            if recorded_by_name is not None:
+                return PairResolution(diagnostic=f"implementation repository identity is unavailable: {exc}")
             implementation = None
         try:
             recorded = self._store.read(

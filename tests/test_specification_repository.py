@@ -385,6 +385,58 @@ def test_production_admission_defers_when_implementation_repository_name_is_reus
     assert observed[0].specification.canonical_name == "owner/specs"
 
 
+def test_production_admission_defers_when_retained_binding_identity_is_ambiguous(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    config_path = config_home / "config.toml"
+    config_path.write_text(
+        '[repository."owner/app".specification]\nrepository = "owner/specs"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    observed = []
+
+    def dispatch(_composition, request):
+        observed.append(request.specification_pair)
+        return MagicMock()
+
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+    client = RepositoryClient()
+
+    _dispatch_issue_candidates(
+        "owner/app",
+        {"number": 263},
+        AutomationConfig(repo_name="owner/app"),
+        client,
+        ["codex"],
+    )
+    retained = SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3").read("owner/app", 263, "0")
+    assert retained is not None
+    client.repositories["owner/app"] = {
+        "id": 1,
+        "full_name": "ambiguous-name",
+        "default_branch": "main",
+    }
+    config_path.write_text(
+        '[repository."owner/app".specification]\nrepository = "other/specs"\ntarget_branch = "next"\n',
+        encoding="utf-8",
+    )
+
+    ambiguous = _dispatch_issue_candidates(
+        "owner/app",
+        {"number": 263},
+        AutomationConfig(repo_name="owner/app"),
+        client,
+        ["codex"],
+    )
+
+    assert ambiguous.result.outcome.value == "deferred"
+    assert "ambiguous canonical identity" in ambiguous.result.diagnostic
+    assert len(observed) == 1
+    assert SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3").read("owner/app", 263, "0") == retained
+
+
 def test_production_retry_with_missing_record_defers_without_rebinding_current_configuration(tmp_path: Path, monkeypatch) -> None:
     config_home = tmp_path / ".auto-coder"
     config_home.mkdir()
