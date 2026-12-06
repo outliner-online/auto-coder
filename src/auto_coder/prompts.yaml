@@ -972,7 +972,8 @@ pr:
     this review, inspect the current behavior and every relevant implementation,
     test, runtime/configuration, shared ordering/state, and evidence dependency;
     return the current observation with a concrete carry_forward_basis explaining
-    why those dependencies are unaffected and set reuses_prior_evidence to true.
+    why those dependencies are unaffected, set reuses_prior_evidence to true,
+    and copy the exact retained evidence_origin_id for the execution being reused.
     A fresh execution sets it to false even when it has the same test path or
     source label. For a retained identity, copy scope and scope_anchor exactly;
     put harmless current wording in scope_description. Otherwise leave that scope PARTIAL,
@@ -1084,6 +1085,7 @@ pr:
           "outcome": "ESTABLISHED" | "PARTIAL" | "UNINSPECTED" | "UNDECIDED" | "VIOLATED",
           "evidence": "<specific scoped evidence; required except for UNINSPECTED>",
           "evidence_source": "<code, test, execution, or other provenance; required except for UNINSPECTED>",
+          "evidence_origin_id": "<when reusing prior evidence, copy the exact retained evidence_ identity; otherwise omit>",
           "remaining_question": "<precise missing observation; required for PARTIAL and UNDECIDED>",
           "limiting_condition": "<attempt or condition that prevented a decision, if any>",
           "reuses_prior_evidence": false,

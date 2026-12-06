@@ -26,7 +26,11 @@ execution remains bound to its original head, base, contract, and validation
 snapshot. The new review records its separate assessment inputs and must supply a
 current non-impact basis before prior positive evidence is applicable. Evidence
 reuse is declared explicitly with `reuses_prior_evidence`; an equal source name
-does not turn a fresh current execution into historical evidence.
+does not turn a fresh current execution into historical evidence. Each accepted
+execution also receives an opaque `evidence_origin_id`. When several retained
+executions share a source label, carry-forward copies that exact identifier so
+admission selects one original head/base/snapshot rather than guessing from the
+display source.
 
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery

@@ -498,6 +498,8 @@ def test_ordinary_review_binds_fresh_execution_with_repeated_source_to_current_i
             session_registry=ReviewerSessionRegistry(path),
         )
     assert first.result == "PASS"
+    origin_a = first.requirement_observations[0].evidence_origin_id
+    assert origin_a.startswith("evidence_")
 
     fresh = {
         **original,
@@ -528,6 +530,39 @@ def test_ordinary_review_binds_fresh_execution_with_repeated_source_to_current_i
         "base-b",
         "snapshot-b",
     )
+    assert accepted.evidence_origin_id != origin_a
+    origin_b = accepted.evidence_origin_id
+
+    carry_forward = {
+        **fresh,
+        "observation_id": _observation_identity(requirement.requirement_id, scope),
+        "evidence_origin_id": origin_b,
+        "reuses_prior_evidence": True,
+        "carry_forward_basis": "the current diff does not affect publication recovery or its runtime dependencies",
+    }
+
+    carry_manager = MagicMock()
+    carry_manager.get_current_backend_identity.return_value = ("carry", "codex", "strong")
+    carry_manager._last_session_id = "provider-carry"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([carry_forward], requirement.requirement_id)),
+    ):
+        carried = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=carry_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert carried.result == "PASS"
+    selected = carried.requirement_observations[0]
+    assert selected.evidence_origin_id == origin_b
+    assert (selected.observed_head_sha, selected.observed_base_sha, selected.validation_snapshot) == ("head-b", "base-b", "snapshot-b")
+    assert selected.assessment_head_sha == "head-c"
 
     final_manager = MagicMock()
     final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")
@@ -535,13 +570,13 @@ def test_ordinary_review_binds_fresh_execution_with_repeated_source_to_current_i
     with (
         patch(
             "auto_coder.adversarial_validator.build_adversarial_validation_context",
-            return_value=replace(context, validation_snapshot="snapshot-c"),
+            return_value=replace(context, validation_snapshot="snapshot-d"),
         ),
         patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([], requirement.requirement_id)) as final_invoke,
     ):
         final = run_adversarial_validation(
             "owner/repo",
-            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            {"number": 3039, "head": {"sha": "head-d"}, "base": {"sha": "base-d"}},
             AutomationConfig(),
             backend_manager=final_manager,
             session_registry=ReviewerSessionRegistry(path),
@@ -554,6 +589,9 @@ def test_ordinary_review_binds_fresh_execution_with_repeated_source_to_current_i
     assert '"observed_head_sha": "head-b"' in prompt
     assert '"observed_base_sha": "base-a"' in prompt
     assert '"observed_base_sha": "base-b"' in prompt
+    assert f'"evidence_origin_id": "{origin_a}"' in prompt
+    assert f'"evidence_origin_id": "{origin_b}"' in prompt
+    assert '"assessment_head_sha": "head-c"' in prompt
 
 
 def test_stale_checkpoint_cannot_overwrite_independently_accepted_observations(tmp_path) -> None:

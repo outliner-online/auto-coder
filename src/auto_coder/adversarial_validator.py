@@ -457,6 +457,42 @@ def _observation_identity(requirement_id: str, scope: str) -> str:
     return f"obs_{digest}"
 
 
+def _observation_evidence_origin_identity(observation: RequirementObservation) -> str:
+    """Identify one retained execution independently of its display source."""
+    components = (
+        observation.requirement_id,
+        observation.observation_id,
+        observation.evidence_source,
+        observation.evidence,
+        observation.observed_head_sha,
+        observation.observed_base_sha,
+        observation.validation_snapshot,
+        observation.requirement_manifest_identity,
+    )
+    digest = hashlib.sha256("\0".join(components).encode()).hexdigest()[:20]
+    return f"evidence_{digest}"
+
+
+def _ensure_evidence_origin_identity(observation: RequirementObservation) -> str:
+    if not observation.evidence_origin_id:
+        observation.evidence_origin_id = _observation_evidence_origin_identity(observation)
+    return observation.evidence_origin_id
+
+
+def _retained_evidence_matches(
+    observation: RequirementObservation,
+    matches: Sequence[RequirementObservation],
+) -> list[RequirementObservation]:
+    if not observation.reuses_prior_evidence:
+        return []
+    candidates = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
+    for entry in candidates:
+        _ensure_evidence_origin_identity(entry)
+    if observation.evidence_origin_id:
+        return [entry for entry in candidates if entry.evidence_origin_id == observation.evidence_origin_id]
+    return candidates
+
+
 def _bind_requirement_observations(
     observations: Sequence[RequirementObservation],
     requirements: Sequence[IssueRequirement],
@@ -484,7 +520,7 @@ def _bind_requirement_observations(
         observation.scope_anchor = scope_anchor
         derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
         matches = retained_by_identity.get((observation.requirement_id, observation.observation_id), [])
-        evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source] if observation.reuses_prior_evidence else []
+        evidence_matches = _retained_evidence_matches(observation, matches)
         origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
         if len(origins) > 1:
             return f"observation {observation.observation_id} has ambiguous evidence origin"
@@ -509,7 +545,7 @@ def _bind_requirement_observations(
                 derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
                 observation.observation_id = derived_identity
                 matches = retained_by_identity.get((observation.requirement_id, derived_identity), [])
-                evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source] if observation.reuses_prior_evidence else []
+                evidence_matches = _retained_evidence_matches(observation, matches)
                 origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
                 if len(origins) > 1:
                     return f"observation {observation.observation_id} has ambiguous evidence origin"
@@ -542,11 +578,15 @@ def _bind_requirement_observations(
                 observation.observed_base_sha = base_sha
                 observation.validation_snapshot = validation_snapshot
                 observation.requirement_manifest_identity = manifest_identity
+            if reuses_evidence:
+                observation.evidence_origin_id = _ensure_evidence_origin_identity(retained)
         else:
             observation.observed_head_sha = head_sha
             observation.observed_base_sha = base_sha
             observation.validation_snapshot = validation_snapshot
             observation.requirement_manifest_identity = manifest_identity
+        if not observation.reuses_prior_evidence:
+            observation.evidence_origin_id = _observation_evidence_origin_identity(observation)
         observation.assessment_head_sha = head_sha
         observation.assessment_base_sha = base_sha
         observation.assessment_validation_snapshot = validation_snapshot
@@ -2193,6 +2233,7 @@ def parse_adversarial_validation_response(
                     outcome = str(item.get("outcome", "")).strip().upper()
                     evidence = str(item.get("evidence", "")).strip()
                     evidence_source = str(item.get("evidence_source", "")).strip()
+                    evidence_origin_id = str(item.get("evidence_origin_id", "")).strip()
                     remaining_question = str(item.get("remaining_question", "")).strip()
                     limiting_condition = str(item.get("limiting_condition", "")).strip()
                     carry_forward_basis = str(item.get("carry_forward_basis", "")).strip()
@@ -2207,6 +2248,8 @@ def parse_adversarial_validation_response(
                         or (outcome != "UNINSPECTED" and (not evidence or not evidence_source))
                         or (outcome in {"PARTIAL", "UNDECIDED"} and not remaining_question)
                         or (supplied_id and re.fullmatch(r"obs_[0-9a-f]{20}", supplied_id) is None)
+                        or (evidence_origin_id and re.fullmatch(r"evidence_[0-9a-f]{20}", evidence_origin_id) is None)
+                        or (evidence_origin_id and not reuses_prior_evidence)
                         or not isinstance(reuses_prior_evidence, bool)
                     ):
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a valid new or retained stable identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
@@ -2224,6 +2267,7 @@ def parse_adversarial_validation_response(
                             outcome=outcome,
                             evidence=evidence,
                             evidence_source=evidence_source,
+                            evidence_origin_id=evidence_origin_id,
                             remaining_question=remaining_question,
                             limiting_condition=limiting_condition,
                             reuses_prior_evidence=reuses_prior_evidence,
@@ -4613,6 +4657,8 @@ def run_adversarial_validation(
         )
     registry = session_registry or ReviewerSessionRegistry()
     retained_observations = _merge_requirement_observations(*(session.requirement_observations for session in registry.sessions_for_pr(repo_name, pr_number)))
+    for observation in retained_observations:
+        _ensure_evidence_origin_identity(observation)
     retained_observation_projection = json.dumps([asdict(observation) for observation in retained_observations], indent=2, sort_keys=True) if retained_observations else "(No accepted observation-level evidence has been recorded for this PR.)"
 
     def manager_identity() -> tuple[str, str, str]:
