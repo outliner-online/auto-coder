@@ -539,6 +539,15 @@ def test_unknown_create_outcome_does_not_claim_matching_candidate_or_duplicate_c
     dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
     assert dispatch is not None
     assert dispatch.state == "indeterminate"
+    candidate_effect = store.get_effect(
+        checkpoint.job_id,
+        checkpoint.execution_incarnation,
+        "pr_candidate",
+    )
+    assert candidate_effect is not None
+    assert candidate_effect.state == "indeterminate"
+    assert candidate_effect.evidence == "PR #93 predates durable publication-attempt evidence and cannot be claimed"
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
     binding = _finalizer(store, slots, lambda *_: observed, create)._binding_store("owner/repo").get_by_pr(93)
     assert binding.binding is None
     owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 47))
@@ -614,6 +623,9 @@ def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
     assert (dispatch.state, dispatch.evidence) == ("completed", "reconciled:196")
     binding = _finalizer(store, slots, lambda *_: observed, publisher)._binding_store("owner/repo").get_by_pr(196)
     assert binding.disposition is WorkflowBindingDisposition.CONFIRMED
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 151))
+    assert owner.implementation_prs == (196,)
+    assert store.get(checkpoint.job_id).state is LocalJobState.SETTLED  # type: ignore[union-attr]
 
 
 def test_accepted_create_receipt_reconciles_after_lookup_outage_without_duplicate_create(tmp_path: Path, _use_real_commands) -> None:
@@ -736,6 +748,14 @@ def test_publisher_failure_before_create_cannot_authorize_later_candidate(
     assert dispatch is not None
     assert dispatch.state == "failed"
     assert "credentials unavailable" in dispatch.evidence
+    pr_effect = store.get_effect(
+        checkpoint.job_id,
+        checkpoint.execution_incarnation,
+        "pr",
+    )
+    assert pr_effect is not None
+    assert pr_effect.state == "failed"
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
     github.find_pr_by_head_branch.assert_called_once_with(
         "owner/repo",
         checkpoint.work_branch,
