@@ -113,9 +113,60 @@ root aliases. An explicit canonical subset cannot expand through shared file
 names, prose similarity or unrelated report dispositions. The ordinary canonical
 IDs are retained before dispatch, and identical producing evidence preserves
 confirmed publication and handoff state across reconstruction.
-Every selected correction must have an observable actionable root before either
-route accepts the bundle. A missing or resolved native root cannot turn delivery
-of the other corrections into a confirmed handoff for the whole retained set.
+Every selected correction must have an observable authenticated original root
+before either route accepts the bundle. Missing roots still fail closed. By
+default a resolved root is not actionable, and partial root coverage cannot turn
+delivery of other corrections into a confirmed handoff for the complete set.
+
+For existing cloud owners only, a resolved historical root may retain its repair
+transport identity when a newly independently confirmed ordinary correction has
+accepted causal ownership of that same OPEN canonical blocker. The retained
+registered ordinary attempt must be the latest published and registered attempt
+for the exact current head, base, contract and policy. Its exact live native App
+REQUEST_CHANGES body must match the effective report with no newly attached roots;
+the pinned publishing App, native commit, current review state and a unique
+publication must all be observable. This attempt must independently return one
+nonconflicting STILL_VALID disposition with rationale and concrete evidence for
+the exact original thread. The complete native root must be authenticated to the
+App and uniquely associated with that selected open canonical owner. Legacy text
+matching, native resolved state, a model assertion alone, alternative open roots,
+missing or uncertain publication, and closed canonical records supply no such
+authority. The authority is re-read before transport and on replay.
+The REST review projection retains native `commit_id`; this repair authority
+requests a complete uncached REST review listing and treats a pagination limit as uncertainty.
+Other review-reader consumers retain their existing pagination behavior.
+
+The same bounded proof is passed through `final_authority_check` to the actual
+native sender, after outer feedback reservations, owner revalidation and quota
+admission. Codex checks it inside its existing tracked-owner fence; Claude
+Routine checks it after strict quota authorization immediately before CLI
+assignment. It re-reads the exact ordinary/native evidence, unchanged resolved
+root set, existing provider/task/attribution, and full open PR identity: number,
+head/base repositories, branch refs and SHAs. Unsupported or unreadable authority
+fails closed. No fallback sender bypasses this check. A typed pre-transport
+refusal is definitely not sent and removes only this invocation's pending
+reservation. Existing accepted receipts and prior uncertainty remain intact;
+errors or unconfirmed outcomes after entering the provider stay uncertain and
+cannot authorize another send. The ordinary unresolved-root path has no new
+final-check requirement.
+
+This authority belongs only to ordinary approved repair mode. It is never
+attached to the separate `repair_only_thread_ids` intake while stale rollback
+blocks processing. That intake still requires its own independently actionable
+native unresolved roots and its own current-target and final-sender checks.
+Supplying both modes fails closed; an unrelated open sibling cannot substitute
+for a selected resolved root. Once the independent stale gate clears, retained
+ordinary resolved-root evidence may resume through its original ordinary route.
+
+This exception supports the existing Codex Cloud and Claude Routine originating
+cloud follow-up pathways and
+canonical bounded bundle. It grants no local worker access, new task, thread
+creation/reopening, lifecycle transition, approval or merge authority. Unsupported
+routes wait. Original root delivery identities, receipts, pending reservations
+and blocker-owned allowances remain intact. A prior accepted root delivery is
+not renewed by this exception, even after provider completion, and any uncertain remediation generation for that
+resolved root suppresses another send, including after restart. Ordinary open-root
+delivery and independent review/semantic closure gates are unchanged.
 
 ## Reconciliation
 

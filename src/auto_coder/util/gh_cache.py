@@ -3533,24 +3533,38 @@ class GitHubClient:
             logger.error(f"Failed to get reviews for PR #{pr_number}: {e}")
             return []
 
-    def get_pr_reviews_strict(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def get_pr_reviews_strict(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         """Get PR reviews while preserving REST lookup failures.
 
         Used for merge-critical persisted state lookups (e.g. adversarial
         validation) that must fail closed instead of treating an API error
-        as "no reviews".
+        as "no reviews". ``require_complete`` also rejects a listing that
+        reaches the pagination bound without an observed terminal page.
         """
-        return self._get_pr_reviews(repo_name, pr_number)
+        return self._get_pr_reviews(repo_name, pr_number, require_complete=require_complete)
 
-    def _get_pr_reviews(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def _get_pr_reviews(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         owner, repo = repo_name.split("/")
-        api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
+        if require_complete:
+            credential = self._credential_for(repo_name, {"pull_requests": "read"})
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            if credential.token:
+                headers["Authorization"] = f"Bearer {credential.token}"
+        else:
+            api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
 
         per_page = 100
         result: List[Dict[str, Any]] = []
         page = 1
         while page <= COMMENTS_MAX_PAGES:
-            reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
+            if require_complete:
+                response = _strict_request("GET", f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/reviews?per_page={per_page}&page={page}", headers=headers, follow_redirects=False, timeout=30)
+                response.raise_for_status()
+                reviews = response.json()
+                if not isinstance(reviews, list) or any(not isinstance(review, dict) for review in reviews):
+                    raise RuntimeError("GitHub returned malformed native review state")
+            else:
+                reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
             if not reviews:
                 break
 
@@ -3563,6 +3577,7 @@ class GitHubClient:
                 result.append(
                     {
                         "id": r.get("id"),
+                        "commit_id": r.get("commit_id"),
                         "state": r.get("state"),
                         "body": r.get("body"),
                         "submitted_at": submitted_at,
@@ -3574,7 +3589,10 @@ class GitHubClient:
                 break
             page += 1
         else:
-            logger.warning(f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages")
+            message = f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages"
+            if require_complete:
+                raise RuntimeError(message)
+            logger.warning(message)
 
         return result
 
