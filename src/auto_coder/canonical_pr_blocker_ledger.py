@@ -2358,6 +2358,18 @@ class CanonicalPRBlockerLedger:
             finally:
                 conn.close()
 
+    def get_publication_intent_ids_for_attempt(self, api_origin: str, repository: str, pr_number: int, review_attempt_id: str) -> tuple[str, ...]:
+        """Read all retained publication operations for one exact ordinary attempt."""
+        self._check_db_integrity()
+        key = _make_namespace_key(normalize_api_origin(api_origin), repository, pr_number)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT intent_id FROM publication_intents WHERE namespace_key = ? AND review_attempt_id = ? ORDER BY intent_id", (key, review_attempt_id)).fetchall()
+                return tuple(str(row[0]) for row in rows)
+            finally:
+                conn.close()
+
     def get_pending_publication_intents(
         self,
         api_origin: str,

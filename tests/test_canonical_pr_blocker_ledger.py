@@ -739,6 +739,7 @@ def test_publication_receipt_requires_complete_roots_and_survives_reconstruction
         REPO,
         PR_NUMBER,
         "head-1",
+        review_attempt_id="ordinary-publication-attempt",
         submitted_event="REQUEST_CHANGES",
         submitted_body="summary",
         submitted_comments_json='[{"body":"finding"}]',
@@ -749,6 +750,10 @@ def test_publication_receipt_requires_complete_roots_and_survives_reconstruction
 
     ledger.record_publication_acceptance(API_ORIGIN, REPO, PR_NUMBER, "pub-root", 501)
     reopened = CanonicalPRBlockerLedger(db_path=db_path)
+    assert reopened.get_publication_intent_ids_for_attempt(API_ORIGIN, REPO, PR_NUMBER, "ordinary-publication-attempt") == ("pub-root",)
+    assert reopened.get_publication_intent_ids_for_attempt(API_ORIGIN, REPO, PR_NUMBER, "another-attempt") == ()
+    assert reopened.get_publication_intent_ids_for_attempt(API_ORIGIN, REPO, PR_NUMBER + 1, "ordinary-publication-attempt") == ()
+    assert reopened.get_publication_intent_ids_for_attempt(API_ORIGIN, "other/repo", PR_NUMBER, "ordinary-publication-attempt") == ()
     assert reopened.get_publication_recovery_payload(API_ORIGIN, REPO, PR_NUMBER, "pub-root") == (
         "REQUEST_CHANGES",
         "summary",
@@ -757,3 +762,4 @@ def test_publication_receipt_requires_complete_roots_and_survives_reconstruction
     )
     final = reopened.confirm_publication_intent(API_ORIGIN, REPO, PR_NUMBER, "pub-root", ((blocker_id, 701),), evidence="review:501")
     assert final.get_blocker(blocker_id).get_canonical_root_comment_id() == 701  # type: ignore[union-attr]
+    assert reopened.get_publication_intent_ids_for_attempt(API_ORIGIN, REPO, PR_NUMBER, "ordinary-publication-attempt") == ("pub-root",)
