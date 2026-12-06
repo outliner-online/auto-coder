@@ -434,7 +434,11 @@ def test_resolved_repair_checks_actual_native_sender_callback(flow_env, monkeypa
             original = flow.router.review_records[-1]
             flow.router.review_records.append({**original, "id": original["id"] + 100, "body": original["body"] + "\nSuperseding native verdict"})
         elif change == "owner":
-            monkeypatch.setattr(pr_processor, "_resolve_cloud_task_origin", lambda *_a, **_k: pr_processor.CloudTaskOriginResolution(origin=pr_processor.CloudTaskOrigin(provider_name, "other-existing-owner", flow.provider)))
+            # Flow.run owns this patch's lifetime. Replacing it with the outer
+            # monkeypatch would restore its temporary mock after Flow exits.
+            resolver = pr_processor._resolve_cloud_task_origin
+            assert isinstance(resolver, MagicMock)
+            resolver.return_value = pr_processor.CloudTaskOriginResolution(origin=pr_processor.CloudTaskOrigin(provider_name, "other-existing-owner", flow.provider))
         elif change == "root-set":
             flow.thread_resolved = False
 
