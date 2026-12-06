@@ -1012,6 +1012,9 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     refused = jobs.get(job.job_id)
     assert refused is not None and refused.state is LocalJobState.PENDING
     assert f"recorded specification repository pair {'is missing' if provider_pair_state == 'missing' else 'conflicts'}" in refused.diagnostic
+    recovered = LocalJobStore(jobs.path).get(job.job_id)
+    assert recovered is not None and recovered.state is LocalJobState.PENDING
+    assert recovered.diagnostic == refused.diagnostic
     provider_entry.assert_not_called()
 
 
