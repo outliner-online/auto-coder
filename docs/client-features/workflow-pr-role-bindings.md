@@ -78,3 +78,7 @@ It also records a durable suppressing dispatch claim before entering GitHub's
 create operation. A pending or indeterminate claim cannot send again; restart
 reconciliation may confirm only the PR carrying that publication attempt's
 opaque marker. A definitely unsent result releases the attempt for retry.
+Both durable publication checkpoints must be confirmed before the publisher is
+entered. Reconciliation also reads the observed base and head repositories and
+refs; a marked PR with coordinates that contradict the reservation remains
+pending and cannot acquire implementation-slot membership.

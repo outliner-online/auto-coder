@@ -359,8 +359,15 @@ class IssueJobFinalizer:
         if pr_number is None:
             if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
-            self._store.record_effect(claim, "pr", "pending", "create requested")
-            self._store.record_effect(claim, "pr_dispatch", "pending", "publisher entered before provider disposition")
+            if not self._store.record_effect(claim, "pr", "pending", "create requested"):
+                return IssuePublicationResult(job_id, "pending", diagnostic="PR creation checkpoint failed before publisher entry")
+            if not self._store.record_effect(claim, "pr_dispatch", "pending", "publisher entered before provider disposition"):
+                # The publisher has not been entered, so this is authoritatively
+                # unsent. Make the earlier intent checkpoint retryable when the
+                # store is available; if this write also fails, its pending state
+                # remains a safe reconciliation fence.
+                self._store.record_effect(claim, "pr", "failed", "provider dispatch checkpoint failed before publisher entry")
+                return IssuePublicationResult(job_id, "pending", diagnostic="provider dispatch checkpoint failed before publisher entry")
             try:
                 create_result = self._create_pr(record, str(manifest.get("output", "")))
                 if isinstance(create_result, PrCreationEvidence):

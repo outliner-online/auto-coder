@@ -554,6 +554,47 @@ def test_unknown_create_outcome_does_not_claim_matching_candidate_or_duplicate_c
     assert owner.implementation_prs == ()
 
 
+@pytest.mark.parametrize("failed_checkpoint", ("pr", "pr_dispatch"))
+def test_publisher_is_not_entered_until_both_create_checkpoints_are_durable(
+    tmp_path: Path,
+    _use_real_commands,
+    failed_checkpoint: str,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 152)
+    creates = 0
+    observed = None
+    failed_once = False
+    original_record_effect = store.record_effect
+
+    def record_effect(claim, name, state, evidence=""):
+        nonlocal failed_once
+        if name == failed_checkpoint and state == "pending" and not failed_once:
+            failed_once = True
+            return False
+        return original_record_effect(claim, name, state, evidence)
+
+    store.record_effect = Mock(side_effect=record_effect)
+
+    def create(record, _summary):
+        nonlocal creates, observed
+        creates += 1
+        observed = _pr_snapshot(197, record.work_branch, record.target_number)
+        return PrCreationEvidence("accepted", "provider accepted create", 197)
+
+    first = _finalizer(store, slots, lambda *_: None, create).finalize(checkpoint.job_id)
+    assert first.disposition == "pending"
+    assert "checkpoint failed" in first.diagnostic
+    assert creates == 0
+
+    replay = _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+
+    assert replay.disposition == "published", replay.diagnostic
+    assert replay.pr_number == 197
+    assert creates == 1
+    dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
+    assert dispatch is not None and dispatch.state == "completed"
+
+
 def test_restart_after_create_before_publisher_returns_reconciles_marker(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 151)
     observed = None

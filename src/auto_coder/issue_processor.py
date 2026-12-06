@@ -10,7 +10,7 @@ import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, TypedDict, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, TypedDict, Union, cast
 
 from dateutil import parser
 
@@ -1694,7 +1694,19 @@ def _apply_issue_actions_directly(
                             else:
                                 reconciliation_diagnostic = "no attributable PR is visible"
                             marker = publication_attempt_marker(publication_attempt)
-                            if existing_pr is not None and marker in str(existing_pr.get("body") or ""):
+                            observed_coordinates = None
+                            if existing_pr is not None:
+                                base = existing_pr.get("base")
+                                head = existing_pr.get("head")
+                                if isinstance(base, Mapping) and isinstance(head, Mapping):
+                                    base_repo = base.get("repo")
+                                    head_repo = head.get("repo")
+                                    if isinstance(base_repo, Mapping) and isinstance(head_repo, Mapping):
+                                        coordinates = (base_repo.get("full_name"), base.get("ref"), head_repo.get("full_name"), head.get("ref"))
+                                        if all(isinstance(value, str) and value for value in coordinates):
+                                            observed_coordinates = coordinates
+                            expected_coordinates = (repo_name, pr_base_branch, repo_name, target_branch)
+                            if existing_pr is not None and marker in str(existing_pr.get("body") or "") and observed_coordinates == expected_coordinates:
                                 existing_number = existing_pr.get("number")
                                 publication_evidence = PrCreationEvidence(
                                     "reconciled",
@@ -1702,6 +1714,8 @@ def _apply_issue_actions_directly(
                                     existing_number if isinstance(existing_number, int) and not isinstance(existing_number, bool) else None,
                                 )
                             else:
+                                if existing_pr is not None and marker in str(existing_pr.get("body") or ""):
+                                    reconciliation_diagnostic = f"observed PR coordinates {observed_coordinates!r} contradict reserved coordinates {expected_coordinates!r}"
                                 publication_evidence = PrCreationEvidence(
                                     "fenced",
                                     f"Cannot create PR for issue #{issue_number}: prior publication outcome is unresolved ({dispatch_claim.reason}; {reconciliation_diagnostic})",

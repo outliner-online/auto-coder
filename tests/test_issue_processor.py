@@ -1184,7 +1184,7 @@ class TestKeepLabelOnPRCreation:
             assert retained.binding.specification_repository == "owner/specifications"
             assert retained.binding.specification_branch == "main"
 
-    @pytest.mark.parametrize("publication_mode", ("accepted", "confirmation-unavailable", "unknown-then-reconciled"))
+    @pytest.mark.parametrize("publication_mode", ("accepted", "confirmation-unavailable", "unknown-then-reconciled", "unknown-with-conflicting-coordinates"))
     def test_synchronous_publisher_confirms_binding_before_slot_association(self, tmp_path, monkeypatch, publication_mode):
         """The synchronous production entry cannot expose an unconfirmed PR as slot membership."""
         repo_name = "owner/repo"
@@ -1241,11 +1241,15 @@ class TestKeepLabelOnPRCreation:
             "html_url": "https://github.com/owner/repo/pull/321",
             "user": {"login": "controller[bot]", "id": 99},
             "body": publication_attempt_marker("dispatch-attempt-123"),
+            "base": {"ref": "main", "repo": {"full_name": repo_name}},
+            "head": {"ref": "issue-123", "repo": {"full_name": repo_name}},
         }
         remote_pr = {"value": None}
 
         def create_pr(*_args, **_kwargs):
-            if publication_mode == "unknown-then-reconciled":
+            if publication_mode in {"unknown-then-reconciled", "unknown-with-conflicting-coordinates"}:
+                if publication_mode == "unknown-with-conflicting-coordinates":
+                    accepted_pr["base"] = {"ref": "release", "repo": {"full_name": repo_name}}
                 remote_pr["value"] = accepted_pr
                 raise TimeoutError("receipt lost after acceptance")
             remote_pr["value"] = accepted_pr
@@ -1261,7 +1265,7 @@ class TestKeepLabelOnPRCreation:
             def _run_llm_cli(self, *_args, **_kwargs):
                 return "Implemented the issue"
 
-        invocation_count = 2 if publication_mode == "unknown-then-reconciled" else 1
+        invocation_count = 2 if publication_mode in {"unknown-then-reconciled", "unknown-with-conflicting-coordinates"} else 1
         command_results = [
             result
             for _ in range(invocation_count)
@@ -1299,17 +1303,22 @@ class TestKeepLabelOnPRCreation:
 
         api.pulls.create.assert_called_once()
         active = binding_store.get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION)
-        if publication_mode != "confirmation-unavailable":
+        if publication_mode in {"accepted", "unknown-then-reconciled"}:
             assert active.disposition is WorkflowBindingDisposition.CONFIRMED
             assert association_states == [WorkflowBindingDisposition.CONFIRMED]
             assert slots.has_qualifying_implementation_activity(owner)
             expected_prefix = "PR already exists" if publication_mode == "unknown-then-reconciled" else "Successfully created PR"
             assert any(action.startswith(expected_prefix) for action in actions)
-        else:
+        elif publication_mode == "confirmation-unavailable":
             assert active.disposition is WorkflowBindingDisposition.RESERVED
             assert association_states == []
             assert not slots.has_qualifying_implementation_activity(owner)
             assert actions[-1] == "Cannot associate PR #321 with issue #123: workflow PR role confirmation is unavailable: ledger unavailable"
+        else:
+            assert active.disposition is WorkflowBindingDisposition.RESERVED
+            assert association_states == []
+            assert not slots.has_qualifying_implementation_activity(owner)
+            assert "contradict reserved coordinates" in actions[-1]
 
     def test_apply_issue_actions_does_not_call_keep_label_on_failed_pr(self):
         """Test that _apply_issue_actions_directly does not call keep_label when PR creation fails."""
