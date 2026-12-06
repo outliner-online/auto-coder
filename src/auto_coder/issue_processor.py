@@ -23,6 +23,7 @@ from .backend_manager import BackendManager, get_llm_backend_manager, parse_llm_
 from .branch_manager import BranchManager
 from .cloud_manager import CloudManager, CloudTaskBinding
 from .codex_cloud_task import canonical_codex_cloud_task_url
+from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
 from .exceptions import AutoCoderRetryableBackendError, AutoCoderUsageLimitError, CloudSubmissionNotStartedError
 from .execution_trace import EventKind, Outcome, get_trace_collector
 from .git_branch import branch_context, extract_attempt_from_branch
@@ -1654,26 +1655,61 @@ def _apply_issue_actions_directly(
                                 {"reason": reason},
                             )
                             return actions
-                        with ProgressStage("Creating PR"):
-                            publication_evidence = cast(
-                                PrCreationEvidence,
-                                _create_pr_for_issue(
-                                    repo_name=repo_name,
-                                    issue_data=issue_data,
-                                    work_branch=target_branch,
-                                    base_branch=pr_base_branch,
-                                    llm_response=response,
-                                    github_client=github_client,
-                                    config=config,
-                                    implementation_slots=None,
-                                    return_publication_evidence=True,
-                                    publication_attempt=publication_attempt,
-                                ),
-                            )
+                        dispatch_identity = DispatchIdentity(
+                            repo_name=repo_name,
+                            pr_number=int(issue_number),
+                            head_sha=publication_attempt,
+                            workflow_id=f"synchronous-pr:{pr_base_branch}:{target_branch}",
+                        )
+                        dispatch_store = get_dispatch_claim_store()
+                        dispatch_claim = dispatch_store.try_acquire_claim(dispatch_identity)
+                        if dispatch_claim.acquired:
+                            with ProgressStage("Creating PR"):
+                                publication_evidence = cast(
+                                    PrCreationEvidence,
+                                    _create_pr_for_issue(
+                                        repo_name=repo_name,
+                                        issue_data=issue_data,
+                                        work_branch=target_branch,
+                                        base_branch=pr_base_branch,
+                                        llm_response=response,
+                                        github_client=github_client,
+                                        config=config,
+                                        implementation_slots=None,
+                                        return_publication_evidence=True,
+                                        publication_attempt=publication_attempt,
+                                    ),
+                                )
+                            outcome = {
+                                "accepted": DispatchOutcome.ACCEPTED,
+                                "definitely_unsent": DispatchOutcome.REJECTED,
+                            }.get(publication_evidence.disposition, DispatchOutcome.INDETERMINATE)
+                            dispatch_store.record_outcome(dispatch_identity, outcome, dispatch_claim.holder_id)
+                        else:
+                            try:
+                                existing_pr = github_client.find_pr_by_head_branch(repo_name, target_branch)
+                            except Exception as exc:
+                                existing_pr = None
+                                reconciliation_diagnostic = f"lookup unavailable: {exc}"
+                            else:
+                                reconciliation_diagnostic = "no attributable PR is visible"
+                            marker = publication_attempt_marker(publication_attempt)
+                            if existing_pr is not None and marker in str(existing_pr.get("body") or ""):
+                                existing_number = existing_pr.get("number")
+                                publication_evidence = PrCreationEvidence(
+                                    "reconciled",
+                                    f"PR already exists for issue #{issue_number}: {existing_pr.get('html_url', f'https://github.com/{repo_name}/pull/{existing_number}')}",
+                                    existing_number if isinstance(existing_number, int) and not isinstance(existing_number, bool) else None,
+                                )
+                            else:
+                                publication_evidence = PrCreationEvidence(
+                                    "fenced",
+                                    f"Cannot create PR for issue #{issue_number}: prior publication outcome is unresolved ({dispatch_claim.reason}; {reconciliation_diagnostic})",
+                                )
                         pr_creation_result = publication_evidence.diagnostic
                         binding = publication_role.binding
                         pr_number = publication_evidence.pr_number
-                        attributable_receipt = publication_evidence.disposition == "accepted"
+                        attributable_receipt = publication_evidence.disposition in {"accepted", "reconciled"}
                         confirmed_replay = publication_evidence.disposition == "preexisting" and publication_role.disposition is WorkflowBindingDisposition.CONFIRMED and binding is not None and binding.pr_number == pr_number
                         if binding is not None and isinstance(pr_number, int) and not isinstance(pr_number, bool) and (attributable_receipt or confirmed_replay):
                             confirmed_role = binding_store.confirm(

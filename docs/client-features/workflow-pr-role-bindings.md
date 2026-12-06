@@ -74,3 +74,7 @@ Synchronous local publication uses the same ordering boundary: the raw publisher
 has no implementation-slot write authority, and the controller confirms an
 accepted, attempt-specific binding before recording the PR in the Issue's slot.
 If confirmation is unavailable, the PR remains outside slot membership.
+It also records a durable suppressing dispatch claim before entering GitHub's
+create operation. A pending or indeterminate claim cannot send again; restart
+reconciliation may confirm only the PR carrying that publication attempt's
+opaque marker. A definitely unsent result releases the attempt for retry.
