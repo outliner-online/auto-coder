@@ -345,6 +345,13 @@ authorize merge. An earlier uncertain publication remains pending even if a
 later invocation fails before sending. Decision Log facts preserve the same
 certainty in the existing failed `pr.adversarial-validation` publication stage.
 
+Mixed ordinary reviews with newly attached roots use the publisher's completed
+exact body/review-ID receipt for native binding. Success and refusal continue
+through the existing repair-delegation handoff/wait facts; receipt reuse is not
+review publication, thread reopening or lifecycle completion. The synthetic
+production-flow and final-callback controls in
+`tests/test_resolved_ordinary_native_publication_binding.py` verify this route.
+
 Resolved historical roots admitted by exact current ordinary evidence remain
 repair-only. The existing `pr.repair-delegation` event records
 `resolved_ordinary_root_count` alongside `blocker_ids`, `handoff` and `wait_reason`.
