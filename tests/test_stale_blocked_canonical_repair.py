@@ -19,6 +19,7 @@ from tests.test_effective_decision_pr_flow import (
     _historical_root_with_current_violation,
     _reconstruct_flow_stores,
 )
+from tests.test_gh_cache_pr_reviews import raw_review_reader  # noqa: F401
 from tests.test_review_thread_closure_receipt import receipt_scenario  # noqa: F401
 from tests.test_review_thread_closure_receipt import refusal_recovery  # noqa: F401
 from tests.test_review_thread_closure_receipt import (
@@ -45,7 +46,7 @@ class BoundedProvider(FakeProvider):
 
 
 @pytest.fixture
-def canonical_repair(flow_env, refusal_recovery, monkeypatch):
+def canonical_repair(flow_env, refusal_recovery, raw_review_reader, monkeypatch):
     scenario, _mode, _pr, _stages, _next_checks, _invoke = refusal_recovery
     monkeypatch.setattr(processor, "_reject_unsafe_codex_cloud_pr", lambda _client, _repo, pr, _config: processor.UnsafeCodexCloudPRResult(authoritative_pr_data=pr))
     flow, script, _raw = _historical_root_with_current_violation(flow_env, monkeypatch, "cloud", "missing")
@@ -57,13 +58,15 @@ def canonical_repair(flow_env, refusal_recovery, monkeypatch):
     assert flow.handoffs == 0
     _reconstruct_flow_stores(flow)
     flow.model_responses = []
+    review_reader, review_pages, _review_requests = raw_review_reader
+    review_pages[1] = flow.router.review_records
 
     def invoke(*, stale=True, settled=False, native_change=None, observation_context=None):
         if settled:
             scenario.transport.resolved = False  # Fresh native owner readback, no controller unresolve.
 
         def entry():
-            flow.client.get_pr_reviews_strict.side_effect = lambda *_: flow.router.review_records
+            flow.client.get_pr_reviews_strict.side_effect = review_reader.get_pr_reviews_strict
             flow.client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata("feature-branch", flow.live_head or flow.head, "main")
             metadata_reader = flow.client.get_pull_request_metadata_strict.side_effect
 
@@ -129,7 +132,7 @@ def test_normal_generation_cannot_be_redelivered_under_stale_gate(canonical_repa
     assert flow.handoffs == before
 
 
-@pytest.mark.parametrize("case", ["shared-prose-sibling", "ambiguous-shared-prose", "resolved-current", "no-retained-authority", "missing-causal-alias", "unbound-attempt", "wrong-native-commit", "wrong-native-state", "changed-head", "no-owner", "local-route"])
+@pytest.mark.parametrize("case", ["shared-prose-sibling", "ambiguous-shared-prose", "resolved-current", "no-retained-authority", "missing-causal-alias", "unbound-attempt", "wrong-native-commit", "null-native-commit", "wrong-native-state", "changed-head", "no-owner", "local-route"])
 def test_stale_handoff_requires_exact_current_native_root_and_authority(canonical_repair, case):
     flow, _scenario, _stages, invoke = canonical_repair
     if case == "no-retained-authority":
@@ -144,6 +147,8 @@ def test_stale_handoff_requires_exact_current_native_root_and_authority(canonica
         flow.router.review_records[-1]["body"] = flow.router.review_records[-1]["body"].replace("auto-coder-adversarial-validation-attempt:v1:", "unbound-attempt:")
     elif case == "wrong-native-commit":
         flow.router.review_records[-1]["commit_id"] = "old-head"
+    elif case == "null-native-commit":
+        flow.router.review_records[-1]["commit_id"] = None
     elif case == "wrong-native-state":
         flow.router.review_records[-1]["state"] = "DISMISSED"
     elif case == "changed-head":
@@ -170,6 +175,30 @@ def test_stale_handoff_requires_exact_current_native_root_and_authority(canonica
     invoke(native_change=change)
     assert flow.handoffs == 0
     assert flow.local_executions == []
+    flow.merge.assert_not_called()
+    flow.client.resolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("when", ["intake", "sender-callback"])
+def test_truncated_raw_review_listing_cannot_admit_repair(canonical_repair, raw_review_reader, monkeypatch, when):
+    from auto_coder.util import gh_cache
+
+    flow, _scenario, stages, invoke = canonical_repair
+    _reader, pages, _requests = raw_review_reader
+    monkeypatch.setattr(gh_cache, "COMMENTS_MAX_PAGES", 1)
+
+    def truncate(_target=None):
+        pages[1] = [flow.router.review_records[-1]] + [{"id": 90000 + index, "state": "COMMENTED", "body": "Historical discussion", "commit_id": flow.head, "user": {"login": "reviewer"}} for index in range(99)]
+
+    if when == "intake":
+        truncate()
+    else:
+        flow.provider.before_send = truncate
+    invoke()
+    assert flow.handoffs == 0 and flow.provider.delivered_identities == set()
+    assert processor._load_delivered_review_feedback(processor._cloud_review_repair_state_path(REPO)) == set()
+    flow.client.add_comment_to_pr.assert_not_called()
+    assert all(stage[3].value != "accepted_handoff" for stage in stages if stage[-1].get("phase") == "stale-blocked-review-intake")
     flow.merge.assert_not_called()
     flow.client.resolve_review_thread.assert_not_called()
 

@@ -4834,6 +4834,15 @@ wait is `DEFERRED`. These delivery events never clear the preceding gate or the
 blocked processing outcome. Existing public fact projection and stage detail
 rendering already support these facts; no schema or UI migration is needed.
 
+Native review normalization retains REST `commit_id`, and repair-only verdict
+reads require an observed complete listing. Wrong/null commits and pagination
+truncation retain the same blocked gate and emit no accepted handoff or confirmed
+receipt, including when truncation appears at the actual sender callback. The
+normalizer/pagination tests in `tests/test_gh_cache_pr_reviews.py` and the raw-JSON
+canonical entry tests in `tests/test_stale_blocked_canonical_repair.py` exercise
+these production boundaries. The existing event schema and detail renderer are
+unchanged; default ordinary review listing policy is preserved.
+
 The restricted target fence also rejects a changed head branch, base branch,
 base SHA, repository identity or closed/unreadable PR at admission and the
 provider's actual sender callback. These cases retain the existing blocked gate

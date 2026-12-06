@@ -5364,7 +5364,10 @@ def _find_authoritative_adversarial_review(
         return None, str(e)
 
     try:
-        reviews = github_client.get_pr_reviews_strict(repo_name, pr_number)
+        if require_current_nonpass:
+            reviews = github_client.get_pr_reviews_strict(repo_name, pr_number, require_complete=True)
+        else:
+            reviews = github_client.get_pr_reviews_strict(repo_name, pr_number)
     except Exception as e:
         logger.error(f"Failed to read PR reviews for PR #{pr_number}: {e}")
         return None, str(e)

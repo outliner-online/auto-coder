@@ -99,6 +99,17 @@ NEEDS_FIX/NEEDS_TESTS status, and confirmed retained ordinary publication.
 Legacy comment verdicts and missing, unreadable or unbound ordinary evidence
 cannot authorize this intake.
 
+The shared REST review normalizer preserves native `commit_id` alongside `id`,
+`state`, `body`, `submitted_at` and `user`; a missing or null commit remains null,
+never inferred from the review body. Repair-only native classifications opt in
+to `get_pr_reviews_strict(require_complete=True)`: reaching the page bound without
+an observed terminal page is unavailable authority, including at the final sender
+callback. Existing default readers retain their bounded partial-list behavior.
+`tests/test_gh_cache_pr_reviews.py` verifies the schema and pagination contract
+from raw HTTP JSON. The canonical repair fixture also uses this real normalizer,
+so current-commit handoff and wrong/null-commit or truncated-list refusal are
+verified through the production adapter rather than pre-normalized mock rows.
+
 `_repair_current_review_while_stale_blocked` enters the normal
 `_dispatch_effective_correction` with `repair_only_thread_ids`. The normal
 attempt/accepted-cycle fences, target/base/contract/policy binding, accepted
