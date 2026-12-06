@@ -17,7 +17,7 @@ from auto_coder.execution_trace import get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
-from auto_coder.issue_job_finalizer import IssueJobFinalizer
+from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationEvidence
 from auto_coder.issue_local_job import IssueJobAuthorizationPorts, IssueLocalJobAdapter
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
@@ -91,7 +91,21 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
     identity = IssueAttemptIdentity("owner", "repo", 41, "0")
     guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("muse", "local")).admitted
-    accepted = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, "0", "muse", "Implement and preserve partial work", execution_id), identity, guard)
+    accepted = store.offer_issue(
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            41,
+            "0",
+            "muse",
+            "Implement and preserve partial work",
+            execution_id,
+            "owner/specifications",
+            "main",
+        ),
+        identity,
+        guard,
+    )
     assert accepted is not None
     ports = IssueJobAuthorizationPorts(SimpleNamespace(), "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
 
@@ -172,9 +186,21 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
         assert (Path(after.workspace_path) / "continued.txt").read_text() == "continued\n"
         artifact = reopened.get_result_artifact(after.result_reference)
         assert artifact is not None and {"partial.txt", "continued.txt"} <= json.loads(artifact.output)["changed_files"].keys()
-        pr = {"number": 91, "head": {"ref": after.work_branch}, "body": "Closes #41"}
-        result = IssueJobFinalizer(reopened, slots, lambda *_args: pr, lambda *_args: None).finalize(after.job_id)
-        assert result.disposition == "published"
+        pr = {
+            "number": 91,
+            "head": {"ref": after.work_branch, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+            "body": "Closes #41",
+        }
+        observed = None
+
+        def create(*_args) -> PrCreationEvidence:
+            nonlocal observed
+            observed = pr
+            return PrCreationEvidence("accepted", pr_number=91)
+
+        result = IssueJobFinalizer(reopened, slots, lambda *_args: observed, create).finalize(after.job_id)
+        assert result.disposition == "published", result.diagnostic
         assert git(remote, "show", f"{after.work_branch}:partial.txt") == "first segment"
         assert git(remote, "show", f"{after.work_branch}:continued.txt") == "continued"
         assert slots.active_execution_ids(owner) == ()

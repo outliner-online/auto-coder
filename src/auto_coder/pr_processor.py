@@ -215,6 +215,7 @@ from .util.github_request_outcome import GitHubRequestError
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, CommandResult, bind_command_execution_cwd, get_pr_author_login, is_same_github_login, log_action, reset_command_execution_cwd
 from .validation_runners import verification_metadata_from_exception
 from .verification_reporting import verification_trace_facts
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository
 from .worktree_utils import WorkspaceHandoffError
 
 logger = get_logger(__name__)
@@ -10316,6 +10317,16 @@ def _close_linked_issues(repo_name: str, pr_number: int, github_client: Optional
 
         # Extract linked issues
         linked_issues = extract_linked_issues_from_pr_body(pr_body)
+
+        # Managed PRs derive closure authority from their confirmed role, not
+        # from mutable body text. Unregistered PRs retain ordinary linking.
+        binding_result = WorkflowPrBindingRepository(repo_name).get_by_pr(pr_number)
+        if binding_result.disposition is WorkflowBindingDisposition.CONFIRMED and binding_result.binding is not None:
+            allowed = set(binding_result.binding.closing_members)
+            linked_issues = [issue for issue in linked_issues if issue in allowed]
+        elif binding_result.disposition is not WorkflowBindingDisposition.NOT_FOUND:
+            logger.warning(f"Managed binding for PR #{pr_number} is not authoritatively readable; skipping Issue closure")
+            return
 
         if not linked_issues:
             logger.debug(f"No linked issues found in PR #{pr_number} body")

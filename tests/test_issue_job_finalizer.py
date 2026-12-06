@@ -4,20 +4,43 @@ import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 import auto_coder.issue_job_finalizer as finalizer_module
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
-from auto_coder.issue_job_finalizer import IssueJobFinalizer
+from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationDefinitelyUnsent, PrCreationEvidence
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
+from auto_coder.issue_processor import _create_pr_for_issue
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.util.gh_cache import GitHubClient
+from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrPurpose
 
 from .test_issue_job_workspace import claim, git, repository
 
 
-def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = False, change: bool = True):
+def _finalizer(store, slots, lookup_pr, create_pr):
+    return IssueJobFinalizer(
+        store,
+        slots,
+        lookup_pr,
+        create_pr,
+        specification_repository="owner/spec",
+        specification_branch="planning",
+    )
+
+
+def _completed_job(
+    tmp_path: Path,
+    number: int = 41,
+    *,
+    tracked_ignored: bool = False,
+    change: bool = True,
+    specification_pair: bool = True,
+):
     source, head = repository(tmp_path)
     if tracked_ignored:
         context = source / ".auto-coder" / "context.md"
@@ -35,7 +58,12 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, number)
+    acquired = claim(
+        store,
+        number,
+        specification_repository="owner/spec" if specification_pair else "",
+        specification_branch="planning" if specification_pair else "",
+    )
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
     assert slots.reserve_new(ImplementationOwner("issue", number))
 
@@ -53,10 +81,24 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
     return source, remote, store, slots, checkpoint
 
 
+def _pr_snapshot(number: int, branch: str, issue: int, *, base: str = "main") -> dict[str, object]:
+    return {
+        "number": number,
+        "base": {"ref": base, "repo": {"full_name": "owner/repo"}},
+        "head": {"ref": branch, "repo": {"full_name": "owner/repo"}},
+        "body": f"Closes #{issue}",
+    }
+
+
 def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp_path: Path, _use_real_commands) -> None:
     source, remote, store, slots, checkpoint = _completed_job(tmp_path, 46, tracked_ignored=True)
-    existing = {"number": 93, "head": {"ref": checkpoint.work_branch}, "body": "Closes #46"}
-    result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = _pr_snapshot(93, checkpoint.work_branch, 46)
+
+    result = _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "published", result.diagnostic
     assert git(remote, "show", "issue-46:.auto-coder/context.md") == "updated tracked context"
@@ -65,7 +107,7 @@ def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp
     assert (source / ".auto-coder" / "context.md").read_text() == "tracked context\n"
 
 
-def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path, _use_real_commands) -> None:
+def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Path, _use_real_commands) -> None:
     source, remote, store, slots, checkpoint = _completed_job(tmp_path)
     observed: dict[str, object] = {}
     creates = 0
@@ -73,11 +115,18 @@ def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path,
     def lookup(_repository: str, branch: str):
         return observed.get(branch)
 
-    def create(record, _summary: str) -> None:
+    def create(record, _summary: str) -> PrCreationEvidence:
         nonlocal creates
         creates += 1
-        observed[record.work_branch] = {"number": 91, "head": {"ref": record.work_branch}, "body": f"Closes #{record.target_number}"}
-        raise TimeoutError("response lost after remote creation")
+        reserved = finalizer._binding_store(record.repository).get_active(record.target_number, WorkflowPrPurpose.IMPLEMENTATION)
+        assert reserved.disposition is WorkflowBindingDisposition.RESERVED
+        assert reserved.binding is not None
+        assert (reserved.binding.specification_repository, reserved.binding.specification_branch) == (
+            "owner/spec",
+            "planning",
+        )
+        observed[record.work_branch] = _pr_snapshot(91, record.work_branch, record.target_number)
+        return PrCreationEvidence("accepted", "provider accepted create", 91)
 
     finalizer = IssueJobFinalizer(store, slots, lookup, create)
     result = finalizer.finalize(checkpoint.job_id)
@@ -88,14 +137,99 @@ def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path,
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit").state == "completed"  # type: ignore[union-attr]
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "push").state == "completed"  # type: ignore[union-attr]
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").evidence == "91"  # type: ignore[union-attr]
+    retained_binding = IssueJobFinalizer(LocalJobStore(store.path), slots, lookup, create)._binding_store("owner/repo").get_by_pr(91)
+    assert retained_binding.binding is not None
+    assert (
+        retained_binding.binding.implementation_repository,
+        retained_binding.binding.specification_repository,
+        retained_binding.binding.specification_branch,
+    ) == ("owner/repo", "owner/spec", "planning")
     assert subprocess.run(["git", "rev-parse", "--verify", "issue-41"], cwd=source, capture_output=True).returncode != 0
     assert git(remote, "rev-parse", "issue-41") == git(checkpoint.workspace, "rev-parse", "HEAD")
     assert finalizer.resume_all("owner/repo") == ()
     shutil.rmtree(checkpoint.workspace)
-    replay = finalizer.finalize(checkpoint.job_id)
+    replay = IssueJobFinalizer(LocalJobStore(store.path), slots, lookup, create).finalize(checkpoint.job_id)
     assert replay.disposition == "published"
     assert replay.pr_number == 91
     assert creates == 1
+
+
+def test_restart_rejects_candidate_conflicting_with_accepted_receipt(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path)
+    calls = 0
+
+    def lookup(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        if calls == 2:
+            raise TimeoutError("lookup unavailable after acceptance")
+        return _pr_snapshot(92, checkpoint.work_branch, 41)
+
+    def create(*_args):
+        return PrCreationEvidence("accepted", pr_number=91)
+
+    first = _finalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+    reopened = LocalJobStore(store.path)
+    finalizer = _finalizer(reopened, slots, lookup, create)
+    replay = finalizer.finalize(checkpoint.job_id)
+
+    assert first.disposition == "pending"
+    assert replay.disposition == "pending"
+    assert "contradicts the accepted provider receipt" in replay.diagnostic
+    assert finalizer._binding_store("owner/repo").get_by_pr(92).binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 41))
+    assert owner.implementation_prs == ()
+    assert reopened.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
+
+
+def test_missing_specification_pair_blocks_before_pr_publication(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 54, specification_pair=False)
+    lookups = 0
+    creates = 0
+
+    def lookup(*_args):
+        nonlocal lookups
+        lookups += 1
+        return None
+
+    def create(*_args):
+        nonlocal creates
+        creates += 1
+
+    result = IssueJobFinalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+
+    assert result.disposition == "pending"
+    assert "specification repository pair is required" in result.diagnostic
+    assert lookups == creates == 0
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_binding").state == "indeterminate"  # type: ignore[union-attr]
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 54))
+    assert owner.implementation_prs == ()
+
+
+def test_matching_preexisting_pr_without_create_evidence_is_not_claimed(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 53)
+    existing = _pr_snapshot(153, checkpoint.work_branch, 53)
+    creates = 0
+
+    def create(*_args) -> None:
+        nonlocal creates
+        creates += 1
+
+    finalizer = _finalizer(store, slots, lambda *_: existing, create)
+    result = finalizer.finalize(checkpoint.job_id)
+
+    assert result.disposition == "pending"
+    assert "predates durable publication-attempt evidence" in result.diagnostic
+    assert creates == 0
+    binding = finalizer._binding_store("owner/repo").get_by_pr(153)
+    assert binding.binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 53))  # type: ignore[union-attr]
+    assert owner.implementation_prs == ()
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr") is None
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "association") is None
 
 
 def test_unfinished_publication_reopens_stores_without_repeating_push(tmp_path: Path, monkeypatch, _use_real_commands) -> None:
@@ -115,7 +249,7 @@ def test_unfinished_publication_reopens_stores_without_repeating_push(tmp_path: 
     def unavailable_lookup(_repository: str, _branch: str):
         raise TimeoutError("GitHub unavailable after confirmed push")
 
-    first = IssueJobFinalizer(store, slots, unavailable_lookup, lambda *_args: None).finalize(checkpoint.job_id)
+    first = _finalizer(store, slots, unavailable_lookup, lambda *_args: None).finalize(checkpoint.job_id)
     retained = store.get(checkpoint.job_id)
     assert first.disposition == "pending"
     assert retained is not None and retained.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
@@ -138,13 +272,9 @@ def test_unfinished_publication_reopens_stores_without_repeating_push(tmp_path: 
     def create(record, _summary: str) -> None:
         nonlocal creates
         creates += 1
-        observed[record.work_branch] = {
-            "number": 94,
-            "head": {"ref": record.work_branch},
-            "body": f"Closes #{record.target_number}",
-        }
+        observed[record.work_branch] = _pr_snapshot(94, record.work_branch, record.target_number)
 
-    resumed = IssueJobFinalizer(reopened_store, reopened_slots, lookup, create).resume_all("owner/repo")
+    resumed = _finalizer(reopened_store, reopened_slots, lookup, create).resume_all("owner/repo")
 
     assert len(resumed) == 1
     assert resumed[0].job_id == checkpoint.job_id
@@ -164,7 +294,7 @@ def test_settled_no_change_replays_after_workspace_disposal(tmp_path: Path, _use
     def unexpected_publication(*_args):
         raise AssertionError("No-change jobs must not publish")
 
-    finalizer = IssueJobFinalizer(store, slots, unexpected_publication, unexpected_publication)
+    finalizer = _finalizer(store, slots, unexpected_publication, unexpected_publication)
     assert finalizer.finalize(checkpoint.job_id).disposition == "no_change"
     shutil.rmtree(checkpoint.workspace)
     assert finalizer.finalize(checkpoint.job_id).disposition == "no_change"
@@ -189,7 +319,7 @@ def test_no_change_receipt_write_failure_does_not_settle_success(tmp_path: Path,
     def unexpected_publication(*_args):
         raise AssertionError("No-change jobs must not publish")
 
-    first = IssueJobFinalizer(store, slots, unexpected_publication, unexpected_publication).finalize(checkpoint.job_id)
+    first = _finalizer(store, slots, unexpected_publication, unexpected_publication).finalize(checkpoint.job_id)
 
     assert first.disposition == "pending"
     assert first.diagnostic == "no-change commit checkpoint failed"
@@ -198,7 +328,7 @@ def test_no_change_receipt_write_failure_does_not_settle_success(tmp_path: Path,
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "publication") is None
 
     reopened = LocalJobStore(store.path)
-    replay = IssueJobFinalizer(reopened, slots, unexpected_publication, unexpected_publication).finalize(checkpoint.job_id)
+    replay = _finalizer(reopened, slots, unexpected_publication, unexpected_publication).finalize(checkpoint.job_id)
 
     assert replay.disposition == "no_change"
     assert reopened.get(checkpoint.job_id).state is LocalJobState.SETTLED  # type: ignore[union-attr]
@@ -220,7 +350,7 @@ def test_settled_completed_job_without_publication_receipts_is_not_success(tmp_p
     def unexpected_publication(*_args):
         raise AssertionError("Settled jobs must not repeat publication")
 
-    result = IssueJobFinalizer(store, slots, unexpected_publication, unexpected_publication).finalize(acquired.record.job_id)
+    result = _finalizer(store, slots, unexpected_publication, unexpected_publication).finalize(acquired.record.job_id)
     assert result.disposition == "pending"
     assert result.pr_number is None
     assert result.diagnostic == "settled job has no confirmed publication receipt"
@@ -236,10 +366,10 @@ def test_unconfirmed_push_stays_pending_and_replay_does_not_create_pr(tmp_path: 
         return SimpleNamespace(success=False, stderr="network result unknown")
 
     monkeypatch.setattr("auto_coder.issue_job_finalizer.git_push", failed_push)
-    finalizer = IssueJobFinalizer(store, slots, lambda *_: None, lambda *_: (_ for _ in ()).throw(AssertionError("PR must not be created")))
+    finalizer = _finalizer(store, slots, lambda *_: None, lambda *_: (_ for _ in ()).throw(AssertionError("PR must not be created")))
 
     first = finalizer.finalize(checkpoint.job_id)
-    second = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: None, lambda *_: None).finalize(checkpoint.job_id)
+    second = _finalizer(LocalJobStore(store.path), slots, lambda *_: None, lambda *_: None).finalize(checkpoint.job_id)
 
     assert first.disposition == second.disposition == "pending"
     assert calls == 2
@@ -256,7 +386,7 @@ def test_cannot_fix_never_touches_git_or_publication(tmp_path: Path) -> None:
     assert artifact is not None
     assert store.record_result(acquired, InvocationOutcome.CANNOT_FIX, artifact.artifact_id)
     slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json", tmp_path / "retired.json")
-    finalizer = IssueJobFinalizer(store, slots, lambda *_: (_ for _ in ()).throw(AssertionError("lookup called")), lambda *_: None)
+    finalizer = _finalizer(store, slots, lambda *_: (_ for _ in ()).throw(AssertionError("lookup called")), lambda *_: None)
 
     result = finalizer.finalize(acquired.record.job_id)
 
@@ -291,7 +421,7 @@ def test_failed_preparation_releases_only_transferred_execution(tmp_path: Path, 
     def unexpected_publication(*_args):
         raise AssertionError("Failed preparation must not publish")
 
-    result = IssueJobFinalizer(store, slots, unexpected_publication, unexpected_publication).finalize(offered.job_id)
+    result = _finalizer(store, slots, unexpected_publication, unexpected_publication).finalize(offered.job_id)
     assert result.disposition == "failed"
     assert slots.active_execution_ids(owner) == ((current,) if replacement else ())
     job = store.get(offered.job_id)
@@ -321,7 +451,7 @@ def test_same_branch_pr_for_different_issue_is_not_attributed(
         "head": {"ref": checkpoint.work_branch},
         "body": f"Closes #{closed_issue}",
     }
-    result = IssueJobFinalizer(store, slots, lambda *_: existing, create).finalize(checkpoint.job_id)
+    result = _finalizer(store, slots, lambda *_: existing, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "pending"
     assert result.pr_number is None
@@ -337,10 +467,15 @@ def test_restart_recovers_commit_created_before_its_checkpoint(tmp_path: Path, m
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 44)
     git(checkpoint.workspace, "add", "-A")
     git(checkpoint.workspace, "commit", "-m", "controller commit before crash")
-    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "body": "Closes #44"}
+    existing = None
+
+    def create(*_args) -> None:
+        nonlocal existing
+        existing = _pr_snapshot(92, checkpoint.work_branch, 44)
+
     monkeypatch.setattr("auto_coder.issue_job_finalizer.git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not recommit")))
 
-    result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    result = _finalizer(LocalJobStore(store.path), slots, lambda *_: existing, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "published"
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit").evidence == git(checkpoint.workspace, "rev-parse", "HEAD")  # type: ignore[union-attr]
@@ -355,7 +490,7 @@ def test_replacement_owner_fences_old_completed_job_before_git_effects(tmp_path:
     assert slots.owner_incarnation(owner) != old_incarnation
     monkeypatch.setattr("auto_coder.issue_job_finalizer.git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("stale job committed")))
 
-    result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: None, lambda *_: (_ for _ in ()).throw(AssertionError("stale job created PR"))).finalize(checkpoint.job_id)
+    result = _finalizer(LocalJobStore(store.path), slots, lambda *_: None, lambda *_: (_ for _ in ()).throw(AssertionError("stale job created PR"))).finalize(checkpoint.job_id)
 
     assert result.disposition == "pending"
     assert "owner" in result.diagnostic
@@ -378,7 +513,7 @@ def test_post_checkpoint_workspace_drift_is_rejected(tmp_path: Path, mutation: s
         checkpoint.workspace.joinpath("value.txt").unlink()
         checkpoint.workspace.joinpath("value.txt").symlink_to("AGENTS.md")
 
-    result = IssueJobFinalizer(store, slots, lambda *_: None, lambda *_: (_ for _ in ()).throw(AssertionError("drift published"))).finalize(checkpoint.job_id)
+    result = _finalizer(store, slots, lambda *_: None, lambda *_: (_ for _ in ()).throw(AssertionError("drift published"))).finalize(checkpoint.job_id)
 
     assert result.disposition == "pending"
     assert "differs" in result.diagnostic
@@ -386,25 +521,387 @@ def test_post_checkpoint_workspace_drift_is_rejected(tmp_path: Path, mutation: s
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit") is None
 
 
-def test_unknown_pr_creation_is_reconciled_without_second_create(tmp_path: Path, _use_real_commands) -> None:
+def test_unknown_create_outcome_does_not_claim_matching_candidate_or_duplicate_create(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 47)
     creates = 0
+    observed = None
 
     def create(*_args) -> None:
-        nonlocal creates
+        nonlocal creates, observed
         creates += 1
+        observed = _pr_snapshot(93, checkpoint.work_branch, 47)
         raise TimeoutError("response lost")
 
-    first = IssueJobFinalizer(store, slots, lambda *_: None, create).finalize(checkpoint.job_id)
-    reopened = LocalJobStore(store.path)
-    second = IssueJobFinalizer(reopened, slots, lambda *_: None, create).finalize(checkpoint.job_id)
-    closed = {"number": 93, "head": {"ref": checkpoint.work_branch}, "body": "Closes #47", "state": "closed"}
-    recovered = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: closed, create).finalize(checkpoint.job_id)
+    first = _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+    replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+
+    assert first.disposition == replay.disposition == "pending"
+    assert creates == 1
+    dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
+    assert dispatch is not None
+    assert dispatch.state == "indeterminate"
+    candidate_effect = store.get_effect(
+        checkpoint.job_id,
+        checkpoint.execution_incarnation,
+        "pr_candidate",
+    )
+    assert candidate_effect is not None
+    assert candidate_effect.state == "indeterminate"
+    assert candidate_effect.evidence == "PR #93 predates durable publication-attempt evidence and cannot be claimed"
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
+    binding = _finalizer(store, slots, lambda *_: observed, create)._binding_store("owner/repo").get_by_pr(93)
+    assert binding.binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 47))
+    assert owner.implementation_prs == ()
+
+
+@pytest.mark.parametrize("failed_checkpoint", ("pr", "pr_dispatch"))
+def test_publisher_is_not_entered_until_both_create_checkpoints_are_durable(
+    tmp_path: Path,
+    _use_real_commands,
+    failed_checkpoint: str,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 152)
+    creates = 0
+    observed = None
+    failed_once = False
+    original_record_effect = store.record_effect
+
+    def record_effect(claim, name, state, evidence=""):
+        nonlocal failed_once
+        if name == failed_checkpoint and state == "pending" and not failed_once:
+            failed_once = True
+            return False
+        return original_record_effect(claim, name, state, evidence)
+
+    store.record_effect = Mock(side_effect=record_effect)
+
+    def create(record, _summary):
+        nonlocal creates, observed
+        creates += 1
+        observed = _pr_snapshot(197, record.work_branch, record.target_number)
+        return PrCreationEvidence("accepted", "provider accepted create", 197)
+
+    first = _finalizer(store, slots, lambda *_: None, create).finalize(checkpoint.job_id)
+    assert first.disposition == "pending"
+    assert "checkpoint failed" in first.diagnostic
+    assert creates == 0
+
+    replay = _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+
+    assert replay.disposition == "published", replay.diagnostic
+    assert replay.pr_number == 197
+    assert creates == 1
+    dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
+    assert dispatch is not None and dispatch.state == "completed"
+
+
+def test_restart_after_create_before_publisher_returns_reconciles_marker(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 151)
+    observed = None
+    creates = 0
+
+    def create(record, _summary):
+        nonlocal observed, creates
+        creates += 1
+        observed = _pr_snapshot(196, record.work_branch, 151)
+        observed["body"] += "\n" + finalizer_module.publication_attempt_marker(record.job_id)
+        raise SystemExit("process interrupted after provider acceptance")
+
+    with pytest.raises(SystemExit):
+        _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+    result = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+    assert result.disposition == "published", result.diagnostic
+    assert result.pr_number == 196
+    assert creates == 1
+
+
+def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
+    tmp_path: Path,
+    monkeypatch,
+    _use_real_commands,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 151)
+    observed = None
+    creates = 0
+    github = Mock()
+    github.find_pr_by_head_branch.return_value = None
+    github.get_issue.return_value = {"number": 151, "title": "Issue"}
+    api = Mock()
+
+    def accepted_without_receipt(_owner, _repo, *, title, body, head, base):
+        nonlocal observed, creates
+        creates += 1
+        observed = _pr_snapshot(196, head, 151, base=base)
+        observed["body"] = body
+        raise TimeoutError("provider accepted create but response was lost")
+
+    api.pulls.create.side_effect = accepted_without_receipt
+    monkeypatch.setattr("auto_coder.issue_processor.get_ghapi_client", lambda *_args: api)
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_kwargs: "")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
+
+    def publisher(record, summary):
+        return _create_pr_for_issue(
+            record.repository,
+            {"number": record.target_number, "title": "Issue", "body": ""},
+            record.work_branch,
+            "main",
+            summary,
+            github,
+            AutomationConfig(),
+            return_publication_evidence=True,
+            publication_attempt=record.job_id,
+        )
+
+    result = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+    replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+
+    assert result.disposition == replay.disposition == "published"
+    assert result.pr_number == replay.pr_number == 196
+    assert creates == 1
+    dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
+    assert dispatch is not None
+    assert (dispatch.state, dispatch.evidence) == ("completed", "reconciled:196")
+    binding = _finalizer(store, slots, lambda *_: observed, publisher)._binding_store("owner/repo").get_by_pr(196)
+    assert binding.disposition is WorkflowBindingDisposition.CONFIRMED
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 151))
+    assert owner.implementation_prs == (196,)
+    assert store.get(checkpoint.job_id).state is LocalJobState.SETTLED  # type: ignore[union-attr]
+
+
+def test_production_publisher_lookup_failure_blocks_create_and_remains_retryable(
+    tmp_path: Path,
+    monkeypatch,
+    _use_real_commands,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 153)
+    observed = None
+    api = Mock()
+    lookup_api = Mock()
+    lookup_api.pulls.list.side_effect = [RuntimeError("branch lookup unavailable"), []]
+    github = GitHubClient("token")
+    monkeypatch.setattr("auto_coder.util.gh_cache.get_ghapi_client", lambda *_args, **_kwargs: lookup_api)
+    monkeypatch.setattr(github, "configured_controller_app_id", lambda *_args: None)
+    monkeypatch.setattr(github, "api_for", lambda *_args, **_kwargs: api)
+    monkeypatch.setattr(github, "get_pr_closing_issues", lambda *_args: [153])
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_kwargs: "")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
+
+    def accepted(_owner, _repo, *, title, body, head, base):
+        nonlocal observed
+        observed = _pr_snapshot(198, head, 153, base=base)
+        observed["body"] = body
+        return {"number": 198, "html_url": "https://github.com/owner/repo/pull/198"}
+
+    api.pulls.create.side_effect = accepted
+
+    def publisher(record, summary):
+        return _create_pr_for_issue(
+            record.repository,
+            {"number": record.target_number, "title": "Issue", "body": ""},
+            record.work_branch,
+            "main",
+            summary,
+            github,
+            AutomationConfig(),
+            return_publication_evidence=True,
+            publication_attempt=record.job_id,
+        )
+
+    first = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+
+    assert first.disposition == "pending"
+    assert "definitely unsent" in first.diagnostic
+    api.pulls.create.assert_not_called()
+
+    replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+
+    assert replay.disposition == "published", replay.diagnostic
+    assert replay.pr_number == 198
+    api.pulls.create.assert_called_once()
+    assert lookup_api.pulls.list.call_count == 2
+
+
+def test_accepted_create_receipt_reconciles_after_lookup_outage_without_duplicate_create(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 150)
+    creates = 0
+    lookups = 0
+
+    def lookup(*_args):
+        nonlocal lookups
+        lookups += 1
+        if lookups == 1:
+            return None
+        if lookups == 2:
+            raise TimeoutError("lookup unavailable after accepted receipt")
+        return _pr_snapshot(195, checkpoint.work_branch, 150)
+
+    def create(*_args) -> PrCreationEvidence:
+        nonlocal creates
+        creates += 1
+        return PrCreationEvidence("accepted", "provider accepted create", 195)
+
+    first = _finalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+    replay = _finalizer(LocalJobStore(store.path), slots, lookup, create).finalize(checkpoint.job_id)
+
+    assert first.disposition == "pending"
+    assert replay.disposition == "published"
+    assert replay.pr_number == 195
+    assert creates == 1
+    dispatch = store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch")
+    assert dispatch is not None
+    assert (dispatch.state, dispatch.evidence) == ("completed", "accepted:195")
+    binding = _finalizer(store, slots, lookup, create)._binding_store("owner/repo").get_by_pr(195)
+    assert binding.disposition is WorkflowBindingDisposition.CONFIRMED
+
+
+def test_publisher_precreate_candidate_remains_unbound_after_restart(tmp_path: Path, monkeypatch, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 147)
+    candidate = _pr_snapshot(193, checkpoint.work_branch, 147)
+    lookups = 0
+    github = Mock()
+    github.find_pr_by_head_branch.return_value = candidate
+    github.get_issue.return_value = {"number": 147, "title": "Issue"}
+    api = Mock()
+    monkeypatch.setattr("auto_coder.issue_processor.get_ghapi_client", lambda *_args: api)
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_kwargs: "")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
+
+    def lookup(*_args):
+        nonlocal lookups
+        lookups += 1
+        return None if lookups == 1 else candidate
+
+    def publisher(record, summary):
+        return _create_pr_for_issue(
+            record.repository,
+            {"number": record.target_number, "title": "Issue", "body": ""},
+            record.work_branch,
+            "main",
+            summary,
+            github,
+            AutomationConfig(),
+            return_publication_evidence=True,
+        )
+
+    first = _finalizer(store, slots, lookup, publisher).finalize(checkpoint.job_id)
+    second = _finalizer(LocalJobStore(store.path), slots, lambda *_: candidate, publisher).finalize(checkpoint.job_id)
 
     assert first.disposition == second.disposition == "pending"
-    assert creates == 1
-    assert recovered.disposition == "published"
-    assert recovered.pr_number == 93
+    github.find_pr_by_head_branch.assert_called_once_with("owner/repo", checkpoint.work_branch)
+    api.pulls.create.assert_not_called()
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 147))
+    assert owner.implementation_prs == ()
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
+    assert _finalizer(store, slots, lambda *_: candidate, publisher)._binding_store("owner/repo").get_by_pr(193).binding is None
+
+
+def test_publisher_failure_before_create_cannot_authorize_later_candidate(
+    tmp_path: Path,
+    monkeypatch,
+    _use_real_commands,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 148)
+    candidate = _pr_snapshot(194, checkpoint.work_branch, 148)
+    github = Mock()
+    github.find_pr_by_head_branch.return_value = None
+    github.get_issue.return_value = {"number": 148, "title": "Issue"}
+    monkeypatch.setattr(
+        "auto_coder.issue_processor.get_ghapi_client",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("credentials unavailable")),
+    )
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_kwargs: "")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
+
+    def publisher(record, summary):
+        return _create_pr_for_issue(
+            record.repository,
+            {"number": record.target_number, "title": "Issue", "body": ""},
+            record.work_branch,
+            "main",
+            summary,
+            github,
+            AutomationConfig(),
+            return_publication_evidence=True,
+        )
+
+    first = _finalizer(store, slots, lambda *_: None, publisher).finalize(checkpoint.job_id)
+    second = _finalizer(
+        LocalJobStore(store.path),
+        slots,
+        lambda *_: candidate,
+        publisher,
+    ).finalize(checkpoint.job_id)
+
+    assert first.disposition == second.disposition == "pending"
+    dispatch = store.get_effect(
+        checkpoint.job_id,
+        checkpoint.execution_incarnation,
+        "pr_dispatch",
+    )
+    assert dispatch is not None
+    assert dispatch.state == "failed"
+    assert "credentials unavailable" in dispatch.evidence
+    pr_effect = store.get_effect(
+        checkpoint.job_id,
+        checkpoint.execution_incarnation,
+        "pr",
+    )
+    assert pr_effect is not None
+    assert pr_effect.state == "failed"
+    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
+    github.find_pr_by_head_branch.assert_called_once_with(
+        "owner/repo",
+        checkpoint.work_branch,
+    )
+    binding = _finalizer(store, slots, lambda *_: candidate, publisher)._binding_store("owner/repo").get_by_pr(194)
+    assert binding.binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 148))
+    assert owner.implementation_prs == ()
+
+
+def test_retargeted_pr_does_not_confirm_binding_or_ownership(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 51)
+    observed = None
+
+    def create(*_args) -> None:
+        nonlocal observed
+        observed = _pr_snapshot(151, checkpoint.work_branch, 51, base="release")
+
+    result = _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
+
+    assert result.disposition == "pending"
+    assert "contradicts" in result.diagnostic
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 51))  # type: ignore[union-attr]
+    assert owner.implementation_prs == ()
+    binding = _finalizer(store, slots, lambda *_: observed, lambda *_: None)._binding_store("owner/repo").get_by_pr(151)
+    assert binding.binding is None
+
+
+def test_definitely_unsent_pr_creation_remains_retryable(tmp_path: Path, _use_real_commands) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 52)
+    calls = 0
+    observed = None
+
+    def lookup(*_args):
+        return observed
+
+    def create(*_args):
+        nonlocal calls, observed
+        calls += 1
+        if calls == 1:
+            raise PrCreationDefinitelyUnsent("credential unavailable before request")
+        observed = _pr_snapshot(152, checkpoint.work_branch, 52)
+
+    first = _finalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+    second = _finalizer(LocalJobStore(store.path), slots, lookup, create).finalize(checkpoint.job_id)
+
+    assert first.disposition == "pending"
+    assert "definitely unsent" in first.diagnostic
+    assert second.disposition == "published"
+    assert second.pr_number == 152
+    assert calls == 2
 
 
 def test_pre_create_lookup_outage_does_not_permanently_fence_creation(tmp_path: Path, _use_real_commands) -> None:
@@ -415,11 +912,11 @@ def test_pre_create_lookup_outage_does_not_permanently_fence_creation(tmp_path: 
     def unavailable(*_args):
         raise RuntimeError("GitHub unavailable before create")
 
-    first = IssueJobFinalizer(store, slots, unavailable, lambda *_: (_ for _ in ()).throw(AssertionError("create called without lookup authority"))).finalize(checkpoint.job_id)
+    first = _finalizer(store, slots, unavailable, lambda *_: (_ for _ in ()).throw(AssertionError("create called without lookup authority"))).finalize(checkpoint.job_id)
 
     def lookup(_repository: str, _branch: str):
         if created:
-            return {"number": 94, "head": {"ref": checkpoint.work_branch}, "body": "Closes #48"}
+            return _pr_snapshot(94, checkpoint.work_branch, 48)
         return None
 
     def create(*_args) -> None:
@@ -427,7 +924,7 @@ def test_pre_create_lookup_outage_does_not_permanently_fence_creation(tmp_path: 
         creates += 1
         created = True
 
-    resumed = IssueJobFinalizer(LocalJobStore(store.path), slots, lookup, create).finalize(checkpoint.job_id)
+    resumed = _finalizer(LocalJobStore(store.path), slots, lookup, create).finalize(checkpoint.job_id)
 
     assert first.disposition == "pending"
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_lookup").state == "indeterminate"  # type: ignore[union-attr]
@@ -435,7 +932,7 @@ def test_pre_create_lookup_outage_does_not_permanently_fence_creation(tmp_path: 
     assert resumed.disposition == "published"
 
 
-def test_post_create_lookup_outage_fences_repeated_creation(tmp_path: Path, _use_real_commands) -> None:
+def test_post_create_lookup_outage_fences_repeated_creation_and_matching_candidate(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 49)
     creates = 0
     lookup_calls = 0
@@ -450,13 +947,20 @@ def test_post_create_lookup_outage_fences_repeated_creation(tmp_path: Path, _use
     def create(*_args) -> None:
         nonlocal creates
         creates += 1
+        raise TimeoutError("provider accepted create but its response was lost")
 
-    first = IssueJobFinalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
-    second = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: None, create).finalize(checkpoint.job_id)
+    first = _finalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+    second = _finalizer(LocalJobStore(store.path), slots, lambda *_: None, create).finalize(checkpoint.job_id)
+    candidate = _pr_snapshot(149, checkpoint.work_branch, 49)
+    recovered = _finalizer(LocalJobStore(store.path), slots, lambda *_: candidate, create).finalize(checkpoint.job_id)
 
     assert first.disposition == second.disposition == "pending"
+    assert recovered.disposition == "pending"
+    assert recovered.pr_number is None
     assert creates == 1
-    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").state == "indeterminate"  # type: ignore[union-attr]
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch").state == "indeterminate"  # type: ignore[union-attr]
+    binding = _finalizer(store, slots, lambda *_: candidate, create)._binding_store("owner/repo").get_by_pr(149)
+    assert binding.binding is None
 
 
 def test_post_checkpoint_generated_cache_does_not_enter_publication(tmp_path: Path, _use_real_commands) -> None:
@@ -464,9 +968,13 @@ def test_post_checkpoint_generated_cache_does_not_enter_publication(tmp_path: Pa
     generated = checkpoint.workspace / "node_modules" / "runtime.txt"
     generated.parent.mkdir()
     generated.write_text("unconfirmed generated output\n")
-    existing = {"number": 94, "head": {"ref": checkpoint.work_branch}, "body": "Closes #48"}
+    existing = None
 
-    result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+    def create(*_args) -> None:
+        nonlocal existing
+        existing = _pr_snapshot(94, checkpoint.work_branch, 48)
+
+    result = _finalizer(store, slots, lambda *_: existing, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "published"
     assert result.pr_number == 94

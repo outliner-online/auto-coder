@@ -168,7 +168,13 @@ class TestDispatchRouteRecorded:
 
         mock_github = MagicMock()
         mock_github.get_item_type_strict.return_value = "issue"
-        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
+        mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {
+            "specification_repository": "owner/spec",
+            "specification_branch": "planning",
+            "number": number,
+            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.",
+            "labels": [{"name": "implementation-ready"}],
+        }
         mock_github.get_all_sub_issues.return_value = []
 
         config = AutomationConfig()

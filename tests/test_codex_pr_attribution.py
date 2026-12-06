@@ -133,7 +133,14 @@ def test_unaccepted_run_and_foreign_head_cannot_become_verified(tmp_path):
 def test_initial_dispatch_persists_intent_before_submit_and_recovers_accepted_receipt(tmp_path, monkeypatch):
     """REQ-002: the real dispatch boundary never submits before durable intent."""
     monkeypatch.setenv("HOME", str(tmp_path))
-    issue = {"number": 2229, "title": "Attribute PR", "body": "Implement it", "labels": []}
+    issue = {
+        "number": 2229,
+        "title": "Attribute PR",
+        "body": "Implement it",
+        "labels": [],
+        "specification_repository": "owner/spec",
+        "specification_branch": "planning",
+    }
     retry = ImplementationRetryRequest(
         "request-2229",
         "owner/repo",
@@ -158,7 +165,16 @@ def test_initial_dispatch_persists_intent_before_submit_and_recovers_accepted_re
     assert CloudRunRepository("owner/repo").get(2229, 0) is None
 
     receipts = RetryDispatchRepository("owner/repo")
-    receipts.claim(retry, "codex-cloud", "codex-alias", {"base_branch": "main"})
+    receipts.claim(
+        retry,
+        "codex-cloud",
+        "codex-alias",
+        {
+            "base_branch": "main",
+            "specification_repository": "owner/spec",
+            "specification_branch": "planning",
+        },
+    )
     receipt = receipts.allocate_numeric_attempt(retry.request_id, [2])
     assert receipt.numeric_attempt == 3
     receipts.record_outcome(
@@ -182,6 +198,7 @@ def test_initial_dispatch_persists_intent_before_submit_and_recovers_accepted_re
     run = CloudRunRepository("owner/repo").get(2229, 3)
     assert run is not None
     assert (run.task_id, run.launch_identity, run.publication_head_repository, run.publication_head_ref) == ("task_e_Accepted", retry.request_id, "", "")
+    assert (run.specification_repository, run.specification_branch) == ("owner/spec", "planning")
     unresolved = resolve_codex_pr_origin(
         "owner/repo",
         pr(60, 2229, "issue-2229-attempt-3-codex-cloud"),

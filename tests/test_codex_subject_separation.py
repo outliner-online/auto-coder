@@ -107,7 +107,12 @@ def test_actual_ordinary_unknown_then_native_ci_continuation_uses_verified_subje
     if control in {"different_pr", "same_head_different_base", "url_only_head_identity"}:
         from auto_coder.codex_pr_attribution import CodexPrAttributionRepository, resolve_codex_pr_origin
 
-        metadata = {"number": SECOND, "body": "Fixes #9" + ("\nhttps://chatgpt.com/codex/tasks/" + SECOND_TASK if control == "url_only_head_identity" else ""), "head": {"ref": target.head_branch, "repo": {"full_name": REPO}}}
+        metadata = {
+            "number": SECOND,
+            "body": "Fixes #9" + ("\nhttps://chatgpt.com/codex/tasks/" + SECOND_TASK if control == "url_only_head_identity" else ""),
+            "head": {"ref": target.head_branch, "repo": {"full_name": REPO}},
+            "base": {"ref": target.base_branch, "repo": {"full_name": REPO}},
+        }
         _github.get_pull_request_metadata_strict.return_value = metadata
         resolved = resolve_codex_pr_origin(REPO, _github.get_pull_request_metadata_strict(REPO, SECOND), CloudRunRepository(REPO), CodexPrAttributionRepository(REPO))
         assert resolved.origin is not None
@@ -192,7 +197,12 @@ def test_actual_initial_publication_monitor_requires_positive_branch_and_fresh_o
         runs.save(other)
         from auto_coder.codex_pr_attribution import CodexPrAttributionRepository, resolve_codex_pr_origin
 
-        published = {"number": SECOND, "body": "Fixes #9", "head": {"ref": "second-branch", "repo": {"full_name": REPO}}}
+        published = {
+            "number": SECOND,
+            "body": "Fixes #9",
+            "head": {"ref": "second-branch", "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "repo": {"full_name": REPO}},
+        }
         _github.get_pull_request_metadata_strict.return_value = published
         assert resolve_codex_pr_origin(REPO, _github.get_pull_request_metadata_strict(REPO, SECOND), runs, CodexPrAttributionRepository(REPO)).origin is not None
         target = ExistingPrRepairTarget(REPO, SECOND, "second-branch", "main", "d" * 40)
@@ -287,7 +297,15 @@ def test_real_ci_producer_retains_authority_and_separates_only_another_pr(ordina
             other = second_run(branch=branch)
             other.base_branch = base
         CloudRunRepository(REPO).save(other)
-    data = {"number": number, "state": "open", "body": "Fixes #9", "head": {"ref": branch, "sha": "b" * 40, "repo": {"full_name": REPO}}, "base": {"ref": base, "sha": "c" * 40, "repo": {"id": 3}}, "labels": [], "user": {"login": "maintainer"}}
+    data = {
+        "number": number,
+        "state": "open",
+        "body": "Fixes #9",
+        "head": {"ref": branch, "sha": "b" * 40, "repo": {"full_name": REPO}},
+        "base": {"ref": base, "sha": "c" * 40, "repo": {"id": 3, "full_name": REPO}},
+        "labels": [],
+        "user": {"login": "maintainer"},
+    }
     github.get_pull_request_metadata_strict.return_value = data
     github.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(branch, "b" * 40, base)
     wham.resolve_latest_assistant_turn.side_effect = lambda task: task + "~assttrn_1"

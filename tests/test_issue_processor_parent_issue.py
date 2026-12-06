@@ -625,6 +625,7 @@ class TestParentIssueHighScoreCloudBackend:
             config,
             github_client,
             backend_manager=mock_backend_mgr,
+            implementation_attempt=None,
         )
         assert result == ["Applied actions"]
 

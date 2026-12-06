@@ -178,6 +178,8 @@ class OrdinaryIssueAdapterComposition:
                                 candidate.backend_name,
                                 prompt,
                                 request.implementation_execution_id,
+                                str(request.issue_data.get("specification_repository", "")),
+                                str(request.issue_data.get("specification_branch", "")),
                             ),
                             request.identity,
                             self._dispatch_guard,

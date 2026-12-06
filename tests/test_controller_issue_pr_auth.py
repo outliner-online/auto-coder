@@ -556,7 +556,7 @@ def test_issue_pr_publication_retains_server_author_observation():
             return_value={"title": "Controller PR", "body": "Publication body"},
         ),
         patch("time.sleep"),
-        patch.object(client, "find_pr_by_head_branch", return_value=None),
+        patch.object(client, "find_pr_by_head_branch_strict", return_value=None) as strict_lookup,
         patch.object(client, "get_pr_closing_issues", return_value=[42]),
         patch("auto_coder.util.gh_cache.get_caching_client", return_value=transport),
         get_trace_collector().start_execution("owner/repo", "issue", 42, origin="worker"),
@@ -572,6 +572,7 @@ def test_issue_pr_publication_retains_server_author_observation():
         )
 
     assert result.startswith("Successfully created PR")
+    strict_lookup.assert_called_once_with("owner/repo", "issue-42")
     sent = transport.request.call_args
     assert sent.kwargs["headers"]["Authorization"] == "Bearer installation-one"
     assert sent.kwargs["json"] == {
@@ -617,7 +618,7 @@ def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
             "auto_coder.issue_processor.parse_llm_output_as_json",
             return_value={"title": "Controller PR", "body": "Publication body"},
         ),
-        patch.object(client, "find_pr_by_head_branch", return_value=None),
+        patch.object(client, "find_pr_by_head_branch_strict", return_value=None) as strict_lookup,
         patch.object(client, "api_for") as api_for,
     ):
         result = _create_pr_for_issue(
@@ -631,6 +632,7 @@ def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
         )
 
     assert result == "Failed to create PR for issue #42: Controller authentication failed (role_composition/same_app_id)"
+    strict_lookup.assert_called_once_with("owner/repo", "issue-42")
     api_for.assert_not_called()
 
 

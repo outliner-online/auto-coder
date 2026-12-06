@@ -34,6 +34,10 @@ class RetryDispatchConflict(RuntimeError):
     """Raised when durable dispatch identity contradicts the requested use."""
 
 
+class RetryDispatchCreationBlocked(RuntimeError):
+    """Retained reconciliation cannot acquire new creation authority."""
+
+
 @dataclass(frozen=True)
 class RetryHandoff:
     repository: str
@@ -161,12 +165,16 @@ class RetryDispatchRepository:
         backend_name: str,
         route_config: Mapping[str, str],
         predecessor: Optional[tuple[str, str, str]] = None,
+        *,
+        allow_create: bool = True,
     ) -> tuple[RetryHandoff, bool]:
         """Claim the external creation before calling a process/provider.
 
         ``claimed`` deliberately means indeterminate after a crash.  Only an
         explicit ``definitely-not-started`` result permits the same R/A to
         reacquire; it retains the original creation identity.
+        ``allow_create=False`` atomically forbids both initial acquisition and
+        reacquisition while still allowing retained receipt reconciliation.
         """
         self._validate_authority(authority, self.repository, authority.target_number)
         if not route or not backend_name:
@@ -181,6 +189,8 @@ class RetryDispatchRepository:
                 if actual_authority != expected_authority:
                     raise RetryDispatchConflict("retry handoff is already bound to different dispatch inputs")
                 if existing.outcome == "definitely-not-started":
+                    if not allow_create:
+                        raise RetryDispatchCreationBlocked("new retry creation is not authorized")
                     self._connection.execute(
                         "UPDATE retry_handoffs SET route=?,backend_name=?,route_config=?,outcome='claimed',diagnostic=NULL,updated_at=? WHERE request_id=? AND outcome='definitely-not-started'",
                         (route, backend_name, encoded, time.time(), authority.request_id),
@@ -198,6 +208,8 @@ class RetryDispatchRepository:
                 if (existing.route, existing.backend_name) != (route, backend_name) or not config_matches:
                     raise RetryDispatchConflict("retry handoff is already bound to different dispatch inputs")
                 return existing, False
+            if not allow_create:
+                raise RetryDispatchCreationBlocked("new retry creation is not authorized")
             self._connection.execute(
                 "INSERT INTO retry_handoffs(repository,issue_number,request_id,attempt_id,generation,route,backend_name,creation_id,outcome,route_config,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (self.repository, authority.target_number, authority.request_id, authority.attempt_id, authority.generation, route, backend_name, uuid.uuid4().hex, "claimed", encoded, time.time()),
