@@ -138,6 +138,110 @@ def test_ordinary_review_rejects_unmatched_prior_evidence_without_assigning_curr
     assert reopened.sessions_for_pr("owner/repo", 3039)[0].requirement_observations == []
 
 
+def test_ordinary_review_cannot_promote_partial_retained_execution_during_carry_forward(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-004", "Retain earlier execution evidence with its original facts.")
+    context = AdversarialValidationContext(
+        pr_title="Preserve retained execution facts",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    scope = "publication recovery"
+    partial = {
+        "requirement_id": requirement.requirement_id,
+        "requirement_text": requirement.text,
+        "scope": scope,
+        "scope_anchor": scope,
+        "outcome": "PARTIAL",
+        "evidence": "only the publication write was inspected",
+        "evidence_source": "tests/test_recovery.py::test_restart",
+        "remaining_question": "Does restart restore the publication?",
+        "limiting_condition": "restart execution was unavailable",
+        "reuses_prior_evidence": False,
+        "carry_forward_basis": "",
+    }
+    path = tmp_path / "sessions.json"
+    first_manager = MagicMock()
+    first_manager.get_current_backend_identity.return_value = ("first", "codex", "strong")
+    first_manager._last_session_id = "provider-a"
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([partial], requirement.requirement_id)),
+    ):
+        first = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=first_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    retained = first.requirement_observations[0]
+
+    promoted = {
+        **partial,
+        "observation_id": retained.observation_id,
+        "evidence_origin_id": retained.evidence_origin_id,
+        "outcome": "ESTABLISHED",
+        "evidence": "restart passed",
+        "remaining_question": "",
+        "limiting_condition": "",
+        "reuses_prior_evidence": True,
+        "carry_forward_basis": "the current diff does not affect publication recovery",
+    }
+    second_manager = MagicMock()
+    second_manager.get_current_backend_identity.return_value = ("second", "codex", "strong")
+    second_manager._last_session_id = "provider-b"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-b"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([promoted], requirement.requirement_id)),
+    ):
+        second = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
+            AutomationConfig(),
+            backend_manager=second_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+
+    carried = second.requirement_observations[0]
+    assert (carried.outcome, carried.evidence) == ("PARTIAL", partial["evidence"])
+    assert carried.remaining_question == partial["remaining_question"]
+    assert carried.limiting_condition == partial["limiting_condition"]
+    assert (carried.observed_head_sha, carried.observed_base_sha, carried.validation_snapshot) == ("head-a", "base-a", "snapshot-a")
+    assert carried.assessment_head_sha == "head-b"
+
+    final_manager = MagicMock()
+    final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")
+    final_manager._last_session_id = "provider-c"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([], requirement.requirement_id)) as invoke,
+    ):
+        run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=final_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    prompt = invoke.call_args.args[0]
+    assert "only the publication write was inspected" in prompt
+    assert "Does restart restore the publication?" in prompt
+    assert "restart execution was unavailable" in prompt
+    assert '"assessment_head_sha": "head-b"' in prompt
+    assert "restart passed" not in prompt
+
+
 def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_forward() -> None:
     requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct.")
     retained = RequirementObservation(
@@ -263,6 +367,7 @@ def test_rephrased_execution_evidence_keeps_its_origin() -> None:
     assert _bind_requirement_observations([submitted], [requirement], [old], **arguments) == f"observation {old.observation_id} requires a current carry-forward basis"
     submitted.carry_forward_basis = "current dependencies were inspected and are unaffected"
     assert _bind_requirement_observations([submitted], [requirement], [old], **arguments) is None
+    assert submitted.evidence == old.evidence
     assert (submitted.observed_head_sha, submitted.observed_base_sha, submitted.validation_snapshot) == ("head-a", "base-a", "snapshot-a")
     assert submitted.assessment_head_sha == "head-b"
 
@@ -911,7 +1016,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
     prompt = final_invoke.call_args.args[0]
     assert final.result == "PASS"
     assert "publication restart passed" in prompt
-    assert "the publication restart succeeded" in prompt
+    assert "the publication restart succeeded" not in prompt
     assert "test_publication_restart@head-a" in prompt
     assert "Does offer recovery preserve the reservation?" in prompt
     assert "offer recovery lost the reservation" in prompt

@@ -33,6 +33,9 @@ admission selects one original head/base/snapshot rather than guessing from the
 display source.
 Declared reuse with no matching retained execution is rejected before any
 current head, base, snapshot, or manifest can be assigned as its origin.
+Carry-forward reassesses whether a selected historical execution applies; it
+cannot promote or rewrite that execution's outcome, evidence, remaining
+question, or limiting condition. New evidence is recorded as a fresh execution.
 
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery
