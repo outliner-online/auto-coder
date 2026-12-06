@@ -3551,13 +3551,26 @@ class GitHubClient:
 
     def _get_pr_reviews(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         owner, repo = repo_name.split("/")
-        api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
+        if require_complete:
+            credential = self._credential_for(repo_name, {"pull_requests": "read"})
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            if credential.token:
+                headers["Authorization"] = f"Bearer {credential.token}"
+        else:
+            api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
 
         per_page = 100
         result: List[Dict[str, Any]] = []
         page = 1
         while page <= COMMENTS_MAX_PAGES:
-            reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
+            if require_complete:
+                response = _strict_request("GET", f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/reviews?per_page={per_page}&page={page}", headers=headers, follow_redirects=False, timeout=30)
+                response.raise_for_status()
+                reviews = response.json()
+                if not isinstance(reviews, list) or any(not isinstance(review, dict) for review in reviews):
+                    raise RuntimeError("GitHub returned malformed native review state")
+            else:
+                reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
             if not reviews:
                 break
 
@@ -3570,8 +3583,8 @@ class GitHubClient:
                 result.append(
                     {
                         "id": r.get("id"),
-                        "state": r.get("state"),
                         "commit_id": r.get("commit_id"),
+                        "state": r.get("state"),
                         "body": r.get("body"),
                         "submitted_at": submitted_at,
                         "user": {"login": user.get("login")} if user else None,

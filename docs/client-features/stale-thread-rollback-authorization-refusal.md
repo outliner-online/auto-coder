@@ -18,6 +18,14 @@ rollback; a new refusal pins the new sender. Unknown sender evidence stays
 blocked. This path has no separate explicit retry authorization signal and adds
 no retry command, permission change or alternate writer.
 
+The ordinary reconfirmed-resolved-root repair exception is a separate delivery
+mode. Its evidence cannot admit this stale-gate exception, even when that exact
+ordinary evidence would permit repair after the stale gate clears. Mixed sender
+inputs are rejected; current roots in the stale intake must be explicitly
+unresolved, and an unknown/null native state supplies no authority. No resolved
+root, unrelated open sibling or ordinary repair permission removes the stale
+rollback blocker.
+
 Every evaluation still scans GitHub markers and reads the exact native thread
 and receipt. A fresh unresolved observation follows existing receipt and marker
 settlement without another unresolve. Failed or incomplete reads, identity

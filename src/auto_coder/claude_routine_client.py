@@ -13,7 +13,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests  # type: ignore
 from requests.adapters import HTTPAdapter  # type: ignore
@@ -30,6 +30,7 @@ from .exceptions import (
     AutoCoderUsageLimitError,
     ClaudeFollowupDeferralReason,
     ClaudeFollowupUsageLimitError,
+    CloudSubmissionNotStartedError,
     DeliveryCertainty,
 )
 from .llm_backend_config import get_llm_config
@@ -433,7 +434,7 @@ class ClaudeRoutineClient(CloudTaskClientBase):
             logger.warning(f"Error sending continuation to Claude Routine session {task_id}: {e}")
             return False
 
-    def send_followup(self, task_id: str, message: str) -> bool:
+    def send_followup(self, task_id: str, message: str, *, final_authority_check: Optional[Callable[[], bool]] = None) -> bool:
         """Assign work to an existing Claude cloud session, including post-PR work."""
         if not task_id or not message:
             return False
@@ -545,6 +546,13 @@ class ClaudeRoutineClient(CloudTaskClientBase):
         from .controller_identity_history import assert_active_controller_authority
 
         assert_active_controller_authority()
+        if final_authority_check is not None:
+            try:
+                allowed = final_authority_check() is True
+            except Exception as exc:
+                raise CloudSubmissionNotStartedError("Final Claude follow-up authority read failed before assignment") from exc
+            if not allowed:
+                raise CloudSubmissionNotStartedError("Final Claude follow-up authority changed before assignment")
         try:
             result = CommandExecutor.run_command(cmd, env=env)
             limited, certainty, retry_after = provider_limit(f"{result.stderr or ''}\n{result.stdout or ''}")

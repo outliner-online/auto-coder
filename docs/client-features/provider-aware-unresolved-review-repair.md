@@ -20,6 +20,23 @@ This preserves repair routing when the latest report rewords the original
 finding rather than reproducing its paragraphs. Other explicit dispositions
 do not authorize corrective delivery.
 
+An exact newly confirmed ordinary correction can also use its authenticated
+resolved historical root as a repair-only transport identity for the same OPEN
+canonical owner. This requires the retained current ordinary attempt, exact live
+App REQUEST_CHANGES publication and independent STILL_VALID evidence described
+in [Corrective handoff and waits](effective-review-decision-application.md#corrective-handoff-and-waits).
+It never reopens the thread or renews accepted/uncertain delivery history. Missing,
+ambiguous or stale evidence still waits; local execution is not authorized by
+this exception.
+
+Resolved-root authority also travels through the providers' final native
+`final_authority_check`, rather than stopping at outer admission. It is checked
+inside the Codex tracked-owner fence and after Claude's quota observation just
+before assignment. Changed native verdicts, full PR repository/ref/SHA/open
+identity, original resolved roots or existing owner prevent transport. A proven
+pre-send refusal clears only the current reservation; uncertain or accepted
+history is never renewed by this check.
+
 External review comments also receive controller-owned canonical blocker IDs at
 repair preparation. Their original scope joins managed findings in the repair
 bundle, including mixed reviews; native comment delivery receipts continue to
