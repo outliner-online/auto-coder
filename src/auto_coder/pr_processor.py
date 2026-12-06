@@ -2856,7 +2856,10 @@ def _send_followup_with_quota_admission_impl(
             raise ValueError("Scoped final authority requires the bounded native sender")
         return client.send_followup(task_id, message, identities) if identities else client.send_followup(task_id, message)
     if final_authority_check is not None:
-        raise ValueError("Scoped final authority is limited to Codex native ownership")
+        from .claude_routine_client import ClaudeRoutineClient
+
+        if not isinstance(client, ClaudeRoutineClient):
+            raise ValueError("Final authority requires a supported native sender")
     backend_name, credential_context = context(client)
     store = get_claude_followup_wait_store()
     with store.admission(repository, backend_name, credential_context) as claim:
@@ -2864,6 +2867,8 @@ def _send_followup_with_quota_admission_impl(
         try:
             if not guard_current():
                 return False
+            if final_authority_check is not None:
+                return client.send_followup(task_id, message, final_authority_check=final_authority_check)
             return client.send_followup(task_id, message)
         finally:
             client._followup_admission = None
@@ -5340,6 +5345,9 @@ def _find_authoritative_adversarial_review(
     repo_name: str,
     pr_number: int,
     head_sha: str,
+    *,
+    require_current_nonpass: bool = False,
+    reviewer_identity: Optional[ReviewerAppIdentity] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Find the dedicated reviewer App's native review body for an exact head SHA.
 
@@ -5355,13 +5363,16 @@ def _find_authoritative_adversarial_review(
     """
     marker = adversarial_validation_comment_marker(head_sha)
     try:
-        identity = resolve_reviewer_app_identity(repo_name)
+        identity = reviewer_identity or resolve_reviewer_app_identity(repo_name)
     except Exception as e:
         logger.error(f"Failed to resolve dedicated reviewer App identity for PR #{pr_number}: {e}")
         return None, str(e)
 
     try:
-        reviews = github_client.get_pr_reviews_strict(repo_name, pr_number)
+        if require_current_nonpass:
+            reviews = github_client.get_pr_reviews_strict(repo_name, pr_number, require_complete=True)
+        else:
+            reviews = github_client.get_pr_reviews_strict(repo_name, pr_number)
     except Exception as e:
         logger.error(f"Failed to read PR reviews for PR #{pr_number}: {e}")
         return None, str(e)
@@ -5376,7 +5387,12 @@ def _find_authoritative_adversarial_review(
     if matching_bodies:
         # Completion order is not authority order when forced attempts overlap.
         # Attempt sequence is allocated at start, so a late V1 cannot replace V2.
-        return max(enumerate(matching_bodies), key=lambda item: (_adversarial_validation_attempt_sequence(item[1]), item[0]))[1], None
+        selected = max(enumerate(matching_bodies), key=lambda item: (_adversarial_validation_attempt_sequence(item[1]), item[0]))[1]
+        if require_current_nonpass:
+            exact_reviews = [review for review in reviews if _comment_value(review, "body", "") == selected and identity.matches_login(_comment_value(_comment_value(review, "user") or {}, "login", ""))]
+            if len(exact_reviews) != 1 or _comment_value(exact_reviews[0], "commit_id", "") != head_sha or _comment_value(exact_reviews[0], "state", "") != "CHANGES_REQUESTED" or _parse_adversarial_validation_status(selected) not in ADVERSARIAL_REVIEW_BLOCKING_STATUSES:
+                return None, "Repair-only delivery requires an exact current native REQUEST_CHANGES verdict"
+        return selected, None
 
     return None, None
 
@@ -5766,6 +5782,7 @@ def _compose_actionable_feedback(
     findings: Sequence[Any] = (),
     gaps: Sequence[Any] = (),
     canonical_blocker_ids: Sequence[str] = (),
+    resolved_repair_roots: Sequence[int] = (),
 ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
     """Exact root bodies of the already-associated corrections plus any not yet rooted.
 
@@ -5781,7 +5798,7 @@ def _compose_actionable_feedback(
         try:
             reviewer_identity = resolve_reviewer_app_identity(repo_name)
             for thread in github_client.get_pr_review_threads_strict(repo_name, pr_number):
-                if not thread.is_resolved and thread.comments and thread.comments[0].database_id is not None and reviewer_identity.matches_login(thread.comments[0].author_login):
+                if thread.comments and (not thread.is_resolved or thread.comments[0].database_id in resolved_repair_roots) and thread.comments[0].database_id is not None and reviewer_identity.matches_login(thread.comments[0].author_login):
                     root_bodies[int(thread.comments[0].database_id)] = thread.comments[0].body
         except Exception as exc:
             logger.warning(f"Associated review roots for PR #{pr_number} could not be read: {exc}")
@@ -5803,6 +5820,81 @@ def _compose_actionable_feedback(
     bodies.extend(format_adversarial_finding_comment(finding) for finding in findings if finding.finding_identity not in covered)
     bodies.extend(format_test_oracle_gap_comment(gap) for gap in gaps if gap.gap_id not in covered)
     return tuple(dict.fromkeys(bodies)), tuple(dict.fromkeys([record.canonical_blocker_id for record in records if record.canonical_blocker_id] + list(canonical_blocker_ids)))
+
+
+def _resolved_ordinary_repair_roots(github_client: Any, repo_name: str, pr_number: int, head_sha: str, result: AdversarialValidationResult, owner_ids: Sequence[str], config: AutomationConfig) -> Tuple[int, ...]:
+    """Read-only repair authority; native resolution supplies no authority itself.
+
+    Only an accepted current ordinary observation and its exact live App verdict
+    can retain an original resolved root as a transport identity. This grants no
+    thread, lifecycle, approval or local-worker authority.
+    """
+    from .pr_finding_reconciliation import ordinary_observation_owners
+
+    if not owner_ids:
+        return ()
+    ledger = CanonicalPRBlockerLedger()
+    snapshot = ledger.get_snapshot("https://api.github.com", repo_name, pr_number, require_retained_state=True)
+    threads = github_client.get_pr_review_threads_strict(repo_name, pr_number)
+    roots = {root for owner_id in owner_ids if (owner := snapshot.get_blocker(owner_id)) is not None for root in owner.get_root_comment_ids()}
+    if any(type(thread.is_resolved) is not bool for thread in threads if thread.comments and thread.comments[0].database_id in roots):
+        raise RuntimeError("ordinary repair root state is unknown")
+    selected = [thread for thread in threads if thread.comments and thread.comments[0].database_id in roots and thread.is_resolved]
+    if not selected:
+        return ()
+    retained = EffectiveDecisionStore(repo_name).load(pr_number)
+    if retained is None or retained.ordinary_correction is None or retained.publication != PUBLICATION_CONFIRMED or not retained.requires_handoff:
+        raise RuntimeError("resolved-root repair has no confirmed retained ordinary decision")
+    ordinary = retained.ordinary_correction
+    attempts = AdversarialValidationAttemptRepository(repo_name)
+    registered = attempts.get(ordinary.attempt_id)
+    if (
+        (result.attempt_id, result.attempt_sequence) != (ordinary.attempt_id, ordinary.attempt_sequence)
+        or registered is None
+        or (registered.pr_number, registered.head_sha, registered.sequence) != (pr_number, head_sha, ordinary.attempt_sequence)
+        or attempts.latest_sequence(pr_number, head_sha) != ordinary.attempt_sequence
+        or attempts.latest_published_sequence(pr_number, head_sha) != ordinary.attempt_sequence
+    ):
+        raise RuntimeError("resolved-root repair ordinary attempt is not current")
+    if _ordinary_target_binding(github_client, repo_name, pr_number, ordinary, config) != (head_sha, ordinary.base_sha, ordinary.contract_identity, ordinary.policy_identity):
+        raise RuntimeError("resolved-root repair target or contract changed")
+    accepted_owners = ordinary_observation_owners(snapshot, repo_name, pr_number, head_sha, ordinary.base_sha, ordinary.restore())
+    if not set(owner_ids).issubset(accepted_owners):
+        raise RuntimeError("resolved-root repair lacks accepted ordinary ownership")
+    identity = resolve_reviewer_app_identity(repo_name)
+    if type(retained.publication_identity_version) is not int or retained.publication_identity_version != 1 or type(retained.publication_publisher_app_id) is not int or retained.publication_publisher_app_id != identity.app_id:
+        raise RuntimeError("resolved-root repair publisher binding changed")
+    expected = format_adversarial_review_summary(result, head_sha, attached_finding_count=0, attached_test_oracle_gap_count=0)
+    reviews = github_client.get_pr_reviews_strict(repo_name, pr_number, require_complete=True)
+    matches = [review for review in reviews if _comment_value(review, "body") == expected or (identity.matches_login(_comment_value(_comment_value(review, "user") or {}, "login")) and _adversarial_validation_attempt_sequence(str(_comment_value(review, "body", ""))) >= ordinary.attempt_sequence)]
+    if len(matches) != 1:
+        raise RuntimeError("resolved-root repair exact native verdict is missing or ambiguous")
+    review = matches[0]
+    review_id = _comment_value(review, "id")
+    if type(review_id) is not int or review_id <= 0 or _comment_value(review, "body") != expected or _comment_value(review, "commit_id") != head_sha or _comment_value(review, "state") != "CHANGES_REQUESTED" or not identity.matches_login(_comment_value(_comment_value(review, "user") or {}, "login")):
+        raise RuntimeError("resolved-root repair native verdict is not current authenticated REQUEST_CHANGES")
+    if len({thread.id for thread in threads}) != len(threads) or len({thread.comments[0].database_id for thread in selected}) != len(selected):
+        raise RuntimeError("resolved-root repair discussion is ambiguous")
+    authorized: List[int] = []
+    for thread in selected:
+        root = thread.comments[0]
+        owners = snapshot.get_blockers_for_alias("github_root_comment", str(root.database_id))
+        dispositions = [item for item in ordinary.restore().thread_dispositions if item.thread_id == thread.id]
+        if (
+            thread.comments_truncated
+            or type(thread.is_resolved) is not bool
+            or not identity.matches_login(root.author_login)
+            or len(owners) != 1
+            or owners[0].blocker_id not in owner_ids
+            or owners[0] not in snapshot.get_open_blockers()
+            or len(dispositions) != 1
+            or dispositions[0].status != "STILL_VALID"
+            or not dispositions[0].rationale.strip()
+            or not dispositions[0].evidence.strip()
+        ):
+            raise RuntimeError("resolved-root repair provenance or independent current disposition is unavailable")
+        authorized.append(int(root.database_id))
+    return tuple(sorted(authorized))
 
 
 def _provider_activity_digest(repo_name: str, pr_data: Dict[str, Any], github_client: Any) -> Optional[str]:
@@ -6065,9 +6157,10 @@ def _dispatch_effective_correction(
     default_feedback: Sequence[str],
     *,
     authority_fenced: bool = False,
+    repair_only_thread_ids: Optional[Tuple[str, ...]] = None,
 ) -> Tuple[List[str], Dict[str, str]]:
     """Reacquire producing authority and hold its fences through corrective dispatch."""
-    if application is None or authority_fenced:
+    if repair_only_thread_ids is None and (application is None or authority_fenced):
         return _dispatch_confirmed_effective_correction(github_client, repo_name, pr_data, head_sha, report, val_result, application, config, default_feedback)
     pr_number = int(pr_data["number"])
     try:
@@ -6078,6 +6171,12 @@ def _dispatch_effective_correction(
             if retained is None or retained.ordinary_correction is None:
                 raise DecisionRetentionError("the effective correction has no retained producing evidence")
             ordinary = retained.ordinary_correction
+            if repair_only_thread_ids is not None:
+                native_report, native_error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head_sha, require_current_nonpass=True)
+                expected_marker = f"<!-- auto-coder-adversarial-validation-attempt:v1:{ordinary.attempt_sequence}:{ordinary.attempt_id} -->"
+                markers = re.findall(r"<!-- auto-coder-adversarial-validation-attempt:v1:[^\r\n]+ -->", report)
+                if native_error or native_report != report or markers != [expected_marker] or _parse_adversarial_validation_status(report) not in ADVERSARIAL_REVIEW_BLOCKING_STATUSES:
+                    raise RuntimeError("repair-only delivery requires the exact native producing verdict")
             if (ordinary.attempt_id, ordinary.attempt_sequence) != (val_result.attempt_id, val_result.attempt_sequence) or retained.publication != PUBLICATION_CONFIRMED or attempts.latest_published_sequence(pr_number, head_sha) != ordinary.attempt_sequence:
                 raise RuntimeError("the caller's ordinary correction is superseded or its publication is unconfirmed")
             registered = attempts.get(ordinary.attempt_id)
@@ -6129,7 +6228,9 @@ def _dispatch_effective_correction(
             current = _derive_effective_application(repo_name, pr_data, head_sha, raw, threads, github_client, ordinary_authority=ordinary)
             if current is None or current.decision.next_action not in {EffectiveNextAction.IMPLEMENTATION_REPAIR, EffectiveNextAction.FOCUSED_TEST_REPAIR}:
                 raise RuntimeError("the current accepted evidence no longer authorizes this corrective handoff")
-            return _dispatch_confirmed_effective_correction(github_client, repo_name, pr_data, head_sha, report, current.result, current, config, default_feedback)
+            if repair_only_thread_ids is not None and _parse_adversarial_validation_status(report) != current.result.result:
+                raise RuntimeError("the native verdict differs from the current retained correction")
+            return _dispatch_confirmed_effective_correction(github_client, repo_name, pr_data, head_sha, report, current.result, current, config, default_feedback, repair_only_thread_ids=repair_only_thread_ids)
     except Exception as exc:
         return _correction_dispatch_wait(pr_number, exc)
 
@@ -6175,6 +6276,8 @@ def _dispatch_confirmed_effective_correction(
     application: Optional[DecisionApplication],
     config: AutomationConfig,
     default_feedback: Sequence[str],
+    *,
+    repair_only_thread_ids: Optional[Tuple[str, ...]] = None,
 ) -> Tuple[List[str], Dict[str, str]]:
     """Advance a published nonapproving decision to the originating route's corrective handoff.
 
@@ -6185,6 +6288,8 @@ def _dispatch_confirmed_effective_correction(
     pr_number = int(pr_data["number"])
     blocker_ids: Tuple[str, ...] = ()
     feedback: Sequence[str] = default_feedback
+    resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None
+    resolved_roots: Tuple[int, ...] = ()
     if application is not None:
         from .pr_finding_reconciliation import UnrecordedOrdinaryObservationError, ordinary_observation_owners
 
@@ -6196,30 +6301,74 @@ def _dispatch_confirmed_effective_correction(
             try:
                 ordinary_ids = ordinary_observation_owners(snapshot, repo_name, pr_number, head_sha, context.base_sha if context is not None else "", val_result)
             except UnrecordedOrdinaryObservationError:
+                if repair_only_thread_ids is not None:
+                    raise
                 ordinary_ids = _legacy_ordinary_observation_owners(github_client, repo_name, pr_number, snapshot, val_result, records)
-            feedback, blocker_ids = _compose_actionable_feedback(github_client, repo_name, pr_number, records, val_result.findings, val_result.open_test_oracle_gaps, ordinary_ids)
+            if repair_only_thread_ids is not None:
+                selected_ids = tuple(dict.fromkeys([record.canonical_blocker_id for record in records] + list(ordinary_ids)))
+                if not selected_ids or any(not identity for identity in selected_ids):
+                    raise RuntimeError("repair-only delivery has no exact canonical correction owners")
+                native = github_client.get_pr_review_threads_strict(repo_name, pr_number)
+                reviewer = resolve_reviewer_app_identity(repo_name)
+                selected_threads = []
+                for blocker_id in selected_ids:
+                    blocker = snapshot.get_blocker(blocker_id)
+                    candidates = [
+                        thread
+                        for thread in native
+                        if thread.id in repair_only_thread_ids
+                        and thread.is_resolved is False
+                        and not thread.is_outdated
+                        and not thread.comments_truncated
+                        and thread.comments
+                        and reviewer.matches_login(thread.comments[0].author_login)
+                        and blocker is not None
+                        and thread.comments[0].database_id in blocker.get_root_comment_ids()
+                    ]
+                    if len(candidates) != 1:
+                        raise RuntimeError("repair-only correction has no unambiguous current native root")
+                    thread = candidates[0]
+                    selected_native_ids = {
+                        item.thread_id for item in val_result.thread_dispositions if item.status == "STILL_VALID" and any(observed.id == item.thread_id and observed.comments and blocker is not None and observed.comments[0].database_id in blocker.get_root_comment_ids() for observed in native)
+                    }
+                    if (selected_native_ids and selected_native_ids != {thread.id}) or (blocker_id not in ordinary_ids and selected_native_ids != {thread.id}):
+                        raise RuntimeError("the current ordinary verdict does not select this exact accepted root")
+                    selected_threads.append(thread.id)
+                repair_only_thread_ids = tuple(sorted(set(selected_threads)))
+            else:
+                # Only causal ordinary ownership (never the legacy text fallback)
+                # can authorize transport of an independently re-confirmed root.
+                def observe_resolved_root_authority() -> Tuple[int, ...]:
+                    return _resolved_ordinary_repair_roots(github_client, repo_name, pr_number, head_sha, val_result, ordinary_ids, config)
+
+                resolved_root_authority = observe_resolved_root_authority
+                resolved_roots = resolved_root_authority()
+            feedback, blocker_ids = _compose_actionable_feedback(github_client, repo_name, pr_number, records, val_result.findings, val_result.open_test_oracle_gaps, ordinary_ids, resolved_roots)
             store = EffectiveDecisionStore(repo_name)
             retained = store.load(pr_number)
             if retained is None:
                 raise DecisionRetentionError("the effective correction has no retained producing decision")
             if retained.handoff == HANDOFF_DISPATCHED and set(retained.blocker_ids) == set(blocker_ids):
-                _checkpoint_delivered_cloud_correction(repo_name, pr_data, github_client)
-                return CloudReviewRepairResult([f"The current corrective generation for PR #{pr_number} was already delivered; no duplicate request was sent"], delivered=True), {
+                if repair_only_thread_ids is None:
+                    _checkpoint_delivered_cloud_correction(repo_name, pr_data, github_client)
+                return CloudReviewRepairResult([f"The current corrective generation for PR #{pr_number} was already delivered; no duplicate request was sent"], delivered=repair_only_thread_ids is None, deferred=repair_only_thread_ids is not None), {
                     "review_disposition": ReviewDisposition.CORRECTIVE_HANDOFF.value,
                     "handoff": HANDOFF_DISPATCHED,
                     "wait_reason": "",
                     "blocker_ids": ",".join(blocker_ids),
+                    "resolved_ordinary_root_count": str(len(resolved_roots)),
                 }
             store.update(pr_number, blocker_ids=sorted(blocker_ids), handoff=retained.handoff if set(retained.blocker_ids) == set(blocker_ids) else HANDOFF_PENDING)
         except Exception as exc:
             return _correction_dispatch_wait(pr_number, exc)
-    result = _send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, head_sha, report, github_client, feedback, config=config, canonical_blocker_ids=blocker_ids)
+    result = _send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, head_sha, report, github_client, feedback, config=config, canonical_blocker_ids=blocker_ids, repair_only_thread_ids=repair_only_thread_ids, resolved_root_authority=resolved_root_authority)
     handoff, wait_reason = _record_handoff_state(repo_name, pr_data, github_client, result)
     facts = {
         "review_disposition": (ReviewDisposition.CORRECTIVE_HANDOFF if handoff == HANDOFF_DISPATCHED else ReviewDisposition.CORRECTION_WAITING).value,
         "handoff": handoff,
         "wait_reason": wait_reason,
         "blocker_ids": ",".join(blocker_ids),
+        "resolved_ordinary_root_count": str(len(resolved_roots)),
     }
     return result, facts
 
@@ -8668,6 +8817,66 @@ class MergeRouteDisposition:
     retry_not_before: Optional[float] = None
 
 
+def _repair_current_review_while_stale_blocked(
+    github_client: Any,
+    repo_name: str,
+    pr_data: dict,
+    config: AutomationConfig,
+    stale_thread_ids: Sequence[str],
+) -> CloudReviewRepairResult:
+    """Deliver existing current review evidence without entering review effects.
+
+    The caller always returns at the stale gate, even after accepted delivery.
+    In particular, projected resolved threads are never a repair request here.
+    """
+    pr_number = int(pr_data["number"])
+    head = str(pr_data.get("head", {}).get("sha") or "")
+    if not head or not _is_pr_adversarial_validation_enabled(config, repo_name):
+        return CloudReviewRepairResult()
+    retained = EffectiveDecisionStore(repo_name).load(pr_number)
+    if retained is None or retained.ordinary_correction is None or retained.publication != PUBLICATION_CONFIRMED:
+        return CloudReviewRepairResult()
+    ordinary = retained.ordinary_correction
+    if (ordinary.repository, ordinary.pr_number, ordinary.head_sha, ordinary.base_sha) != (repo_name, pr_number, head, pr_data.get("base", {}).get("sha")):
+        return CloudReviewRepairResult()
+    result = ordinary.restore()
+    reviewer_identity = resolve_reviewer_app_identity(repo_name)
+    report, error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head, require_current_nonpass=True, reviewer_identity=reviewer_identity)
+    if error or not report or _parse_adversarial_validation_status(report) not in ADVERSARIAL_REVIEW_BLOCKING_STATUSES:
+        return CloudReviewRepairResult()
+    checks = _check_github_actions_status(repo_name, pr_data, config, github_client)
+    progress = select_pr_progress(
+        PRProgressInputs(
+            scope=PRProgressScope(repo_name, pr_number, head),
+            phase=ProgressPhase.IN_HANDLER,
+            ci=checks.observation,
+            mergeable=None,
+            remediation_enabled=False,
+            ci_success=checks.success,
+            ci_pending=checks.in_progress,
+        )
+    )
+    if progress.route not in {ProgressRoute.ENTER_REVIEW, ProgressRoute.REPAIR_FAILED_CI}:
+        return CloudReviewRepairResult()
+    native = github_client.get_pr_review_threads_strict(repo_name, pr_number)
+    thread_ids = tuple(
+        thread.id
+        for thread in native
+        if thread.id not in stale_thread_ids and thread.is_resolved is False and not thread.is_outdated and not thread.comments_truncated and thread.comments and not is_change_provenance_thread(thread) and is_authoritative_adversarial_thread(thread, repo_name, reviewer_identity)
+    )
+    if not thread_ids:
+        return CloudReviewRepairResult()
+    feedback, _facts = _dispatch_effective_correction(github_client, repo_name, pr_data, head, report, result, None, config, (), repair_only_thread_ids=thread_ids)
+    _record_pr_stage(
+        pr_number,
+        "pr.repair-delegation",
+        f"pr#{pr_number} repair delegation",
+        Outcome.ACCEPTED_HANDOFF if getattr(feedback, "delivered", False) else Outcome.DEFERRED,
+        {"effect": "adversarial-feedback-replay", "phase": "stale-blocked-review-intake", "head_sha": head, **_facts},
+    )
+    return CloudReviewRepairResult(feedback, delivered=getattr(feedback, "delivered", False), deferred=getattr(feedback, "deferred", False))
+
+
 def _handle_pr_merge(
     github_client: Any,
     repo_name: str,
@@ -8784,8 +8993,20 @@ def _handle_pr_merge(
                 _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.FAILED, {"reason": str(e), "phase": "stale-rollback-registry"})
                 return actions
             if pending_stale_threads:
+                refusals = StaleReviewThreadRegistry().refusals_for_pr(repo_name, pr_number)
+                refusal_reason = "GitHub authorization refused; retry requires a verified sender change; native unresolved readback and marker settlement remain required" if refusals else ""
+                if refusal_reason:
+                    actions.append(refusal_reason)
                 actions.append(f"Skipping merge for PR #{pr_number}: review thread(s) {', '.join(pending_stale_threads)} were resolved against a stale head and could not be reverted")
-                _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.BLOCKED, {"phase": "stale-rollback-pending", "thread_ids": list(pending_stale_threads)})
+                _record_pr_stage(
+                    pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.BLOCKED, {"phase": "stale-rollback-pending", "thread_ids": list(pending_stale_threads), **({"reason": refusal_reason, "authorization_refused_thread_ids": sorted(refusals)} if refusals else {})}
+                )
+                try:
+                    actions.extend(_repair_current_review_while_stale_blocked(stale_client, repo_name, pr_data, config, pending_stale_threads))
+                except Exception as exc:
+                    logger.warning(f"Current review repair remains blocked for PR #{pr_number}: {exc}")
+                if processing_status is not None:
+                    processing_status.outcome = PRProcessingOutcome.BLOCKED
                 return actions
 
         # Apply every authorized review adjudication's owned effect (bounded
@@ -11149,6 +11370,7 @@ def _deliver_cloud_review_thread_feedback(
     from .pr_no_commit_recovery import SUPPORTED_PROVIDERS
 
     pr_number = int(pr_data["number"])
+
     provider, task_id, client = selected_origin.provider, selected_origin.task_id, selected_origin.client
     provider_label = {"codex-cloud": "Codex Cloud", "jules": "Jules", "claude-routine": "Claude Routine"}.get(provider, provider)
     state_path = _cloud_review_repair_state_path(repo_name)
@@ -12308,6 +12530,8 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     actionable_feedback: Sequence[str] = (),
     config: Optional[AutomationConfig] = None,
     canonical_blocker_ids: Sequence[str] = (),
+    repair_only_thread_ids: Optional[Tuple[str, ...]] = None,
+    resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None,
 ) -> List[str]:
     """Route validated findings to explicit-local repair or the owning task.
 
@@ -12316,9 +12540,12 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     instead of being reconstructed from rendered text.
     """
     pr_number = pr_data["number"]
+    if repair_only_thread_ids is not None and resolved_root_authority is not None:
+        return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} cannot use ordinary resolved-root authority"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
     exhaustion_info = check_pr_repair_exhaustion(repo_name, pr_number)
     if exhaustion_info and exhaustion_info.is_exhausted:
-        publish_exhaustion_comment_deduped(github_client, repo_name, pr_number, exhaustion_info)
+        if repair_only_thread_ids is None:
+            publish_exhaustion_comment_deduped(github_client, repo_name, pr_number, exhaustion_info)
         return CloudReviewRepairResult([f"Adversarial feedback was not delivered for PR #{pr_number}: automatic repair allowance is exhausted for open blocker(s): {', '.join(exhaustion_info.exhausted_blocker_ids)}"], wait_reason=WAIT_ALLOWANCE_EXHAUSTED)
 
     if not new_work_allowed():
@@ -12338,7 +12565,15 @@ def _send_adversarial_validation_feedback_to_cloud_task(
         except Exception as exc:
             return CloudReviewRepairResult([f"Corrective feedback for PR #{pr_number} is waiting for canonical root authority: {exc}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
     route = _select_review_repair_route(repo_name, pr_data, github_client)
+    try:
+        resolved_roots = resolved_root_authority() if resolved_root_authority is not None else ()
+    except Exception as exc:
+        return CloudReviewRepairResult([f"Resolved-root repair for PR #{pr_number} is waiting: {exc}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
+    if resolved_roots and route.disposition is not ReviewRepairRouteDisposition.CLOUD:
+        return CloudReviewRepairResult([f"Resolved-root repair for PR #{pr_number} requires a supported existing cloud owner"], deferred=True, wait_reason=WAIT_ROUTE_UNAVAILABLE)
     if route.disposition is not ReviewRepairRouteDisposition.CLOUD:
+        if repair_only_thread_ids is not None:
+            return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} requires an existing cloud owner"], deferred=True)
         if route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
             return CloudReviewRepairResult([f"Review repair routing {route.disposition.value} for PR #{pr_number}: {route.reason}"], route_disposition=route.disposition.value)
         if github_client is None:
@@ -12387,6 +12622,9 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     provider, task_id, client = resolution.origin.provider, resolution.origin.task_id, resolution.origin.client
     selected_origin = resolution.origin
 
+    if resolved_roots and provider not in {"codex-cloud", "claude-routine"}:
+        return CloudReviewRepairResult([f"Resolved-root repair for PR #{pr_number} has no supported existing cloud transport"], deferred=True, wait_reason=WAIT_ROUTE_UNAVAILABLE)
+
     from .cloud_task_client_base import CloudTaskClientBase
 
     if getattr(type(client), "send_followup", None) is CloudTaskClientBase.send_followup:
@@ -12396,7 +12634,22 @@ def _send_adversarial_validation_feedback_to_cloud_task(
         return [f"Cannot identify actionable adversarial feedback for PR #{pr_number}; delivery was not attempted"]
     try:
         with _controller_review_feedback_scope(github_client, repo_name):
-            return _deliver_adversarial_cloud_feedback(repo_name, pr_data, head_sha, source_validation_report, github_client, actionable_feedback, canonical_blocker_ids, canonical_roots, canonical_owner_roots, selected_origin, feedback_marker)
+            return _deliver_adversarial_cloud_feedback(
+                repo_name,
+                pr_data,
+                head_sha,
+                source_validation_report,
+                github_client,
+                actionable_feedback,
+                canonical_blocker_ids,
+                canonical_roots,
+                canonical_owner_roots,
+                selected_origin,
+                feedback_marker,
+                repair_only_thread_ids=repair_only_thread_ids,
+                resolved_repair_roots=resolved_roots,
+                resolved_root_authority=resolved_root_authority,
+            )
     except ControllerIdentityHistoryError as exc:
         logger.warning("Controller authority unavailable for adversarial feedback on PR #{}: {}", pr_number, exc)
         return CloudReviewRepairResult([f"Adversarial feedback remains unresolved for PR #{pr_number}: {exc}"], deferred=True, wait_reason=WAIT_INDETERMINATE, diagnostic_reason="controller_authority_unavailable")
@@ -12414,12 +12667,60 @@ def _deliver_adversarial_cloud_feedback(
     canonical_owner_roots: Dict[str, Set[int]],
     selected_origin: CloudTaskOrigin,
     feedback_marker: str,
+    *,
+    repair_only_thread_ids: Optional[Tuple[str, ...]] = None,
+    resolved_repair_roots: Sequence[int] = (),
+    resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None,
 ) -> List[str]:
     """Observe, dispatch and settle one adversarial feedback authority snapshot."""
     pr_number = int(pr_data["number"])
     provider, task_id, client = selected_origin.provider, selected_origin.task_id, selected_origin.client
+    if repair_only_thread_ids is not None and (resolved_repair_roots or resolved_root_authority is not None):
+        return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} cannot use ordinary resolved-root authority"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
     state_path = _cloud_review_repair_state_path(repo_name)
     prefix = f"{repo_name}#{pr_number}:{provider}:{task_id}:"
+
+    admitted_target = resolve_existing_pr_repair_target(repo_name, pr_data) if repair_only_thread_ids is not None else None
+    admitted_base_sha = str(pr_data.get("base", {}).get("sha") or "")
+    admitted_head_repository = (pr_data.get("head", {}).get("repo") or {}).get("full_name")
+    admitted_base_repository = (pr_data.get("base", {}).get("repo") or {}).get("full_name")
+    reviewer_identity = resolve_reviewer_app_identity(repo_name) if repair_only_thread_ids is not None else None
+
+    def repair_only_authority_is_current(observed_reviewer: Optional[ReviewerAppIdentity] = None) -> bool:
+        if admitted_target is None or admitted_target.head_sha != head_sha or not admitted_base_sha:
+            return False
+        metadata = github_client.get_pull_request_repair_metadata_strict(repo_name, pr_number)
+        if (metadata.head_ref, metadata.base_ref, metadata.head_sha) != (admitted_target.head_branch, admitted_target.base_branch, admitted_target.head_sha):
+            return False
+        live = _strict_pull_request_target(github_client, repo_name, pr_number)
+        live_head, live_base = live["head"], live["base"]
+        if (live_head.get("ref"), live_base.get("ref"), live_head["sha"], live_base["sha"]) != (admitted_target.head_branch, admitted_target.base_branch, admitted_target.head_sha, admitted_base_sha):
+            return False
+        live_head_repository = (live_head.get("repo") or {}).get("full_name")
+        live_base_repository = (live_base.get("repo") or {}).get("full_name")
+        if (admitted_head_repository and live_head_repository != admitted_head_repository) or (admitted_base_repository and live_base_repository != admitted_base_repository) or (live_base_repository and live_base_repository != repo_name):
+            return False
+        observed_reviewer = observed_reviewer or resolve_reviewer_app_identity(repo_name)
+        current_report, error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head_sha, require_current_nonpass=True, reviewer_identity=observed_reviewer)
+        origin = _resolve_cloud_task_origin(repo_name, pr_data, github_client).origin
+        current_threads = [
+            thread
+            for thread in github_client.get_pr_review_threads_strict(repo_name, pr_number)
+            if thread.id in (repair_only_thread_ids or ()) and thread.is_resolved is False and not thread.is_outdated and not thread.comments_truncated and thread.comments and is_authoritative_adversarial_thread(thread, repo_name, observed_reviewer)
+        ]
+        roots_current = bool(canonical_owner_roots) and {thread.id for thread in current_threads} == set(repair_only_thread_ids or ()) and all(sum(thread.comments[0].database_id in roots for thread in current_threads) == 1 for roots in canonical_owner_roots.values())
+        return (
+            roots_current
+            and not error
+            and metadata.head_sha == head_sha
+            and current_report == source_validation_report
+            and origin is not None
+            and (origin.provider, origin.task_id, origin.attribution_token) == (provider, task_id, selected_origin.attribution_token)
+            and _select_review_repair_route(repo_name, pr_data, github_client).disposition is ReviewRepairRouteDisposition.CLOUD
+        )
+
+    if repair_only_thread_ids is not None and not repair_only_authority_is_current(reviewer_identity):
+        return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} lost its current verdict, target or owner"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
     try:
         review_threads = github_client.get_pr_review_threads_strict(repo_name, pr_number)
     except Exception as exc:
@@ -12429,8 +12730,9 @@ def _deliver_adversarial_cloud_feedback(
     matching_threads = [
         thread
         for thread in review_threads
-        if not thread.is_resolved
+        if (not thread.is_resolved or (thread.comments and thread.comments[0].database_id in resolved_repair_roots))
         and thread.comments
+        and (repair_only_thread_ids is None or (thread.id in repair_only_thread_ids and thread.is_resolved is False and not thread.is_outdated and not thread.comments_truncated and is_authoritative_adversarial_thread(thread, repo_name, reviewer_identity)))
         and (canonical_roots is None or thread.comments[0].database_id in canonical_roots)
         and thread.comments[0].body.startswith(_ADVERSARIAL_THREAD_HEADINGS)
         and (
@@ -12443,6 +12745,8 @@ def _deliver_adversarial_cloud_feedback(
         observed_roots = {thread.comments[0].database_id for thread in matching_threads}
         if any(not observed_roots.intersection(roots) for roots in canonical_owner_roots.values()):
             return CloudReviewRepairResult([f"Corrective feedback for PR #{pr_number} is waiting for all selected canonical roots to be observable and actionable"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
+    if repair_only_thread_ids is not None and (not canonical_owner_roots or set(repair_only_thread_ids) != {thread.id for thread in matching_threads} or any(sum(thread.comments[0].database_id in roots for thread in matching_threads) != 1 for roots in canonical_owner_roots.values())):
+        return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} requires exact unambiguous canonical roots"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
     feedback_bodies = [(thread.comments[0].body, _review_feedback_identity(prefix, thread, 0)) for thread in matching_threads]
     if not feedback_bodies:
         return [f"Cannot identify actionable adversarial feedback for PR #{pr_number}; delivery was not attempted"]
@@ -12473,7 +12777,8 @@ def _deliver_adversarial_cloud_feedback(
                 )
                 for body, finding_identity in feedback_bodies
             ]
-            has_remediation_evidence = {finding_identity: _has_adversarial_remediation_evidence(remediation_tokens[finding_identity], generation_report) for _body, finding_identity in feedback_bodies}
+            resolved_identities = {_review_feedback_identity(prefix, thread, 0) for thread in matching_threads if thread.is_resolved}
+            has_remediation_evidence = {finding_identity: finding_identity not in resolved_identities and _has_adversarial_remediation_evidence(remediation_tokens[finding_identity], generation_report) for _body, finding_identity in feedback_bodies}
             all_identities = [
                 identity
                 for _body, finding_identity, generation_identity in feedback_items
@@ -12536,14 +12841,16 @@ def _deliver_adversarial_cloud_feedback(
             if generation_identity not in delivered and (finding_identity not in delivered or (has_remediation_evidence[finding_identity] and validation_identities[finding_identity] not in delivered))
         ]
         if not pending_feedback:
-            _checkpoint_cloud_review_repair(repo_name, pr_data, github_client, selected_origin)
+            if repair_only_thread_ids is None:
+                _checkpoint_cloud_review_repair(repo_name, pr_data, github_client, selected_origin)
             return CloudReviewRepairResult([f"Skipped duplicate adversarial feedback to {provider} for PR #{pr_number}: all actionable feedback was already delivered"], delivered=True)
         pending_generations = {generation_identity for _body, _finding_identity, generation_identity in pending_feedback}
-        if pending_generations.intersection(_load_pending_review_feedback(state_path) - delivered):
+        uncertain = _load_pending_review_feedback(state_path) - delivered
+        if pending_generations.intersection(uncertain) or any(identity.startswith(f"{finding_identity}:remediation:") for identity in uncertain for finding_identity in resolved_identities):
             return CloudReviewRepairResult([f"Adversarial feedback for PR #{pr_number} has an unresolved prior delivery; duplicate delivery was suppressed"], deferred=True, wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
         failed_correction = any(finding_identity in delivered for _body, finding_identity, _generation_identity in pending_feedback)
 
-        target = resolve_existing_pr_repair_target(repo_name, pr_data)
+        target = admitted_target if repair_only_thread_ids is not None else resolve_existing_pr_repair_target(repo_name, pr_data)
         if not target:
             return [f"Adversarial feedback was not delivered for PR #{pr_number}: PR head/base branch metadata is unavailable"]
         target = replace(target, head_sha=head_sha)
@@ -12632,6 +12939,40 @@ def _deliver_adversarial_cloud_feedback(
         deferred_actions.retry_not_before = retained_wait.retry_not_before
         return deferred_actions
 
+    final_refusal = ""
+    final_check: Optional[Callable[[], bool]] = None
+    if resolved_repair_roots:
+        expected_roots = tuple(resolved_repair_roots)
+        expected_head_repo = str(((pr_data.get("head") or {}).get("repo") or {}).get("full_name") or "")
+        expected_base = str((pr_data.get("base") or {}).get("sha") or "")
+        expected_target = (pr_number, expected_head_repo, target.head_branch, head_sha, repo_name, target.base_branch, expected_base)
+
+        def resolved_final_authority() -> bool:
+            nonlocal final_refusal
+            try:
+                if resolved_root_authority is None or resolved_root_authority() != expected_roots:
+                    raise RuntimeError("the exact resolved root set changed")
+                live = _strict_pull_request_target(github_client, repo_name, pr_number)
+                if not expected_head_repo or not expected_base or (live.get("number"), (live["head"].get("repo") or {}).get("full_name"), live["head"].get("ref"), live["head"]["sha"], (live["base"].get("repo") or {}).get("full_name"), live["base"].get("ref"), live["base"]["sha"]) != expected_target:
+                    raise RuntimeError("the exact PR head/base SHA or branch changed")
+                current = _resolve_cloud_task_origin(repo_name, live, github_client)
+                if current.origin is None or (current.origin.provider, current.origin.task_id, current.origin.attribution_token) != (selected_origin.provider, selected_origin.task_id, selected_origin.attribution_token):
+                    raise RuntimeError("the existing repair owner changed or is unavailable")
+                refusal = _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
+                if refusal:
+                    raise RuntimeError(refusal)
+                return True
+            except Exception as exc:
+                final_refusal = str(exc) or type(exc).__name__
+                return False
+
+        final_check = resolved_final_authority
+
+    try:
+        if resolved_root_authority is not None and resolved_root_authority() != tuple(resolved_repair_roots):
+            return CloudReviewRepairResult([f"Resolved-root repair authority changed for PR #{pr_number}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
+    except Exception as exc:
+        return CloudReviewRepairResult([f"Resolved-root repair for PR #{pr_number} is waiting: {exc}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
     try:
         identities = tuple(sorted(generation_identity for _body, _finding_identity, generation_identity in pending_feedback))
         _record_review_feedback_state(state_path, delivered, set(identities))
@@ -12640,7 +12981,12 @@ def _deliver_adversarial_cloud_feedback(
             _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
             return [f"Adversarial feedback was not delivered for PR #{pr_number}: {attribution_error}"]
         with _pr_automation_client_scope(github_client):
-            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider)
+            if repair_only_thread_ids is not None:
+                accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider, final_authority_check=repair_only_authority_is_current)
+            elif final_check is not None:
+                accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider, final_authority_check=final_check)
+            else:
+                accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider)
     except ClaudeFollowupHoldActive as exc:
         _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
         deferred_actions = PRActionList([f"DEFERRED Claude adversarial feedback for PR #{pr_number} until {exc.retry_not_before}"])
@@ -12658,12 +13004,22 @@ def _deliver_adversarial_cloud_feedback(
     except ControllerIdentityHistoryError:
         raise
     except Exception as e:
+        if final_check is not None:
+            from .codex_work_fence import CodexWorkAuthorityRefused
+            from .exceptions import CloudSubmissionNotStartedError
+
+            if isinstance(e, (CodexWorkAuthorityRefused, CloudSubmissionNotStartedError)):
+                _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
+                return CloudReviewRepairResult([f"Resolved-root repair for PR #{pr_number} was definitely not sent: {final_refusal or str(e)}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE, diagnostic_reason="resolved_root_authority_not_sent")
         if _consume_review_feedback_rejection(client, provider, task_id, identities):
             _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
         logger.error(f"Error sending adversarial feedback to {provider} for PR #{pr_number}: {e}")
         return CloudReviewRepairResult([f"Adversarial feedback was not delivered to {provider} for PR #{pr_number}: {e}"], wait_reason=WAIT_ROUTE_UNAVAILABLE)
 
     if not accepted:
+        if final_refusal:
+            _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
+            return CloudReviewRepairResult([f"Resolved-root repair for PR #{pr_number} was definitely not sent: {final_refusal}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE, diagnostic_reason="resolved_root_authority_not_sent")
         if _consume_review_feedback_rejection(client, provider, task_id, identities):
             _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
         return CloudReviewRepairResult([f"{provider} task '{task_id}' could not receive adversarial feedback for PR #{pr_number}"], wait_reason=WAIT_ROUTE_UNAVAILABLE)

@@ -719,3 +719,368 @@ def test_same_ci_identity_on_another_task_does_not_make_witness_ambiguous(failed
     after = json.loads(case.harness.journal.read_text())
     assert after[foreign_key] == foreign
     assert after[case.original_key] == case.original_record
+
+
+def _accepted_failed_review_predecessor(case, identities):
+    from auto_coder.codex_cloud_client import CodexCloudClient
+    from auto_coder.pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
+
+    harness = case.harness
+    turns = harness.wham.get_task_turns.return_value
+    turns[-1] = replace(turns[-1], status="completed")
+    harness.wham.get_task.return_value = replace(case.current, status="completed", latest_turn_status="completed", current_assistant_turn=turns[-1])
+    baseline = turns[-1].id
+    client = CodexCloudClient(repo_name=REPO)
+    target = ExistingPrRepairTarget(REPO, PR, "work-branch", "main", HEAD)
+    assert client.continue_if_paused(
+        TASK,
+        prompt=build_existing_pr_repair_prompt(target, "Controlled bundled review follow-up"),
+        logical_identities=identities,
+        repair_target=target,
+        new_effect_authorizer=lambda: True,
+    )
+    prompt = harness.wham.send_follow_up.call_args.kwargs["prompt"]
+    user, assistant = TASK + "~usertrn_review", TASK + "~assttrn_review"
+    turns[-1].raw_data["children"] = [user]
+    turns.extend([_turn(user, "user", baseline, [assistant], 50, prompt), replace(_turn(assistant, "assistant", user, [], 60), status="failed")])
+    harness.wham.get_task.return_value = WhamTask(id=TASK, status="failed", latest_turn_status="failed", current_user_turn=turns[-2], current_assistant_turn=turns[-1])
+    harness.api.failure_attempt = 2
+    return case
+
+
+@pytest.fixture
+def bundled_review_predecessor(failed_ci_request):
+    return _accepted_failed_review_predecessor(failed_ci_request, ("review-member-a", "review-member-b"))
+
+
+@pytest.fixture
+def single_review_predecessor(failed_ci_request):
+    return _accepted_failed_review_predecessor(failed_ci_request, ("review-member-a",))
+
+
+def test_new_ci_after_verified_bundled_review_sends_once(bundled_review_predecessor, monkeypatch):
+    from auto_coder.codex_cloud_client import CodexCloudClient, CodexNonCIPredecessor
+    from auto_coder.pr_repair import ExistingPrRepairTarget
+
+    case = bundled_review_predecessor
+    harness = case.harness
+    before = json.loads(harness.journal.read_text())
+    reviews = [record for record in before.values() if record["logical_identity"].startswith("review-member-")]
+    assert len(reviews) == 2
+    operation = next(item for item in harness.operations() if item.source_request_id == "review-member-a,review-member-b")
+    assert operation.accepted and operation.send_provenance.outcome == "accepted"
+    assert operation.send_provenance.logical_identities == ("review-member-a", "review-member-b")
+    assert harness.wham.send_follow_up.call_count == 2
+    assert isinstance(CodexCloudClient(repo_name=REPO)._observe_failed_ci_predecessor(TASK, ExistingPrRepairTarget(REPO, PR, "work-branch", "main", HEAD)), CodexNonCIPredecessor)
+
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", PR, origin="durable-invalidation-worker"):
+        result = harness.submit()
+
+    assert result.delivered
+    assert harness.wham.send_follow_up.call_count == 3
+    assert harness.wham.send_follow_up.call_args.kwargs["turn_id"] == reviews[0]["pre_send_turn_id"]
+    records = json.loads(harness.journal.read_text())
+    assert len(records) == 4
+    assert all(records[key] == value for key, value in before.items())
+    new_record = next(record for key, record in records.items() if key not in before)
+    assert new_record["logical_identity"].startswith("ci-repair:")
+    assert new_record["logical_identity"] != case.canonical
+    assert "failed_ci_execution" not in new_record
+    retained = harness.journal.read_bytes()
+    operations = harness.operations()
+    # Acceptance consumes this distinct request even while native history still
+    # shows the previous failed review. No replay or automatic recovery is due.
+    with collector.start_execution(REPO, "pr", PR, origin="durable-invalidation-worker"):
+        assert harness.submit().delivered
+    assert harness.wham.send_follow_up.call_count == 3
+    assert harness.journal.read_bytes() == retained
+    assert harness.operations() == operations
+    snapshot = collector.get_snapshot(repository=REPO, item_type="pr", item_number=PR)
+    events = [event for event in snapshot.events if event.stage_id == "pr.ci-repair-request"]
+    assert len(events) == 2
+    assert [event.facts["new_request_sent"] for event in events] == [True, False]
+    for event in events:
+        assert event.outcome == Outcome.ACCEPTED_HANDOFF.value
+        assert event.facts["ci_request_identity"] == new_record["logical_identity"]
+        assert event.facts["native_request_identity"] == new_record["logical_identity"]
+        assert event.facts["recovery_of"] == ""
+        assert event.facts["failed_turn_id"] == ""
+        assert event.facts["delivery_confirmed"] is True
+        assert event.facts["attempt_started"] is None
+        assert event.facts["ci_success"] is False
+    with patch("auto_coder.dashboard.ui") as ui:
+        diagram = _mounted_detail(ui, "pr", PR)
+    assert "CI repair delivery" in diagram
+    rendered = "\n".join(str(call.kwargs.get("rows", [])) for call in ui.table.call_args_list)
+    assert new_record["logical_identity"] in rendered
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing-provenance",
+        "incomplete-members",
+        "extra-member",
+        "conflicting-scope",
+        "conflicting-baseline",
+        "unknown-outcome",
+        "not-delivered",
+        "second-send",
+        "unverified-member-send",
+        "mixed-ci",
+        "receipt-scope",
+        "missing-receipt",
+        "owner",
+        "incomplete-history",
+        "ambiguous-native",
+        "final-current",
+        "final-provenance",
+        "final-head",
+    ],
+)
+def test_bundled_review_predecessor_fails_closed(bundled_review_predecessor, monkeypatch, damage):
+    from auto_coder.codex_work_accounting import CodexWorkAccounting
+    from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+
+    case = bundled_review_predecessor
+    harness = case.harness
+    durable_snapshot = CodexWorkAccounting.snapshot
+    operations = harness.operations()
+    if damage in {"mixed-ci", "receipt-scope", "missing-receipt", "owner"}:
+        records = json.loads(harness.journal.read_text())
+        key = next(key for key, record in records.items() if record["logical_identity"] == "review-member-b")
+        if damage == "mixed-ci":
+            record = records.pop(key)
+            record["logical_identity"] = "ci-repair:" + "e" * 64
+            records[hashlib.sha256(f'{TASK}\0{record["logical_identity"]}'.encode()).hexdigest()] = record
+        elif damage == "receipt-scope":
+            records[key]["repair_head_sha"] = "d" * 40
+        elif damage == "missing-receipt":
+            records.pop(key)
+        else:
+            for record in records.values():
+                if record["logical_identity"].startswith("review-member-"):
+                    record["repair_owner_incarnation"] = "stale-owner"
+        harness.journal.write_text(json.dumps(records))
+    elif damage == "incomplete-history":
+        harness.wham.get_task_turns.side_effect = ValueError("Controlled incomplete history")
+    elif damage == "ambiguous-native":
+        turns = harness.wham.get_task_turns.return_value
+        duplicate = TASK + "~usertrn_duplicate"
+        turns[-3].raw_data["children"].append(duplicate)
+        turns.append(_turn(duplicate, "user", turns[-3].id, [], 70, "Another request"))
+    else:
+        snapshot = CodexWorkAccounting.snapshot
+        final = False
+
+        def changed_snapshot(accounting, *args, **kwargs):
+            value = snapshot(accounting, *args, **kwargs)
+            operations = list(value.operations)
+            index = next(i for i, operation in enumerate(operations) if operation.source_request_id == "review-member-a,review-member-b")
+            operation = operations[index]
+            provenance = operation.send_provenance
+            if damage == "missing-provenance" or (damage == "final-provenance" and final):
+                operation = replace(operation, send_provenance=None)
+            elif damage == "incomplete-members":
+                operation = replace(operation, send_provenance=replace(provenance, logical_identities=("review-member-a",)))
+            elif damage == "extra-member":
+                operation = replace(operation, send_provenance=replace(provenance, logical_identities=("review-member-a", "review-member-b", "review-member-c")))
+            elif damage == "conflicting-scope":
+                operation = replace(operation, send_provenance=replace(provenance, head_sha="d" * 40))
+            elif damage == "conflicting-baseline":
+                operation = replace(operation, causal_baseline=TASK + "~assttrn_other")
+            elif damage == "unknown-outcome":
+                operation = replace(operation, send_provenance=replace(provenance, outcome="unknown"))
+            elif damage == "not-delivered":
+                operation = replace(operation, definite_non_delivery=True, send_provenance=replace(provenance, outcome="not_delivered"))
+            elif damage == "second-send":
+                operations.append(replace(operation, logical_operation_id="another-send", source_request_id="another-request"))
+            elif damage == "unverified-member-send":
+                operations.append(replace(operation, logical_operation_id="unverified-send", source_request_id="review-member-a", request_fingerprint=None, send_provenance=None))
+            operations[index] = operation
+            return replace(value, operations=tuple(operations))
+
+        monkeypatch.setattr(CodexWorkAccounting, "snapshot", changed_snapshot)
+        if damage.startswith("final-"):
+            execute = CodexWorkFence.execute
+
+            def changing_execute(fence, *args, **kwargs):
+                nonlocal final
+                final = True
+                if damage == "final-current":
+                    current = harness.wham.get_task.return_value
+                    harness.wham.get_task.return_value = replace(current, current_assistant_turn=replace(current.current_assistant_turn, id=TASK + "~assttrn_changed"))
+                elif damage == "final-head":
+                    harness.github.get_pull_request_metadata_strict.return_value["head"]["sha"] = "d" * 40
+                return execute(fence, *args, **kwargs)
+
+            monkeypatch.setattr(CodexWorkFence, "execute", changing_execute)
+    before = harness.journal.read_bytes()
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", PR, origin="durable-invalidation-worker"):
+        result = harness.submit()
+
+    assert not result.delivered and result.retryable
+    assert harness.wham.send_follow_up.call_count == 2
+    assert harness.journal.read_bytes() == before
+    assert durable_snapshot(CodexWorkAccounting(ImplementationSlotRepository(REPO, 1)), ImplementationOwner("issue", 9), harness.incarnation).operations == operations
+    snapshot = collector.get_snapshot(repository=REPO, item_type="pr", item_number=PR)
+    assert not any(event.stage_id == "pr.ci-repair-request" for event in snapshot.events)
+
+
+def test_bundled_review_does_not_count_proven_nondelivery_as_another_acceptance(bundled_review_predecessor, monkeypatch):
+    from auto_coder.codex_work_accounting import CodexWorkAccounting, CodexWorkPhase
+
+    harness = bundled_review_predecessor.harness
+    snapshot = CodexWorkAccounting.snapshot
+
+    def with_rejected_operation(accounting, *args, **kwargs):
+        value = snapshot(accounting, *args, **kwargs)
+        operation = next(item for item in value.operations if item.source_request_id == "review-member-a,review-member-b")
+        rejected = replace(
+            operation,
+            logical_operation_id="definitively-rejected-send",
+            source_request_id="rejected-request",
+            phase=CodexWorkPhase.SETTLED,
+            accepted=False,
+            definite_non_delivery=True,
+            settlement_evidence_id="controlled-definitive-rejection",
+            send_provenance=replace(operation.send_provenance, outcome="not_delivered"),
+        )
+        assert rejected.settled
+        return replace(value, operations=(*value.operations, rejected))
+
+    monkeypatch.setattr(CodexWorkAccounting, "snapshot", with_rejected_operation)
+
+    assert harness.submit().delivered
+    assert harness.wham.send_follow_up.call_count == 3
+
+
+@pytest.mark.parametrize("historical", ["review", "ci"])
+def test_bundled_review_never_authorizes_historical_payload_replay(bundled_review_predecessor, historical):
+    from auto_coder.codex_cloud_client import CodexCloudClient
+    from auto_coder.pr_repair import ExistingPrRepairTarget
+
+    case = bundled_review_predecessor
+    harness = case.harness
+    prompt = case.original_prompt if historical == "ci" else harness.wham.send_follow_up.call_args.kwargs["prompt"]
+    before = harness.journal.read_bytes()
+    operations = harness.operations()
+    result = CodexCloudClient(repo_name=REPO).continue_ci_repair(TASK, prompt=prompt, logical_identities=("ci-repair:" + "e" * 64,), repair_target=ExistingPrRepairTarget(REPO, PR, "work-branch", "main", HEAD), new_effect_authorizer=lambda: True, recovery_effect_authorizer=lambda: True)
+
+    assert not result.delivered
+    assert harness.wham.send_follow_up.call_count == 2
+    assert harness.journal.read_bytes() == before
+    assert harness.operations() == operations
+
+
+@pytest.fixture(params=["single_review_predecessor", "bundled_review_predecessor"])
+def advanced_head_review_predecessor(request):
+    from auto_coder.util.gh_cache import PullRequestRepairMetadata
+
+    case = request.getfixturevalue(request.param)
+    harness = case.harness
+    harness.api.head_sha = "b" * 40
+    harness.github.get_pull_request_metadata_strict.return_value["head"]["sha"] = harness.api.head_sha
+    harness.github.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata("work-branch", harness.api.head_sha, "main")
+    return case
+
+
+def test_new_ci_after_review_head_advance_preserves_historical_scope(advanced_head_review_predecessor, monkeypatch):
+    case = advanced_head_review_predecessor
+    harness = case.harness
+    before = json.loads(harness.journal.read_text())
+    review_operation = next(operation for operation in harness.operations() if operation.source_request_id.startswith("review-member-"))
+    provenance = review_operation.send_provenance
+    reviews = [record for record in before.values() if record["logical_identity"].startswith("review-member-")]
+    assert len(reviews) == len(provenance.logical_identities)
+    assert provenance.head_sha == HEAD
+    assert {record["repair_head_sha"] for record in reviews} == {HEAD}
+    assert harness.wham.send_follow_up.call_count == 2
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    collector = get_trace_collector()
+
+    with collector.start_execution(REPO, "pr", PR, origin="durable-invalidation-worker"):
+        result = harness.submit()
+
+    assert result.delivered
+    assert harness.wham.send_follow_up.call_count == 3
+    sent = harness.wham.send_follow_up.call_args.kwargs
+    assert sent["turn_id"] == reviews[0]["pre_send_turn_id"]
+    assert harness.api.head_sha in sent["prompt"]
+    assert "workflow:90:run:300:attempt:2" in sent["prompt"]
+    assert sent["prompt"] != case.original_prompt
+    assert hashlib.sha256(sent["prompt"].encode()).hexdigest() != provenance.fingerprint
+    after = json.loads(harness.journal.read_text())
+    assert len(after) == len(before) + 1
+    assert all(after[key] == value for key, value in before.items())
+    record = next(value for key, value in after.items() if key not in before)
+    assert record["repair_head_sha"] == harness.api.head_sha
+    assert record["logical_identity"] != case.canonical
+    assert "failed_ci_execution" not in record
+    retained_review = next(operation for operation in harness.operations() if operation.source_request_id == review_operation.source_request_id)
+    assert retained_review.send_provenance == provenance
+    assert retained_review.causal_baseline == review_operation.causal_baseline
+    retained = harness.journal.read_bytes()
+    operations = harness.operations()
+    assert harness.submit().delivered
+    assert harness.wham.send_follow_up.call_count == 3
+    assert harness.journal.read_bytes() == retained
+    assert harness.operations() == operations
+    snapshot = collector.get_snapshot(repository=REPO, item_type="pr", item_number=PR)
+    events = [event for event in snapshot.events if event.stage_id == "pr.ci-repair-request"]
+    assert len(events) == 1
+    assert events[0].facts["head_sha"] == harness.api.head_sha
+    assert events[0].facts["ci_request_identity"] == record["logical_identity"]
+    assert events[0].facts["new_request_sent"] is True
+    assert events[0].facts["recovery_of"] == ""
+
+
+@pytest.mark.parametrize("damage", ["head-branch", "base-branch", "pr", "repository", "invalid-historical-head", "final-head"])
+def test_review_head_advance_retains_scope_and_final_authority_guards(advanced_head_review_predecessor, monkeypatch, damage):
+    from auto_coder.codex_work_accounting import CodexWorkAccounting
+    from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+
+    harness = advanced_head_review_predecessor.harness
+    durable_snapshot = CodexWorkAccounting.snapshot
+    operations = harness.operations()
+    if damage == "final-head":
+        execute = CodexWorkFence.execute
+
+        def changed_head(fence, *args, **kwargs):
+            harness.github.get_pull_request_metadata_strict.return_value["head"]["sha"] = "c" * 40
+            return execute(fence, *args, **kwargs)
+
+        monkeypatch.setattr(CodexWorkFence, "execute", changed_head)
+    else:
+        field, value, provenance_field = {
+            "head-branch": ("repair_head_branch", "foreign-branch", "head_branch"),
+            "base-branch": ("repair_base_branch", "foreign-base", "base_branch"),
+            "pr": ("repair_pr_number", PR + 1, "pr_number"),
+            "repository": ("repair_repository", "foreign/repository", None),
+            "invalid-historical-head": ("repair_head_sha", "not-a-sha", None),
+        }[damage]
+        records = json.loads(harness.journal.read_text())
+        for record in records.values():
+            if record["logical_identity"].startswith("review-member-"):
+                record[field] = value
+        harness.journal.write_text(json.dumps(records))
+        if provenance_field is not None:
+            snapshot = CodexWorkAccounting.snapshot
+
+            def consistent_historical_scope(accounting, *args, **kwargs):
+                result = snapshot(accounting, *args, **kwargs)
+                return replace(result, operations=tuple(replace(operation, send_provenance=replace(operation.send_provenance, **{provenance_field: value})) if operation.source_request_id.startswith("review-member-") else operation for operation in result.operations))
+
+            monkeypatch.setattr(CodexWorkAccounting, "snapshot", consistent_historical_scope)
+    before = harness.journal.read_bytes()
+
+    result = harness.submit()
+
+    assert not result.delivered and result.retryable
+    assert harness.wham.send_follow_up.call_count == 2
+    assert harness.journal.read_bytes() == before
+    assert durable_snapshot(CodexWorkAccounting(ImplementationSlotRepository(REPO, 1)), ImplementationOwner("issue", 9), harness.incarnation).operations == operations

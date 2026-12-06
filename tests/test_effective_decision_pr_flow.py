@@ -262,6 +262,7 @@ class Flow:
         thread_gate_enabled: Optional[bool] = None,
         settle_concurrent_work: Optional[Callable[[], None]] = None,
         on_review: Optional[Callable[[], None]] = None,
+        entry: Optional[Callable[[], Sequence[str]]] = None,
     ) -> Sequence[str]:
         mp = self.monkeypatch
         env = self.env
@@ -285,7 +286,7 @@ class Flow:
         client.get_pr_reviews_strict.return_value = []
         client.get_pull_request_head_sha_strict.side_effect = lambda *_a, **_k: self.live_head or self.head
         client.get_pull_request.side_effect = lambda *_a, **_k: {"head": {"sha": self.live_head or self.head}, "base": {"sha": self.current_base}}
-        client.get_pull_request_metadata_strict.side_effect = lambda *_a, **_k: {**self.pr_data(), "head": {"ref": "feature-branch", "sha": self.live_head or self.head}, "base": {"ref": "main", "sha": self.current_base}, "state": "open"}
+        client.get_pull_request_metadata_strict.side_effect = lambda *_a, **_k: {**self.pr_data(), "head": {**self.pr_data()["head"], "sha": self.live_head or self.head}, "base": {**self.pr_data()["base"], "sha": self.current_base, "repo": {"full_name": REPO}}, "state": "open"}
 
         def current_state(*_a: object, **_k: object) -> ClaimedReviewThreadGateState:
             if self.production_thread_collection:
@@ -441,6 +442,8 @@ class Flow:
             for item in patches:
                 stack.enter_context(item)
             try:
+                if entry is not None:
+                    return entry()
                 if public_origin:
                     self.status = process_pull_request(client, config, REPO, self.pr_data(), force_adversarial_validation=force)
                     return self.status.actions_taken

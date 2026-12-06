@@ -20,6 +20,23 @@ This preserves repair routing when the latest report rewords the original
 finding rather than reproducing its paragraphs. Other explicit dispositions
 do not authorize corrective delivery.
 
+An exact newly confirmed ordinary correction can also use its authenticated
+resolved historical root as a repair-only transport identity for the same OPEN
+canonical owner. This requires the retained current ordinary attempt, exact live
+App REQUEST_CHANGES publication and independent STILL_VALID evidence described
+in [Corrective handoff and waits](effective-review-decision-application.md#corrective-handoff-and-waits).
+It never reopens the thread or renews accepted/uncertain delivery history. Missing,
+ambiguous or stale evidence still waits; local execution is not authorized by
+this exception.
+
+Resolved-root authority also travels through the providers' final native
+`final_authority_check`, rather than stopping at outer admission. It is checked
+inside the Codex tracked-owner fence and after Claude's quota observation just
+before assignment. Changed native verdicts, full PR repository/ref/SHA/open
+identity, original resolved roots or existing owner prevent transport. A proven
+pre-send refusal clears only the current reservation; uncertain or accepted
+history is never renewed by this check.
+
 External review comments also receive controller-owned canonical blocker IDs at
 repair preparation. Their original scope joins managed findings in the repair
 bundle, including mixed reviews; native comment delivery receipts continue to
@@ -107,6 +124,17 @@ liveness, completed repair, safe replay, or permission to merge. Private retaine
 review/publication evidence remains the separate scope of #2753.
 
 ## Ordinary feedback while Codex CI is failing
+
+An independently actionable current reviewer App finding can also reach this
+normal canonical nonpass handoff while a stale-resolution rollback blocks merge.
+The separate repair-only intake requires the exact current native nonpassing
+review, retained ordinary source/canonical authority and complete eligible CI
+evidence. It excludes pending stale identities and native resolved threads,
+and disables checkpoints and reassessment. It does not use generic ordinary
+thread-comment delivery identities or paragraph matching. It always returns
+at the stale gate before any review effects. See
+[Stale Thread Rollback Authorization Refusal](stale-thread-rollback-authorization-refusal.md#independent-current-repair-while-rollback-remains-blocked)
+for the narrower admission contract and regressions.
 
 The failed-CI Codex route checks existing ordinary blocking unresolved threads
 before broad CI continuation. With the review-thread gate enabled, new feedback
