@@ -19,18 +19,20 @@ _src_path = _repo_root / "src"
 if str(_src_path) not in sys.path:
     sys.path.insert(0, str(_src_path))
 
+from auto_coder.local_job_handoff import LocalJobKind, LocalJobStore
 from auto_coder.specification_repository import (
     PairResolution,
     ResolvedRepositoryIdentity,
     ResolvedSpecificationPair,
     SpecificationPairStore,
+    specification_pair_identity,
 )
 from src.auto_coder.automation_engine import AutomationEngine
 from src.auto_coder.backend_manager import LLMBackendManager, get_llm_backend_manager
 from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def admitted_specification_repository_pair(monkeypatch, request, tmp_path):
     """Give tests of later Issue lifecycle stages an already verified pair.
 
@@ -70,6 +72,34 @@ def admitted_specification_repository_pair(monkeypatch, request, tmp_path):
         return PairResolution(pair=SpecificationPairStore().bind(issue_number, attempt_id, pair))
 
     monkeypatch.setattr("auto_coder.specification_repository.SpecificationRepositoryAdmission.admit", admit)
+
+    original_offer_issue = LocalJobStore.offer_issue
+
+    def offer_issue_with_admitted_pair(self, offer, identity, guard):
+        """Model the production offer's exact-pair handoff in lifecycle tests."""
+        if offer.kind is LocalJobKind.ISSUE_IMPLEMENTATION and not offer.specification_pair_identity:
+            pair = SpecificationPairStore().bind(
+                offer.target_number,
+                offer.upstream_attempt,
+                ResolvedSpecificationPair(
+                    ResolvedRepositoryIdentity(offer.repository, 1, offer.implementation_target_branch),
+                    ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+                    "owner/specifications",
+                ),
+            )
+            pair_identity = specification_pair_identity(pair)
+            accepted = original_offer_issue(self, offer, identity, guard)
+            if accepted is None:
+                return None
+            with self._connect() as connection:
+                connection.execute(
+                    "UPDATE local_jobs SET specification_pair_identity=? WHERE job_id=?",
+                    (pair_identity, accepted.job_id),
+                )
+            return self.get(accepted.job_id)
+        return original_offer_issue(self, offer, identity, guard)
+
+    monkeypatch.setattr(LocalJobStore, "offer_issue", offer_issue_with_admitted_pair)
 
 
 def pytest_runtest_logreport(report):
