@@ -68,6 +68,7 @@ class TestParentIssueProcessing:
                 config,
                 github_client,
                 backend_manager=None,
+                implementation_attempt=None,
             )
             assert "Processed parent issue verification" in result
 
