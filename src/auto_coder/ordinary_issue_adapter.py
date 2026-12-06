@@ -205,6 +205,7 @@ class OrdinaryIssueAdapterComposition:
                                 candidate.backend_name,
                                 prompt,
                                 request.implementation_execution_id,
+                                implementation_branch,
                             ),
                             request.identity,
                             self._dispatch_guard,

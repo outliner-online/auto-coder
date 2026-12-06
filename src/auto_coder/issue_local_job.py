@@ -81,6 +81,8 @@ class IssueLocalJobAdapter:
     def authorize_provider_entry(self, job: LocalJobRecord) -> bool:
         if job.repository != self._repository:
             return False
+        if not job.implementation_target_branch:
+            return False
         # Ordinary attempts use the numeric attempt projection. Explicit retry
         # attempts use their own opaque durable authority and are fenced by the
         # dispatch incarnation below rather than the unrelated numeric counter.
@@ -223,7 +225,7 @@ class IssueLocalJobAdapter:
         source = IssueJobSource(
             job.repository,
             self._repository_path,
-            self._ports.main_branch,
+            job.implementation_target_branch,
             f"issue-{job.target_number}-attempt-{job.upstream_attempt}",
         )
         producer = IssueJobWorkspaceProducer(self._store, implementation_slots=self._slots)

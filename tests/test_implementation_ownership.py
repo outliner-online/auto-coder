@@ -443,6 +443,7 @@ def test_explicit_issue_acquires_and_dispatches_real_local_job(tmp_path, monkeyp
     assert dispatched.dispatch_result.outcome.value == "local_accepted"
     job = store.get(dispatched.dispatch_result.provider_reference)
     assert job is not None and job.state is LocalJobState.PENDING
+    assert job.implementation_target_branch == "main"
     owner = ImplementationOwner("issue", 1)
     assert job.implementation_execution_id
     assert engine.implementation_slots.active_execution_ids(owner) == (job.implementation_execution_id,)
@@ -450,6 +451,32 @@ def test_explicit_issue_acquires_and_dispatches_real_local_job(tmp_path, monkeyp
     assert generation is not None
     assert engine.issue_stage_routing.is_implementation_owned(REPO, 1, generation)
     assert IssueLocalJobAdapter(issue_job_authorization_ports(engine), REPO, store, engine.implementation_slots, tmp_path).authorize_provider_entry(job)
+
+    # A daemon restart may assemble its runtime from changed configuration, but
+    # execution and publication remain pinned to the branch admitted above.
+    config.MAIN_BRANCH = "configured-after-admission"
+    engine.config.MAIN_BRANCH = "configured-after-admission"
+    observed_sources = []
+
+    def execute_from_recorded_branch(_producer, _claim, source, _invoke, **_kwargs):
+        observed_sources.append(source)
+        return MagicMock(result_reference="recorded-result")
+
+    created_prs = []
+
+    def create_pr(_repo, _issue, _work_branch, base_branch, _summary, *_args):
+        created_prs.append(base_branch)
+        return {"number": 101}
+
+    monkeypatch.setattr("auto_coder.issue_local_job.IssueJobWorkspaceProducer.execute", execute_from_recorded_branch)
+    monkeypatch.setattr("auto_coder.issue_processor._create_pr_for_issue", create_pr)
+    runtime = engine._get_issue_job_runtime(REPO, engine.implementation_slots)
+    monkeypatch.setattr(runtime._adapter, "authorize_provider_entry", lambda _job: True)
+    execution_result = runtime._adapter.invoke(job)
+    assert execution_result.output == "recorded-result"
+    assert observed_sources[0].base_branch == "main"
+    runtime._finalizer._create_pr(job, "implemented")
+    assert created_prs == ["main"]
     assert result["target_type"] == "issue"
     assert result["target_number"] == 1
 

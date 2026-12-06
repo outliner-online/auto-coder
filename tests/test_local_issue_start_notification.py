@@ -96,7 +96,15 @@ def _offer(store: LocalJobStore, tmp_path: Path, *, number: int, attempt: str) -
     identity = IssueAttemptIdentity("owner", "repo", number, attempt)
     assert guard.reserve(identity, CandidateHandoff("local-alias", "local")).admitted
     offered = store.offer_issue(
-        LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", number, attempt, "local-alias", f"implement issue {number}"),
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            number,
+            attempt,
+            "local-alias",
+            f"implement issue {number}",
+            implementation_target_branch="main",
+        ),
         identity,
         guard,
     )
