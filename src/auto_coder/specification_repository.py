@@ -252,9 +252,15 @@ class SpecificationRepositoryAdmission:
             recorded_by_name = self._store.read(implementation_repository, issue_number, attempt_id)
         except ValueError as exc:
             return PairResolution(diagnostic=str(exc))
+        identity_lookup_repository = implementation_repository
+        if recorded_by_name is not None and recorded_by_name.implementation.canonical_name.casefold() == implementation_repository.casefold():
+            # GitHub repository names are case-insensitive.  Use the recorded
+            # canonical spelling so clients that require canonical resource
+            # paths can still re-observe the stable identity before recovery.
+            identity_lookup_repository = recorded_by_name.implementation.canonical_name
         try:
             implementation = _identity(
-                self._github_client.get_repository(implementation_repository),
+                self._github_client.get_repository(identity_lookup_repository),
                 implementation_repository,
                 implementation_branch,
             )
