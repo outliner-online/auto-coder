@@ -41,6 +41,7 @@ from auto_coder.retry_dispatch import RetryDispatchRepository
 from auto_coder.util.gh_cache import OpenGitHubEntities
 from auto_coder.util.github_request_outcome import GitHubApiOutcome
 
+from .specification_repository_fakes import bind_specification_pair
 from .test_local_issue_owner_recovery import retained_result
 from .test_pending_work_resumption import _github_error
 
@@ -454,6 +455,7 @@ def test_startup_rediscovery_preserves_retained_retry_deadline(mock_client_type,
 
 
 @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_retained_state(mock_client_type, retained_result, tmp_path, monkeypatch):
     """REQ-006: exercise recovery ordering through the real engine entrypoint."""
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -490,6 +492,7 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
         offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, repository, issue, attempt, "codex", "retained input")
         accepted = jobs.offer_issue(offer, identity, guard)
         assert accepted is not None
+        bind_specification_pair(repository, issue, attempt)
         claim = jobs.claim(accepted.job_id, f"dead-owner-{attempt}")
         assert claim is not None and jobs.mark_provider_entered(claim)
         artifact = jobs.persist_result_artifact(claim, InvocationOutcome.COMPLETED, "ACTION_SUMMARY: retained")
@@ -1124,6 +1127,7 @@ def test_unrecognized_conflict_retains_accepted_receipt_as_incomplete(mock_clien
 
 
 @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_ordinary_retry_dispatch_prefers_exact_receipt_over_predecessor_pointer(mock_client_type, tmp_path, monkeypatch):
     """The logical retry result and replay retain T2 when CSV still names T1."""
     monkeypatch.setenv("HOME", str(tmp_path))

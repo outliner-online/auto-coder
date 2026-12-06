@@ -33,9 +33,17 @@ def repository(tmp_path: Path) -> tuple[Path, str]:
     return repo, git(repo, "rev-parse", "HEAD")
 
 
-def claim(store: LocalJobStore, target: int, *, attempt: str | None = None):
+def claim(store: LocalJobStore, target: int, *, attempt: str | None = None, specification_pair_identity: str = ""):
     attempt = attempt or f"attempt-{target}"
-    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", target, attempt, "codex", f"prompt-{target}")
+    offer = LocalJobOffer(
+        LocalJobKind.ISSUE_IMPLEMENTATION,
+        "owner/repo",
+        target,
+        attempt,
+        "codex",
+        f"prompt-{target}",
+        specification_pair_identity=specification_pair_identity,
+    )
     identity = IssueAttemptIdentity("owner", "repo", target, attempt)
     guard = IssueDispatchGuard(store.path.with_name(f"dispatch-{target}-{attempt}.sqlite3"))
     dispatch = guard.reserve(identity, CandidateHandoff("codex", "local"))

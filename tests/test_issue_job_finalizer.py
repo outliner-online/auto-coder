@@ -13,6 +13,7 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
 
 from .test_issue_job_workspace import claim, git, repository
 
@@ -35,7 +36,12 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, number)
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+        "owner/specifications",
+    )
+    acquired = claim(store, number, attempt="0", specification_pair_identity=specification_pair_identity(pair))
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
     assert slots.reserve_new(ImplementationOwner("issue", number))
 
@@ -50,12 +56,51 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
         return "ACTION_SUMMARY: implemented exact result"
 
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, "main", f"issue-{number}"), edit)
+    SpecificationPairStore().bind(number, "0", pair)
     return source, remote, store, slots, checkpoint
+
+
+@pytest.mark.parametrize("pair_state", ["missing", "conflicting"])
+def test_publication_defers_when_recorded_specification_pair_is_unavailable(tmp_path: Path, monkeypatch, _use_real_commands, pair_state: str) -> None:
+    _source, remote, store, slots, checkpoint = _completed_job(tmp_path, 52)
+    binding_store = SpecificationPairStore()
+    binding_store.path.unlink()
+    if pair_state == "conflicting":
+        binding_store.bind(
+            52,
+            "0",
+            ResolvedSpecificationPair(
+                ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+                ResolvedRepositoryIdentity("owner/replacement-specifications", 3, "next"),
+                "owner/replacement-specifications",
+            ),
+        )
+    monkeypatch.setattr(finalizer_module, "git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("publication must not commit")))
+    monkeypatch.setattr(finalizer_module, "git_push", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("publication must not push")))
+    finalizer = IssueJobFinalizer(
+        LocalJobStore(store.path),
+        slots,
+        lambda *_args: (_ for _ in ()).throw(AssertionError("publication must not look up a PR")),
+        lambda *_args: (_ for _ in ()).throw(AssertionError("publication must not create a PR")),
+    )
+
+    # Exercise the production restart sweep rather than calling the individual
+    # finalizer directly: resumed publication must re-read the durable pair too.
+    results = finalizer.resume_all("owner/repo")
+
+    assert len(results) == 1
+    result = results[0]
+    assert result.disposition == "pending"
+    assert f"recorded specification repository pair {'is missing' if pair_state == 'missing' else 'conflicts'}" in result.diagnostic
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit") is None
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "push") is None
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr") is None
+    assert subprocess.run(["git", "--git-dir", str(remote), "show-ref", "--verify", "refs/heads/issue-52"], capture_output=True).returncode != 0
 
 
 def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp_path: Path, _use_real_commands) -> None:
     source, remote, store, slots, checkpoint = _completed_job(tmp_path, 46, tracked_ignored=True)
-    existing = {"number": 93, "head": {"ref": checkpoint.work_branch}, "body": "Closes #46"}
+    existing = {"number": 93, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #46"}
     result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
 
     assert result.disposition == "published", result.diagnostic
@@ -63,6 +108,30 @@ def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp
     assert git(remote, "show", "issue-46:value.txt") == "implemented"
     assert ".auto-coder/runtime.txt" not in git(remote, "ls-tree", "-r", "--name-only", "issue-46").splitlines()
     assert (source / ".auto-coder" / "context.md").read_text() == "tracked context\n"
+
+
+@pytest.mark.parametrize(("base_branch", "expected"), [("main", "published"), ("release", "pending")])
+def test_restart_readback_requires_recorded_implementation_base(tmp_path: Path, _use_real_commands, base_branch: str, expected: str) -> None:
+    """Recovered same-head PRs remain attributable only to the admitted base."""
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 50)
+    existing = {
+        "number": 95,
+        "head": {"ref": checkpoint.work_branch},
+        "base": {"ref": base_branch},
+        "body": "Closes #50",
+    }
+
+    result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+
+    assert result.disposition == expected
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 50))
+    if base_branch == "main":
+        assert owner.implementation_prs == (95,)
+        assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").evidence == "95"  # type: ignore[union-attr]
+    else:
+        assert "conflicts with recorded implementation target" in result.diagnostic
+        assert owner.implementation_prs == ()
+        assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "association") is None
 
 
 def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path, _use_real_commands) -> None:
@@ -76,7 +145,7 @@ def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path,
     def create(record, _summary: str) -> None:
         nonlocal creates
         creates += 1
-        observed[record.work_branch] = {"number": 91, "head": {"ref": record.work_branch}, "body": f"Closes #{record.target_number}"}
+        observed[record.work_branch] = {"number": 91, "head": {"ref": record.work_branch}, "base": {"ref": record.implementation_target_branch}, "body": f"Closes #{record.target_number}"}
         raise TimeoutError("response lost after remote creation")
 
     finalizer = IssueJobFinalizer(store, slots, lookup, create)
@@ -141,6 +210,7 @@ def test_unfinished_publication_reopens_stores_without_repeating_push(tmp_path: 
         observed[record.work_branch] = {
             "number": 94,
             "head": {"ref": record.work_branch},
+            "base": {"ref": record.implementation_target_branch},
             "body": f"Closes #{record.target_number}",
         }
 
@@ -337,7 +407,7 @@ def test_restart_recovers_commit_created_before_its_checkpoint(tmp_path: Path, m
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 44)
     git(checkpoint.workspace, "add", "-A")
     git(checkpoint.workspace, "commit", "-m", "controller commit before crash")
-    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "body": "Closes #44"}
+    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #44"}
     monkeypatch.setattr("auto_coder.issue_job_finalizer.git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not recommit")))
 
     result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
@@ -398,7 +468,7 @@ def test_unknown_pr_creation_is_reconciled_without_second_create(tmp_path: Path,
     first = IssueJobFinalizer(store, slots, lambda *_: None, create).finalize(checkpoint.job_id)
     reopened = LocalJobStore(store.path)
     second = IssueJobFinalizer(reopened, slots, lambda *_: None, create).finalize(checkpoint.job_id)
-    closed = {"number": 93, "head": {"ref": checkpoint.work_branch}, "body": "Closes #47", "state": "closed"}
+    closed = {"number": 93, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #47", "state": "closed"}
     recovered = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: closed, create).finalize(checkpoint.job_id)
 
     assert first.disposition == second.disposition == "pending"
@@ -419,7 +489,7 @@ def test_pre_create_lookup_outage_does_not_permanently_fence_creation(tmp_path: 
 
     def lookup(_repository: str, _branch: str):
         if created:
-            return {"number": 94, "head": {"ref": checkpoint.work_branch}, "body": "Closes #48"}
+            return {"number": 94, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #48"}
         return None
 
     def create(*_args) -> None:
@@ -464,7 +534,7 @@ def test_post_checkpoint_generated_cache_does_not_enter_publication(tmp_path: Pa
     generated = checkpoint.workspace / "node_modules" / "runtime.txt"
     generated.parent.mkdir()
     generated.write_text("unconfirmed generated output\n")
-    existing = {"number": 94, "head": {"ref": checkpoint.work_branch}, "body": "Closes #48"}
+    existing = {"number": 94, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #48"}
 
     result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
 

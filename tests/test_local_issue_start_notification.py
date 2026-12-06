@@ -10,6 +10,8 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from auto_coder.attempt_manager import extract_attempt_number
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.backend_manager import BackendManager
@@ -94,7 +96,15 @@ def _offer(store: LocalJobStore, tmp_path: Path, *, number: int, attempt: str) -
     identity = IssueAttemptIdentity("owner", "repo", number, attempt)
     assert guard.reserve(identity, CandidateHandoff("local-alias", "local")).admitted
     offered = store.offer_issue(
-        LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", number, attempt, "local-alias", f"implement issue {number}"),
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            number,
+            attempt,
+            "local-alias",
+            f"implement issue {number}",
+            implementation_target_branch="main",
+        ),
         identity,
         guard,
     )
@@ -462,6 +472,7 @@ def test_notification_state_failures_are_diagnostic_and_preserve_uncertainty(tmp
         notification_logger.remove(sink)
 
 
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return(tmp_path: Path, monkeypatch) -> None:
     """REQ-001/008: the supported no-handoff route reaches the same boundary."""
     monkeypatch.setenv("HOME", str(tmp_path))

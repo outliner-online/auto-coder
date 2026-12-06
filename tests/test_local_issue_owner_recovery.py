@@ -13,19 +13,25 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 
+from .specification_repository_fakes import bind_specification_pair
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_issue_job_workspace import git, repository
 
 
 @pytest.fixture
-def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
+def retained_result(tmp_path: Path, monkeypatch, _use_real_commands, admitted_specification_repository_pair):
     monkeypatch.setenv("HOME", str(tmp_path))
     git(tmp_path, "config", "--global", "user.email", "test@example.com")
     git(tmp_path, "config", "--global", "user.name", "Test")
     snapshot = {"number": 61, "title": "Retained implementation", "state": "open", "body": "## Objective\nUpdate the value.\n\n## Requirements\nREQ-001: Update value.txt.", "labels": []}
     github = MagicMock()
     github.get_issue_dispatch_snapshot_strict.return_value = snapshot
-    github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {"number": 77, "head": {"ref": branch}, "body": "Closes #61"}
+    github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {
+        "number": 77,
+        "head": {"ref": branch},
+        "base": {"ref": "main"},
+        "body": "Closes #61",
+    }
     engine = AutomationEngine(github, AutomationConfig())
     monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_: None)
     generation = engine._compute_implementation_generation("owner/repo", snapshot, None)
@@ -45,6 +51,7 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
     offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 61, "attempt-61", "codex", "implement", execution), identity, guard)
     assert offered is not None
+    bind_specification_pair("owner/repo", 61, "attempt-61")
     claim = store.claim(offered.job_id)
     assert claim is not None
 

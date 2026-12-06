@@ -31,15 +31,18 @@ from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublica
 from auto_coder.runtime_locks import ensure_lock_directory, file_lock
 from auto_coder.workspace_ownership import MARKER, verify_ownership
 
+from .specification_repository_fakes import bind_specification_pair
 from .test_issue_job_finalizer import _completed_job, claim, git, repository
 from .test_pr_repair_finalizer import completed_job as completed_pr_job
 from .test_pr_repair_finalizer import observer
 from .test_pr_repair_finalizer import repository as pr_repository
 
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
+
 
 def _published(tmp_path: Path, number: int = 2583):
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, number)
-    existing = {"number": 91, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
+    existing = {"number": 91, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": f"Closes #{number}"}
     finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, finalizer
@@ -56,6 +59,7 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
     guard = IssueDispatchGuard(tmp_path / f"dispatch-{owner}-{name}.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
     assert store.offer_issue(offer, identity, guard) is not None
+    bind_specification_pair(repository_name, number, attempt)
     acquired = store.claim(offer.job_id)
     assert acquired is not None and acquired.acquired
     slots = ImplementationSlotRepository(repository_name, 1, tmp_path / f"slots-{owner}-{name}.json", tmp_path / f"retired-{owner}-{name}.json")
@@ -72,7 +76,12 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
         IssueJobSource(repository_name, source, "main", f"issue-{number}"),
         edit,
     )
-    existing = {"number": number + 1000, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
+    existing = {
+        "number": number + 1000,
+        "head": {"ref": checkpoint.work_branch},
+        "base": {"ref": "main"},
+        "body": f"Closes #{number}",
+    }
     result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
     assert result.disposition == "published"
     return checkpoint
@@ -383,6 +392,7 @@ def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = Fals
     source, _head = repository(tmp_path)
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
     acquired = claim(store, number)
+    bind_specification_pair("owner/repo", number, "0")
     with store._connect() as connection:
         connection.execute("UPDATE local_jobs SET runner_owner='executor' WHERE job_id=?", (acquired.record.job_id,))
     record = store.get(acquired.record.job_id)
@@ -412,7 +422,7 @@ def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = Fals
     artifact = store.persist_result_artifact(acquired, InvocationOutcome.COMPLETED, checkpoint.result_reference, executor_token="executor")
     assert artifact is not None
     assert store.record_result(acquired, InvocationOutcome.COMPLETED, artifact.artifact_id, executor_token="executor")
-    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "body": f"Closes #{number}"}
+    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": f"Closes #{number}"}
     finalizer = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None)
     assert finalizer.finalize(checkpoint.job_id).disposition == "published"
     return store, checkpoint, process
@@ -767,7 +777,7 @@ def test_every_cleanup_decision_is_logged_once_with_exact_context(tmp_path: Path
 
 def test_issue_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_path: Path, _use_real_commands) -> None:
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 2701)
-    existing = {"number": 101, "head": {"ref": checkpoint.work_branch}, "body": "Closes #2701"}
+    existing = {"number": 101, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #2701"}
     stale_store = LocalJobStore(store.path)
     initial_read = ThreadEvent()
     resume = ThreadEvent()
