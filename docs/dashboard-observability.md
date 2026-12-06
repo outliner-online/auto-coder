@@ -4613,6 +4613,19 @@ need no new success state. Run `bash scripts/test.sh --ci-tests-only
 tests/test_ci_cancelled_timeout_evidence.py tests/test_ci_repair_feedback.py`
 for exact evidence, refusal races and native continuation/durable-journal proof.
 
+## Dependabot compatibility-repair participation
+
+An actual Dependabot PR adopted for compatibility repair emits
+`pr.dependabot-repair-participation` only after its repository/PR-scoped route
+record is durably committed. The event includes the repository, initiating head
+and admission reason; `completed` means participation was recorded, not that a
+repair ran or succeeded. Subsequent capacity waits, durable repair acceptance,
+publication and current-head CI continue to use the existing
+`pr.implementation-admission`, `pr.repair-delegation` and effect-receipt stages,
+so the generic detail projection does not infer completion from adoption.
+Storage tests in `tests/test_dependabot_repair_participation.py` cover durable
+reopen, idempotent contention, and malformed-state deferral.
+
 ### Pre-dispatch worker access failure reconciliation
 
 The Supervisor's `startup_access_failed` outcome precedes worker-management and

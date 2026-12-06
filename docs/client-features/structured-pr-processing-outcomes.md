@@ -51,13 +51,23 @@ continue blocking admission pending independently authorized lifecycle settlemen
 and a later reevaluation. This change neither polls providers nor guesses that
 stored sessions are stale.
 
-This does not enable breaking-dependency repairs. Current dependency-bot policy
-skips CI fixes and conflict resolution even when both dependency configuration
-flags are false. Enabling compatibility implementation requires a separate policy
-change with durable repair authority; a red check alone does not establish that
-the dependency update introduced the failure. Slotless admission is covered through
-the real engine, CI aggregation and merge-operation path with controlled GitHub
-wire responses in `tests/test_dependabot_slotless_admission.py`.
+An actual `dependabot[bot]` PR with an authoritative current terminal CI failure
+may instead be adopted into ordinary compatibility repair when automatic repair
+is enabled. Adoption is stored before feature-capacity reservation, is scoped to
+the repository and PR, and survives restarts and later heads. Participating PRs
+use ordinary capacity, durable local jobs, exact-head publication, review and
+thread gates; they retain their real bot authorship. An unreadable participation
+store defers routing rather than silently restoring the dependency-only shortcut.
+The initial red CI fact authorizes diagnosis, not an assertion that the dependency
+update caused the failure.
+
+Healthy, never-adopted Dependabot updates remain on the slotless path even when
+ordinary feature capacity is full. `IGNORE_DEPENDABOT_PRS` takes precedence and
+does not create a participation record; Renovate and other authors keep their
+existing policy. Participation, capacity waiting, durable-job acceptance and
+publication continue to use their existing structured stages and effect receipts;
+`pr.dependabot-repair-participation` records only durable route adoption, never a
+successful repair or merge.
 
 Codex Cloud pull requests whose authoritative remote head is the shared
 ``work`` branch are rejected at the common merge/review boundary before CI,
