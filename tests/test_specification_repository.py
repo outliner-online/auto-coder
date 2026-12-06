@@ -344,7 +344,12 @@ def test_production_admission_defers_when_implementation_repository_name_is_reus
     )
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
-    dispatch = MagicMock(return_value=MagicMock())
+    observed = []
+
+    def dispatch(_composition, request):
+        observed.append(request.specification_pair)
+        return MagicMock()
+
     monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
     client = RepositoryClient()
 
@@ -375,7 +380,9 @@ def test_production_admission_defers_when_implementation_repository_name_is_reus
 
     assert reused_name.result.outcome.value == "deferred"
     assert "implementation repository identity conflicts" in reused_name.result.diagnostic
-    assert dispatch.call_count == 1
+    assert len(observed) == 1
+    assert observed[0].implementation.repository_id == 1
+    assert observed[0].specification.canonical_name == "owner/specs"
 
 
 def test_production_retry_with_missing_record_defers_without_rebinding_current_configuration(tmp_path: Path, monkeypatch) -> None:
