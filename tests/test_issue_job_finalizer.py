@@ -16,6 +16,7 @@ from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationDefinite
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.issue_processor import _create_pr_for_issue
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrPurpose
 
 from .test_issue_job_workspace import claim, git, repository
@@ -667,6 +668,59 @@ def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
     owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 151))
     assert owner.implementation_prs == (196,)
     assert store.get(checkpoint.job_id).state is LocalJobState.SETTLED  # type: ignore[union-attr]
+
+
+def test_production_publisher_lookup_failure_blocks_create_and_remains_retryable(
+    tmp_path: Path,
+    monkeypatch,
+    _use_real_commands,
+) -> None:
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 153)
+    observed = None
+    api = Mock()
+    lookup_api = Mock()
+    lookup_api.pulls.list.side_effect = [RuntimeError("branch lookup unavailable"), []]
+    github = GitHubClient("token")
+    monkeypatch.setattr("auto_coder.util.gh_cache.get_ghapi_client", lambda *_args, **_kwargs: lookup_api)
+    monkeypatch.setattr(github, "configured_controller_app_id", lambda *_args: None)
+    monkeypatch.setattr(github, "api_for", lambda *_args, **_kwargs: api)
+    monkeypatch.setattr(github, "get_pr_closing_issues", lambda *_args: [153])
+    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_kwargs: "")
+    monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
+
+    def accepted(_owner, _repo, *, title, body, head, base):
+        nonlocal observed
+        observed = _pr_snapshot(198, head, 153, base=base)
+        observed["body"] = body
+        return {"number": 198, "html_url": "https://github.com/owner/repo/pull/198"}
+
+    api.pulls.create.side_effect = accepted
+
+    def publisher(record, summary):
+        return _create_pr_for_issue(
+            record.repository,
+            {"number": record.target_number, "title": "Issue", "body": ""},
+            record.work_branch,
+            "main",
+            summary,
+            github,
+            AutomationConfig(),
+            return_publication_evidence=True,
+            publication_attempt=record.job_id,
+        )
+
+    first = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+
+    assert first.disposition == "pending"
+    assert "definitely unsent" in first.diagnostic
+    api.pulls.create.assert_not_called()
+
+    replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
+
+    assert replay.disposition == "published", replay.diagnostic
+    assert replay.pr_number == 198
+    api.pulls.create.assert_called_once()
+    assert lookup_api.pulls.list.call_count == 2
 
 
 def test_accepted_create_receipt_reconciles_after_lookup_outage_without_duplicate_create(tmp_path: Path, _use_real_commands) -> None:

@@ -46,6 +46,9 @@ The publisher marks the provider create-call entry explicitly: setup failures
 before that boundary are definitely unsent and remain retryable, while only a
 failure after entry can become an indeterminate outcome eligible for
 reconciliation.
+The publisher uses a strict branch lookup before that entry. A lookup failure
+blocks creation as a definitely-unsent attempt and remains retryable; only an
+authoritative empty lookup can permit the provider create call.
 For local work, the resolved pair is retained with the accepted durable job and
 is read from that job again during normal finalization and startup replay. The
 runtime never reconstructs or guesses the pair after a restart.

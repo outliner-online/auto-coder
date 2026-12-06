@@ -1228,7 +1228,14 @@ def _create_pr_for_issue(
             owner, repo = repo_name.split("/")
 
             # Check if PR already exists
-            existing_pr = github_client.find_pr_by_head_branch(repo_name, work_branch)
+            # Publication must distinguish an authoritative absence from an
+            # unavailable lookup.  The compatibility lookup intentionally
+            # collapses read failures to ``None`` for observational callers,
+            # which would incorrectly authorize a create at this boundary.
+            if isinstance(github_client, GitHubClient):
+                existing_pr = github_client.find_pr_by_head_branch_strict(repo_name, work_branch)
+            else:
+                existing_pr = github_client.find_pr_by_head_branch(repo_name, work_branch)
             if existing_pr:
                 pr_number = existing_pr["number"]
                 if implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), int(pr_number)):
