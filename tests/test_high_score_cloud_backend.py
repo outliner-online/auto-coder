@@ -314,6 +314,52 @@ class TestDifficultIssueHandling:
         assert result.actions == ["High score cloud action"]
 
     @patch("auto_coder.automation_engine.LabelManager")
+    def test_difficult_issue_production_route_defers_before_unconfigured_local_fallback(self, mock_label_manager, tmp_path, monkeypatch):
+        """The engine route preserves pair admission when cloud configuration is absent."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        mock_ctx = MagicMock()
+        mock_ctx.__bool__.return_value = True
+        mock_label_manager.return_value.__enter__.return_value = mock_ctx
+
+        issue_body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior."
+        mock_github = MagicMock()
+        mock_github.get_item_type_strict.return_value = "issue"
+        mock_github.get_issue_dispatch_snapshot_strict.return_value = {
+            "number": 102,
+            "body": issue_body,
+            "labels": [{"name": "implementation-ready"}, {"name": "difficult"}],
+        }
+        mock_github.get_all_sub_issues.return_value = []
+
+        config = AutomationConfig()
+        engine = AutomationEngine(mock_github, config)
+        candidate = Candidate(
+            type="issue",
+            priority=100,
+            data={
+                "body": issue_body,
+                "number": 102,
+                "title": "Difficult problem without cloud configuration",
+                "labels": [{"name": "difficult"}],
+            },
+        )
+        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+
+        with (
+            patch("auto_coder.llm_backend_config.get_llm_config", return_value=LLMBackendConfiguration()),
+            patch("auto_coder.cli_helpers.create_high_score_cloud_backend_manager", return_value=None),
+            patch("auto_coder.cli_helpers.create_high_score_backend_manager", return_value=None),
+            patch("auto_coder.issue_processor._take_issue_actions") as take_actions,
+        ):
+            result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
+
+        assert result.success is False
+        assert result.error is not None
+        assert "specification repository is not configured" in result.error
+        assert result.actions == ["Deferred issue #102: specification repository is not configured"]
+        take_actions.assert_not_called()
+
+    @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
     @patch("auto_coder.automation_engine.AutomationEngine._take_issue_actions")
     def test_automation_engine_routes_difficult_issue_to_high_score_cloud_even_when_jules_mode_is_false(self, mock_take_actions, mock_high_score_cloud, mock_label_manager):

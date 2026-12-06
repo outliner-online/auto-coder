@@ -87,8 +87,12 @@ def test_publication_defers_when_recorded_specification_pair_is_unavailable(tmp_
         lambda *_args: (_ for _ in ()).throw(AssertionError("publication must not create a PR")),
     )
 
-    result = finalizer.finalize(checkpoint.job_id)
+    # Exercise the production restart sweep rather than calling the individual
+    # finalizer directly: resumed publication must re-read the durable pair too.
+    results = finalizer.resume_all("owner/repo")
 
+    assert len(results) == 1
+    result = results[0]
     assert result.disposition == "pending"
     assert f"recorded specification repository pair {'is missing' if pair_state == 'missing' else 'conflicts'}" in result.diagnostic
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit") is None
