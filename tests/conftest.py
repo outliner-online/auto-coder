@@ -19,9 +19,87 @@ _src_path = _repo_root / "src"
 if str(_src_path) not in sys.path:
     sys.path.insert(0, str(_src_path))
 
+from auto_coder.local_job_handoff import LocalJobKind, LocalJobStore
+from auto_coder.specification_repository import (
+    PairResolution,
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 from src.auto_coder.automation_engine import AutomationEngine
 from src.auto_coder.backend_manager import LLMBackendManager, get_llm_backend_manager
 from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
+
+
+@pytest.fixture
+def admitted_specification_repository_pair(monkeypatch, request, tmp_path):
+    """Give tests of later Issue lifecycle stages an already verified pair.
+
+    These tests are not repository-admission tests, but their production paths
+    now correctly cross that prerequisite. Tests carrying the explicit marker
+    exercise unavailable admission instead and therefore retain the real
+    adapter.
+    """
+    if request.node.get_closest_marker("unconfigured_specification_repository") or request.node.get_closest_marker("real_specification_repository_admission"):
+        return
+
+    binding_db = tmp_path / "specification_repository_bindings.sqlite3"
+    monkeypatch.setattr(
+        "auto_coder.specification_repository.default_binding_db_path",
+        lambda: binding_db,
+    )
+
+    def admit(
+        _self,
+        *,
+        implementation_repository,
+        implementation_branch,
+        issue_number,
+        attempt_id,
+        specification_repository,
+        specification_branch=None,
+        configuration_conflict=None,
+        configured_ownership=(),
+        require_recorded_pair=False,
+    ):
+        del specification_repository, configuration_conflict, configured_ownership, require_recorded_pair
+        pair = ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity(implementation_repository, 1, implementation_branch),
+            ResolvedRepositoryIdentity("owner/specifications", 2, specification_branch or "main"),
+            "owner/specifications",
+        )
+        return PairResolution(pair=SpecificationPairStore().bind(issue_number, attempt_id, pair))
+
+    monkeypatch.setattr("auto_coder.specification_repository.SpecificationRepositoryAdmission.admit", admit)
+
+    original_offer_issue = LocalJobStore.offer_issue
+
+    def offer_issue_with_admitted_pair(self, offer, identity, guard):
+        """Model the production offer's exact-pair handoff in lifecycle tests."""
+        if offer.kind is LocalJobKind.ISSUE_IMPLEMENTATION and not offer.specification_pair_identity:
+            pair = SpecificationPairStore().bind(
+                offer.target_number,
+                offer.upstream_attempt,
+                ResolvedSpecificationPair(
+                    ResolvedRepositoryIdentity(offer.repository, 1, offer.implementation_target_branch),
+                    ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+                    "owner/specifications",
+                ),
+            )
+            pair_identity = specification_pair_identity(pair)
+            accepted = original_offer_issue(self, offer, identity, guard)
+            if accepted is None:
+                return None
+            with self._connect() as connection:
+                connection.execute(
+                    "UPDATE local_jobs SET specification_pair_identity=? WHERE job_id=?",
+                    (pair_identity, accepted.job_id),
+                )
+            return self.get(accepted.job_id)
+        return original_offer_issue(self, offer, identity, guard)
+
+    monkeypatch.setattr(LocalJobStore, "offer_issue", offer_issue_with_admitted_pair)
 
 
 def pytest_runtest_logreport(report):

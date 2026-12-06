@@ -105,6 +105,7 @@ def test_claude_stale_retry_replay_preserves_newer_accepted_pointer(tmp_path, mo
         ("codex-cloud", "_process_issue_codex_cloud_mode"),
     ],
 )
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_cloud_selectors_forward_owned_authority_and_named_alias(selector, backend_type, adapter, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     authority = owned_authority()

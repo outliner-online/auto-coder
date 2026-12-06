@@ -84,6 +84,10 @@ class AutomationConfig:
     REPORTS_DIR: str = "reports"
     TEST_SCRIPT_PATH: str = "scripts/test.sh"
     repo_name: Optional[str] = None
+    SPECIFICATION_REPOSITORY: Optional[str] = None
+    SPECIFICATION_TARGET_BRANCH: Optional[str] = None
+    SPECIFICATION_REPOSITORY_CONFLICT: Optional[str] = None
+    SPECIFICATION_REPOSITORY_ASSIGNMENTS: tuple[tuple[str, str], ...] = ()
     jules_mode: Optional[bool] = None
     CI_CANCELLATION_RECOVERY: "tuple[RecoveryPolicy, ...]" = ()
     VALIDATION_RUNNER_PROFILES: "tuple[ValidationRunnerProfile, ...] | None" = None
@@ -257,6 +261,10 @@ class AutomationConfig:
             get_max_concurrent_implementations_from_config,
             get_pr_allowlist_from_config,
             get_pr_repair_max_failed_corrections,
+            get_specification_repository_assignments_from_config,
+            get_specification_repository_conflict_from_config,
+            get_specification_repository_from_config,
+            get_specification_target_branch_from_config,
             get_validation_concurrency_from_config,
             get_validation_runner_profiles_from_config,
             get_verification_probe_configuration_from_config,
@@ -264,6 +272,10 @@ class AutomationConfig:
 
         effective_repo = repo_name if repo_name is not None else get_active_repo_name()
         object.__setattr__(self, "repo_name", effective_repo)
+        object.__setattr__(self, "SPECIFICATION_REPOSITORY", get_specification_repository_from_config(repo_name=effective_repo))
+        object.__setattr__(self, "SPECIFICATION_TARGET_BRANCH", get_specification_target_branch_from_config(repo_name=effective_repo))
+        object.__setattr__(self, "SPECIFICATION_REPOSITORY_CONFLICT", get_specification_repository_conflict_from_config(repo_name=effective_repo))
+        object.__setattr__(self, "SPECIFICATION_REPOSITORY_ASSIGNMENTS", get_specification_repository_assignments_from_config())
         object.__setattr__(self, "CI_CANCELLATION_RECOVERY", get_ci_cancellation_recovery_from_config(repo_name=effective_repo))
         try:
             profiles = get_validation_runner_profiles_from_config(repo_name=effective_repo)

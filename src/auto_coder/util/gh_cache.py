@@ -1199,6 +1199,15 @@ class GitHubClient:
             logger.error(f"Failed to get repository {repo_name}: {e}")
             raise
 
+    def get_repository_branch(self, repo_name: str, branch_name: str) -> Any:
+        """Read branch metadata from the named repository without guessing."""
+        try:
+            owner, repo = repo_name.split("/", 1)
+            return get_ghapi_client(self.token).repos.get_branch(owner, repo, branch_name)
+        except Exception as e:
+            logger.error(f"Failed to get branch {repo_name}:{branch_name}: {e}")
+            raise
+
     @retry_with_backoff()
     def get_open_entities_strict(self, repo_name: str) -> OpenGitHubEntities:
         """Enumerate every currently open Issue and PR without cached evidence.

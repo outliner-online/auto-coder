@@ -523,6 +523,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         increment.assert_not_called()
         cloud_runs.assert_not_called()
 
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_codex_transport_outage_defers_issue_without_consuming_attempt(self):
         """A subprocess-originated outage remains retryable across the Issue boundary."""
         from auto_coder.codex_client import CodexClient

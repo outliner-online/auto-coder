@@ -28,7 +28,7 @@ from tests.test_issue_job_finalizer import test_unfinished_publication_reopens_s
 from tests.test_local_issue_owner_recovery import retained_result
 from tests.test_pr_lifecycle_contract import test_settled_local_job_waits_for_independent_validation_at_green_ci as _independent_pr_gates
 
-pytestmark = pytest.mark.issue_lifecycle_contract
+pytestmark = [pytest.mark.issue_lifecycle_contract, pytest.mark.usefixtures("admitted_specification_repository_pair")]
 
 
 # Aliases intentionally retain the original fixture signatures and execute the
