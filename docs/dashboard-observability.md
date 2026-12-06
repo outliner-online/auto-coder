@@ -1,5 +1,12 @@
 # Dashboard observability verification
 
+Observation-sized adversarial-review progress is durable controller input but
+does not add a dashboard event or change the existing
+`pr.adversarial-validation` outcome. Accepted facts are projected into the next
+ordinary review across provider-session changes; requirement coverage, findings,
+effective verdicts, and merge events remain the observable authorities. Focused
+codec/store coverage lives in `tests/test_requirement_observation_progress.py`.
+
 Mixed ordinary reviews can bind their resolved-root repair to a completed exact
 publisher receipt without changing publication or rendering. The existing
 `pr.repair-delegation` stage still exposes `handoff`, `wait_reason`, canonical

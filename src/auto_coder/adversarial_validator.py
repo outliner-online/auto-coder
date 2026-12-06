@@ -43,7 +43,7 @@ from .prompt_loader import render_prompt
 from .requirement_contract import build_normative_issue_manifest, is_explicit_test_deliverable
 from .review_capture import validation_evidence
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
-from .reviewer_session_registry import RecoveredFileEvidence, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
+from .reviewer_session_registry import RecoveredFileEvidence, RequirementObservation, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
 from .security_utils import redact_string
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient, PartialPRChangedFilesError
@@ -450,6 +450,266 @@ class RequirementCoverageEntry:
     evidence: str = ""
 
 
+def _observation_identity(requirement_id: str, scope: str) -> str:
+    """Derive an identity from the obligation boundary, not reviewer wording."""
+    normalized_scope = " ".join(scope.casefold().split())
+    digest = hashlib.sha256(f"{requirement_id}\0{normalized_scope}".encode()).hexdigest()[:20]
+    return f"obs_{digest}"
+
+
+def _observation_evidence_origin_identity(observation: RequirementObservation) -> str:
+    """Identify one retained execution independently of its display source."""
+    components = (
+        observation.requirement_id,
+        observation.observation_id,
+        observation.evidence_outcome or observation.outcome,
+        observation.evidence_source,
+        observation.evidence,
+        observation.observed_head_sha,
+        observation.observed_base_sha,
+        observation.validation_snapshot,
+        observation.requirement_manifest_identity,
+    )
+    digest = hashlib.sha256("\0".join(components).encode()).hexdigest()[:20]
+    return f"evidence_{digest}"
+
+
+def _ensure_evidence_origin_identity(observation: RequirementObservation) -> str:
+    if not observation.evidence_origin_id:
+        observation.evidence_origin_id = _observation_evidence_origin_identity(observation)
+    return observation.evidence_origin_id
+
+
+def _retained_evidence_matches(
+    observation: RequirementObservation,
+    matches: Sequence[RequirementObservation],
+) -> list[RequirementObservation]:
+    if not observation.reuses_prior_evidence:
+        return []
+    for entry in matches:
+        _ensure_evidence_origin_identity(entry)
+    if observation.evidence_origin_id:
+        return [entry for entry in matches if entry.evidence_origin_id == observation.evidence_origin_id]
+    return [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
+
+
+def _historical_evidence_outcome(observation: RequirementObservation, matches: Sequence[RequirementObservation]) -> str:
+    """Return the outcome established by the selected historical execution."""
+    if observation.evidence_outcome:
+        return observation.evidence_outcome
+    if observation.reuses_prior_evidence and observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}:
+        closed_outcomes = {
+            entry.evidence_outcome or entry.outcome
+            for entry in matches
+            if entry.evidence_origin_id == observation.evidence_origin_id
+            and entry.evidence == observation.evidence
+            and entry.evidence_source == observation.evidence_source
+            and entry.observed_head_sha == observation.observed_head_sha
+            and entry.observed_base_sha == observation.observed_base_sha
+            and entry.validation_snapshot == observation.validation_snapshot
+            and entry.requirement_manifest_identity == observation.requirement_manifest_identity
+            and (entry.evidence_outcome or entry.outcome) in {"ESTABLISHED", "VIOLATED"}
+        }
+        if len(closed_outcomes) == 1:
+            return next(iter(closed_outcomes))
+    return observation.outcome
+
+
+def _distinct_retained_evidence_facts(observations: Sequence[RequirementObservation]) -> set[tuple[str, ...]]:
+    """Distinguish facts even when a legacy origin identifier collides."""
+    return {
+        (
+            _historical_evidence_outcome(entry, observations),
+            entry.evidence,
+            entry.evidence_source,
+            entry.observed_head_sha,
+            entry.observed_base_sha,
+            entry.validation_snapshot,
+            entry.requirement_manifest_identity,
+        )
+        for entry in observations
+    }
+
+
+def _bind_requirement_observations(
+    observations: Sequence[RequirementObservation],
+    requirements: Sequence[IssueRequirement],
+    retained_observations: Sequence[RequirementObservation] = (),
+    *,
+    head_sha: str,
+    base_sha: str,
+    validation_snapshot: str,
+    manifest_identity: str,
+    provenance: str,
+) -> Optional[str]:
+    """Bind model evidence to controller inputs or return its admission error."""
+    manifest = {entry.requirement_id: entry.text for entry in requirements}
+    retained_by_identity: dict[tuple[str, str], list[RequirementObservation]] = {}
+    for entry in retained_observations:
+        retained_by_identity.setdefault((entry.requirement_id, entry.observation_id), []).append(entry)
+    admitted_identities: set[tuple[str, str]] = set()
+    for observation in observations:
+        authoritative_text = manifest.get(observation.requirement_id)
+        if authoritative_text is None:
+            return f"unknown observation requirement {observation.requirement_id}"
+        if observation.requirement_text != authoritative_text:
+            return f"observation {observation.observation_id} does not quote its authoritative requirement text exactly"
+        scope_anchor = observation.scope_anchor or observation.scope
+        observation.scope_anchor = scope_anchor
+        derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
+        matches = retained_by_identity.get((observation.requirement_id, observation.observation_id), [])
+        evidence_matches = _retained_evidence_matches(observation, matches)
+        if len(_distinct_retained_evidence_facts(evidence_matches)) > 1:
+            return f"observation {observation.observation_id} has ambiguous evidence origin"
+        retained: Optional[RequirementObservation]
+        if evidence_matches:
+            historical_outcome = _historical_evidence_outcome(evidence_matches[0], evidence_matches)
+            retained = next((entry for entry in evidence_matches if entry.outcome == historical_outcome), evidence_matches[0])
+        else:
+            retained = matches[-1] if matches else None
+        if retained is not None and observation.scope != retained.scope:
+            retained_anchor = retained.scope_anchor or retained.scope
+            if scope_anchor == retained_anchor:
+                # A provider cannot establish semantic equivalence merely by
+                # copying another boundary's controller-owned anchor. Keep the
+                # retained identity, but leave changed canonical wording
+                # undecided. An ordinary paraphrase belongs in
+                # scope_description while scope remains canonical.
+                submitted_scope = observation.scope
+                observation.scope_description = observation.scope_description or observation.scope
+                observation.scope = retained.scope
+                observation.outcome = "UNDECIDED"
+                observation.remaining_question = f"Does submitted scope '{submitted_scope}' denote the retained boundary " f"'{retained.scope}'?"
+                observation.limiting_condition = "The submitted canonical scope changed without controller-owned boundary correspondence."
+            else:
+                # The submitted retained ID belongs to another canonical
+                # boundary. Admit the sibling under its own scope-derived ID.
+                derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
+                observation.observation_id = derived_identity
+                matches = retained_by_identity.get((observation.requirement_id, derived_identity), [])
+                evidence_matches = _retained_evidence_matches(observation, matches)
+                if len(_distinct_retained_evidence_facts(evidence_matches)) > 1:
+                    return f"observation {observation.observation_id} has ambiguous evidence origin"
+                if evidence_matches:
+                    historical_outcome = _historical_evidence_outcome(evidence_matches[0], evidence_matches)
+                    retained = next((entry for entry in evidence_matches if entry.outcome == historical_outcome), evidence_matches[0])
+                else:
+                    retained = matches[-1] if matches else None
+        if observation.observation_id != derived_identity and retained is None:
+            return f"observation {observation.observation_id} is neither scope-derived nor a retained identity for {observation.requirement_id}"
+        if observation.reuses_prior_evidence and not evidence_matches:
+            return f"observation {observation.observation_id} does not identify retained evidence to carry forward"
+        admitted_identity = (observation.requirement_id, observation.observation_id)
+        if admitted_identity in admitted_identities:
+            return f"observation {observation.observation_id} resolves to a duplicate canonical boundary"
+        admitted_identities.add(admitted_identity)
+        if retained is not None:
+            retained_anchor = retained.scope_anchor or retained.scope
+            if scope_anchor != retained_anchor:
+                return f"observation {observation.observation_id} does not preserve its retained scope anchor"
+            if observation.scope != retained.scope:
+                return f"observation {observation.observation_id} does not preserve its retained canonical scope"
+            reuses_evidence = observation.reuses_prior_evidence
+            current_assessment_open = observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
+            if reuses_evidence:
+                # Carry-forward reassesses applicability; it does not rewrite
+                # what the selected historical execution actually established.
+                submitted_evidence = observation.evidence
+                submitted_evidence_source = observation.evidence_source
+                observation.evidence = retained.evidence
+                observation.evidence_source = retained.evidence_source
+                observation.evidence_outcome = _historical_evidence_outcome(retained, evidence_matches)
+                if current_assessment_open:
+                    observation.assessment_evidence = submitted_evidence
+                    observation.assessment_evidence_source = submitted_evidence_source
+                if not current_assessment_open:
+                    observation.outcome = observation.evidence_outcome
+                    observation.remaining_question = retained.remaining_question
+                    observation.limiting_condition = retained.limiting_condition
+            inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
+            if reuses_evidence and inputs_changed:
+                if observation.outcome == "ESTABLISHED" and not observation.carry_forward_basis:
+                    return f"observation {observation.observation_id} requires a current carry-forward basis"
+                observation.observed_head_sha = retained.observed_head_sha
+                observation.observed_base_sha = retained.observed_base_sha
+                observation.validation_snapshot = retained.validation_snapshot
+                observation.requirement_manifest_identity = retained.requirement_manifest_identity
+            else:
+                observation.observed_head_sha = head_sha
+                observation.observed_base_sha = base_sha
+                observation.validation_snapshot = validation_snapshot
+                observation.requirement_manifest_identity = manifest_identity
+            if reuses_evidence:
+                observation.evidence_origin_id = _ensure_evidence_origin_identity(retained)
+        else:
+            observation.observed_head_sha = head_sha
+            observation.observed_base_sha = base_sha
+            observation.validation_snapshot = validation_snapshot
+            observation.requirement_manifest_identity = manifest_identity
+        if not observation.reuses_prior_evidence:
+            observation.evidence_outcome = observation.outcome
+            observation.evidence_origin_id = _observation_evidence_origin_identity(observation)
+        observation.assessment_head_sha = head_sha
+        observation.assessment_base_sha = base_sha
+        observation.assessment_validation_snapshot = validation_snapshot
+        observation.assessment_requirement_manifest_identity = manifest_identity
+        observation.provenance = provenance
+    return None
+
+
+def _merge_requirement_observations(*groups: Sequence[RequirementObservation]) -> List[RequirementObservation]:
+    """Union independently sourced facts without last-writer-wins replacement."""
+    merged: List[RequirementObservation] = []
+    seen: set[tuple[tuple[str, object], ...]] = set()
+    for group in groups:
+        for observation in group:
+            # An identical delivery is idempotent, but evidence from another base,
+            # validation input, or contract revision is historical evidence rather
+            # than a duplicate even when the reviewer used identical prose.
+            identity = asdict(observation)
+            # Provider transport is audit provenance, not evidence identity: the
+            # same admitted result replayed through a new conversation remains
+            # one observation.
+            identity.pop("provenance")
+            key = tuple(identity.items())
+            if key not in seen:
+                seen.add(key)
+                merged.append(observation)
+    return merged
+
+
+def _conflicting_current_observation_requirements(
+    observations: Sequence[RequirementObservation],
+    retained_observations: Sequence[RequirementObservation],
+    *,
+    head_sha: str,
+    base_sha: str,
+    validation_snapshot: str,
+    manifest_identity: str,
+) -> set[str]:
+    """Return requirements with opposing facts for one current boundary."""
+
+    def current_key(observation: RequirementObservation) -> tuple[str, str, str, str, str, str]:
+        return (
+            observation.requirement_id,
+            observation.observation_id,
+            observation.assessment_head_sha,
+            observation.assessment_base_sha,
+            observation.assessment_validation_snapshot,
+            observation.assessment_requirement_manifest_identity,
+        )
+
+    current_target = (head_sha, base_sha, validation_snapshot, manifest_identity)
+    outcomes: dict[tuple[str, str, str, str, str, str], set[str]] = {}
+    for observation in [*retained_observations, *observations]:
+        if observation.outcome not in {"ESTABLISHED", "VIOLATED"}:
+            continue
+        key = current_key(observation)
+        if key[2:] == current_target:
+            outcomes.setdefault(key, set()).add(observation.outcome)
+    return {key[0] for key, scoped_outcomes in outcomes.items() if scoped_outcomes == {"ESTABLISHED", "VIOLATED"}}
+
+
 @dataclass
 class EvidenceRecoveryEntry:
     """Independent attempt to recover initially absent validator evidence."""
@@ -547,6 +807,7 @@ class AdversarialValidationResult:
     diagnostic_category: Optional[str] = None
     diagnostic_reason: Optional[str] = None
     requirement_coverage: List[RequirementCoverageEntry] = field(default_factory=list)
+    requirement_observations: List[RequirementObservation] = field(default_factory=list)
     evidence_recovery: List[EvidenceRecoveryEntry] = field(default_factory=list)
     decision_critical_evidence_gaps: List[DecisionCriticalEvidenceGap] = field(default_factory=list)
     specification_gaps: List[SpecificationGap] = field(default_factory=list)
@@ -2049,6 +2310,65 @@ def parse_adversarial_validation_response(
                         )
                     )
 
+                raw_observations = parsed.get("requirement_observations", [])
+                if not isinstance(raw_observations, list):
+                    return _parse_error(raw_response, "schema_error", "Malformed requirement observations", "requirement_observations must be a list")
+                requirement_observations: List[RequirementObservation] = []
+                seen_observation_ids: set[str] = set()
+                valid_observation_outcomes = {"ESTABLISHED", "PARTIAL", "UNINSPECTED", "UNDECIDED", "VIOLATED"}
+                for item in raw_observations:
+                    if not isinstance(item, dict):
+                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "requirement observation entries must be objects")
+                    requirement_id = str(item.get("requirement_id", "")).strip()
+                    requirement_text = str(item.get("requirement_text", "")).strip()
+                    scope = str(item.get("scope", "")).strip()
+                    scope_anchor = str(item.get("scope_anchor", "")).strip() or scope
+                    scope_description = str(item.get("scope_description", "")).strip()
+                    outcome = str(item.get("outcome", "")).strip().upper()
+                    evidence = str(item.get("evidence", "")).strip()
+                    evidence_source = str(item.get("evidence_source", "")).strip()
+                    evidence_origin_id = str(item.get("evidence_origin_id", "")).strip()
+                    remaining_question = str(item.get("remaining_question", "")).strip()
+                    limiting_condition = str(item.get("limiting_condition", "")).strip()
+                    carry_forward_basis = str(item.get("carry_forward_basis", "")).strip()
+                    reuses_prior_evidence = item.get("reuses_prior_evidence", False)
+                    supplied_id = str(item.get("observation_id", "")).strip()
+                    observation_id = supplied_id or _observation_identity(requirement_id, scope_anchor)
+                    if (
+                        not requirement_id
+                        or not requirement_text
+                        or not scope
+                        or outcome not in valid_observation_outcomes
+                        or (outcome != "UNINSPECTED" and (not evidence or not evidence_source))
+                        or (outcome in {"PARTIAL", "UNDECIDED"} and not remaining_question)
+                        or (supplied_id and re.fullmatch(r"obs_[0-9a-f]{20}", supplied_id) is None)
+                        or (evidence_origin_id and re.fullmatch(r"evidence_[0-9a-f]{20}", evidence_origin_id) is None)
+                        or (evidence_origin_id and not reuses_prior_evidence)
+                        or not isinstance(reuses_prior_evidence, bool)
+                    ):
+                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a valid new or retained stable identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
+                    if observation_id in seen_observation_ids:
+                        return _parse_error(raw_response, "schema_error", "Duplicate requirement observation", f"observation {observation_id} appears more than once")
+                    seen_observation_ids.add(observation_id)
+                    requirement_observations.append(
+                        RequirementObservation(
+                            observation_id=observation_id,
+                            requirement_id=requirement_id,
+                            requirement_text=requirement_text,
+                            scope=scope,
+                            scope_anchor=scope_anchor,
+                            scope_description=scope_description,
+                            outcome=outcome,
+                            evidence=evidence,
+                            evidence_source=evidence_source,
+                            evidence_origin_id=evidence_origin_id,
+                            remaining_question=remaining_question,
+                            limiting_condition=limiting_condition,
+                            reuses_prior_evidence=reuses_prior_evidence,
+                            carry_forward_basis=carry_forward_basis,
+                        )
+                    )
+
                 raw_recovery = parsed.get("evidence_recovery", [])
                 if not isinstance(raw_recovery, list) or len(raw_recovery) > ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET:
                     return _parse_error(raw_response, "schema_error", "Malformed evidence recovery report", f"evidence_recovery must contain at most {ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET} entries")
@@ -2296,6 +2616,7 @@ def parse_adversarial_validation_response(
                     dynamic_check_requested=dynamic_check,
                     verification_probe=probe,
                     requirement_coverage=requirement_coverage,
+                    requirement_observations=requirement_observations,
                     evidence_recovery=evidence_recovery,
                     decision_critical_evidence_gaps=decision_gaps,
                     specification_gaps=specification_gaps,
@@ -4429,6 +4750,10 @@ def run_adversarial_validation(
             "(Unverified path metadata unavailable)",
         )
     registry = session_registry or ReviewerSessionRegistry()
+    retained_observations = _merge_requirement_observations(*(session.requirement_observations for session in registry.sessions_for_pr(repo_name, pr_number)))
+    for observation in retained_observations:
+        _ensure_evidence_origin_identity(observation)
+    retained_observation_projection = json.dumps([asdict(observation) for observation in retained_observations], indent=2, sort_keys=True) if retained_observations else "(No accepted observation-level evidence has been recorded for this PR.)"
 
     def manager_identity() -> tuple[str, str, str]:
         identity = backend_manager.get_current_backend_identity()
@@ -4526,6 +4851,7 @@ def run_adversarial_validation(
         claimed_review_threads=claimed_review_threads_section or "(No claimed-addressed review threads for this run.)",
         ordinary_requirement_ids=json.dumps([requirement.requirement_id for requirement in context.issue_requirements]),
         prior_test_oracle_gaps=prior_test_oracle_gaps,
+        prior_requirement_observations=retained_observation_projection,
         accepted_strong_findings=render_accepted_findings(accepted_projection),
         correction_references=json.dumps({"context_fingerprint": context.correction_reference_context.fingerprint, **asdict(context.correction_reference_context)}, indent=2) if context.correction_reference_context is not None else "null",
         ci_execution_evidence=current_ci_review_evidence(),
@@ -5258,6 +5584,42 @@ def run_adversarial_validation(
         validation_evidence.observe_coverage_check_end(terminal_check, result.result, result.diagnostic_category, result.diagnostic_reason)
     elif not result.is_exhausted:
         result = _apply_coverage_and_verdict_precedence(result, context)
+    observation_admission_error = _bind_requirement_observations(
+        result.requirement_observations,
+        context.issue_requirements,
+        retained_observations,
+        head_sha=head_sha,
+        base_sha=projection_target.base_sha,
+        validation_snapshot=context.validation_snapshot,
+        manifest_identity=context.requirement_manifest_identity,
+        provenance=reviewer_provenance,
+    )
+    if observation_admission_error is not None:
+        result.result = "ERROR"
+        result.diagnostic_category = "requirement_observation_admission_failed"
+        result.diagnostic_reason = observation_admission_error
+        result.requirement_observations = []
+    else:
+        conflicting_observation_requirements = _conflicting_current_observation_requirements(
+            result.requirement_observations,
+            retained_observations,
+            head_sha=head_sha,
+            base_sha=projection_target.base_sha,
+            validation_snapshot=context.validation_snapshot,
+            manifest_identity=context.requirement_manifest_identity,
+        )
+        if conflicting_observation_requirements:
+            conflicting_ids = ", ".join(sorted(conflicting_observation_requirements))
+            for coverage in result.requirement_coverage:
+                if coverage.requirement_id in conflicting_observation_requirements and coverage.status == "VERIFIED":
+                    coverage.status = "UNVERIFIED"
+                    coverage.evidence = f"Current scoped observations disagree; positive coverage requires reconciliation. Prior claim: {coverage.evidence}"
+            result.summary = f"{result.summary.rstrip()} Current scoped observations disagree for {conflicting_ids}; positive coverage remains undecided.".strip()
+            if result.result == "PASS":
+                result.result = "INCONCLUSIVE"
+            if result.result != "NEEDS_FIX":
+                result.diagnostic_category = "conflicting_current_requirement_observations"
+                result.diagnostic_reason = f"Opposing ESTABLISHED and VIOLATED observations describe the same current boundary for: {conflicting_ids}"
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
@@ -5269,9 +5631,10 @@ def run_adversarial_validation(
         persisted_session_id = provider_session_id if isinstance(provider_session_id, str) and provider_session_id else stored_session.session_id if stored_session else ""
     else:
         persisted_session_id = provider_session_id if isinstance(provider_session_id, str) and provider_session_id else ""
-    if used_backend and persisted_session_id:
+    if used_backend:
         incomplete_lifecycle_diagnostics = {"incomplete_evidence_coverage", "incomplete_requirement_coverage"}
         lifecycle_completed = result.result in {"PASS", "NEEDS_FIX", "NEEDS_TESTS"} and result.diagnostic_category not in incomplete_lifecycle_diagnostics
+        accepted_observations = result.requirement_observations if result.result in {"PASS", "NEEDS_FIX", "NEEDS_TESTS", "INCONCLUSIVE"} and not verification_terminal and not result.is_exhausted else []
         # A proven exact-thread closure is authoritative for that gap even
         # when an unrelated gate (for example change provenance) keeps the
         # overall verdict inconclusive. Persist the semantic transition before
@@ -5304,6 +5667,7 @@ def run_adversarial_validation(
             evidence_head_sha=head_sha,
             evidence_validation_snapshot=context.validation_snapshot,
             recovered_file_evidence=_build_recovery_ledger(result, effective_stored_session, context, head_sha),
+            requirement_observations=_merge_requirement_observations(retained_observations, accepted_observations),
         )
         result.reviewer_session_checkpoint = checkpoint
         result.reviewer_session_registry = registry
