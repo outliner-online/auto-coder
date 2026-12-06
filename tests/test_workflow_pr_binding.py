@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -322,12 +323,22 @@ def test_reservation_replay_reclaims_same_attempt_after_binding_write_failure(tm
     monkeypatch.setattr(store, "_write", interrupt_binding_write)
     interrupted = _reserve(store, "send-1")
     assert interrupted.disposition is WorkflowBindingDisposition.UNAVAILABLE
+    orphan_claim = next(iter(json.loads(claims.read_text(encoding="utf-8"))["claims"].values()))
 
     reopened = WorkflowPrBindingRepository("owner/repo", path, claims)
     assert reopened.get_active(10, WorkflowPrPurpose.IMPLEMENTATION).disposition is WorkflowBindingDisposition.NOT_FOUND
     replay = _reserve(reopened, "send-1")
     assert replay.disposition is WorkflowBindingDisposition.RESERVED
     assert replay.binding is not None
+    recovered_claims = json.loads(claims.read_text(encoding="utf-8"))["claims"]
+    assert tuple(recovered_claims.values()) == (
+        {
+            "binding_id": replay.binding.binding_id,
+            "publication_attempt": "send-1",
+            "repository": "owner/repo",
+        },
+    )
+    assert replay.binding.binding_id != orphan_claim["binding_id"]
     assert _reserve(reopened, "send-1") == replay
     assert _reserve(reopened, "send-2").disposition is WorkflowBindingDisposition.CONFLICT
 
@@ -370,6 +381,7 @@ def test_retirement_replay_releases_claim_after_interrupted_claim_write(tmp_path
     replay = reopened.retire(first.binding.binding_id, superseded=True)
     assert replay.disposition is WorkflowBindingDisposition.CONFIRMED
     assert replay.binding == retained.binding
+    assert json.loads(claims.read_text(encoding="utf-8"))["claims"] == {}
 
     successor = _reserve(reopened, "second", successor_of=first.binding.binding_id)
     assert successor.disposition is WorkflowBindingDisposition.RESERVED
