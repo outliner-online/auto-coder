@@ -455,6 +455,7 @@ def test_startup_rediscovery_preserves_retained_retry_deadline(mock_client_type,
 
 
 @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_retained_state(mock_client_type, retained_result, tmp_path, monkeypatch):
     """REQ-006: exercise recovery ordering through the real engine entrypoint."""
     monkeypatch.setenv("HOME", str(tmp_path))

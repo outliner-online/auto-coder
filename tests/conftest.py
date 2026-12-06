@@ -32,7 +32,7 @@ from src.auto_coder.backend_manager import LLMBackendManager, get_llm_backend_ma
 from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def admitted_specification_repository_pair(monkeypatch, request, tmp_path):
     """Give tests of later Issue lifecycle stages an already verified pair.
 

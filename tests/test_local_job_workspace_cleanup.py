@@ -33,6 +33,8 @@ from auto_coder.workspace_ownership import MARKER, verify_ownership
 
 from .specification_repository_fakes import bind_specification_pair
 from .test_issue_job_finalizer import _completed_job, claim, git, repository
+
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
 from .test_pr_repair_finalizer import completed_job as completed_pr_job
 from .test_pr_repair_finalizer import observer
 from .test_pr_repair_finalizer import repository as pr_repository

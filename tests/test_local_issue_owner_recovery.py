@@ -19,7 +19,7 @@ from .test_issue_job_workspace import git, repository
 
 
 @pytest.fixture
-def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
+def retained_result(tmp_path: Path, monkeypatch, _use_real_commands, admitted_specification_repository_pair):
     monkeypatch.setenv("HOME", str(tmp_path))
     git(tmp_path, "config", "--global", "user.email", "test@example.com")
     git(tmp_path, "config", "--global", "user.name", "Test")

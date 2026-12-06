@@ -51,6 +51,7 @@ from .test_issue_job_workspace import git, repository
         "unrelated_notification_other_repository",
     ],
 )
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, monkeypatch, _use_real_commands, _use_real_sleep, behavior):
     fresh_source = behavior in {"stale_main", "retry_latest_main"}
     attempt = "retry-new-attempt" if behavior == "retry_latest_main" else "0"

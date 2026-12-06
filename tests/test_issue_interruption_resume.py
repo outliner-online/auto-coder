@@ -60,6 +60,7 @@ def _crash_controller(source: Path, root: Path) -> None:
 
 
 @pytest.mark.parametrize("interruption", ["timeout", "repeated-timeout", "quota", "controller-crash"])
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
 def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, monkeypatch, _use_real_commands, _use_real_sleep, interruption):
     source = _repository(tmp_path)
     git(source, "branch", "-M", "main")
