@@ -41,7 +41,12 @@ the current assessment stays undecided with its correspondence question even
 when the historical execution itself was established.
 Likewise, a current `PARTIAL`, `UNINSPECTED`, or `UNDECIDED` applicability
 assessment keeps its current question and limiting condition; historical
-positive evidence does not close unknown impact on new inputs.
+positive evidence does not close unknown impact on new inputs. In that case the
+historical execution keeps its original `evidence` and `evidence_source`, while
+the partial current inspection is retained separately as `assessment_evidence`
+and `assessment_evidence_source`. An exact `evidence_origin_id` selects the
+historical execution even when the current partial evidence has a different
+source, so neither layer is discarded or attributed to the other's inputs.
 
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery

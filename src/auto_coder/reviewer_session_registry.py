@@ -37,6 +37,8 @@ class RequirementObservation:
     assessment_base_sha: str = ""
     assessment_validation_snapshot: str = ""
     assessment_requirement_manifest_identity: str = ""
+    assessment_evidence: str = ""
+    assessment_evidence_source: str = ""
 
 
 @dataclass

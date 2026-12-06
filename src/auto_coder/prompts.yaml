@@ -974,6 +974,9 @@ pr:
     return the current observation with a concrete carry_forward_basis explaining
     why those dependencies are unaffected, set reuses_prior_evidence to true,
     and copy the exact retained evidence_origin_id for the execution being reused.
+    When current applicability remains PARTIAL, UNINSPECTED, or UNDECIDED, put
+    any evidence from the current inspection in evidence and evidence_source;
+    the controller retains it separately from the selected historical execution.
     A fresh execution sets it to false even when it has the same test path or
     source label. For a retained identity, copy scope and scope_anchor exactly;
     put harmless current wording in scope_description. Otherwise leave that scope PARTIAL,

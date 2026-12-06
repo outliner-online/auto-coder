@@ -485,12 +485,11 @@ def _retained_evidence_matches(
 ) -> list[RequirementObservation]:
     if not observation.reuses_prior_evidence:
         return []
-    candidates = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
-    for entry in candidates:
+    for entry in matches:
         _ensure_evidence_origin_identity(entry)
     if observation.evidence_origin_id:
-        return [entry for entry in candidates if entry.evidence_origin_id == observation.evidence_origin_id]
-    return candidates
+        return [entry for entry in matches if entry.evidence_origin_id == observation.evidence_origin_id]
+    return [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
 
 
 def _bind_requirement_observations(
@@ -569,7 +568,13 @@ def _bind_requirement_observations(
             if reuses_evidence:
                 # Carry-forward reassesses applicability; it does not rewrite
                 # what the selected historical execution actually established.
+                submitted_evidence = observation.evidence
+                submitted_evidence_source = observation.evidence_source
                 observation.evidence = retained.evidence
+                observation.evidence_source = retained.evidence_source
+                if current_assessment_open:
+                    observation.assessment_evidence = submitted_evidence
+                    observation.assessment_evidence_source = submitted_evidence_source
                 if not current_assessment_open:
                     observation.outcome = retained.outcome
                     observation.remaining_question = retained.remaining_question

@@ -392,6 +392,8 @@ def test_ordinary_review_keeps_current_impact_uncertainty_when_reusing_establish
         "observation_id": retained.observation_id,
         "evidence_origin_id": retained.evidence_origin_id,
         "outcome": "UNDECIDED",
+        "evidence": "head B inspection reached the publication enqueue boundary",
+        "evidence_source": "trace/head-b-publication-ordering",
         "remaining_question": "Does the head B ordering change affect publication recovery?",
         "limiting_condition": "shared ordering impact was not established",
         "reuses_prior_evidence": True,
@@ -420,6 +422,9 @@ def test_ordinary_review_keeps_current_impact_uncertainty_when_reusing_establish
     assert assessed.remaining_question == uncertain["remaining_question"]
     assert assessed.limiting_condition == uncertain["limiting_condition"]
     assert assessed.evidence == retained.evidence
+    assert assessed.evidence_source == retained.evidence_source
+    assert assessed.assessment_evidence == uncertain["evidence"]
+    assert assessed.assessment_evidence_source == uncertain["evidence_source"]
     assert assessed.observed_head_sha == "head-a"
     assert assessed.assessment_head_sha == "head-b"
 
@@ -446,6 +451,10 @@ def test_ordinary_review_keeps_current_impact_uncertainty_when_reusing_establish
     assert uncertain["limiting_condition"] in prompt
     assert '"observed_head_sha": "head-a"' in prompt
     assert '"assessment_head_sha": "head-b"' in prompt
+    assert retained.evidence in prompt
+    assert retained.evidence_source in prompt
+    assert uncertain["evidence"] in prompt
+    assert uncertain["evidence_source"] in prompt
 
 
 def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_forward() -> None:
