@@ -210,6 +210,7 @@ class SpecificationRepositoryAdmission:
         specification_branch: Optional[str] = None,
         configuration_conflict: Optional[str] = None,
         configured_ownership: tuple[tuple[str, str], ...] = (),
+        require_recorded_pair: bool = False,
     ) -> PairResolution:
         """Recover or resolve and durably bind one managed work identity."""
         try:
@@ -218,6 +219,8 @@ class SpecificationRepositoryAdmission:
             return PairResolution(diagnostic=str(exc))
         if recorded is not None:
             return PairResolution(pair=recorded)
+        if require_recorded_pair:
+            return PairResolution(diagnostic=(f"recorded specification repository pair is missing for " f"{implementation_repository}#{issue_number}; active work cannot be retargeted"))
         if configuration_conflict:
             return PairResolution(diagnostic=configuration_conflict)
         canonical_conflict = resolve_configuration_ownership_conflict(self._github_client, configured_ownership)

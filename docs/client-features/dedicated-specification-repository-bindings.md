@@ -26,6 +26,10 @@ immutable pair, so later configuration or default-branch changes affect only new
 Issues. Ordinary independently admitted pull requests do not pass through this
 Issue-only binding gate.
 
+An authorized retry is existing work and therefore must recover its recorded pair.
+If that durable record is missing or conflicting, admission defers with a diagnostic;
+it never recreates the binding from current configuration.
+
 Repository ownership is checked after GitHub resolves configured names to canonical
 names and stable repository IDs. Consequently, two different configured aliases for
 the same specification repository cannot assign it to different implementation

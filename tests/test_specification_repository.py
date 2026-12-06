@@ -81,6 +81,7 @@ def test_retry_attempt_recovers_active_issue_pair_after_configuration_change(tmp
         attempt_id="1",
         specification_repository="other/specs",
         specification_branch="next",
+        require_recorded_pair=True,
     )
 
     assert retry == original
@@ -103,6 +104,7 @@ def test_retry_recovers_pair_when_repository_name_casing_changes(tmp_path: Path)
         issue_number=45,
         attempt_id="1",
         specification_repository=None,
+        require_recorded_pair=True,
     )
 
     assert recovered == original
@@ -227,6 +229,47 @@ def test_production_retry_entry_keeps_original_pair_across_attempt_id(tmp_path: 
     assert observed[1] == observed[0]
     assert observed[1].specification.canonical_name == "owner/specs"
     assert observed[1].specification.target_branch == "trunk"
+
+
+def test_production_retry_with_missing_record_defers_without_rebinding_current_configuration(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    config_path = config_home / "config.toml"
+    config_path.write_text('[repository."owner/app".specification]\nrepository = "owner/specs"\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    observed = []
+
+    def dispatch(_composition, request):
+        observed.append(request.specification_pair)
+        return MagicMock()
+
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+    _dispatch_issue_candidates("owner/app", {"number": 50}, AutomationConfig(repo_name="owner/app"), RepositoryClient(), ["codex"])
+    assert len(observed) == 1
+    binding_path = config_home / "specification_repository_bindings.sqlite3"
+    binding_path.unlink()
+    config_path.write_text(
+        '[repository."owner/app".specification]\nrepository = "other/specs"\ntarget_branch = "next"\n',
+        encoding="utf-8",
+    )
+    retry = ImplementationRetryRequest("request-missing", "owner/app", 50, "generation-1", "retry-missing", "owned", "execution-1")
+    monkeypatch.setattr("auto_coder.issue_processor._durable_retry_authority", lambda *_args: retry)
+
+    result = _dispatch_issue_candidates(
+        "owner/app",
+        {"number": 50},
+        AutomationConfig(repo_name="owner/app"),
+        RepositoryClient(),
+        ["codex"],
+        retry_authority=retry,
+    )
+
+    assert result.result.outcome.value == "deferred"
+    assert "recorded specification repository pair is missing" in result.result.diagnostic
+    assert len(observed) == 1
+    assert observed[0].specification.canonical_name == "owner/specs"
+    assert SpecificationPairStore(binding_path).read("owner/app", 50, "retry-missing") is None
 
 
 def test_configured_ordinary_entry_stops_before_dispatch_when_pair_unavailable(tmp_path: Path, monkeypatch) -> None:

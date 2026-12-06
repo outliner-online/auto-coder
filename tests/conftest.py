@@ -48,8 +48,9 @@ def admitted_specification_repository_pair(monkeypatch, request):
         specification_branch=None,
         configuration_conflict=None,
         configured_ownership=(),
+        require_recorded_pair=False,
     ):
-        del issue_number, attempt_id, specification_repository, configuration_conflict, configured_ownership
+        del issue_number, attempt_id, specification_repository, configuration_conflict, configured_ownership, require_recorded_pair
         return PairResolution(
             pair=ResolvedSpecificationPair(
                 ResolvedRepositoryIdentity(implementation_repository, 1, implementation_branch),
