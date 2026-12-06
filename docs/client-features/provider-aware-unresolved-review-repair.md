@@ -108,6 +108,17 @@ review/publication evidence remains the separate scope of #2753.
 
 ## Ordinary feedback while Codex CI is failing
 
+An independently actionable current reviewer App finding can also reach this
+normal canonical nonpass handoff while a stale-resolution rollback blocks merge.
+The separate repair-only intake requires the exact current native nonpassing
+review, retained ordinary source/canonical authority and complete eligible CI
+evidence. It excludes pending stale identities and native resolved threads,
+and disables checkpoints and reassessment. It does not use generic ordinary
+thread-comment delivery identities or paragraph matching. It always returns
+at the stale gate before any review effects. See
+[Stale Thread Rollback Authorization Refusal](stale-thread-rollback-authorization-refusal.md#independent-current-repair-while-rollback-remains-blocked)
+for the narrower admission contract and regressions.
+
 The failed-CI Codex route checks existing ordinary blocking unresolved threads
 before broad CI continuation. With the review-thread gate enabled, new feedback
 uses the existing ownership checks, native identities, durable reservations and

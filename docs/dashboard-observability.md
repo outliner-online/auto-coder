@@ -4823,3 +4823,25 @@ ordinary reopen/publication compensation retains its original recovery contract.
 The adapter negative controls and publication handoff test in
 `tests/test_review_thread_closure_receipt.py` verify this boundary alongside the
 existing production emission tests above.
+
+Independent current review repair under a stale blocker retains
+`pr.review-thread-gate` / `BLOCKED`. Its separate `pr.repair-delegation` event
+uses the normal `effect=adversarial-feedback-replay`,
+`phase=stale-blocked-review-intake`, evaluated `head_sha` and existing handoff
+facts (`review_disposition`, `handoff`, `wait_reason`, `blocker_ids`). A fresh
+confirmed handoff is `ACCEPTED_HANDOFF`; a retained confirmed handoff or evidence
+wait is `DEFERRED`. These delivery events never clear the preceding gate or the
+blocked processing outcome. Existing public fact projection and stage detail
+rendering already support these facts; no schema or UI migration is needed.
+
+The runnable producer/deduplication oracles are
+`tests/test_stale_blocked_canonical_repair.py`. They combine real normal ordinary
+publication and retained source/canonical authority with reopened refusal state
+and synthetic GitHub/provider transport. They check one current canonical
+handoff, normal accepted/uncertain generation suppression and no extra handoff
+when the stale gate later settles. Shared-prose/ambiguous native roots and
+missing normal authority produce no send. The stage assertions distinguish a
+new handoff from retained delivery and preserve the unconditional blocked gate.
+Existing `test_app_provider_no_blockers_crosses_real_pr_recovery_gate` verifies
+unaffected normal entry. These are controlled local regressions, not live-target
+or deployment evidence.

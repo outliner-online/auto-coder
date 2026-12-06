@@ -262,6 +262,7 @@ class Flow:
         thread_gate_enabled: Optional[bool] = None,
         settle_concurrent_work: Optional[Callable[[], None]] = None,
         on_review: Optional[Callable[[], None]] = None,
+        entry: Optional[Callable[[], Sequence[str]]] = None,
     ) -> Sequence[str]:
         mp = self.monkeypatch
         env = self.env
@@ -441,6 +442,8 @@ class Flow:
             for item in patches:
                 stack.enter_context(item)
             try:
+                if entry is not None:
+                    return entry()
                 if public_origin:
                     self.status = process_pull_request(client, config, REPO, self.pr_data(), force_adversarial_validation=force)
                     return self.status.actions_taken
