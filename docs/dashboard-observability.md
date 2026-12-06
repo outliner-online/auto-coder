@@ -1,5 +1,49 @@
 # Dashboard observability verification
 
+The integrated stale-gate and ordinary resolved-root routes retain separate
+admission and final-sender authority. The existing stale-rollback blocked stage
+remains blocked even when ordinary resolved-root evidence is current. The
+integration regressions in `tests/test_resolved_ordinary_repair_delivery.py`
+exercise that evidence with and without an unrelated native open sibling, then
+verify ordinary delivery only after the stale gate clears. Mixed sender inputs
+are refused before observations or effect admission. Run that file together with
+`tests/test_stale_blocked_canonical_repair.py` and
+`tests/test_gh_cache_pr_reviews.py`; the latter two retain bounded identity/read
+counts and the one shared REST normalizer. Native unknown resolved state stays
+non-authorizing. No additional event schema, merge/closure condition, renderer
+or processing origin is introduced by the integration.
+
+Exact current ordinary repair may retain a resolved historical root solely as
+its existing cloud transport identity. Production keeps `pr.repair-delegation`
+and adds `resolved_ordinary_root_count` to its existing handoff facts; the generic
+Decision Log detail renderer displays it with the canonical blocker IDs and
+handoff/wait outcome. This does not render closure or merge completion. Saved
+first delivery still emits `effect=adversarial-feedback-replay` and
+`additional_model_execution=false`. No processing origin or renderer change is
+required. `tests/test_resolved_ordinary_repair_delivery.py` enters the public PR
+coordinator with real persisted ordinary attempts, canonical ownership, App
+publication, REST review normalization and synthetic Codex Cloud/Claude Routine
+provider transport. It checks first delivery, replay
+facts through `TraceCollector` and `dashboard_detail.evidence_rows`, unrelated-root
+exclusion, accepted/uncertain deduplication and authority refusals without thread
+mutation or merge. Run
+`bash scripts/test.sh tests/test_resolved_ordinary_repair_delivery.py`.
+
+`test_resolved_repair_checks_actual_native_sender_callback` additionally drives
+the real Codex Cloud sender/owner fence and Claude Routine quota/CLI assignment
+boundary with synthetic transports. Mutation occurs inside the actual final
+callback, after the outer pending reservation: head/base refs, SHAs and
+repositories, open status, native supersession, root set and owner must all
+remain current. Native REST normalization is real and supersession remains
+visible despite a deliberately stale caching-adapter control. Refusal emits the
+existing repair-delegation wait with association evidence unavailable;
+processing actions explain that it was definitely not sent. Only this
+invocation's reservation is removed.
+Successful and uncertain native controls verify receipt retention and no resend
+after restart. No stage/schema, renderer, merge or closure gate changes are
+introduced. Include `tests/test_claude_followup_admission.py` in the bounded run
+to check the unchanged ordinary Claude quota path.
+
 Adversarial native tests and temporary programs retain one metadata-only
 `verification_execution` receipt. Existing `pr.adversarial-validation` stage
 events now include explicit started/completed facts, actual exit status,
