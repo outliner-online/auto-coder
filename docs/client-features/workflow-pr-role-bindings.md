@@ -68,7 +68,10 @@ Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late
 observation of the older PR cannot reactivate it or displace the successor.
 Readers can resolve confirmed roles by PR or find the active binding for an
-Issue and purpose; unregistered external and dependency-update PRs have no
+implementation-repository-qualified Issue and purpose. Equal Issue numbers in
+different implementation repositories remain separately addressable, while an
+ambiguous unqualified lookup fails closed. Unregistered external and
+dependency-update PRs have no
 workflow role merely because their visible metadata mentions an Issue.
 Synchronous local publication uses the same ordering boundary: the raw publisher
 has no implementation-slot write authority, and the controller confirms an

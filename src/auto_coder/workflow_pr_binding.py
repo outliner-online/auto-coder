@@ -431,14 +431,31 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding lookup failed: {type(exc).__name__}")
 
-    def get_active(self, issue_number: int, purpose: WorkflowPrPurpose) -> WorkflowBindingResult:
+    def get_active(
+        self,
+        issue_number: int,
+        purpose: WorkflowPrPurpose,
+        *,
+        implementation_repository: Optional[str] = None,
+    ) -> WorkflowBindingResult:
+        """Read active ownership without collapsing repository-qualified Issues.
+
+        An omitted implementation repository remains useful for ledgers where
+        the Issue number is unambiguous. If equal numbers from multiple
+        implementation repositories are present, that unqualified read fails
+        closed while a qualified read selects only the requested work identity.
+        """
         try:
             raw_bindings = self._read()["bindings"]
             if not isinstance(raw_bindings, dict):
                 raise ValueError("invalid workflow PR bindings")
-            matches = [self._binding(raw) for raw in raw_bindings.values() if self._binding(raw).state in {"reserved", "confirmed"} and self._binding(raw).purpose == purpose.value and issue_number in self._binding(raw).members]
+            matches = [
+                binding
+                for raw in raw_bindings.values()
+                if (binding := self._binding(raw)).state in {"reserved", "confirmed"} and binding.purpose == purpose.value and issue_number in binding.members and (implementation_repository is None or binding.implementation_repository == implementation_repository)
+            ]
             if len(matches) > 1:
-                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="Issue has conflicting active bindings")
+                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="repository-qualified Issue has conflicting active bindings")
             if not matches:
                 return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND)
             return WorkflowBindingResult(WorkflowBindingDisposition(matches[0].state), matches[0])

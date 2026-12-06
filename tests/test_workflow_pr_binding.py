@@ -279,6 +279,38 @@ def test_specification_member_collision_is_global_across_pr_repositories(tmp_pat
     assert reopened.get_active(10, WorkflowPrPurpose.SPECIFICATION).binding == first.binding
 
 
+def test_active_lookup_keeps_equal_issue_numbers_in_different_implementation_repositories_distinct(tmp_path):
+    path = tmp_path / "bindings.json"
+    claims = tmp_path / "claims.json"
+    store = WorkflowPrBindingRepository("owner/spec", path, claims)
+
+    reservations = {}
+    for suffix in ("a", "b"):
+        implementation_repository = f"owner/product-{suffix}"
+        reservations[implementation_repository] = store.reserve(
+            target_branch="planning",
+            head_repository="owner/spec",
+            head_ref=f"spec-product-{suffix}-10",
+            purpose=WorkflowPrPurpose.SPECIFICATION,
+            members=(10,),
+            publication_attempt=f"spec-product-{suffix}-10",
+            implementation_repository=implementation_repository,
+            specification_repository="owner/spec",
+            specification_branch="planning",
+        )
+        assert reservations[implementation_repository].disposition is WorkflowBindingDisposition.RESERVED
+
+    reopened = WorkflowPrBindingRepository("owner/spec", path, claims)
+    assert reopened.get_active(10, WorkflowPrPurpose.SPECIFICATION).disposition is WorkflowBindingDisposition.CONFLICT
+    for implementation_repository, reservation in reservations.items():
+        qualified = reopened.get_active(
+            10,
+            WorkflowPrPurpose.SPECIFICATION,
+            implementation_repository=implementation_repository,
+        )
+        assert qualified.binding == reservation.binding
+
+
 def test_retired_binding_is_traceable_and_explicit_successor_can_replace_it(tmp_path):
     store = WorkflowPrBindingRepository("owner/repo", tmp_path / "bindings.json")
     first = _reserve(store, "first")
