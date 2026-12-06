@@ -425,6 +425,7 @@ def test_ordinary_review_keeps_current_impact_uncertainty_when_reusing_establish
     assert assessed.evidence_source == retained.evidence_source
     assert assessed.assessment_evidence == uncertain["evidence"]
     assert assessed.assessment_evidence_source == uncertain["evidence_source"]
+    assert assessed.evidence_outcome == "ESTABLISHED"
     assert assessed.observed_head_sha == "head-a"
     assert assessed.assessment_head_sha == "head-b"
 
@@ -455,6 +456,60 @@ def test_ordinary_review_keeps_current_impact_uncertainty_when_reusing_establish
     assert retained.evidence_source in prompt
     assert uncertain["evidence"] in prompt
     assert uncertain["evidence_source"] in prompt
+
+    reassessment = {
+        **established,
+        "observation_id": retained.observation_id,
+        "evidence_origin_id": retained.evidence_origin_id,
+        "reuses_prior_evidence": True,
+        "carry_forward_basis": "current inspection found no implementation, runtime, ordering, or evidence dependency change",
+    }
+    reassessment_manager = MagicMock()
+    reassessment_manager.get_current_backend_identity.return_value = ("reassessment", "codex", "strong")
+    reassessment_manager._last_session_id = "provider-d"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([reassessment], requirement.requirement_id)),
+    ):
+        reassessed = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=reassessment_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    carried = reassessed.requirement_observations[0]
+    assert reassessed.result == "PASS"
+    assert carried.outcome == "ESTABLISHED"
+    assert carried.evidence_outcome == "ESTABLISHED"
+    assert carried.evidence_origin_id == retained.evidence_origin_id
+    assert carried.observed_head_sha == "head-a"
+    assert carried.assessment_head_sha == "head-c"
+
+    history_manager = MagicMock()
+    history_manager.get_current_backend_identity.return_value = ("history", "codex", "strong")
+    history_manager._last_session_id = "provider-e"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-d"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([], requirement.requirement_id)) as history_invoke,
+    ):
+        run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-d"}, "base": {"sha": "base-d"}},
+            AutomationConfig(),
+            backend_manager=history_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    history_prompt = history_invoke.call_args.args[0]
+    assert uncertain["remaining_question"] in history_prompt
+    assert '"outcome": "UNDECIDED"' in history_prompt
+    assert '"evidence_outcome": "ESTABLISHED"' in history_prompt
 
 
 def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_forward() -> None:

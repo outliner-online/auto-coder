@@ -462,7 +462,7 @@ def _observation_evidence_origin_identity(observation: RequirementObservation) -
     components = (
         observation.requirement_id,
         observation.observation_id,
-        observation.outcome,
+        observation.evidence_outcome or observation.outcome,
         observation.evidence_source,
         observation.evidence,
         observation.observed_head_sha,
@@ -493,11 +493,33 @@ def _retained_evidence_matches(
     return [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
 
 
+def _historical_evidence_outcome(observation: RequirementObservation, matches: Sequence[RequirementObservation]) -> str:
+    """Return the outcome established by the selected historical execution."""
+    if observation.evidence_outcome:
+        return observation.evidence_outcome
+    if observation.reuses_prior_evidence and observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}:
+        closed_outcomes = {
+            entry.evidence_outcome or entry.outcome
+            for entry in matches
+            if entry.evidence_origin_id == observation.evidence_origin_id
+            and entry.evidence == observation.evidence
+            and entry.evidence_source == observation.evidence_source
+            and entry.observed_head_sha == observation.observed_head_sha
+            and entry.observed_base_sha == observation.observed_base_sha
+            and entry.validation_snapshot == observation.validation_snapshot
+            and entry.requirement_manifest_identity == observation.requirement_manifest_identity
+            and (entry.evidence_outcome or entry.outcome) in {"ESTABLISHED", "VIOLATED"}
+        }
+        if len(closed_outcomes) == 1:
+            return next(iter(closed_outcomes))
+    return observation.outcome
+
+
 def _distinct_retained_evidence_facts(observations: Sequence[RequirementObservation]) -> set[tuple[str, ...]]:
     """Distinguish facts even when a legacy origin identifier collides."""
     return {
         (
-            entry.outcome,
+            _historical_evidence_outcome(entry, observations),
             entry.evidence,
             entry.evidence_source,
             entry.observed_head_sha,
@@ -539,7 +561,12 @@ def _bind_requirement_observations(
         evidence_matches = _retained_evidence_matches(observation, matches)
         if len(_distinct_retained_evidence_facts(evidence_matches)) > 1:
             return f"observation {observation.observation_id} has ambiguous evidence origin"
-        retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
+        retained: Optional[RequirementObservation]
+        if evidence_matches:
+            historical_outcome = _historical_evidence_outcome(evidence_matches[0], evidence_matches)
+            retained = next((entry for entry in evidence_matches if entry.outcome == historical_outcome), evidence_matches[0])
+        else:
+            retained = matches[-1] if matches else None
         if retained is not None and observation.scope != retained.scope:
             retained_anchor = retained.scope_anchor or retained.scope
             if scope_anchor == retained_anchor:
@@ -563,7 +590,11 @@ def _bind_requirement_observations(
                 evidence_matches = _retained_evidence_matches(observation, matches)
                 if len(_distinct_retained_evidence_facts(evidence_matches)) > 1:
                     return f"observation {observation.observation_id} has ambiguous evidence origin"
-                retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
+                if evidence_matches:
+                    historical_outcome = _historical_evidence_outcome(evidence_matches[0], evidence_matches)
+                    retained = next((entry for entry in evidence_matches if entry.outcome == historical_outcome), evidence_matches[0])
+                else:
+                    retained = matches[-1] if matches else None
         if observation.observation_id != derived_identity and retained is None:
             return f"observation {observation.observation_id} is neither scope-derived nor a retained identity for {observation.requirement_id}"
         if observation.reuses_prior_evidence and not evidence_matches:
@@ -587,11 +618,12 @@ def _bind_requirement_observations(
                 submitted_evidence_source = observation.evidence_source
                 observation.evidence = retained.evidence
                 observation.evidence_source = retained.evidence_source
+                observation.evidence_outcome = _historical_evidence_outcome(retained, evidence_matches)
                 if current_assessment_open:
                     observation.assessment_evidence = submitted_evidence
                     observation.assessment_evidence_source = submitted_evidence_source
                 if not current_assessment_open:
-                    observation.outcome = retained.outcome
+                    observation.outcome = observation.evidence_outcome
                     observation.remaining_question = retained.remaining_question
                     observation.limiting_condition = retained.limiting_condition
             inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
@@ -615,6 +647,7 @@ def _bind_requirement_observations(
             observation.validation_snapshot = validation_snapshot
             observation.requirement_manifest_identity = manifest_identity
         if not observation.reuses_prior_evidence:
+            observation.evidence_outcome = observation.outcome
             observation.evidence_origin_id = _observation_evidence_origin_identity(observation)
         observation.assessment_head_sha = head_sha
         observation.assessment_base_sha = base_sha

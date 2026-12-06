@@ -47,7 +47,9 @@ assessment keeps its current question and limiting condition; historical
 positive evidence does not close unknown impact on new inputs. In that case the
 historical execution keeps its original `evidence` and `evidence_source`, while
 the partial current inspection is retained separately as `assessment_evidence`
-and `assessment_evidence_source`. An exact `evidence_origin_id` selects the
+and `assessment_evidence_source`. Its `evidence_outcome` continues to describe
+what the historical execution established even though `outcome` describes the
+open current assessment. An exact `evidence_origin_id` selects the
 historical execution even when the current partial evidence has a different
 source, so neither layer is discarded or attributed to the other's inputs.
 

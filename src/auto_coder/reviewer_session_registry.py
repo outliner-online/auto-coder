@@ -23,6 +23,7 @@ class RequirementObservation:
     outcome: str = "UNINSPECTED"
     evidence: str = ""
     evidence_source: str = ""
+    evidence_outcome: str = ""
     evidence_origin_id: str = ""
     remaining_question: str = ""
     limiting_condition: str = ""
