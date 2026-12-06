@@ -135,6 +135,160 @@ def test_rate_limited_head_check_resumes_after_restart_without_another_model(flo
     assert restored[0].facts["attempt_sequence"] == sequence
 
 
+def test_deferred_ordinary_result_cannot_capture_later_remediation_as_prevalidation(flow_env: Env, monkeypatch: pytest.MonkeyPatch, clock: list[float]) -> None:
+    from auto_coder import pr_processor
+
+    flow, endpoint = _flow(flow_env, monkeypatch, 9420, "NEEDS_FIX")
+    flow.provider_name = "codex-cloud"
+    deadline = clock[0] + 120
+    attempt_id, sequence = _first_deferred(flow, endpoint, deadline)
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    snapshots = pr_processor._load_review_validation_snapshots(path)
+    assert len(snapshots) == 1 and list(snapshots.values()) == [{}]
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    flow.activity = {"synthetic-existing-finding": "repair-completed-after-producing-review"}
+    endpoint.error = None
+    clock[0] = deadline + 1
+    actions = flow.run()
+    assert flow.model_calls == 1 and flow.handoffs == 1, list(actions)
+    assert [(attempt["id"], attempt["sequence"]) for attempt in _attempts(flow)] == [(attempt_id, sequence)]
+    # A first unresolved-root delivery remains authorized, but the resumed
+    # result must not manufacture a historical capture for later renewal.
+    assert pr_processor._load_review_validation_snapshots(path) == snapshots
+    assert len(flow.reviews) == 1 and flow.reviews[0]["event"] == "REQUEST_CHANGES"
+    flow.merge.assert_not_called()
+
+
+def test_prevalidation_completed_repair_survives_deferred_resolved_correction(flow_env: Env, monkeypatch: pytest.MonkeyPatch, clock: list[float]) -> None:
+    from auto_coder import pr_processor
+    from auto_coder.deferred_pr_validation import DeferredPRValidationStore
+    from tests.test_resolved_ordinary_repair_delivery import prepare_completed_generation
+
+    flow, fid, old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch)
+    original_token = flow.activity[fid]
+    endpoint = HeadEndpoint()
+    flow.client.get_pull_request_head_sha_strict = endpoint
+    deadline = clock[0] + 120
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+
+    def defer_after_capture():
+        # This callback runs inside the real ordinary backend invocation, before
+        # the authoritative acceptance head check can defer its returned result.
+        snapshots = pr_processor._load_review_validation_snapshots(path)
+        assert sum(snapshot.get(fid) == original_token for snapshot in snapshots.values()) == 1
+        flow.provider.completed_repairs[(flow.task_id, fid)] = "synthetic-later-completed-turn"
+        flow.activity = {fid: pr_processor._cloud_task_remediation_token(flow.provider, flow.task_id, fid)}
+        assert flow.activity[fid] != original_token
+        endpoint.error = _outage(flow, deadline)
+
+    actions = flow.run(public_origin=True, on_review=defer_after_capture)
+    assert flow.model_calls == 2 and flow.provider.requests == [(old_generation,)], list(actions)
+    assert flow.status.outcome is PRProcessingOutcome.DEFERRED, list(actions)
+    deferred = DeferredPRValidationStore(REPO).load(flow.pr)
+    assert deferred is not None and deferred.head_sha == flow.head
+    assert deferred.retry_not_before == deadline
+    report = pr_processor.format_adversarial_validation_comment(deferred.restore_result(), flow.head)
+    snapshots = pr_processor._load_review_validation_snapshots(path)
+    snapshot_id = pr_processor._adversarial_validation_snapshot_identity(report)
+    assert snapshots[snapshot_id] == {fid: original_token}
+    late_generation = pr_processor._adversarial_feedback_generation_identity(fid, flow.activity[fid], "")
+    assert late_generation != new_generation
+
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    endpoint.error = None
+    clock[0] = deadline + 1
+    with get_trace_collector().start_execution(REPO, "pr", flow.pr, "deferred-resolved-correction"):
+        resumed = flow.run(public_origin=True)
+    assert flow.model_calls == 2 and flow.provider.requests == [(old_generation,), (new_generation,)], list(resumed)
+    assert flow.retained().handoff == pr_processor.HANDOFF_DISPATCHED
+    assert (flow.retained().attempt_id, flow.retained().attempt_sequence) == (deferred.attempt_id, deferred.attempt_sequence)
+    assert pr_processor._load_review_validation_snapshots(path) == snapshots
+    receipts = pr_processor._load_delivered_review_feedback(path)
+    assert new_generation in receipts and late_generation not in receipts
+    assert DeferredPRValidationStore(REPO).load(flow.pr) is None
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=flow.pr)
+    assert any(event.stage_id == "pr.repair-delegation" and (event.facts or {}).get("handoff") == pr_processor.HANDOFF_DISPATCHED for event in trace.events)
+    flow.run(public_origin=True)
+    assert flow.model_calls == 2 and flow.provider.requests == [(old_generation,), (new_generation,)]
+    assert flow.thread_resolved
+    flow.merge.assert_not_called()
+    flow.client.resolve_review_thread.assert_not_called()
+    flow.client.unresolve_review_thread.assert_not_called()
+
+
+def test_snapshot_persistence_failure_stops_fresh_review_before_backend(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from auto_coder import pr_processor
+
+    flow, _endpoint = _flow(flow_env, monkeypatch, 9421, "NEEDS_FIX")
+    flow.provider_name = "codex-cloud"
+    with patch.object(pr_processor, "_record_review_validation_snapshot", side_effect=OSError("Synthetic snapshot storage unavailable")):
+        with get_trace_collector().start_execution(REPO, "pr", flow.pr, "snapshot-storage-refusal"):
+            actions = flow.run()
+    assert flow.model_calls == 0, list(actions)
+    _assert_no_effects(flow)
+    assert flow.status.outcome is PRProcessingOutcome.FAILED
+    assert "pre-validation remediation snapshot could not be persisted" in flow.status.error
+    trace = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=flow.pr)
+    assert any(event.stage_id == "pr.adversarial-validation" and event.outcome == Outcome.FAILED.value and (event.facts or {}).get("phase") == "remediation-snapshot" for event in trace.events)
+    assert len(_attempts(flow)) == 1 and _attempts(flow)[0]["status"] == "ERROR"
+    recovered = flow.run()
+    assert flow.model_calls == 1 and len(flow.reviews) == 1 and flow.handoffs == 1, list(recovered)
+
+
+@pytest.mark.parametrize("change", ["head", "newer_attempt"])
+def test_deferred_remediation_snapshot_cannot_leak_to_replacement_attempt(flow_env: Env, monkeypatch: pytest.MonkeyPatch, clock: list[float], change: str) -> None:
+    from auto_coder import pr_processor
+    from auto_coder.deferred_pr_validation import DeferredPRValidationStore
+    from tests.test_resolved_ordinary_repair_delivery import prepare_completed_generation
+
+    flow, fid, old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch)
+    endpoint = HeadEndpoint()
+    flow.client.get_pull_request_head_sha_strict = endpoint
+    deadline = clock[0] + 120
+    flow.run(public_origin=True, on_review=lambda: setattr(endpoint, "error", _outage(flow, deadline)))
+    deferred = DeferredPRValidationStore(REPO).load(flow.pr)
+    assert deferred is not None and flow.model_calls == 2
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    original_report = pr_processor.format_adversarial_validation_comment(deferred.restore_result(), deferred.head_sha)
+    original_id = pr_processor._adversarial_validation_snapshot_identity(original_report)
+    original_snapshot = pr_processor._load_review_validation_snapshots(path)[original_id]
+    assert original_snapshot == {fid: flow.activity[fid]}
+
+    endpoint.error = None
+    clock[0] = deadline + 1
+    flow.env = flow.env.reconstructed()
+    if change == "head":
+        flow.head = flow.router.head_sha = "b" * 40
+    else:
+        newer = AdversarialValidationAttemptRepository(REPO).start(flow.pr, flow.head)
+    flow.activity = {}  # The replacement invocation observes no completed repair.
+    actions = flow.run(public_origin=True)
+    if change == "newer_attempt":
+        # The existing discussion-admission gate waits for the newer owner;
+        # it must neither reuse the superseded result nor copy its capture.
+        assert flow.model_calls == 2 and flow.provider.requests == [(old_generation,)], list(actions)
+        assert flow.status.outcome is PRProcessingOutcome.DEFERRED
+        newer_marker = f"<!-- auto-coder-adversarial-validation-attempt:v1:{newer.sequence}:{newer.attempt_id} -->"
+        snapshots = pr_processor._load_review_validation_snapshots(path)
+        assert pr_processor._adversarial_validation_snapshot_identity(newer_marker) not in snapshots
+        assert snapshots[original_id] == original_snapshot
+        assert new_generation not in pr_processor._load_delivered_review_feedback(path)
+        flow.merge.assert_not_called()
+        return
+    assert flow.model_calls == 3 and flow.provider.requests == [(old_generation,)], list(actions)
+    assert flow.retained().attempt_id != deferred.attempt_id and flow.retained().head_sha == flow.head
+    replacement_report = pr_processor.format_adversarial_validation_comment(flow.retained().ordinary_correction.restore(), flow.head)
+    replacement_id = pr_processor._adversarial_validation_snapshot_identity(replacement_report)
+    snapshots = pr_processor._load_review_validation_snapshots(path)
+    assert replacement_id != original_id
+    assert snapshots[original_id] == original_snapshot and snapshots[replacement_id] == {}
+    assert new_generation not in pr_processor._load_delivered_review_feedback(path)
+    assert flow.retained().handoff != pr_processor.HANDOFF_DISPATCHED
+    flow.merge.assert_not_called()
+
+
 def test_deferred_result_reason_and_deadline_reach_the_mounted_decision_log(flow_env: Env, monkeypatch: pytest.MonkeyPatch, clock: list[float]) -> None:
     flow, endpoint = _flow(flow_env, monkeypatch, 9402)
     deadline = clock[0] + 120

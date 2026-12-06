@@ -29,6 +29,48 @@ It never reopens the thread or renews accepted/uncertain delivery history. Missi
 ambiguous or stale evidence still waits; local execution is not authorized by
 this exception.
 
+An already delivered finding may receive a new resolved-root correction only
+when the producing attempt's persisted `validation_snapshots` entry contains a
+nonempty completed repair-turn token from the existing finding-correlated Codex
+owner observer. Capture is persisted immediately after registering the fresh
+attempt, before ordinary validation computation or any result deferral, keyed by
+the same exact sequence/attempt-ID marker used in the eventual report. The
+repository-scoped snapshot therefore survives every deferred path without being
+copied to another attempt or head. Failure to persist stops the backend and
+dependent effects. A delivery-time
+`validation_generations` association alone is not pre-validation provenance;
+missing historical capture cannot be backfilled with a replay-time observation.
+Deferred or reused ordinary results also cannot capture a new historical snapshot
+during resumption. They consume the original immutable entry even when the owner
+observer later changes. If a legacy producing invocation never persisted its capture,
+resolved-root renewal waits; first unresolved-root transport is unchanged.
+A new head, new review, generic task completion or unrelated owner action cannot
+authorize this renewal. The exact generation and current validation must both
+be undelivered. Earlier unknown reservations still suppress transport, including
+when they appear after intake and before the final sender callback. An accepted
+exact generation is never resent.
+
+For this authorized resolved-root route, a retained `DISPATCHED` checkpoint is
+read back through the normal exact-generation receipt reconciliation. This
+recovers earlier false duplicate checkpoints without clearing handoff state,
+receipts or pending reservations. It requires the same current ordinary/native
+authority; missing completion evidence or uncertain prior transport grants no
+recovery send.
+
+Coverage is evaluated for every selected root before either duplicate success or
+new transport. Current validation/exact generation receipts, unchanged settled
+unresolved-root duplicates, eligible new requests and ineligible roots remain
+distinct. An unresolved reservation for any selected finding takes precedence
+over terminal delivery claims, including when another selected root already has
+a receipt. Existing receipt reconciliation may settle a definitively confirmed
+prior request; it does not promote an old baseline receipt into new resolved-root
+validation authority. A batch with an unknown or ineligible member waits without
+sending an eligible subset. Processing actions report `selected`,
+`current_receipts`, `settled_duplicates`, `eligible`, `ineligible` and `unknown`
+counts; unknown counts may overlap the other categories. Exact accepted receipts
+remain intact even if their historical snapshot is unavailable, and no accepted
+generation is ever sent again.
+
 Resolved-root authority also travels through the providers' final native
 `final_authority_check`, rather than stopping at outer admission. It is checked
 inside the Codex tracked-owner fence and after Claude's quota observation just

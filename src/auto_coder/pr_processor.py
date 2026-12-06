@@ -6348,7 +6348,11 @@ def _dispatch_confirmed_effective_correction(
             retained = store.load(pr_number)
             if retained is None:
                 raise DecisionRetentionError("the effective correction has no retained producing decision")
-            if retained.handoff == HANDOFF_DISPATCHED and set(retained.blocker_ids) == set(blocker_ids):
+            # Resolved-root generations need exact receipt readback: older code
+            # could checkpoint DISPATCHED after suppressing a new generation.
+            # Do not clear the checkpoint or any transport history; the normal
+            # sender reconciles that history under the current authority.
+            if retained.handoff == HANDOFF_DISPATCHED and set(retained.blocker_ids) == set(blocker_ids) and not resolved_roots:
                 if repair_only_thread_ids is None:
                     _checkpoint_delivered_cloud_correction(repo_name, pr_data, github_client)
                 return CloudReviewRepairResult([f"The current corrective generation for PR #{pr_number} was already delivered; no duplicate request was sent"], delivered=repair_only_thread_ids is None, deferred=repair_only_thread_ids is not None), {
@@ -7599,7 +7603,27 @@ def _coordinate_pr_review(
                 runtime.active_attempt_id = attempt.attempt_id
                 runtime.decision_attempt_repository = attempt_repository
                 runtime.decision_attempt_sequence = attempt.sequence
-                codex_remediation_snapshot = _observe_codex_cloud_remediation_activity(repo_name, pr_data, github_client)
+                # A restored result cannot acquire pre-validation provenance
+                # from activity observed during its later replay. Only a fresh
+                # backend execution may capture a new snapshot for this attempt.
+                if retained_reuse is None and deferred_result is None:
+                    codex_remediation_snapshot = _observe_codex_cloud_remediation_activity(repo_name, pr_data, github_client)
+                    if codex_remediation_snapshot is not None:
+                        try:
+                            _record_review_validation_snapshot(
+                                _cloud_review_repair_state_path(repo_name),
+                                f"<!-- auto-coder-adversarial-validation-attempt:v1:{attempt.sequence}:{attempt.attempt_id} -->",
+                                codex_remediation_snapshot,
+                            )
+                        except (OSError, ValueError) as exc:
+                            reason = f"Adversarial validation blocked PR #{pr_number}: pre-validation remediation snapshot could not be persisted: {exc}"
+                            actions.append(reason)
+                            actions.record_disposition(ReviewDisposition.OPERATIONAL_FAILURE)
+                            _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.FAILED, {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "phase": "remediation-snapshot", "reason": reason})
+                            if processing_status is not None:
+                                processing_status.error = reason
+                                processing_status.outcome = PRProcessingOutcome.FAILED
+                            return actions
                 # REQ-001/REQ-002/REQ-004: one review_id covers every backend
                 # invocation (initial round, dynamic-check follow-up, session
                 # continuation) belonging to this one logical validation job.
@@ -8040,17 +8064,6 @@ def _coordinate_pr_review(
 
                     _enforce_unresolved_provenance_gate(val_result, claimed_review_threads, resolved_thread_ids)
 
-                    validation_report = format_adversarial_validation_comment(val_result, head_sha)
-                    if codex_remediation_snapshot is not None:
-                        try:
-                            _record_review_validation_snapshot(
-                                _cloud_review_repair_state_path(repo_name),
-                                validation_report,
-                                codex_remediation_snapshot,
-                            )
-                        except (OSError, ValueError) as exc:
-                            actions.append(f"Adversarial review publication blocked PR #{pr_number}: remediation-generation snapshot could not be persisted: {exc}")
-                            return actions
                     publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
                     if publication.policy_refusal is True:
                         # Nothing was transmitted (not a transport failure and not an
@@ -8075,7 +8088,6 @@ def _coordinate_pr_review(
                             return actions
                         effective_application = replacement
                         val_result = replacement.result
-                        validation_report = format_adversarial_validation_comment(val_result, head_sha)
                         publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
                         if publication.policy_refusal is True:
                             actions.append(f"Approval for PR #{pr_number} was refused again before transmission: {publication.reason}; the outstanding work is retained for the next processing run")
@@ -10682,7 +10694,7 @@ def _adversarial_validation_snapshot_identity(validation_report: str) -> str:
 
 
 def _record_review_validation_snapshot(state_path: Path, validation_report: str, snapshot: dict[str, str]) -> None:
-    """Durably freeze observed generations before validation publication."""
+    """Durably freeze observed generations under the fresh attempt before execution."""
     with _cloud_review_delivery_lock:
         snapshots = _load_review_validation_snapshots(state_path)
         snapshots.setdefault(_adversarial_validation_snapshot_identity(validation_report), snapshot)
@@ -12750,8 +12762,9 @@ def _deliver_adversarial_cloud_feedback(
     feedback_bodies = [(thread.comments[0].body, _review_feedback_identity(prefix, thread, 0)) for thread in matching_threads]
     if not feedback_bodies:
         return [f"Cannot identify actionable adversarial feedback for PR #{pr_number}; delivery was not attempted"]
+    resolved_identities = {_review_feedback_identity(prefix, thread, 0) for thread in matching_threads if thread.is_resolved}
     validation_identities = {finding_identity: _adversarial_validation_delivery_identity(finding_identity, source_validation_report) for _body, finding_identity in feedback_bodies}
-    observed_tokens = {finding_identity: _cloud_task_remediation_token(client, task_id, finding_identity) for _body, finding_identity in feedback_bodies}
+    observed_tokens = {finding_identity: _cloud_task_remediation_token(client, task_id, finding_identity) for _body, finding_identity in feedback_bodies if finding_identity not in resolved_identities}
     try:
         with _cloud_review_delivery_lock:
             delivered = _load_delivered_review_feedback(state_path)
@@ -12759,6 +12772,8 @@ def _deliver_adversarial_cloud_feedback(
             validation_snapshots = _load_review_validation_snapshots(state_path)
             validation_snapshot = validation_snapshots.get(_adversarial_validation_snapshot_identity(source_validation_report))
             for finding_identity, validation_identity in validation_identities.items():
+                if finding_identity in resolved_identities and (validation_snapshot is None or finding_identity not in validation_snapshot):
+                    continue  # Delivery-time observation cannot backfill historical validation provenance.
                 associated_generation = validation_snapshot.get(finding_identity, "") if validation_snapshot is not None else observed_tokens[finding_identity]
                 validation_generations.setdefault(validation_identity, associated_generation)
             _record_review_feedback_state(
@@ -12767,7 +12782,7 @@ def _deliver_adversarial_cloud_feedback(
                 set(),
                 validation_generations,
             )
-            remediation_tokens = {finding_identity: validation_generations[validation_identities[finding_identity]] for _body, finding_identity in feedback_bodies}
+            remediation_tokens = {finding_identity: validation_generations.get(validation_identities[finding_identity], "") for _body, finding_identity in feedback_bodies}
             generation_report = "" if provider == "codex-cloud" else source_validation_report
             feedback_items = [
                 (
@@ -12777,8 +12792,18 @@ def _deliver_adversarial_cloud_feedback(
                 )
                 for body, finding_identity in feedback_bodies
             ]
-            resolved_identities = {_review_feedback_identity(prefix, thread, 0) for thread in matching_threads if thread.is_resolved}
-            has_remediation_evidence = {finding_identity: finding_identity not in resolved_identities and _has_adversarial_remediation_evidence(remediation_tokens[finding_identity], generation_report) for _body, finding_identity in feedback_bodies}
+            # Only the persisted pre-validation Codex snapshot proves that the
+            # finding-correlated repair completed before this review. A retained
+            # delivery-time association or a later observer lookup cannot do so.
+            has_remediation_evidence = {
+                finding_identity: (
+                    provider == "codex-cloud" and bool(remediation_tokens[finding_identity]) and validation_snapshot is not None and validation_snapshot.get(finding_identity) == remediation_tokens[finding_identity]
+                    if finding_identity in resolved_identities
+                    else _has_adversarial_remediation_evidence(remediation_tokens[finding_identity], generation_report)
+                )
+                for _body, finding_identity in feedback_bodies
+            }
+            selected_prior_pending = {identity for identity in _load_pending_review_feedback(state_path) if any(identity.startswith(f"{finding_identity}:remediation:") for _body, finding_identity in feedback_bodies)}
             all_identities = [
                 identity
                 for _body, finding_identity, generation_identity in feedback_items
@@ -12789,6 +12814,7 @@ def _deliver_adversarial_cloud_feedback(
                     _adversarial_feedback_generation_identity(finding_identity, "", generation_report),
                 )
             ]
+            all_identities.extend(sorted(selected_prior_pending))
             delivered.update(_load_pr_delivered_review_feedback(github_client, repo_name, pr_number, all_identities))
             reconciliation_candidates = {
                 identity
@@ -12800,6 +12826,7 @@ def _deliver_adversarial_cloud_feedback(
                 )
                 if identity not in delivered
             }
+            reconciliation_candidates.update(selected_prior_pending - delivered)
             reconciled = _reconcile_codex_review_feedback(
                 client,
                 provider,
@@ -12812,12 +12839,15 @@ def _deliver_adversarial_cloud_feedback(
                 reconciled_receipts = set(reconciled)
                 for _body, finding_identity, generation_identity in feedback_items:
                     unknown_generation = _adversarial_feedback_generation_identity(finding_identity, "", generation_report)
+                    if any(identity.startswith(f"{finding_identity}:remediation:") for identity in reconciled):
+                        reconciled_receipts.add(finding_identity)
                     if generation_identity in reconciled:
                         reconciled_receipts.add(finding_identity)
-                        reconciled_receipts.add(validation_identities[finding_identity])
+                        if finding_identity not in resolved_identities or has_remediation_evidence[finding_identity]:
+                            reconciled_receipts.add(validation_identities[finding_identity])
                     elif unknown_generation in reconciled:
                         reconciled_receipts.add(finding_identity)
-                        if generation_identity == unknown_generation:
+                        if generation_identity == unknown_generation and finding_identity not in resolved_identities:
                             reconciled_receipts.add(validation_identities[finding_identity])
                     remediation_token = remediation_tokens[finding_identity]
                     if unknown_generation in reconciled and remediation_token and provider != "codex-cloud" and hasattr(client, "get_followup_remediation_baseline"):
@@ -12835,19 +12865,33 @@ def _deliver_adversarial_cloud_feedback(
                     sorted(reconciled_receipts),
                     f"🤖 Auto-Coder: I reconciled previously submitted adversarial feedback with the existing {provider} task.",
                 )
+        current_receipts = {
+            finding_identity
+            for _body, finding_identity, generation_identity in feedback_items
+            if validation_identities[finding_identity] in delivered or (generation_identity in delivered and (has_remediation_evidence[finding_identity] or (finding_identity in resolved_identities and bool(remediation_tokens[finding_identity]))))
+        }
+        settled_duplicates = {finding_identity for _body, finding_identity in feedback_bodies if finding_identity not in resolved_identities and finding_identity in delivered and not has_remediation_evidence[finding_identity]} - current_receipts
         pending_feedback = [
             (body, finding_identity, generation_identity)
             for body, finding_identity, generation_identity in feedback_items
-            if generation_identity not in delivered and (finding_identity not in delivered or (has_remediation_evidence[finding_identity] and validation_identities[finding_identity] not in delivered))
+            if generation_identity not in delivered and finding_identity not in current_receipts | settled_duplicates and (finding_identity not in delivered or has_remediation_evidence[finding_identity])
         ]
+        pending_identities = {finding_identity for _body, finding_identity, _generation_identity in pending_feedback}
+        ineligible = {finding_identity for _body, finding_identity in feedback_bodies} - current_receipts - settled_duplicates - pending_identities
+        uncertain = _load_pending_review_feedback(state_path) - delivered
+        unknown_roots = {finding_identity for _body, finding_identity in feedback_bodies if any(identity.startswith(f"{finding_identity}:remediation:") for identity in uncertain)}
+        coverage = f"selected={len(feedback_bodies)}, current_receipts={len(current_receipts)}, settled_duplicates={len(settled_duplicates)}, eligible={len(pending_feedback)}, ineligible={len(ineligible)}, unknown={len(unknown_roots)}"
+        if unknown_roots:
+            return CloudReviewRepairResult([f"Adversarial feedback for PR #{pr_number} has an unresolved prior delivery; duplicate delivery was suppressed ({coverage})"], deferred=True, wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+        if ineligible:
+            return CloudReviewRepairResult(
+                [f"Adversarial feedback for PR #{pr_number} lacks pre-validation remediation evidence for all selected roots ({coverage}); delivery was not attempted"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE, diagnostic_reason="incomplete_generation_coverage"
+            )
         if not pending_feedback:
             if repair_only_thread_ids is None:
                 _checkpoint_cloud_review_repair(repo_name, pr_data, github_client, selected_origin)
-            return CloudReviewRepairResult([f"Skipped duplicate adversarial feedback to {provider} for PR #{pr_number}: all actionable feedback was already delivered"], delivered=True)
+            return CloudReviewRepairResult([f"Skipped duplicate adversarial feedback to {provider} for PR #{pr_number}: all actionable feedback was already delivered ({coverage})"], delivered=True)
         pending_generations = {generation_identity for _body, _finding_identity, generation_identity in pending_feedback}
-        uncertain = _load_pending_review_feedback(state_path) - delivered
-        if pending_generations.intersection(uncertain) or any(identity.startswith(f"{finding_identity}:remediation:") for identity in uncertain for finding_identity in resolved_identities):
-            return CloudReviewRepairResult([f"Adversarial feedback for PR #{pr_number} has an unresolved prior delivery; duplicate delivery was suppressed"], deferred=True, wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
         failed_correction = any(finding_identity in delivered for _body, finding_identity, _generation_identity in pending_feedback)
 
         target = admitted_target if repair_only_thread_ids is not None else resolve_existing_pr_repair_target(repo_name, pr_data)
@@ -12961,6 +13005,15 @@ def _deliver_adversarial_cloud_feedback(
                 refusal = _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
                 if refusal:
                     raise RuntimeError(refusal)
+                # Another path may have reserved an older request since intake.
+                # Completion does not settle unknown transport, even when the
+                # newly authorized generation itself has never been attempted.
+                current_delivered = _load_delivered_review_feedback(state_path)
+                current_pending = _load_pending_review_feedback(state_path) - current_delivered - pending_generations
+                if any(identity.startswith(f"{finding_identity}:remediation:") for identity in current_pending for _body, finding_identity in feedback_bodies):
+                    raise RuntimeError("an earlier resolved-root delivery is still unconfirmed")
+                if pending_generations.intersection(current_delivered | _load_observed_review_feedback(state_path)):
+                    raise RuntimeError("the exact generation already has a transport receipt")
                 return True
             except Exception as exc:
                 final_refusal = str(exc) or type(exc).__name__
@@ -13055,7 +13108,7 @@ def _deliver_adversarial_cloud_feedback(
         item_number=pr_number,
         details={"provider": provider, "task_id": task_id, "head_sha": head_sha},
     )
-    actions = CloudReviewRepairResult([f"Sent adversarial NEEDS_FIX report to {provider} task '{task_id}' for PR #{pr_number}"], delivered=True)
+    actions = CloudReviewRepairResult([f"Sent adversarial NEEDS_FIX report to {provider} task '{task_id}' for PR #{pr_number} ({coverage})"], delivered=True)
     if github_client:
         comment_body = "\n".join(
             [
