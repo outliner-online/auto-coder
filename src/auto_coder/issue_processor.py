@@ -47,6 +47,7 @@ from .shutdown_context import new_work_allowed
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 from .worktree_utils import LocalPreparationNotStartedError
 
 if TYPE_CHECKING:
@@ -56,7 +57,7 @@ logger = get_logger(__name__)
 cmd = CommandExecutor()
 
 _CLOSING_REFERENCE = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+" r"(?=(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+\b)",
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)" r"(?=(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+\b)",
     re.IGNORECASE,
 )
 
@@ -268,13 +269,13 @@ def _take_issue_actions(
         ):
             if implementation_slots is None:
                 if raise_on_failure:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, raise_on_failure=True)
+                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_attempt=implementation_attempt, raise_on_failure=True)
                 else:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager)
+                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_attempt=implementation_attempt)
             elif raise_on_failure:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, raise_on_failure=True)
+                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, implementation_attempt=implementation_attempt, raise_on_failure=True)
             else:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots)
+                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, implementation_attempt=implementation_attempt)
         actions.extend(action_results)
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(
@@ -1371,6 +1372,7 @@ def _apply_issue_actions_directly(
     github_client: GitHubClient,
     backend_manager: Optional[BackendManager] = None,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
+    implementation_attempt: Optional[str] = None,
     raise_on_failure: bool = False,
 ) -> List[str]:
     """Ask LLM CLI to analyze an issue and take appropriate actions directly.
@@ -1616,6 +1618,41 @@ def _apply_issue_actions_directly(
 
                     # Create PR if this is a regular issue (not a PR)
                     if "head_branch" not in issue_data and target_branch and commit_outcome is Outcome.COMPLETED:
+                        specification_repository = str(issue_data.get("specification_repository", ""))
+                        specification_branch = str(issue_data.get("specification_branch", ""))
+                        publication_attempt = implementation_attempt or f"local-synchronous:{repo_name}#{issue_number}:attempt:{current_attempt}"
+                        try:
+                            publication_role = WorkflowPrBindingRepository(repo_name).reserve(
+                                target_branch=pr_base_branch,
+                                head_repository=repo_name,
+                                head_ref=target_branch,
+                                purpose=WorkflowPrPurpose.IMPLEMENTATION,
+                                members=(int(issue_number),),
+                                publication_attempt=publication_attempt,
+                                implementation_repository=repo_name,
+                                specification_repository=specification_repository,
+                                specification_branch=specification_branch,
+                            )
+                        except (TypeError, ValueError) as exc:
+                            publication_role = None
+                            publication_diagnostic = str(exc)
+                        else:
+                            assert publication_role is not None
+                            publication_diagnostic = publication_role.diagnostic
+                        if publication_role is None or publication_role.disposition not in {
+                            WorkflowBindingDisposition.RESERVED,
+                            WorkflowBindingDisposition.CONFIRMED,
+                        }:
+                            reason = f"Cannot create PR for issue #{issue_number}: workflow PR role is unavailable: {publication_diagnostic}"
+                            actions.append(reason)
+                            _record_dispatch_stage(
+                                issue_number,
+                                "issue.pr-publication",
+                                f"issue#{issue_number} PR publication",
+                                Outcome.BLOCKED,
+                                {"reason": reason},
+                            )
+                            return actions
                         with ProgressStage("Creating PR"):
                             pr_creation_result = cast(
                                 str,
@@ -1628,6 +1665,7 @@ def _apply_issue_actions_directly(
                                     github_client=github_client,
                                     config=config,
                                     implementation_slots=implementation_slots,
+                                    publication_attempt=publication_attempt,
                                 ),
                             )
                         actions.append(pr_creation_result)

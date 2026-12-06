@@ -333,7 +333,8 @@ class TestPRMessageGeneration:
             for reference in expected_non_closing:
                 assert reference in kwargs["body"]
 
-    def test_non_owner_closing_directive_is_normalized_at_create_boundary(self):
+    @pytest.mark.parametrize("closing_directive", ["Closes #42", "Closes: #42", "Closes:#42"])
+    def test_non_owner_closing_directive_is_normalized_at_create_boundary(self, closing_directive):
         """Only the owning Issue reaches GitHub as a closing directive."""
         repo_name = "owner/repo"
         issue_data = {
@@ -352,7 +353,7 @@ class TestPRMessageGeneration:
         response = json.dumps(
             {
                 "title": "Implement Issue 41",
-                "body": "Implementation details. Closes #42.",
+                "body": f"Implementation details. {closing_directive}.",
             }
         )
 
@@ -1050,12 +1051,19 @@ class TestKeepLabelOnPRCreation:
             ("No changes to commit", True, 128, True, "Successfully created PR", False, "failed"),
         ],
     )
-    def test_apply_issue_actions_creates_pr_only_after_published_change(self, commit_action, fetch_ok, diff_code, push_ok, pr_result, expects_pr, expected_outcome):
+    def test_apply_issue_actions_creates_pr_only_after_published_change(self, tmp_path, monkeypatch, commit_action, fetch_ok, diff_code, push_ok, pr_result, expects_pr, expected_outcome):
         repo_name = "owner/repo"
         issue_number = 123
-        issue_data = {"number": issue_number, "title": "Test Issue", "body": "Test body"}
+        issue_data = {
+            "number": issue_number,
+            "title": "Test Issue",
+            "body": "Test body",
+            "specification_repository": "owner/specifications",
+            "specification_branch": "main",
+        }
         config = AutomationConfig()
         collector = TraceCollector()
+        monkeypatch.setenv("HOME", str(tmp_path))
 
         # Track if keep_label was called
         keep_label_called = []
@@ -1119,6 +1127,7 @@ class TestKeepLabelOnPRCreation:
                                                 issue_data,
                                                 config,
                                                 github_client,
+                                                implementation_attempt="dispatch-attempt-123",
                                             )
 
         assert mock_create_pr.called is expects_pr
@@ -1150,6 +1159,16 @@ class TestKeepLabelOnPRCreation:
             assert mock_create_pr.call_count == 1
             assert mock_create_pr.call_args.kwargs["work_branch"] == "issue-123"
             assert mock_create_pr.call_args.kwargs["base_branch"] == "main"
+            assert mock_create_pr.call_args.kwargs["publication_attempt"] == "dispatch-attempt-123"
+
+            from src.auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+            retained = WorkflowPrBindingRepository(repo_name).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION)
+            assert retained.disposition is WorkflowBindingDisposition.RESERVED
+            assert retained.binding is not None
+            assert retained.binding.publication_attempt == "dispatch-attempt-123"
+            assert retained.binding.specification_repository == "owner/specifications"
+            assert retained.binding.specification_branch == "main"
 
     def test_apply_issue_actions_does_not_call_keep_label_on_failed_pr(self):
         """Test that _apply_issue_actions_directly does not call keep_label when PR creation fails."""
