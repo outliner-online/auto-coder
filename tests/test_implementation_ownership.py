@@ -44,6 +44,7 @@ from auto_coder.implementation_slots import (
     ImplementationSlotRepository,
     ImplementationSlotUnavailable,
 )
+from auto_coder.invocation_admission import InvocationAdmissionGate
 from auto_coder.issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.issue_implementation_service import IssueImplementationService
 from auto_coder.issue_job_finalizer import IssueJobFinalizer
@@ -473,7 +474,6 @@ def test_explicit_issue_acquires_and_dispatches_real_local_job(tmp_path, monkeyp
     monkeypatch.setattr("auto_coder.issue_local_job.IssueJobWorkspaceProducer.execute", execute_from_recorded_branch)
     monkeypatch.setattr("auto_coder.issue_processor._create_pr_for_issue", create_pr)
     runtime = engine._get_issue_job_runtime(REPO, engine.implementation_slots)
-    monkeypatch.setattr(runtime._adapter, "authorize_provider_entry", lambda _job: True)
     execution_result = runtime._adapter.invoke(job)
     assert execution_result.output == "recorded-result"
     assert observed_sources[0].base_branch == "main"
@@ -920,10 +920,15 @@ def test_managed_production_entry_resolves_persists_and_delivers_configured_pair
 
 
 @pytest.mark.real_specification_repository_admission
-def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider_pair_state", ["missing", "conflicting"])
+def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, monkeypatch, provider_pair_state):
     """An owned ordinary identity cannot reacquire a pair from changed config."""
     from auto_coder.issue_processor import _dispatch_issue_candidates
-    from auto_coder.specification_repository import SpecificationPairStore
+    from auto_coder.specification_repository import (
+        ResolvedRepositoryIdentity,
+        ResolvedSpecificationPair,
+        SpecificationPairStore,
+    )
 
     monkeypatch.setenv("HOME", str(tmp_path))
     config = AutomationConfig(repo_name=REPO)
@@ -960,6 +965,50 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     assert len(jobs.discover_unsettled()) == 1
     assert SpecificationPairStore(binding_path).read(REPO, 73, "0") is None
     assert "owner/replacement" not in [call.args[0] for call in github.get_repository.call_args_list]
+
+    if provider_pair_state == "conflicting":
+        SpecificationPairStore(binding_path).bind(
+            73,
+            "0",
+            ResolvedSpecificationPair(
+                ResolvedRepositoryIdentity(REPO, 101, "changed-main"),
+                ResolvedRepositoryIdentity("owner/specs", 202, "main"),
+                "owner/specs",
+            ),
+        )
+
+    # The already accepted durable job must independently enforce the same
+    # missing-pair fence at the last production boundary before provider entry.
+    job = jobs.discover_unsettled()[0]
+    provider_entry = MagicMock(side_effect=AssertionError("provider must not run without its recorded pair"))
+    adapter = IssueLocalJobAdapter(
+        issue_job_authorization_ports(MagicMock(config=config, github=github)),
+        REPO,
+        jobs,
+        ImplementationSlotRepository(REPO, 1, tmp_path / "provider-slots.json"),
+        tmp_path,
+    )
+    monkeypatch.setattr(adapter, "invoke_at_provider_entry", provider_entry)
+    runner = LocalJobRunner(
+        jobs,
+        InvocationAdmissionGate(),
+        repository=REPO,
+        capacity=1,
+        adapters={LocalJobKind.ISSUE_IMPLEMENTATION: adapter},
+        job_ids=frozenset({job.job_id}),
+    )
+    try:
+        assert runner.poll() == 1
+        deadline = time.monotonic() + 5
+        while runner.active_count():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    finally:
+        runner.close(wait=True)
+    refused = jobs.get(job.job_id)
+    assert refused is not None and refused.state is LocalJobState.PENDING
+    assert f"recorded specification repository pair {'is missing' if provider_pair_state == 'missing' else 'conflicts'}" in refused.diagnostic
+    provider_entry.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -19,14 +19,19 @@ _src_path = _repo_root / "src"
 if str(_src_path) not in sys.path:
     sys.path.insert(0, str(_src_path))
 
+from auto_coder.specification_repository import (
+    PairResolution,
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+)
 from src.auto_coder.automation_engine import AutomationEngine
 from src.auto_coder.backend_manager import LLMBackendManager, get_llm_backend_manager
 from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
-from src.auto_coder.specification_repository import PairResolution, ResolvedRepositoryIdentity, ResolvedSpecificationPair
 
 
 @pytest.fixture
-def admitted_specification_repository_pair(monkeypatch, request):
+def admitted_specification_repository_pair(monkeypatch, request, tmp_path):
     """Give tests of later Issue lifecycle stages an already verified pair.
 
     These tests are not repository-admission tests, but their production paths
@@ -36,6 +41,12 @@ def admitted_specification_repository_pair(monkeypatch, request):
     """
     if request.node.get_closest_marker("unconfigured_specification_repository") or request.node.get_closest_marker("real_specification_repository_admission"):
         return
+
+    binding_db = tmp_path / "specification_repository_bindings.sqlite3"
+    monkeypatch.setattr(
+        "auto_coder.specification_repository.default_binding_db_path",
+        lambda: binding_db,
+    )
 
     def admit(
         _self,
@@ -50,14 +61,13 @@ def admitted_specification_repository_pair(monkeypatch, request):
         configured_ownership=(),
         require_recorded_pair=False,
     ):
-        del issue_number, attempt_id, specification_repository, configuration_conflict, configured_ownership, require_recorded_pair
-        return PairResolution(
-            pair=ResolvedSpecificationPair(
-                ResolvedRepositoryIdentity(implementation_repository, 1, implementation_branch),
-                ResolvedRepositoryIdentity("owner/specifications", 2, specification_branch or "main"),
-                "owner/specifications",
-            )
+        del specification_repository, configuration_conflict, configured_ownership, require_recorded_pair
+        pair = ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity(implementation_repository, 1, implementation_branch),
+            ResolvedRepositoryIdentity("owner/specifications", 2, specification_branch or "main"),
+            "owner/specifications",
         )
+        return PairResolution(pair=SpecificationPairStore().bind(issue_number, attempt_id, pair))
 
     monkeypatch.setattr("auto_coder.specification_repository.SpecificationRepositoryAdmission.admit", admit)
 
