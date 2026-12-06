@@ -326,8 +326,27 @@ def test_production_admission_recovers_active_pair_after_implementation_reposito
         client,
         ["codex"],
     )
+    retry = ImplementationRetryRequest(
+        "request-renamed",
+        "owner/renamed-app",
+        261,
+        "generation-renamed",
+        "retry-renamed",
+        "owned",
+        "execution-renamed",
+    )
+    monkeypatch.setattr("auto_coder.issue_processor._durable_retry_authority", lambda *_args: retry)
+    _dispatch_issue_candidates(
+        "owner/renamed-app",
+        {"number": 261},
+        AutomationConfig(repo_name="owner/renamed-app"),
+        client,
+        ["codex"],
+        retry_authority=retry,
+    )
 
     assert observed[1] == observed[0]
+    assert observed[2] == observed[0]
     assert observed[1].implementation.canonical_name == "owner/app"
     assert observed[1].specification.canonical_name == "owner/specs"
     reopened = SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3")
