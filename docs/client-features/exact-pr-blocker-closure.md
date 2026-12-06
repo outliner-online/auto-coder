@@ -116,3 +116,9 @@ insufficient evidence still reports the independent-decision failure. See
   operational error.
 - **No Blanket Waiver:** Receiving an aggregate PR-level `PASS` or exhausting repair
   retries does not bypass or close unresolved owned review obligations.
+
+A definitive structured authorization refusal stops the stale rollback's
+immediate retry loop and persists a blocked exact rollback in the existing
+registry. Normal PR recovery continues read-only reconciliation and merge
+blocking across restart. See `stale-thread-rollback-authorization-refusal.md`
+for sender-change eligibility and native settlement rules.
