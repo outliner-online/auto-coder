@@ -2159,6 +2159,171 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("validation snapshot changed before durable acceptance" in action for action in actions), list(actions)
 
+    def test_retained_observations_cross_pr_acceptance_and_provider_restart(self, tmp_path, monkeypatch, dedicated_reviewer_publication):
+        """#3039/REQ-006: only admitted scoped progress reaches the next review."""
+        from dataclasses import asdict, replace
+
+        from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
+        from auto_coder.adversarial_validator import AdversarialValidationContext, IssueRequirement
+        from auto_coder.adversarial_validator import run_adversarial_validation as run_real_validation
+        from auto_coder.reviewer_session_registry import ReviewerSessionRegistry
+
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        requirement = IssueRequirement("#3039/REQ-006", "Retain evidence and outstanding questions.")
+        context = AdversarialValidationContext(
+            repo_name="owner/repo",
+            pr_number=100,
+            pr_title="Retain scoped progress",
+            pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+            all_changed_files=["a.py"],
+            issue_context="Issue #3039 requirements",
+            issue_requirements=[requirement],
+            requirement_manifest_mode="explicit",
+            validation_snapshot="snapshot-a",
+            requirement_manifest_identity="manifest-a",
+        )
+        pr_data = {"number": 100, "state": "open", "body": "Fixes #3039", "labels": [], "head": {"ref": "feature", "sha": "head-a"}, "base": {"ref": "main", "sha": "base-a"}}
+        client = controller_github_mock()
+        client.get_pr_review_threads_strict.return_value = []
+        client.get_pr_comments.return_value = client.get_pr_comments_strict.return_value = []
+        client.get_pull_request.return_value = client.get_pull_request_metadata_strict.return_value = pr_data
+        client.get_pull_request_head_sha_strict.side_effect = lambda *_: pr_data["head"]["sha"]
+        config = AutomationConfig()
+        config.AUTO_MERGE = True
+        config.ENABLE_ADVERSARIAL_VALIDATION = True
+        state_path = tmp_path / "reviewer-sessions.json"
+        attempts = AdversarialValidationAttemptRepository("owner/repo")
+        publication = {
+            "requirement_id": requirement.requirement_id,
+            "requirement_text": requirement.text,
+            "scope": "publication recovery",
+            "outcome": "ESTABLISHED",
+            "evidence": "publication restart passed",
+            "evidence_source": "test_publication_restart",
+        }
+        sibling = {
+            **publication,
+            "scope": "reservation recovery",
+            "outcome": "PARTIAL",
+            "evidence": "reservation write inspected",
+            "evidence_source": "reservation trace",
+            "remaining_question": "Does offer recovery preserve the reservation?",
+            "limiting_condition": "offer projection unavailable",
+        }
+
+        def review(provider, observations, *, verdict="INCONCLUSIVE", superseded=False):
+            # Reopen the store and use a new provider transport on every invocation.
+            registry = ReviewerSessionRegistry(state_path)
+            before = registry.sessions_for_pr("owner/repo", 100)
+            manager = MagicMock()
+            manager.get_current_backend_identity.return_value = (provider, "codex", "strong")
+            manager._last_session_id = "session-" + provider
+            results = []
+
+            def invoke(*args, **kwargs):
+                assert kwargs["defer_session_persistence"] is True
+                result = run_real_validation(*args, **kwargs, backend_manager=manager, session_registry=registry)
+                assert result.reviewer_session_checkpoint is not None
+                assert ReviewerSessionRegistry(state_path).sessions_for_pr("owner/repo", 100) == before
+                results.append(result)
+                return result
+
+            def deliver(*_args, **_kwargs):
+                if superseded:
+                    # A real later attempt fences this response before durable acceptance.
+                    attempts.start(100, pr_data["head"]["sha"])
+                return json.dumps(
+                    {
+                        "result": verdict,
+                        "summary": "Scoped progress; reservation recovery remains open.",
+                        "requirement_coverage": [{"requirement_id": requirement.requirement_id, "status": "VERIFIED" if verdict == "PASS" else "UNVERIFIED", "evidence": "Current production path inspected."}],
+                        "requirement_observations": observations,
+                        "findings": [],
+                        "test_oracle_gaps": [],
+                        "evidence_recovery": [],
+                        "decision_critical_evidence_gaps": [{"requirement_id": requirement.requirement_id, "evidence_needed": "Offer recovery trace", "recovery_attempts": ["Trace unavailable"]}] if verdict == "INCONCLUSIVE" else [],
+                        "specification_gaps": [],
+                        "unexplained_changes": [],
+                        "thread_dispositions": [],
+                    }
+                )
+
+            with patch("auto_coder.pr_processor.run_adversarial_validation", side_effect=invoke), patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=deliver) as provider_call:
+                actions = _handle_pr_merge(client, "owner/repo", pr_data, config, {}, force_adversarial_validation=True)
+            assert len(results) == 1, actions
+            provider_call.assert_called_once()
+            manager.continue_session.assert_not_called()
+            return results[0], provider_call.call_args.args[0], actions
+
+        def projected(prompt):
+            section = prompt.split("ACCEPTED OBSERVATION PROGRESS FROM EARLIER ORDINARY REVIEWS:", 1)[1].lstrip()
+            return json.JSONDecoder().raw_decode(section)[0]
+
+        with (
+            patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True),
+            patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
+            patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=True, ids=[1])),
+            patch("auto_coder.pr_processor.has_unresolved_review_threads", return_value=False),
+            patch("auto_coder.pr_processor.isolated_pr_head_worktree", return_value=nullcontext(None)),
+            patch("auto_coder.adversarial_validator.build_adversarial_validation_context", side_effect=lambda *_args, **_kwargs: context),
+            patch("auto_coder.pr_processor.build_adversarial_validation_context", side_effect=lambda *_args, **_kwargs: context),
+            patch("auto_coder.pr_processor._merge_pr") as merge_pr,
+        ):
+            first, _, actions = review("first", [publication, sibling])
+            assert first.result == "INCONCLUSIVE", actions
+            original, unresolved = first.requirement_observations
+            assert (original.requirement_id, original.requirement_text, original.scope, original.outcome, original.evidence, original.evidence_source) == (requirement.requirement_id, requirement.text, publication["scope"], "ESTABLISHED", publication["evidence"], publication["evidence_source"])
+            assert (unresolved.scope, unresolved.outcome, unresolved.evidence, unresolved.remaining_question, unresolved.limiting_condition) == (sibling["scope"], "PARTIAL", sibling["evidence"], sibling["remaining_question"], sibling["limiting_condition"])
+            assert original.observation_id != unresolved.observation_id
+            assert original.evidence_origin_id
+            assert (original.observed_head_sha, original.observed_base_sha, original.validation_snapshot, original.requirement_manifest_identity, original.provenance) == ("head-a", "base-a", "snapshot-a", "manifest-a", "first/codex/strong")
+            reopened = ReviewerSessionRegistry(state_path).get("owner/repo", 100, "first", "codex", "strong")
+            assert reopened is not None
+            assert reopened.requirement_observations == [original, unresolved]
+
+            _, prompt, _ = review("duplicate", [publication, sibling])
+            assert projected(prompt) == [asdict(original), asdict(unresolved)]
+            conflict = {**publication, "outcome": "VIOLATED", "evidence": "publication restart lost state", "evidence_source": "contrary publication trace"}
+            contrary, prompt, _ = review("conflict", [conflict], verdict="PASS")
+            assert projected(prompt) == [asdict(original), asdict(unresolved)]
+            assert contrary.result == "INCONCLUSIVE"
+            assert contrary.requirement_coverage[0].status == "UNVERIFIED"
+            opposing = contrary.requirement_observations[0]
+
+            before = state_path.read_bytes()
+            _, _, actions = review("stale", [{**sibling, "evidence": "unaccepted stale evidence"}], superseded=True)
+            assert any("newer attempt is already applicable" in action for action in actions), actions
+            assert state_path.read_bytes() == before
+
+            pr_data["head"]["sha"], pr_data["base"]["sha"] = "head-b", "base-b"
+            context = replace(context, validation_snapshot="snapshot-b")
+            carried = {
+                **publication,
+                "observation_id": original.observation_id,
+                "scope_anchor": original.scope_anchor,
+                "reuses_prior_evidence": True,
+                "evidence_origin_id": original.evidence_origin_id,
+                "carry_forward_basis": "Current implementation, tests, runtime/configuration, shared state, ordering and evidence dependencies leave publication recovery unaffected.",
+            }
+            affected = {**sibling, "evidence": "changed reservation path inspected", "evidence_source": "reservation trace at head-b"}
+            changed, prompt, _ = review("changed", [carried, affected])
+            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(opposing)]
+            retained, current_sibling = changed.requirement_observations
+            assert (retained.evidence_origin_id, retained.observed_head_sha, retained.observed_base_sha, retained.validation_snapshot, retained.requirement_manifest_identity) == (original.evidence_origin_id, "head-a", "base-a", "snapshot-a", "manifest-a")
+            assert (retained.assessment_head_sha, retained.assessment_base_sha, retained.assessment_validation_snapshot) == ("head-b", "base-b", "snapshot-b")
+            assert current_sibling.outcome == "PARTIAL"
+            assert current_sibling.remaining_question == sibling["remaining_question"]
+            assert (current_sibling.observed_head_sha, current_sibling.observed_base_sha, current_sibling.validation_snapshot, current_sibling.requirement_manifest_identity) == ("head-b", "base-b", "snapshot-b", "manifest-a")
+            assert (retained.evidence, retained.evidence_source, retained.evidence_outcome) == (publication["evidence"], publication["evidence_source"], "ESTABLISHED")
+            assert current_sibling.observation_id == unresolved.observation_id
+            assert current_sibling.evidence_origin_id != unresolved.evidence_origin_id
+
+            _, prompt, _ = review("restarted", [])
+            assert projected(prompt) == [asdict(original), asdict(unresolved), asdict(opposing), asdict(retained), asdict(current_sibling)]
+            assert "unaccepted stale evidence" not in prompt
+            merge_pr.assert_not_called()
+            assert dedicated_reviewer_publication.call_count == 5
+
     def test_real_validator_cannot_eagerly_persist_superseded_gap_closure(self, tmp_path):
         """The owning attempt fence contains real parsing and reviewer storage."""
         from contextlib import nullcontext
