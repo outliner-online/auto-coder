@@ -552,6 +552,8 @@ def _bind_requirement_observations(
                 retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
         if observation.observation_id != derived_identity and retained is None:
             return f"observation {observation.observation_id} is neither scope-derived nor a retained identity for {observation.requirement_id}"
+        if observation.reuses_prior_evidence and not evidence_matches:
+            return f"observation {observation.observation_id} does not identify retained evidence to carry forward"
         admitted_identity = (observation.requirement_id, observation.observation_id)
         if admitted_identity in admitted_identities:
             return f"observation {observation.observation_id} resolves to a duplicate canonical boundary"
@@ -563,8 +565,6 @@ def _bind_requirement_observations(
             if observation.scope != retained.scope:
                 return f"observation {observation.observation_id} does not preserve its retained canonical scope"
             reuses_evidence = observation.reuses_prior_evidence
-            if reuses_evidence and not evidence_matches:
-                return f"observation {observation.observation_id} does not identify retained evidence to carry forward"
             inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
             if reuses_evidence and inputs_changed:
                 if observation.outcome == "ESTABLISHED" and not observation.carry_forward_basis:

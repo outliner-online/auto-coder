@@ -82,6 +82,62 @@ def test_retained_observation_identity_survives_scope_paraphrase() -> None:
     assert parsed.requirement_observations[0].observation_id == retained_id
 
 
+def test_ordinary_review_rejects_unmatched_prior_evidence_without_assigning_current_origin(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-004", "Retain earlier execution evidence with its original inputs.")
+    context = AdversarialValidationContext(
+        pr_title="Reject unsupported carry-forward",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-current",
+        requirement_manifest_identity="manifest-current",
+    )
+    scope = "publication recovery"
+    unsupported = {
+        "observation_id": _observation_identity(requirement.requirement_id, scope),
+        "requirement_id": requirement.requirement_id,
+        "requirement_text": requirement.text,
+        "scope": scope,
+        "scope_anchor": scope,
+        "outcome": "ESTABLISHED",
+        "evidence": "a claimed earlier execution passed",
+        "evidence_source": "tests/test_recovery.py::test_restart",
+        "evidence_origin_id": "evidence_aaaaaaaaaaaaaaaaaaaa",
+        "remaining_question": "",
+        "limiting_condition": "",
+        "reuses_prior_evidence": True,
+        "carry_forward_basis": "the current diff does not affect recovery",
+    }
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("reviewer", "codex", "strong")
+    manager._last_session_id = "provider"
+    registry = ReviewerSessionRegistry(tmp_path / "sessions.json")
+
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([unsupported], requirement.requirement_id),
+        ),
+    ):
+        result = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-current"}, "base": {"sha": "base-current"}},
+            AutomationConfig(),
+            backend_manager=manager,
+            session_registry=registry,
+        )
+
+    assert result.result == "ERROR"
+    assert result.diagnostic_category == "requirement_observation_admission_failed"
+    assert result.diagnostic_reason == f"observation {unsupported['observation_id']} does not identify retained evidence to carry forward"
+    assert result.requirement_observations == []
+    reopened = ReviewerSessionRegistry(registry.path)
+    assert reopened.sessions_for_pr("owner/repo", 3039)[0].requirement_observations == []
+
+
 def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_forward() -> None:
     requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct.")
     retained = RequirementObservation(

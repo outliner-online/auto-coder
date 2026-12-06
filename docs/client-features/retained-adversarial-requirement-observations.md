@@ -31,6 +31,8 @@ execution also receives an opaque `evidence_origin_id`. When several retained
 executions share a source label, carry-forward copies that exact identifier so
 admission selects one original head/base/snapshot rather than guessing from the
 display source.
+Declared reuse with no matching retained execution is rejected before any
+current head, base, snapshot, or manifest can be assigned as its origin.
 
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery
