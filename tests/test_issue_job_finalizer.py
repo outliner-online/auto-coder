@@ -714,6 +714,10 @@ def test_production_publisher_lookup_failure_blocks_create_and_remains_retryable
     assert first.disposition == "pending"
     assert "definitely unsent" in first.diagnostic
     api.pulls.create.assert_not_called()
+    failed_binding = _finalizer(store, slots, lambda *_: observed, publisher)._binding_store("owner/repo").get_by_pr(198)
+    assert failed_binding.binding is None
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 153))
+    assert owner.implementation_prs == ()
 
     replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
 
