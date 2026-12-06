@@ -12,12 +12,13 @@ class RepositoryClient:
     def __init__(self) -> None:
         self.repositories = {
             "owner/app": {"id": 1, "full_name": "owner/app", "default_branch": "main"},
+            "owner/renamed-app": {"id": 1, "full_name": "owner/renamed-app", "default_branch": "main"},
             "other/app": {"id": 4, "full_name": "other/app", "default_branch": "main"},
             "owner/specs": {"id": 2, "full_name": "owner/specs", "default_branch": "trunk"},
             "owner/specs-alias": {"id": 2, "full_name": "owner/specs", "default_branch": "trunk"},
             "other/specs": {"id": 3, "full_name": "other/specs", "default_branch": "next"},
         }
-        self.branches = {("owner/app", "main"), ("other/app", "main"), ("owner/specs", "trunk"), ("other/specs", "next")}
+        self.branches = {("owner/app", "main"), ("owner/renamed-app", "main"), ("other/app", "main"), ("owner/specs", "trunk"), ("other/specs", "next")}
 
     def get_repository(self, name: str):
         return self.repositories[name]
@@ -108,6 +109,40 @@ def test_retry_recovers_pair_when_repository_name_casing_changes(tmp_path: Path)
     )
 
     assert recovered == original
+
+
+def test_admission_recovers_active_pair_when_implementation_repository_is_renamed(tmp_path: Path) -> None:
+    store = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    admission = SpecificationRepositoryAdmission(RepositoryClient(), store)
+    original = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=451,
+        attempt_id="0",
+        specification_repository="owner/specs",
+    )
+
+    reopened = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    recovered = SpecificationRepositoryAdmission(RepositoryClient(), reopened).admit(
+        implementation_repository="owner/renamed-app",
+        implementation_branch="main",
+        issue_number=451,
+        attempt_id="1",
+        specification_repository="other/specs",
+        specification_branch="next",
+    )
+    retry = SpecificationRepositoryAdmission(RepositoryClient(), reopened).admit(
+        implementation_repository="owner/renamed-app",
+        implementation_branch="changed",
+        issue_number=451,
+        attempt_id="2",
+        specification_repository=None,
+        require_recorded_pair=True,
+    )
+
+    assert recovered == original
+    assert retry == original
+    assert reopened.read("owner/renamed-app", 451, "1", implementation_repository_id=1) == original.pair
 
 
 def test_canonical_specification_alias_cannot_be_bound_to_another_implementation(tmp_path: Path) -> None:
@@ -231,6 +266,42 @@ def test_production_retry_entry_keeps_original_pair_across_attempt_id(tmp_path: 
     assert observed[1].specification.target_branch == "trunk"
 
 
+def test_production_admission_recovers_active_pair_after_implementation_repository_rename(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    config_path = config_home / "config.toml"
+    config_path.write_text('[repository."owner/app".specification]\nrepository = "owner/specs"\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    observed = []
+
+    def dispatch(_composition, request):
+        observed.append(request.specification_pair)
+        return MagicMock()
+
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+    client = RepositoryClient()
+    _dispatch_issue_candidates("owner/app", {"number": 261}, AutomationConfig(repo_name="owner/app"), client, ["codex"])
+
+    config_path.write_text(
+        '[repository."owner/renamed-app".specification]\nrepository = "other/specs"\ntarget_branch = "next"\n',
+        encoding="utf-8",
+    )
+    _dispatch_issue_candidates(
+        "owner/renamed-app",
+        {"number": 261},
+        AutomationConfig(repo_name="owner/renamed-app"),
+        client,
+        ["codex"],
+    )
+
+    assert observed[1] == observed[0]
+    assert observed[1].implementation.canonical_name == "owner/app"
+    assert observed[1].specification.canonical_name == "owner/specs"
+    reopened = SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3")
+    assert reopened.read("owner/renamed-app", 261, "0", implementation_repository_id=1) == observed[0]
+
+
 def test_production_retry_with_missing_record_defers_without_rebinding_current_configuration(tmp_path: Path, monkeypatch) -> None:
     config_home = tmp_path / ".auto-coder"
     config_home.mkdir()
@@ -272,7 +343,7 @@ def test_production_retry_with_missing_record_defers_without_rebinding_current_c
     assert len(observed) == 1
     assert observed[0].specification.canonical_name == "owner/specs"
     assert SpecificationPairStore(binding_path).read("owner/app", 50, "retry-missing") is None
-    client.get_repository.assert_not_called()
+    client.get_repository.assert_called_once_with("owner/app")
     client.get_repository_branch.assert_not_called()
 
 

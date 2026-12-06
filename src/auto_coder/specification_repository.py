@@ -142,7 +142,12 @@ class SpecificationPairStore:
             # Serialize the ownership check with the insert.  Configured aliases
             # can only be compared after GitHub has supplied canonical identity.
             connection.execute("BEGIN IMMEDIATE")
-            existing = self._read_connection(connection, pair.implementation.canonical_name, issue_number)
+            existing = self._read_connection(
+                connection,
+                pair.implementation.canonical_name,
+                issue_number,
+                pair.implementation.repository_id,
+            )
             if existing is not None:
                 return existing
             for row in connection.execute("SELECT * FROM specification_repository_bindings").fetchall():
@@ -161,16 +166,39 @@ class SpecificationPairStore:
             )
         return pair
 
-    def read(self, implementation_repository: str, issue_number: int, attempt_id: str) -> Optional[ResolvedSpecificationPair]:
+    def read(
+        self,
+        implementation_repository: str,
+        issue_number: int,
+        attempt_id: str,
+        implementation_repository_id: Optional[int] = None,
+    ) -> Optional[ResolvedSpecificationPair]:
         with self._connect() as connection:
-            return self._read_connection(connection, implementation_repository, issue_number)
+            return self._read_connection(
+                connection,
+                implementation_repository,
+                issue_number,
+                implementation_repository_id,
+            )
 
     @classmethod
-    def _read_connection(cls, connection: sqlite3.Connection, implementation_repository: str, issue_number: int) -> Optional[ResolvedSpecificationPair]:
-        rows = connection.execute(
-            "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? COLLATE NOCASE AND issue_number=?",
-            (implementation_repository, issue_number),
-        ).fetchall()
+    def _read_connection(
+        cls,
+        connection: sqlite3.Connection,
+        implementation_repository: str,
+        issue_number: int,
+        implementation_repository_id: Optional[int] = None,
+    ) -> Optional[ResolvedSpecificationPair]:
+        if implementation_repository_id is None:
+            rows = connection.execute(
+                "SELECT * FROM specification_repository_bindings WHERE implementation_repository=? COLLATE NOCASE AND issue_number=?",
+                (implementation_repository, issue_number),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM specification_repository_bindings " "WHERE issue_number=? AND (implementation_repository=? COLLATE NOCASE OR implementation_id=?)",
+                (issue_number, implementation_repository, implementation_repository_id),
+            ).fetchall()
         if not rows:
             return None
         pairs = [cls._from_row(row) for row in rows]
@@ -215,8 +243,24 @@ class SpecificationRepositoryAdmission:
         """Recover or resolve and durably bind one managed work identity."""
         try:
             recorded = self._store.read(implementation_repository, issue_number, attempt_id)
+            if recorded is None:
+                implementation = _identity(
+                    self._github_client.get_repository(implementation_repository),
+                    implementation_repository,
+                    implementation_branch,
+                )
+                recorded = self._store.read(
+                    implementation_repository,
+                    issue_number,
+                    attempt_id,
+                    implementation.repository_id,
+                )
         except ValueError as exc:
             return PairResolution(diagnostic=str(exc))
+        except Exception:
+            # Resolution below retains its specific diagnostic when current
+            # repository metadata cannot be observed.
+            recorded = None
         if recorded is not None:
             return PairResolution(pair=recorded)
         if require_recorded_pair:
