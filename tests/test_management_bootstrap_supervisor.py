@@ -33,13 +33,16 @@ while True: time.sleep(.02)
 """
 
 HTTP_CHILD = b"""#!/usr/bin/python3
-import http.server, json, os, signal, sys, threading, time
+import http.client, http.server, json, os, signal, sys, threading, time
 ack, port_file, release, held = sys.argv[1:]
 active = 0
 lock = threading.Lock()
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         global active
+        if self.path == '/ready':
+            self.send_response(200); self.end_headers(); self.wfile.write(b'ready')
+            return
         with lock: active += 1
         open(held, 'w').write('held')
         try:
@@ -59,8 +62,17 @@ def stop(_signum, _frame):
     open(ack, 'w').write(json.dumps(receipt, sort_keys=True))
     raise SystemExit(0)
 signal.signal(signal.SIGTERM, stop)
+# Do not publish the port until the accept loop has handled a real request.
+# Merely constructing ThreadingHTTPServer binds the socket but leaves a window
+# where a client can observe the port file before serve_forever starts.
+threading.Thread(target=server.serve_forever, daemon=True).start()
+probe = http.client.HTTPConnection(*server.server_address, timeout=2)
+probe.request('GET', '/ready')
+response = probe.getresponse()
+assert response.status == 200 and response.read() == b'ready'
+probe.close()
 open(port_file, 'w').write(str(server.server_port))
-server.serve_forever()
+while True: time.sleep(.02)
 """
 
 COUNTING_CHILD = b"""#!/usr/bin/python3
