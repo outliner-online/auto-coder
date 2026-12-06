@@ -35,6 +35,10 @@ names and stable repository IDs. Consequently, two different configured aliases 
 the same specification repository cannot assign it to different implementation
 repositories. Recorded implementation names are matched case-insensitively on
 restart and retry, so a casing-only variation cannot bypass the immutable binding.
+When GitHub supplies a stable repository ID, admission verifies that ID before
+recovering a name-matched record. Reusing a repository name for a different stable
+identity therefore defers the work instead of inheriting the former repository's
+specification pair.
 
 The verified pair is also delivered to the selected implementation consumer as
 explicit repository-and-branch identity. This handoff is identity evidence only:

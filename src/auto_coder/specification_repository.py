@@ -195,10 +195,17 @@ class SpecificationPairStore:
                 (implementation_repository, issue_number),
             ).fetchall()
         else:
-            rows = connection.execute(
-                "SELECT * FROM specification_repository_bindings " "WHERE issue_number=? AND (implementation_repository=? COLLATE NOCASE OR implementation_id=?)",
-                (issue_number, implementation_repository, implementation_repository_id),
+            rows_by_name = connection.execute(
+                "SELECT * FROM specification_repository_bindings " "WHERE implementation_repository=? COLLATE NOCASE AND issue_number=?",
+                (implementation_repository, issue_number),
             ).fetchall()
+            if any(row["implementation_id"] not in (None, implementation_repository_id) for row in rows_by_name):
+                raise ValueError(f"recorded implementation repository identity conflicts for " f"{implementation_repository}#{issue_number}")
+            rows_by_id = connection.execute(
+                "SELECT * FROM specification_repository_bindings WHERE issue_number=? AND implementation_id=?",
+                (issue_number, implementation_repository_id),
+            ).fetchall()
+            rows = [*rows_by_name, *rows_by_id]
         if not rows:
             return None
         pairs = [cls._from_row(row) for row in rows]
@@ -242,28 +249,22 @@ class SpecificationRepositoryAdmission:
     ) -> PairResolution:
         """Recover or resolve and durably bind one managed work identity."""
         try:
-            recorded = self._store.read(implementation_repository, issue_number, attempt_id)
+            implementation = _identity(
+                self._github_client.get_repository(implementation_repository),
+                implementation_repository,
+                implementation_branch,
+            )
+        except Exception:
+            implementation = None
+        try:
+            recorded = self._store.read(
+                implementation_repository,
+                issue_number,
+                attempt_id,
+                implementation.repository_id if implementation is not None else None,
+            )
         except ValueError as exc:
             return PairResolution(diagnostic=str(exc))
-        if recorded is None:
-            try:
-                implementation = _identity(
-                    self._github_client.get_repository(implementation_repository),
-                    implementation_repository,
-                    implementation_branch,
-                )
-            except Exception:
-                implementation = None
-            if implementation is not None:
-                try:
-                    recorded = self._store.read(
-                        implementation_repository,
-                        issue_number,
-                        attempt_id,
-                        implementation.repository_id,
-                    )
-                except ValueError as exc:
-                    return PairResolution(diagnostic=str(exc))
         if recorded is not None:
             return PairResolution(pair=recorded)
         if require_recorded_pair:

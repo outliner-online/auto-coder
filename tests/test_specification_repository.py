@@ -145,6 +145,38 @@ def test_admission_recovers_active_pair_when_implementation_repository_is_rename
     assert reopened.read("owner/renamed-app", 451, "1", implementation_repository_id=1) == original.pair
 
 
+def test_admission_rejects_recorded_pair_when_repository_name_is_reused(tmp_path: Path) -> None:
+    client = RepositoryClient()
+    store = SpecificationPairStore(tmp_path / "bindings.sqlite3")
+    admission = SpecificationRepositoryAdmission(client, store)
+    original = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=452,
+        attempt_id="0",
+        specification_repository="owner/specs",
+    )
+    assert original.available
+    client.repositories["owner/app"] = {
+        "id": 99,
+        "full_name": "owner/app",
+        "default_branch": "main",
+    }
+
+    reused_name = admission.admit(
+        implementation_repository="owner/app",
+        implementation_branch="main",
+        issue_number=452,
+        attempt_id="1",
+        specification_repository="other/specs",
+        specification_branch="next",
+    )
+
+    assert not reused_name.available
+    assert reused_name.pair is None
+    assert "implementation repository identity conflicts" in reused_name.diagnostic
+
+
 def test_canonical_specification_alias_cannot_be_bound_to_another_implementation(tmp_path: Path) -> None:
     admission = SpecificationRepositoryAdmission(RepositoryClient(), SpecificationPairStore(tmp_path / "bindings.sqlite3"))
     configured_ownership = (("owner/app", "owner/specs-alias"), ("other/app", "owner/specs"))
@@ -300,6 +332,50 @@ def test_production_admission_recovers_active_pair_after_implementation_reposito
     assert observed[1].specification.canonical_name == "owner/specs"
     reopened = SpecificationPairStore(config_home / "specification_repository_bindings.sqlite3")
     assert reopened.read("owner/renamed-app", 261, "0", implementation_repository_id=1) == observed[0]
+
+
+def test_production_admission_defers_when_implementation_repository_name_is_reused(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / ".auto-coder"
+    config_home.mkdir()
+    config_path = config_home / "config.toml"
+    config_path.write_text(
+        '[repository."owner/app".specification]\nrepository = "owner/specs"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    dispatch = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
+    client = RepositoryClient()
+
+    _dispatch_issue_candidates(
+        "owner/app",
+        {"number": 262},
+        AutomationConfig(repo_name="owner/app"),
+        client,
+        ["codex"],
+    )
+    client.repositories["owner/app"] = {
+        "id": 99,
+        "full_name": "owner/app",
+        "default_branch": "main",
+    }
+    config_path.write_text(
+        '[repository."owner/app".specification]\nrepository = "other/specs"\ntarget_branch = "next"\n',
+        encoding="utf-8",
+    )
+
+    reused_name = _dispatch_issue_candidates(
+        "owner/app",
+        {"number": 262},
+        AutomationConfig(repo_name="owner/app"),
+        client,
+        ["codex"],
+    )
+
+    assert reused_name.result.outcome.value == "deferred"
+    assert "implementation repository identity conflicts" in reused_name.result.diagnostic
+    assert dispatch.call_count == 1
 
 
 def test_production_retry_with_missing_record_defers_without_rebinding_current_configuration(tmp_path: Path, monkeypatch) -> None:
