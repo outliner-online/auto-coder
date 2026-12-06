@@ -206,7 +206,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     def create(_repo, _issue, branch, *_args):
         if behavior == "publication_pending":
             raise RuntimeError("publication unavailable")
-        published.append({"number": 91, "head": {"ref": branch}, "body": "Closes #41"})
+        published.append({"number": 91, "head": {"ref": branch}, "base": {"ref": "main"}, "body": "Closes #41"})
 
     monkeypatch.setattr("auto_coder.issue_processor._create_pr_for_issue", create)
     results = []
