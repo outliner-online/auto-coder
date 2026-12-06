@@ -16,7 +16,7 @@ from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobContinu
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
 from .local_llm_observability import bind_local_llm_start_callback, reset_local_llm_start_callback
 from .muse_background_observation import bind_muse_job_observation
-from .specification_repository import SpecificationPairStore
+from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
 
@@ -94,6 +94,8 @@ class IssueLocalJobAdapter:
             raise RuntimeError(f"recorded specification repository pair conflicts with active work: {exc}") from exc
         if specification_pair is None:
             raise RuntimeError(f"recorded specification repository pair is missing for " f"{job.repository}#{job.target_number}; provider entry is deferred")
+        if not job.specification_pair_identity or specification_pair_identity(specification_pair) != job.specification_pair_identity:
+            raise RuntimeError("recorded specification repository pair conflicts with the exact pair admitted for the durable job; provider entry is deferred")
         if specification_pair.implementation.canonical_name.casefold() != job.repository.casefold() or specification_pair.implementation.target_branch != job.implementation_target_branch:
             raise RuntimeError("recorded specification repository pair conflicts with the " "durable implementation target; provider entry is deferred")
         # Ordinary attempts use the numeric attempt projection. Explicit retry

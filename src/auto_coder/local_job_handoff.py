@@ -129,6 +129,7 @@ class LocalJobOffer:
     invocation_input: str
     implementation_execution_id: str = ""
     implementation_target_branch: str = "main"
+    specification_pair_identity: str = ""
 
     @property
     def input_identity(self) -> str:
@@ -137,7 +138,7 @@ class LocalJobOffer:
     @property
     def job_id(self) -> str:
         material = json.dumps(
-            [self.kind.value, self.repository, self.target_number, self.upstream_attempt, self.backend_name, self.input_identity],
+            [self.kind.value, self.repository, self.target_number, self.upstream_attempt, self.backend_name, self.input_identity, self.specification_pair_identity],
             separators=(",", ":"),
         )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -211,6 +212,7 @@ class LocalJobRecord:
     owner_generation: Optional[str] = None
     implementation_execution_id: str = ""
     implementation_target_branch: str = ""
+    specification_pair_identity: str = ""
     workspace_device: int = 0
     workspace_inode: int = 0
 
@@ -316,6 +318,7 @@ class LocalJobStore:
                 owner_incarnation TEXT NOT NULL DEFAULT '', owner_generation TEXT,
                 implementation_execution_id TEXT NOT NULL DEFAULT '',
                 implementation_target_branch TEXT NOT NULL DEFAULT '',
+                specification_pair_identity TEXT NOT NULL DEFAULT '',
                 workspace_device INTEGER NOT NULL DEFAULT 0,
                 workspace_inode INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(kind, repository, target_number, upstream_attempt))""")
@@ -333,6 +336,8 @@ class LocalJobStore:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN implementation_execution_id TEXT NOT NULL DEFAULT ''")
             if "implementation_target_branch" not in columns:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN implementation_target_branch TEXT NOT NULL DEFAULT ''")
+            if "specification_pair_identity" not in columns:
+                connection.execute("ALTER TABLE local_jobs ADD COLUMN specification_pair_identity TEXT NOT NULL DEFAULT ''")
             if "workspace_device" not in columns:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN workspace_device INTEGER NOT NULL DEFAULT 0")
             if "workspace_inode" not in columns:
@@ -524,6 +529,7 @@ class LocalJobStore:
             owner_generation=str(row["owner_generation"]) if row["owner_generation"] is not None else None,
             implementation_execution_id=str(row["implementation_execution_id"]),
             implementation_target_branch=str(row["implementation_target_branch"]),
+            specification_pair_identity=str(row["specification_pair_identity"]),
             workspace_device=int(row["workspace_device"]),
             workspace_inode=int(row["workspace_inode"]),
         )
@@ -552,8 +558,8 @@ class LocalJobStore:
             "INSERT INTO local_jobs "
             "(job_id, kind, repository, target_number, upstream_attempt, upstream_incarnation, "
             "backend_name, input_identity, invocation_input, state, execution_incarnation, "
-            "invocation_outcome, result_reference, diagnostic, implementation_execution_id, implementation_target_branch, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?)",
+            "invocation_outcome, result_reference, diagnostic, implementation_execution_id, implementation_target_branch, specification_pair_identity, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?)",
             (
                 offer.job_id,
                 offer.kind.value,
@@ -567,6 +573,7 @@ class LocalJobStore:
                 LocalJobState.PENDING.value,
                 offer.implementation_execution_id,
                 offer.implementation_target_branch,
+                offer.specification_pair_identity,
                 now,
                 now,
             ),

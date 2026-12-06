@@ -180,6 +180,7 @@ class OrdinaryIssueAdapterComposition:
                     )
                     if request.local_job_store is not None:
                         from .local_job_handoff import LocalJobKind, LocalJobOffer
+                        from .specification_repository import specification_pair_identity
 
                         issue_labels = filter_legacy_auto_coder_label(request.issue_data.get("labels", []))
                         prompt = render_prompt(
@@ -206,6 +207,7 @@ class OrdinaryIssueAdapterComposition:
                                 prompt,
                                 request.implementation_execution_id,
                                 implementation_branch,
+                                specification_pair_identity(pair),
                             ),
                             request.identity,
                             self._dispatch_guard,

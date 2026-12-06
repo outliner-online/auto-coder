@@ -952,6 +952,8 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     first = _dispatch_issue_candidates(REPO, issue, config, github, ["controlled-local"], local_job_store=jobs)
     assert first.result.outcome is DispatchOutcome.LOCAL_ACCEPTED
     assert len(jobs.discover_unsettled()) == 1
+    admitted_job = jobs.discover_unsettled()[0]
+    assert '"specification":["owner/specs",202,"main"]' in admitted_job.specification_pair_identity
     identity = IssueAttemptIdentity("owner", "repo", 73, "0")
     active_authority = IssueDispatchGuard().inspect_local_job_authority(identity)
     assert active_authority is not None
@@ -975,9 +977,9 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
             73,
             "0",
             ResolvedSpecificationPair(
-                ResolvedRepositoryIdentity(REPO, 101, "changed-main"),
-                ResolvedRepositoryIdentity("owner/specs", 202, "main"),
-                "owner/specs",
+                ResolvedRepositoryIdentity(REPO, 101, "main"),
+                ResolvedRepositoryIdentity("owner/replacement", 303, "next"),
+                "owner/replacement",
             ),
         )
 

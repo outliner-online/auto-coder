@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,29 @@ class PairResolution:
     @property
     def available(self) -> bool:
         return self.pair is not None
+
+
+def specification_pair_identity(pair: Optional[ResolvedSpecificationPair]) -> str:
+    """Serialize the exact admitted pair for durable downstream fencing."""
+    if pair is None:
+        return ""
+    return json.dumps(
+        {
+            "implementation": [
+                pair.implementation.canonical_name,
+                pair.implementation.repository_id,
+                pair.implementation.target_branch,
+            ],
+            "specification": [
+                pair.specification.canonical_name,
+                pair.specification.repository_id,
+                pair.specification.target_branch,
+            ],
+            "configured_specification_repository": pair.configured_specification_repository,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def format_specification_repository_binding(pair: Optional[ResolvedSpecificationPair]) -> str:
