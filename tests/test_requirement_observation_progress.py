@@ -242,6 +242,108 @@ def test_ordinary_review_cannot_promote_partial_retained_execution_during_carry_
     assert "restart passed" not in prompt
 
 
+def test_ordinary_review_keeps_changed_scope_correspondence_undecided_after_restart(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-001", "Keep retained observation boundaries distinct.")
+    context = AdversarialValidationContext(
+        pr_title="Retain ambiguous boundary question",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    canonical_scope = "recovery after publication"
+    original = {
+        "requirement_id": requirement.requirement_id,
+        "requirement_text": requirement.text,
+        "scope": canonical_scope,
+        "scope_anchor": "publication recovery boundary",
+        "outcome": "ESTABLISHED",
+        "evidence": "publication recovery passed",
+        "evidence_source": "tests/test_recovery.py::test_publication",
+        "remaining_question": "",
+        "limiting_condition": "",
+        "reuses_prior_evidence": False,
+        "carry_forward_basis": "",
+    }
+    path = tmp_path / "sessions.json"
+    first_manager = MagicMock()
+    first_manager.get_current_backend_identity.return_value = ("first", "codex", "strong")
+    first_manager._last_session_id = "provider-a"
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([original], requirement.requirement_id)),
+    ):
+        first = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=first_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    retained = first.requirement_observations[0]
+
+    ambiguous = {
+        **original,
+        "observation_id": retained.observation_id,
+        "evidence_origin_id": retained.evidence_origin_id,
+        "scope": "recovery before publication",
+        "reuses_prior_evidence": True,
+        "carry_forward_basis": "the current diff does not affect publication recovery",
+    }
+    second_manager = MagicMock()
+    second_manager.get_current_backend_identity.return_value = ("second", "codex", "strong")
+    second_manager._last_session_id = "provider-b"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-b"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([ambiguous], requirement.requirement_id)),
+    ):
+        second = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
+            AutomationConfig(),
+            backend_manager=second_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+
+    assessed = second.requirement_observations[0]
+    assert assessed.outcome == "UNDECIDED"
+    assert assessed.scope == canonical_scope
+    assert assessed.scope_description == "recovery before publication"
+    assert assessed.remaining_question == "Does submitted scope 'recovery before publication' denote the retained boundary 'recovery after publication'?"
+    assert assessed.limiting_condition == "The submitted canonical scope changed without controller-owned boundary correspondence."
+    assert assessed.evidence == retained.evidence
+    assert assessed.observed_head_sha == "head-a"
+    assert assessed.assessment_head_sha == "head-b"
+
+    final_manager = MagicMock()
+    final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")
+    final_manager._last_session_id = "provider-c"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([], requirement.requirement_id)) as invoke,
+    ):
+        run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=final_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    prompt = invoke.call_args.args[0]
+    assert '"outcome": "UNDECIDED"' in prompt
+    assert "Does submitted scope 'recovery before publication' denote the retained boundary 'recovery after publication'?" in prompt
+    assert "The submitted canonical scope changed without controller-owned boundary correspondence." in prompt
+
+
 def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_forward() -> None:
     requirement = IssueRequirement("#3039/REQ-001", "Keep observation boundaries distinct.")
     retained = RequirementObservation(

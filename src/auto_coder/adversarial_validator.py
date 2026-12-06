@@ -511,6 +511,7 @@ def _bind_requirement_observations(
         retained_by_identity.setdefault((entry.requirement_id, entry.observation_id), []).append(entry)
     admitted_identities: set[tuple[str, str]] = set()
     for observation in observations:
+        scope_correspondence_undecided = False
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
             return f"unknown observation requirement {observation.requirement_id}"
@@ -539,6 +540,7 @@ def _bind_requirement_observations(
                 observation.outcome = "UNDECIDED"
                 observation.remaining_question = f"Does submitted scope '{submitted_scope}' denote the retained boundary " f"'{retained.scope}'?"
                 observation.limiting_condition = "The submitted canonical scope changed without controller-owned boundary correspondence."
+                scope_correspondence_undecided = True
             else:
                 # The submitted retained ID belongs to another canonical
                 # boundary. Admit the sibling under its own scope-derived ID.
@@ -568,10 +570,11 @@ def _bind_requirement_observations(
             if reuses_evidence:
                 # Carry-forward reassesses applicability; it does not rewrite
                 # what the selected historical execution actually established.
-                observation.outcome = retained.outcome
                 observation.evidence = retained.evidence
-                observation.remaining_question = retained.remaining_question
-                observation.limiting_condition = retained.limiting_condition
+                if not scope_correspondence_undecided:
+                    observation.outcome = retained.outcome
+                    observation.remaining_question = retained.remaining_question
+                    observation.limiting_condition = retained.limiting_condition
             inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
             if reuses_evidence and inputs_changed:
                 if observation.outcome == "ESTABLISHED" and not observation.carry_forward_basis:

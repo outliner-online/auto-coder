@@ -36,6 +36,9 @@ current head, base, snapshot, or manifest can be assigned as its origin.
 Carry-forward reassesses whether a selected historical execution applies; it
 cannot promote or rewrite that execution's outcome, evidence, remaining
 question, or limiting condition. New evidence is recorded as a fresh execution.
+If the submitted canonical wording cannot be correlated to the retained scope,
+the current assessment stays undecided with its correspondence question even
+when the historical execution itself was established.
 
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery
