@@ -42,7 +42,7 @@ from .progress_footer import ProgressStage, newline_progress, set_progress_item
 from .prompt_loader import render_prompt
 from .retry_dispatch import RetryDispatchRepository
 from .shutdown_context import new_work_allowed
-from .specification_repository import format_specification_repository_binding
+from .specification_repository import PairResolution, SpecificationRepositoryAdmission, format_specification_repository_binding
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor
@@ -955,6 +955,31 @@ def _process_issue_high_score_cloud(
     issue_number = int(issue_data["number"])
     attempt_id = retry_authority.attempt_id if retry_authority is not None else str(get_current_attempt(repo_name, issue_number))
     retained = IssueDispatchGuard().inspect(IssueAttemptIdentity(owner, repository, issue_number, attempt_id))
+    admission = _admit_issue_specification_pair(
+        repo_name,
+        issue_number,
+        attempt_id,
+        config,
+        github_client,
+        require_recorded_pair=retry_authority is not None or retained is not None,
+    )
+    if admission.pair is None:
+        diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"
+        if dispatch_observer is not None:
+            from .issue_dispatch import DispatchOutcome, DispatchResult
+
+            dispatch_observer(
+                IssueDispatchExecution(
+                    DispatchResult(
+                        IssueAttemptIdentity(owner, repository, issue_number, attempt_id),
+                        DispatchOutcome.DEFERRED,
+                        diagnostic=diagnostic,
+                        tracking_complete=True,
+                    ),
+                    [diagnostic],
+                )
+            )
+        return [diagnostic]
     if retained is not None:
         dispatch = IssueDispatchExecution(retained, [retained.diagnostic])
         if dispatch_observer is not None:
@@ -974,6 +999,7 @@ def _process_issue_high_score_cloud(
         github_client,
         backend_manager=backend_manager,
         implementation_slots=implementation_slots,
+        specification_pair=admission.pair,
         **({"retry_authority": retry_authority} if retry_authority is not None else {}),  # type: ignore[arg-type]
     )
 
@@ -989,6 +1015,29 @@ def _ordinary_issue_candidates(repo_name: str, cloud_mode: bool = False) -> List
 
     llm_config = get_llm_config(repo_name=repo_name)
     return rank_high_score_backends_by_quota(llm_config.get_ordinary_priority_groups(), llm_config)
+
+
+def _admit_issue_specification_pair(
+    repo_name: str,
+    issue_number: int,
+    attempt_id: str,
+    config: AutomationConfig,
+    github_client: GitHubClient,
+    *,
+    require_recorded_pair: bool,
+) -> PairResolution:
+    """Resolve or recover the pair before any Issue implementation boundary."""
+    return SpecificationRepositoryAdmission(github_client).admit(
+        implementation_repository=repo_name,
+        implementation_branch=config.MAIN_BRANCH,
+        issue_number=issue_number,
+        attempt_id=attempt_id,
+        specification_repository=config.SPECIFICATION_REPOSITORY,
+        specification_branch=config.SPECIFICATION_TARGET_BRANCH,
+        configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+        configured_ownership=config.SPECIFICATION_REPOSITORY_ASSIGNMENTS,
+        require_recorded_pair=require_recorded_pair,
+    )
 
 
 def _dispatch_issue_candidates(
@@ -1037,23 +1086,17 @@ def _dispatch_issue_candidates(
     dispatch_guard = IssueDispatchGuard()
     active_dispatch = dispatch_guard.inspect(identity)
 
-    specification_pair = None
     # This is the managed new-work admission boundary. Every ordinary Issue
     # implementation must have a durable repository pair before any provider
     # can consume its contract; an Issue-body shape is not a compatibility
     # switch for bypassing that requirement. Independently admitted PRs do not
     # enter this Issue-only path.
-    from .specification_repository import SpecificationRepositoryAdmission
-
-    admission = SpecificationRepositoryAdmission(github_client).admit(
-        implementation_repository=repo_name,
-        implementation_branch=config.MAIN_BRANCH,
-        issue_number=issue_number,
-        attempt_id=identity.implementation_attempt_id,
-        specification_repository=config.SPECIFICATION_REPOSITORY,
-        specification_branch=config.SPECIFICATION_TARGET_BRANCH,
-        configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
-        configured_ownership=config.SPECIFICATION_REPOSITORY_ASSIGNMENTS,
+    admission = _admit_issue_specification_pair(
+        repo_name,
+        issue_number,
+        identity.implementation_attempt_id,
+        config,
+        github_client,
         require_recorded_pair=retry_authority is not None or active_dispatch is not None,
     )
     if admission.pair is None:

@@ -10,6 +10,7 @@ from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine, Candidate
 from auto_coder.cli_helpers import create_high_score_cloud_backend_manager
 from auto_coder.cloud_manager import CloudManager
+from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_high_score_cloud
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.pr_processor import _resolve_cloud_task_origin
@@ -238,6 +239,33 @@ class TestDifficultIssueHandling:
             label_context=None,
             specification_pair=ANY,
         )
+
+    @pytest.mark.parametrize("active_dispatch", [False, True])
+    def test_unconfigured_high_score_fallback_defers_before_local_action(self, tmp_path, monkeypatch, active_dispatch):
+        """The difficult-Issue fallback crosses managed pair admission."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        issue_number = 57
+        if active_dispatch:
+            identity = IssueAttemptIdentity("owner", "repo", issue_number, "0")
+            assert IssueDispatchGuard().reserve(identity, CandidateHandoff("local", "default")).admitted
+
+        llm_config = LLMBackendConfiguration()
+        with (
+            patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
+            patch("auto_coder.cli_helpers.create_high_score_cloud_backend_manager", return_value=None),
+            patch("auto_coder.cli_helpers.create_high_score_backend_manager", return_value=None),
+            patch("auto_coder.issue_processor._take_issue_actions") as take_actions,
+        ):
+            actions = _process_issue_high_score_cloud(
+                "owner/repo",
+                {"number": issue_number, "labels": ["difficult"]},
+                AutomationConfig(),
+                MagicMock(),
+            )
+
+        expected = "recorded specification repository pair is missing" if active_dispatch else "specification repository is not configured"
+        assert len(actions) == 1 and expected in actions[0]
+        take_actions.assert_not_called()
 
     @patch("auto_coder.automation_engine.LabelManager")
     @patch("auto_coder.issue_processor._process_issue_high_score_cloud")
