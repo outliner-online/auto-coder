@@ -233,6 +233,42 @@ class TestAS001UnresolvedHumanThreadBypassed:
         # Automatic repair must NOT be triggered
         mock_repair.assert_not_called()
 
+    @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
+    @patch("auto_coder.pr_processor._check_github_actions_status")
+    @patch("auto_coder.pr_processor._close_empty_pr", return_value=EmptyPRResult(closed=False))
+    def test_ordinary_checkpoint_uses_repository_client_and_pending_ci_defers(
+        self,
+        mock_empty_close,
+        mock_checks,
+        mock_mergeable,
+    ):
+        """The ordinary handler must not reacquire legacy credentials at its effect checkpoint."""
+        del mock_empty_close, mock_mergeable
+        head_sha = "a" * 40
+        pr_data = _pr_data(100, head_sha, linked_issue=42)
+        client = MagicMock(spec=GitHubClient)
+        install_pr_history(client, head_sha)
+        client.get_pull_request.return_value = {"head": {"sha": head_sha}}
+        client.get_issue.return_value = {"number": 42, "title": "Issue", "body": "Spec"}
+        client.get_pr_comments.return_value = []
+        mock_checks.side_effect = authoritative_ci_status(success=False, in_progress=True, ids=[1])
+
+        config = AutomationConfig(pr_review_thread_gate=False)
+        checkpoint_status = authoritative_ci_status(success=False, in_progress=True, ids=[1])("owner/repo", pr_data, config, client)
+
+        with (
+            patch("auto_coder.util.github_action._check_github_actions_status", return_value=checkpoint_status) as checkpoint_read,
+            patch("auto_coder.util.github_action.GitHubClient.get_instance", side_effect=AssertionError("legacy singleton consulted")) as singleton,
+            patch("auto_coder.github_ci_observer.approve_waiting_deployment") as approve,
+        ):
+            result = process_pull_request(client, config, "owner/repo", pr_data)
+
+        checkpoint_read.assert_called_once_with("owner/repo", pr_data, config, client)
+        singleton.assert_not_called()
+        approve.assert_not_called()
+        assert result.outcome == PRProcessingOutcome.DEFERRED
+        assert any("still in progress" in action for action in result.actions_taken)
+
     @patch("auto_coder.util.github_action._check_github_actions_status")
     def test_candidate_priority_retains_auto_merge_priority(self, mock_check_actions, mock_github_client):
         """Unresolved thread does not lower candidate priority (retains 2)."""
