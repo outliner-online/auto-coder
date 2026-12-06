@@ -1005,7 +1005,7 @@ def _dispatch_issue_candidates(
     implementation_execution_id: str = "",
 ) -> IssueDispatchExecution:
     """Dispatch one ranked ordinary sequence through the adapter composition."""
-    from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
+    from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 
     owner, repository = repo_name.split("/", 1)
     issue_number = int(issue_data["number"])
@@ -1030,6 +1030,13 @@ def _dispatch_issue_candidates(
     else:
         identity = IssueAttemptIdentity(owner, repository, issue_number, str(attempt))
 
+    # Pair admission precedes candidate reservation, so it must independently
+    # recognize an already-owned identity. Otherwise a reevaluation whose pair
+    # was lost could bind current configuration before duplicate dispatch is
+    # suppressed by the later provider guard.
+    dispatch_guard = IssueDispatchGuard()
+    active_dispatch = dispatch_guard.inspect(identity)
+
     specification_pair = None
     # This is the managed new-work admission boundary. Every ordinary Issue
     # implementation must have a durable repository pair before any provider
@@ -1047,7 +1054,7 @@ def _dispatch_issue_candidates(
         specification_branch=config.SPECIFICATION_TARGET_BRANCH,
         configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
         configured_ownership=config.SPECIFICATION_REPOSITORY_ASSIGNMENTS,
-        require_recorded_pair=retry_authority is not None,
+        require_recorded_pair=retry_authority is not None or active_dispatch is not None,
     )
     if admission.pair is None:
         diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"
@@ -1057,7 +1064,7 @@ def _dispatch_issue_candidates(
         )
     specification_pair = admission.pair
 
-    return OrdinaryIssueAdapterComposition().dispatch(
+    return OrdinaryIssueAdapterComposition(dispatch_guard).dispatch(
         OrdinaryIssueAdapterInput(
             repo_name=repo_name,
             issue_data=issue_data,

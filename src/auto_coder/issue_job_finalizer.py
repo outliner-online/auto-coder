@@ -254,6 +254,9 @@ class IssueJobFinalizer:
             existing = self._lookup_pr(record.repository, record.work_branch)
         except Exception as exc:
             return self._pending(claim, "pr_lookup", f"PR lookup unavailable: {exc}", "indeterminate")
+        base_diagnostic = self._base_diagnostic(existing, record)
+        if base_diagnostic:
+            return self._pending(claim, "pr", base_diagnostic, "indeterminate")
         pr_number = self._attributable_pr(existing, record)
         if existing is not None and pr_number is None:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
@@ -270,6 +273,9 @@ class IssueJobFinalizer:
                 existing = self._lookup_pr(record.repository, record.work_branch)
             except Exception as exc:
                 return self._pending(claim, "pr", f"PR create result is unknown and reconciliation failed: {exc}", "indeterminate")
+            base_diagnostic = self._base_diagnostic(existing, record)
+            if base_diagnostic:
+                return self._pending(claim, "pr", base_diagnostic, "indeterminate")
             pr_number = self._attributable_pr(existing, record)
             if pr_number is None:
                 return self._pending(claim, "pr", "PR creation is not authoritatively confirmed", "indeterminate")
@@ -310,8 +316,22 @@ class IssueJobFinalizer:
         number = pr.get("number")
         head = pr.get("head")
         head_ref = head.get("ref") if isinstance(head, Mapping) else pr.get("head_ref")
+        base = pr.get("base")
+        base_ref = base.get("ref") if isinstance(base, Mapping) else pr.get("base_ref")
         body = str(pr.get("body") or "")
         closes_target = re.search(rf"(?:^|\W)Closes\s+#{record.target_number}(?!\d)", body) is not None
-        if isinstance(number, int) and head_ref == record.work_branch and closes_target:
+        if isinstance(number, int) and head_ref == record.work_branch and base_ref == record.implementation_target_branch and closes_target:
             return number
         return None
+
+    @staticmethod
+    def _base_diagnostic(pr: Optional[Mapping[str, object]], record: LocalJobRecord) -> str:
+        if pr is None:
+            return ""
+        base = pr.get("base")
+        base_ref = base.get("ref") if isinstance(base, Mapping) else pr.get("base_ref")
+        if not isinstance(base_ref, str) or not base_ref:
+            return "PR base branch is unavailable; recorded implementation target cannot be verified"
+        if base_ref != record.implementation_target_branch:
+            return f"PR base branch {base_ref!r} conflicts with recorded implementation target {record.implementation_target_branch!r}"
+        return ""

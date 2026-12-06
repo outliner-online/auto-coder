@@ -917,6 +917,49 @@ def test_managed_production_entry_resolves_persists_and_delivers_configured_pair
     assert pair.specification.target_branch == "spec-main"
 
 
+@pytest.mark.real_specification_repository_admission
+def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, monkeypatch):
+    """An owned ordinary identity cannot reacquire a pair from changed config."""
+    from auto_coder.issue_processor import _dispatch_issue_candidates
+    from auto_coder.specification_repository import SpecificationPairStore
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = AutomationConfig(repo_name=REPO)
+    config.SPECIFICATION_REPOSITORY = "owner/specs"
+    github = MagicMock()
+    repositories = {
+        REPO: {"id": 101, "full_name": REPO, "default_branch": "main"},
+        "owner/specs": {"id": 202, "full_name": "owner/specs", "default_branch": "main"},
+        "owner/replacement": {"id": 303, "full_name": "owner/replacement", "default_branch": "next"},
+    }
+    github.get_repository.side_effect = repositories.__getitem__
+    github.get_repository_branch.side_effect = lambda repository, branch: {"name": branch}
+    llm_config = LLMBackendConfiguration.load_from_dict({"backends": {"controlled-local": {"backend_type": "codex", "model": "test"}}})
+    monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_kwargs: llm_config)
+    monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_kwargs: MagicMock())
+    monkeypatch.setattr("auto_coder.git_info.get_commit_log", lambda **_kwargs: "baseline")
+    jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
+    issue = _standalone_snapshot(73, datetime.now(timezone.utc).isoformat())
+
+    first = _dispatch_issue_candidates(REPO, issue, config, github, ["controlled-local"], local_job_store=jobs)
+    assert first.result.outcome is DispatchOutcome.LOCAL_ACCEPTED
+    assert len(jobs.discover_unsettled()) == 1
+
+    binding_path = tmp_path / ".auto-coder" / "specification_repository_bindings.sqlite3"
+    binding_path.unlink()
+    config.SPECIFICATION_REPOSITORY = "owner/replacement"
+    config.SPECIFICATION_TARGET_BRANCH = "next"
+
+    reevaluated = _dispatch_issue_candidates(REPO, issue, config, github, ["controlled-local"], local_job_store=jobs)
+
+    assert reevaluated.result.outcome is DispatchOutcome.DEFERRED
+    assert "recorded specification repository pair is missing" in reevaluated.result.diagnostic
+    assert len(jobs.discover_unsettled()) == 1
+    assert SpecificationPairStore(binding_path).read(REPO, 73, "0") is None
+    assert "owner/replacement" not in [call.args[0] for call in github.get_repository.call_args_list]
+
+
 @pytest.mark.asyncio
 async def test_duplicate_wake_never_dispatches_twice_for_the_same_generation(tmp_path, monkeypatch):
     """AS-005/REQ-006 at the real admission boundary: a second wake for the same

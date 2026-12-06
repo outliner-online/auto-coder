@@ -55,7 +55,7 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
 
 def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp_path: Path, _use_real_commands) -> None:
     source, remote, store, slots, checkpoint = _completed_job(tmp_path, 46, tracked_ignored=True)
-    existing = {"number": 93, "head": {"ref": checkpoint.work_branch}, "body": "Closes #46"}
+    existing = {"number": 93, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #46"}
     result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
 
     assert result.disposition == "published", result.diagnostic
@@ -63,6 +63,30 @@ def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp
     assert git(remote, "show", "issue-46:value.txt") == "implemented"
     assert ".auto-coder/runtime.txt" not in git(remote, "ls-tree", "-r", "--name-only", "issue-46").splitlines()
     assert (source / ".auto-coder" / "context.md").read_text() == "tracked context\n"
+
+
+@pytest.mark.parametrize(("base_branch", "expected"), [("main", "published"), ("release", "pending")])
+def test_restart_readback_requires_recorded_implementation_base(tmp_path: Path, _use_real_commands, base_branch: str, expected: str) -> None:
+    """Recovered same-head PRs remain attributable only to the admitted base."""
+    _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 50)
+    existing = {
+        "number": 95,
+        "head": {"ref": checkpoint.work_branch},
+        "base": {"ref": base_branch},
+        "body": "Closes #50",
+    }
+
+    result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
+
+    assert result.disposition == expected
+    owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 50))
+    if base_branch == "main":
+        assert owner.implementation_prs == (95,)
+        assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").evidence == "95"  # type: ignore[union-attr]
+    else:
+        assert "conflicts with recorded implementation target" in result.diagnostic
+        assert owner.implementation_prs == ()
+        assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "association") is None
 
 
 def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path, _use_real_commands) -> None:
@@ -76,7 +100,7 @@ def test_lost_pr_create_response_is_reconciled_without_duplicate(tmp_path: Path,
     def create(record, _summary: str) -> None:
         nonlocal creates
         creates += 1
-        observed[record.work_branch] = {"number": 91, "head": {"ref": record.work_branch}, "body": f"Closes #{record.target_number}"}
+        observed[record.work_branch] = {"number": 91, "head": {"ref": record.work_branch}, "base": {"ref": record.implementation_target_branch}, "body": f"Closes #{record.target_number}"}
         raise TimeoutError("response lost after remote creation")
 
     finalizer = IssueJobFinalizer(store, slots, lookup, create)
@@ -141,6 +165,7 @@ def test_unfinished_publication_reopens_stores_without_repeating_push(tmp_path: 
         observed[record.work_branch] = {
             "number": 94,
             "head": {"ref": record.work_branch},
+            "base": {"ref": record.implementation_target_branch},
             "body": f"Closes #{record.target_number}",
         }
 
@@ -337,7 +362,7 @@ def test_restart_recovers_commit_created_before_its_checkpoint(tmp_path: Path, m
     _source, _remote, store, slots, checkpoint = _completed_job(tmp_path, 44)
     git(checkpoint.workspace, "add", "-A")
     git(checkpoint.workspace, "commit", "-m", "controller commit before crash")
-    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "body": "Closes #44"}
+    existing = {"number": 92, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #44"}
     monkeypatch.setattr("auto_coder.issue_job_finalizer.git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not recommit")))
 
     result = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
@@ -398,7 +423,7 @@ def test_unknown_pr_creation_is_reconciled_without_second_create(tmp_path: Path,
     first = IssueJobFinalizer(store, slots, lambda *_: None, create).finalize(checkpoint.job_id)
     reopened = LocalJobStore(store.path)
     second = IssueJobFinalizer(reopened, slots, lambda *_: None, create).finalize(checkpoint.job_id)
-    closed = {"number": 93, "head": {"ref": checkpoint.work_branch}, "body": "Closes #47", "state": "closed"}
+    closed = {"number": 93, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #47", "state": "closed"}
     recovered = IssueJobFinalizer(LocalJobStore(store.path), slots, lambda *_: closed, create).finalize(checkpoint.job_id)
 
     assert first.disposition == second.disposition == "pending"
@@ -419,7 +444,7 @@ def test_pre_create_lookup_outage_does_not_permanently_fence_creation(tmp_path: 
 
     def lookup(_repository: str, _branch: str):
         if created:
-            return {"number": 94, "head": {"ref": checkpoint.work_branch}, "body": "Closes #48"}
+            return {"number": 94, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #48"}
         return None
 
     def create(*_args) -> None:
@@ -464,7 +489,7 @@ def test_post_checkpoint_generated_cache_does_not_enter_publication(tmp_path: Pa
     generated = checkpoint.workspace / "node_modules" / "runtime.txt"
     generated.parent.mkdir()
     generated.write_text("unconfirmed generated output\n")
-    existing = {"number": 94, "head": {"ref": checkpoint.work_branch}, "body": "Closes #48"}
+    existing = {"number": 94, "head": {"ref": checkpoint.work_branch}, "base": {"ref": "main"}, "body": "Closes #48"}
 
     result = IssueJobFinalizer(store, slots, lambda *_: existing, lambda *_: None).finalize(checkpoint.job_id)
 
