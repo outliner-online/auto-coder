@@ -243,24 +243,27 @@ class SpecificationRepositoryAdmission:
         """Recover or resolve and durably bind one managed work identity."""
         try:
             recorded = self._store.read(implementation_repository, issue_number, attempt_id)
-            if recorded is None:
+        except ValueError as exc:
+            return PairResolution(diagnostic=str(exc))
+        if recorded is None:
+            try:
                 implementation = _identity(
                     self._github_client.get_repository(implementation_repository),
                     implementation_repository,
                     implementation_branch,
                 )
-                recorded = self._store.read(
-                    implementation_repository,
-                    issue_number,
-                    attempt_id,
-                    implementation.repository_id,
-                )
-        except ValueError as exc:
-            return PairResolution(diagnostic=str(exc))
-        except Exception:
-            # Resolution below retains its specific diagnostic when current
-            # repository metadata cannot be observed.
-            recorded = None
+            except Exception:
+                implementation = None
+            if implementation is not None:
+                try:
+                    recorded = self._store.read(
+                        implementation_repository,
+                        issue_number,
+                        attempt_id,
+                        implementation.repository_id,
+                    )
+                except ValueError as exc:
+                    return PairResolution(diagnostic=str(exc))
         if recorded is not None:
             return PairResolution(pair=recorded)
         if require_recorded_pair:
