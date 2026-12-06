@@ -1276,6 +1276,104 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
     assert '"assessment_requirement_manifest_identity": "manifest-a"' in prompt
 
 
+def test_ordinary_review_carries_the_selected_opposing_execution_after_restart(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-004", "Retain the selected historical execution and outcome.")
+    context = AdversarialValidationContext(
+        pr_title="Select opposing evidence",
+        pr_diff="diff --git a/a.py b/a.py\n+change",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    scope = "publication recovery"
+    established = {
+        "requirement_id": requirement.requirement_id,
+        "requirement_text": requirement.text,
+        "scope": scope,
+        "scope_anchor": scope,
+        "outcome": "ESTABLISHED",
+        "evidence": "one publication trace",
+        "evidence_source": "trace/publication",
+    }
+    path = tmp_path / "sessions.json"
+    pr_a = {"number": 3039, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}}
+
+    first_manager = MagicMock()
+    first_manager.get_current_backend_identity.return_value = ("first", "codex", "strong")
+    first_manager._last_session_id = "provider-a"
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([established], requirement.requirement_id)):
+        first = run_adversarial_validation("owner/repo", pr_a, AutomationConfig(), backend_manager=first_manager, session_registry=ReviewerSessionRegistry(path))
+    retained_positive = first.requirement_observations[0]
+
+    violated = {**established, "observation_id": retained_positive.observation_id, "outcome": "VIOLATED"}
+    second_manager = MagicMock()
+    second_manager.get_current_backend_identity.return_value = ("second", "codex", "strong")
+    second_manager._last_session_id = "provider-b"
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([violated], requirement.requirement_id)):
+        second = run_adversarial_validation("owner/repo", pr_a, AutomationConfig(), backend_manager=second_manager, session_registry=ReviewerSessionRegistry(path))
+    retained_violation = second.requirement_observations[0]
+    assert second.result == "INCONCLUSIVE"
+    assert retained_violation.evidence_origin_id != retained_positive.evidence_origin_id
+
+    reuse_violation = {
+        **established,
+        "observation_id": retained_violation.observation_id,
+        "evidence_origin_id": retained_violation.evidence_origin_id,
+        "reuses_prior_evidence": True,
+        "carry_forward_basis": "current inspection found no implementation, runtime, ordering, or evidence dependency change",
+    }
+    third_manager = MagicMock()
+    third_manager.get_current_backend_identity.return_value = ("third", "codex", "strong")
+    third_manager._last_session_id = "provider-c"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-b"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([reuse_violation], requirement.requirement_id)),
+    ):
+        third = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
+            AutomationConfig(),
+            backend_manager=third_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    carried = third.requirement_observations[0]
+    assert carried.evidence_origin_id == retained_violation.evidence_origin_id
+    assert carried.outcome == "VIOLATED"
+    assert carried.evidence == retained_violation.evidence
+    assert carried.observed_head_sha == "head-a"
+    assert carried.assessment_head_sha == "head-b"
+
+    reuse_positive = {**reuse_violation, "evidence_origin_id": retained_positive.evidence_origin_id}
+    fourth_manager = MagicMock()
+    fourth_manager.get_current_backend_identity.return_value = ("fourth", "codex", "strong")
+    fourth_manager._last_session_id = "provider-d"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([reuse_positive], requirement.requirement_id)),
+    ):
+        fourth = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=fourth_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    carried_positive = fourth.requirement_observations[0]
+    assert carried_positive.evidence_origin_id == retained_positive.evidence_origin_id
+    assert carried_positive.outcome == "ESTABLISHED"
+    assert carried_positive.observed_head_sha == "head-a"
+    assert carried_positive.assessment_head_sha == "head-c"
+
+
 def test_inconclusive_ordinary_review_retains_partial_progress_after_restart(tmp_path) -> None:
     requirement = IssueRequirement("#3039/REQ-003", "Persist accepted observations.")
     context = AdversarialValidationContext(

@@ -30,7 +30,10 @@ does not turn a fresh current execution into historical evidence. Each accepted
 execution also receives an opaque `evidence_origin_id`. When several retained
 executions share a source label, carry-forward copies that exact identifier so
 admission selects one original head/base/snapshot rather than guessing from the
-display source.
+display source. The identity includes the execution outcome, so opposing facts
+with otherwise identical evidence and inputs remain independently selectable.
+Legacy colliding identifiers are rejected as ambiguous rather than selecting
+one fact by storage order.
 Declared reuse with no matching retained execution is rejected before any
 current head, base, snapshot, or manifest can be assigned as its origin.
 Carry-forward reassesses whether a selected historical execution applies; it

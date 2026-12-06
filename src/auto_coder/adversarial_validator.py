@@ -462,6 +462,7 @@ def _observation_evidence_origin_identity(observation: RequirementObservation) -
     components = (
         observation.requirement_id,
         observation.observation_id,
+        observation.outcome,
         observation.evidence_source,
         observation.evidence,
         observation.observed_head_sha,
@@ -492,6 +493,22 @@ def _retained_evidence_matches(
     return [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
 
 
+def _distinct_retained_evidence_facts(observations: Sequence[RequirementObservation]) -> set[tuple[str, ...]]:
+    """Distinguish facts even when a legacy origin identifier collides."""
+    return {
+        (
+            entry.outcome,
+            entry.evidence,
+            entry.evidence_source,
+            entry.observed_head_sha,
+            entry.observed_base_sha,
+            entry.validation_snapshot,
+            entry.requirement_manifest_identity,
+        )
+        for entry in observations
+    }
+
+
 def _bind_requirement_observations(
     observations: Sequence[RequirementObservation],
     requirements: Sequence[IssueRequirement],
@@ -520,8 +537,7 @@ def _bind_requirement_observations(
         derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
         matches = retained_by_identity.get((observation.requirement_id, observation.observation_id), [])
         evidence_matches = _retained_evidence_matches(observation, matches)
-        origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
-        if len(origins) > 1:
+        if len(_distinct_retained_evidence_facts(evidence_matches)) > 1:
             return f"observation {observation.observation_id} has ambiguous evidence origin"
         retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
         if retained is not None and observation.scope != retained.scope:
@@ -545,8 +561,7 @@ def _bind_requirement_observations(
                 observation.observation_id = derived_identity
                 matches = retained_by_identity.get((observation.requirement_id, derived_identity), [])
                 evidence_matches = _retained_evidence_matches(observation, matches)
-                origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
-                if len(origins) > 1:
+                if len(_distinct_retained_evidence_facts(evidence_matches)) > 1:
                     return f"observation {observation.observation_id} has ambiguous evidence origin"
                 retained = evidence_matches[0] if evidence_matches else matches[-1] if matches else None
         if observation.observation_id != derived_identity and retained is None:
