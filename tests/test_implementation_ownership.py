@@ -456,6 +456,8 @@ def test_explicit_issue_acquires_and_dispatches_real_local_job(tmp_path, monkeyp
     # execution and publication remain pinned to the branch admitted above.
     config.MAIN_BRANCH = "configured-after-admission"
     engine.config.MAIN_BRANCH = "configured-after-admission"
+    job = LocalJobStore(store.path).get(job.job_id)
+    assert job is not None and job.implementation_target_branch == "main"
     observed_sources = []
 
     def execute_from_recorded_branch(_producer, _claim, source, _invoke, **_kwargs):

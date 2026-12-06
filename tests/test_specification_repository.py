@@ -245,7 +245,8 @@ def test_production_retry_with_missing_record_defers_without_rebinding_current_c
         return MagicMock()
 
     monkeypatch.setattr("auto_coder.issue_processor.OrdinaryIssueAdapterComposition.dispatch", dispatch)
-    _dispatch_issue_candidates("owner/app", {"number": 50}, AutomationConfig(repo_name="owner/app"), RepositoryClient(), ["codex"])
+    client = MagicMock(wraps=RepositoryClient())
+    _dispatch_issue_candidates("owner/app", {"number": 50}, AutomationConfig(repo_name="owner/app"), client, ["codex"])
     assert len(observed) == 1
     binding_path = config_home / "specification_repository_bindings.sqlite3"
     binding_path.unlink()
@@ -255,12 +256,13 @@ def test_production_retry_with_missing_record_defers_without_rebinding_current_c
     )
     retry = ImplementationRetryRequest("request-missing", "owner/app", 50, "generation-1", "retry-missing", "owned", "execution-1")
     monkeypatch.setattr("auto_coder.issue_processor._durable_retry_authority", lambda *_args: retry)
+    client.reset_mock()
 
     result = _dispatch_issue_candidates(
         "owner/app",
         {"number": 50},
         AutomationConfig(repo_name="owner/app"),
-        RepositoryClient(),
+        client,
         ["codex"],
         retry_authority=retry,
     )
@@ -270,6 +272,8 @@ def test_production_retry_with_missing_record_defers_without_rebinding_current_c
     assert len(observed) == 1
     assert observed[0].specification.canonical_name == "owner/specs"
     assert SpecificationPairStore(binding_path).read("owner/app", 50, "retry-missing") is None
+    client.get_repository.assert_not_called()
+    client.get_repository_branch.assert_not_called()
 
 
 def test_configured_ordinary_entry_stops_before_dispatch_when_pair_unavailable(tmp_path: Path, monkeypatch) -> None:
