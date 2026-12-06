@@ -13,6 +13,7 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore
 
 from .test_issue_job_workspace import claim, git, repository
 
@@ -50,7 +51,50 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
         return "ACTION_SUMMARY: implemented exact result"
 
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, "main", f"issue-{number}"), edit)
+    SpecificationPairStore().bind(
+        number,
+        "0",
+        ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+            ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+            "owner/specifications",
+        ),
+    )
     return source, remote, store, slots, checkpoint
+
+
+@pytest.mark.parametrize("pair_state", ["missing", "conflicting"])
+def test_publication_defers_when_recorded_specification_pair_is_unavailable(tmp_path: Path, monkeypatch, _use_real_commands, pair_state: str) -> None:
+    _source, remote, store, slots, checkpoint = _completed_job(tmp_path, 52)
+    binding_store = SpecificationPairStore()
+    binding_store.path.unlink()
+    if pair_state == "conflicting":
+        binding_store.bind(
+            52,
+            "0",
+            ResolvedSpecificationPair(
+                ResolvedRepositoryIdentity("owner/repo", 1, "release"),
+                ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+                "owner/specifications",
+            ),
+        )
+    monkeypatch.setattr(finalizer_module, "git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("publication must not commit")))
+    monkeypatch.setattr(finalizer_module, "git_push", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("publication must not push")))
+    finalizer = IssueJobFinalizer(
+        LocalJobStore(store.path),
+        slots,
+        lambda *_args: (_ for _ in ()).throw(AssertionError("publication must not look up a PR")),
+        lambda *_args: (_ for _ in ()).throw(AssertionError("publication must not create a PR")),
+    )
+
+    result = finalizer.finalize(checkpoint.job_id)
+
+    assert result.disposition == "pending"
+    assert f"recorded specification repository pair {'is missing' if pair_state == 'missing' else 'conflicts'}" in result.diagnostic
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit") is None
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "push") is None
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr") is None
+    assert subprocess.run(["git", "--git-dir", str(remote), "show-ref", "--verify", "refs/heads/issue-52"], capture_output=True).returncode != 0
 
 
 def test_tracked_ignored_context_is_published_without_ignored_runtime_output(tmp_path: Path, _use_real_commands) -> None:

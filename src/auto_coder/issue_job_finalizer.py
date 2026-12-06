@@ -24,6 +24,7 @@ from .local_job_handoff import (
     LocalJobState,
     LocalJobStore,
 )
+from .specification_repository import SpecificationPairStore
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,27 @@ class IssueJobFinalizer:
                 return IssuePublicationResult(job_id, "pending", diagnostic="could not settle unsuccessful result")
             self._finish_execution(refreshed)
             return IssuePublicationResult(job_id, record.invocation_outcome.value)
+
+        try:
+            specification_pair = SpecificationPairStore().read(
+                record.repository,
+                record.target_number,
+                record.upstream_attempt,
+            )
+        except ValueError as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=f"recorded specification repository pair conflicts with active work: {exc}")
+        if specification_pair is None:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic=f"recorded specification repository pair is missing for {record.repository}#{record.target_number}; publication is deferred",
+            )
+        if specification_pair.implementation.canonical_name.casefold() != record.repository.casefold() or specification_pair.implementation.target_branch != record.implementation_target_branch:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic="recorded specification repository pair conflicts with the durable implementation target; publication is deferred",
+            )
 
         owner = ImplementationOwner("issue", record.target_number)
         if not record.owner_incarnation or self._slots.owner_incarnation(owner) != record.owner_incarnation or self._slots.implementation_generation(owner) != record.owner_generation:
