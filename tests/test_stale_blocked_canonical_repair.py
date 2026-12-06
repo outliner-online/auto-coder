@@ -1,5 +1,6 @@
 """Stale recovery may deliver only the ordinary producer's canonical generation."""
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -31,8 +32,14 @@ from tests.test_review_thread_closure_receipt import (
 class BoundedProvider(FakeProvider):
     """Synthetic native sender honors the normal last-mile authority callbacks."""
 
+    before_send = None
+
     def send_existing_pr_followup(self, task_id, message, target, identities, *, new_effect_authorizer, final_authority_check=None):
-        if not new_effect_authorizer() or (final_authority_check is not None and not final_authority_check()):
+        if not new_effect_authorizer():
+            return False
+        if self.before_send is not None:
+            self.before_send(target)
+        if final_authority_check is not None and not final_authority_check():
             return False
         return self.send_followup(task_id, message, identities)
 
@@ -51,17 +58,24 @@ def canonical_repair(flow_env, refusal_recovery, monkeypatch):
     _reconstruct_flow_stores(flow)
     flow.model_responses = []
 
-    def invoke(*, stale=True, settled=False, native_change=None):
+    def invoke(*, stale=True, settled=False, native_change=None, observation_context=None):
         if settled:
             scenario.transport.resolved = False  # Fresh native owner readback, no controller unresolve.
 
         def entry():
             flow.client.get_pr_reviews_strict.side_effect = lambda *_: flow.router.review_records
             flow.client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata("feature-branch", flow.live_head or flow.head, "main")
+            metadata_reader = flow.client.get_pull_request_metadata_strict.side_effect
+
+            def full_metadata(*args, **kwargs):
+                metadata = metadata_reader(*args, **kwargs)
+                return {**metadata, "head": {**metadata["head"], "repo": {"full_name": REPO}}, "base": {**metadata["base"], "repo": {"full_name": REPO}}}
+
+            flow.client.get_pull_request_metadata_strict.side_effect = full_metadata
             if native_change is not None:
                 flow.client.get_pr_review_threads_strict.side_effect = lambda *_: native_change(list(flow.threads()))
             retry = lambda *_: retry_pending_stale_review_thread_rollbacks(scenario.client(), REPOSITORY, PR_NUMBER) if stale or settled else []
-            with patch.object(processor, "retry_pending_stale_review_thread_rollbacks", side_effect=retry):
+            with patch.object(processor, "retry_pending_stale_review_thread_rollbacks", side_effect=retry), observation_context() if observation_context is not None else nullcontext():
                 actions = processor._handle_pr_merge(flow.client, REPO, flow.pr_data(), AutomationConfig(), {}, flow.status)
             if stale:
                 assert flow.status.outcome is PRProcessingOutcome.BLOCKED
@@ -158,3 +172,117 @@ def test_stale_handoff_requires_exact_current_native_root_and_authority(canonica
     assert flow.local_executions == []
     flow.merge.assert_not_called()
     flow.client.resolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("when", ["admission", "sender-callback"])
+@pytest.mark.parametrize("change", ["unchanged", "base-ref", "head-ref", "head-sha", "base-sha", "head-repository", "base-repository", "closed", "unreadable-metadata"])
+def test_repair_only_target_is_fenced_through_actual_sender(canonical_repair, when, change):
+    flow, _scenario, stages, invoke = canonical_repair
+    observed_targets = []
+
+    def mutate_target(target=None):
+        if target is not None:
+            observed_targets.append((target.head_branch, target.base_branch, target.head_sha))
+        reduced = flow.client.get_pull_request_repair_metadata_strict.return_value
+        metadata = flow.client.get_pull_request_metadata_strict(REPO, flow.pr)
+        if change == "base-ref":
+            reduced = replace(reduced, base_ref="release")
+            metadata["base"]["ref"] = "release"
+        elif change == "head-ref":
+            reduced = replace(reduced, head_ref="renamed-branch")
+            metadata["head"]["ref"] = "renamed-branch"
+        elif change == "head-sha":
+            reduced = replace(reduced, head_sha="different-head")
+            metadata["head"]["sha"] = "different-head"
+        elif change == "base-sha":
+            metadata["base"]["sha"] = "different-base"
+        elif change == "head-repository":
+            metadata["head"]["repo"]["full_name"] = "another/repo"
+        elif change == "base-repository":
+            metadata["base"]["repo"]["full_name"] = "another/repo"
+        elif change == "closed":
+            metadata["state"] = "closed"
+        flow.client.get_pull_request_repair_metadata_strict.return_value = reduced
+        flow.client.get_pull_request_metadata_strict.side_effect = RuntimeError("Synthetic unreadable strict metadata") if change == "unreadable-metadata" else lambda *_args, **_kwargs: metadata
+
+    deliver = processor._deliver_adversarial_cloud_feedback
+
+    def retarget_before_admission(*args, **kwargs):
+        mutate_target()
+        return deliver(*args, **kwargs)
+
+    if when == "sender-callback":
+        flow.provider.before_send = mutate_target
+        invoke()
+        assert observed_targets == [("feature-branch", "main", flow.head)]
+    else:
+        with patch.object(processor, "_deliver_adversarial_cloud_feedback", side_effect=retarget_before_admission):
+            invoke()
+    assert flow.handoffs == (1 if change == "unchanged" else 0)
+    delivered = processor._load_delivered_review_feedback(processor._cloud_review_repair_state_path(REPO))
+    if change == "unchanged":
+        assert flow.provider.delivered_identities and delivered
+    else:
+        assert flow.provider.delivered_identities == set() and delivered == set()
+        flow.client.add_comment_to_pr.assert_not_called()
+        assert all(stage[3].value != "accepted_handoff" for stage in stages if stage[-1].get("phase") == "stale-blocked-review-intake")
+        if when == "sender-callback":
+            assert processor._load_pending_review_feedback(processor._cloud_review_repair_state_path(REPO))
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("root_count", [1, 300])
+def test_repair_only_reviewer_requests_are_bounded_per_observation(canonical_repair, root_count):
+    from auto_coder import github_app_reviewer
+    from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
+
+    flow, _scenario, _stages, invoke = canonical_repair
+    real_reviewer = github_app_reviewer.GitHubAppReviewer
+    config = github_app_reviewer.ReviewerAppConfig("4765828", "client", flow.env.tmp / "reviewer.pem")
+
+    @contextmanager
+    def native_identity():
+        def reviewer_factory(_config):
+            return real_reviewer(_config, api_url="https://api.github.com", client=flow.router, clock=lambda: 1000.0)
+
+        with (
+            patch.object(github_app_reviewer, "load_reviewer_app_config", return_value=config),
+            patch.object(github_app_reviewer, "GitHubAppReviewer", side_effect=reviewer_factory),
+            patch.object(processor, "resolve_reviewer_app_identity", wraps=github_app_reviewer.resolve_reviewer_app_identity),
+        ):
+            yield
+
+    extras = [ReviewThread(id=f"PRRT_extra_{index}", comments=[ReviewThreadComment(database_id=9000000 + index, author_login="auto-coder-reviewer[bot]", body="### Auto-Coder adversarial finding\n\nAn unrelated observation.")]) for index in range(root_count)]
+    before = len([call for call in flow.router.calls if call[:2] == ("GET", "/app")])
+    before_threads = flow.client.get_pr_review_threads_strict.call_count
+    before_reviews = flow.client.get_pr_reviews_strict.call_count
+    invoke(native_change=lambda threads: threads + extras, observation_context=native_identity)
+    requests = [call for call in flow.router.calls if call[:2] == ("GET", "/app")]
+    assert len(requests) - before == 7
+    assert flow.client.get_pr_review_threads_strict.call_count - before_threads == 6
+    assert flow.client.get_pr_reviews_strict.call_count - before_reviews == 4
+    assert flow.handoffs == 1
+
+
+@pytest.mark.parametrize("unready", ["missing-evidence", "pending-publication", "old-head"])
+def test_repair_only_unready_retained_evidence_does_not_list_github(canonical_repair, unready):
+    flow, _scenario, _stages, invoke = canonical_repair
+    store = processor.EffectiveDecisionStore(REPO)
+    if unready == "missing-evidence":
+        store.update(flow.pr, ordinary_correction=None)
+    elif unready == "pending-publication":
+        store.update(flow.pr, publication="PENDING")
+    else:
+        store.update(flow.pr, ordinary_correction=replace(flow.retained().ordinary_correction, head_sha="old-head"))
+    flow.client.get_pr_reviews_strict.reset_mock()
+    flow.client.get_pr_review_threads_strict.reset_mock()
+
+    @contextmanager
+    def forbid_reviewer():
+        with patch.object(processor, "resolve_reviewer_app_identity", side_effect=AssertionError("No reviewer requests without retained readiness")):
+            yield
+
+    invoke(observation_context=forbid_reviewer)
+    assert flow.handoffs == 0
+    flow.client.get_pr_reviews_strict.assert_not_called()
+    flow.client.get_pr_review_threads_strict.assert_not_called()

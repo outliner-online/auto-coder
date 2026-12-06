@@ -121,6 +121,21 @@ resent under a stale refusal, and settling the stale gate cannot duplicate a
 repair delivered here. The final ordinary sender guard rechecks the current
 native verdict, target, owner and selected unresolved roots.
 
+The restricted sender freezes the admitted head branch, base branch and head
+SHA used by the canonical repair prompt. Both admission and the provider's
+last-mile callback compare fresh strict repair metadata with that same target.
+The existing full strict PR read also fences the admitted base SHA, open state
+and available repository identities. A same-head base retarget or head-branch
+rename cannot send instructions for the old target or record confirmed delivery.
+An unconfirmed reservation retains the normal uncertainty policy.
+
+Retained publication/evidence readiness is checked before native review or
+thread lists. Reviewer identity is resolved once for each necessary observation
+and shared by its verdict and thread scans; the final callback observes a fresh
+identity rather than caching it across fences. Synthetic transport tests with
+1 and 300 extra native roots assert the same bounded App and list request counts,
+with no reviewer or list requests when retained authority is not ready.
+
 The restricted option admits no local task allocation, new task, checkpoint,
 publication, independent reassessment, adjudication, resolution, approval or
 merge. Exhaustion holds without publishing another exhaustion comment. The stale

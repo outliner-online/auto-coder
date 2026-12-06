@@ -5342,6 +5342,7 @@ def _find_authoritative_adversarial_review(
     head_sha: str,
     *,
     require_current_nonpass: bool = False,
+    reviewer_identity: Optional[ReviewerAppIdentity] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Find the dedicated reviewer App's native review body for an exact head SHA.
 
@@ -5357,7 +5358,7 @@ def _find_authoritative_adversarial_review(
     """
     marker = adversarial_validation_comment_marker(head_sha)
     try:
-        identity = resolve_reviewer_app_identity(repo_name)
+        identity = reviewer_identity or resolve_reviewer_app_identity(repo_name)
     except Exception as e:
         logger.error(f"Failed to resolve dedicated reviewer App identity for PR #{pr_number}: {e}")
         return None, str(e)
@@ -8736,7 +8737,15 @@ def _repair_current_review_while_stale_blocked(
     head = str(pr_data.get("head", {}).get("sha") or "")
     if not head or not _is_pr_adversarial_validation_enabled(config, repo_name):
         return CloudReviewRepairResult()
-    report, error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head, require_current_nonpass=True)
+    retained = EffectiveDecisionStore(repo_name).load(pr_number)
+    if retained is None or retained.ordinary_correction is None or retained.publication != PUBLICATION_CONFIRMED:
+        return CloudReviewRepairResult()
+    ordinary = retained.ordinary_correction
+    if (ordinary.repository, ordinary.pr_number, ordinary.head_sha, ordinary.base_sha) != (repo_name, pr_number, head, pr_data.get("base", {}).get("sha")):
+        return CloudReviewRepairResult()
+    result = ordinary.restore()
+    reviewer_identity = resolve_reviewer_app_identity(repo_name)
+    report, error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head, require_current_nonpass=True, reviewer_identity=reviewer_identity)
     if error or not report or _parse_adversarial_validation_status(report) not in ADVERSARIAL_REVIEW_BLOCKING_STATUSES:
         return CloudReviewRepairResult()
     checks = _check_github_actions_status(repo_name, pr_data, config, github_client)
@@ -8755,20 +8764,21 @@ def _repair_current_review_while_stale_blocked(
         return CloudReviewRepairResult()
     native = github_client.get_pr_review_threads_strict(repo_name, pr_number)
     thread_ids = tuple(
-        thread.id for thread in native if thread.id not in stale_thread_ids and not thread.is_resolved and not thread.is_outdated and not thread.comments_truncated and thread.comments and not is_change_provenance_thread(thread) and is_authoritative_adversarial_thread(thread, repo_name)
+        thread.id
+        for thread in native
+        if thread.id not in stale_thread_ids and not thread.is_resolved and not thread.is_outdated and not thread.comments_truncated and thread.comments and not is_change_provenance_thread(thread) and is_authoritative_adversarial_thread(thread, repo_name, reviewer_identity)
     )
-    retained = EffectiveDecisionStore(repo_name).load(pr_number)
-    if not thread_ids or retained is None or retained.ordinary_correction is None:
+    if not thread_ids:
         return CloudReviewRepairResult()
-    result, _facts = _dispatch_effective_correction(github_client, repo_name, pr_data, head, report, retained.ordinary_correction.restore(), None, config, (), repair_only_thread_ids=thread_ids)
+    feedback, _facts = _dispatch_effective_correction(github_client, repo_name, pr_data, head, report, result, None, config, (), repair_only_thread_ids=thread_ids)
     _record_pr_stage(
         pr_number,
         "pr.repair-delegation",
         f"pr#{pr_number} repair delegation",
-        Outcome.ACCEPTED_HANDOFF if getattr(result, "delivered", False) else Outcome.DEFERRED,
+        Outcome.ACCEPTED_HANDOFF if getattr(feedback, "delivered", False) else Outcome.DEFERRED,
         {"effect": "adversarial-feedback-replay", "phase": "stale-blocked-review-intake", "head_sha": head, **_facts},
     )
-    return CloudReviewRepairResult(result, delivered=getattr(result, "delivered", False), deferred=getattr(result, "deferred", False))
+    return CloudReviewRepairResult(feedback, delivered=getattr(feedback, "delivered", False), deferred=getattr(feedback, "deferred", False))
 
 
 def _handle_pr_merge(
@@ -12543,14 +12553,33 @@ def _deliver_adversarial_cloud_feedback(
     state_path = _cloud_review_repair_state_path(repo_name)
     prefix = f"{repo_name}#{pr_number}:{provider}:{task_id}:"
 
-    def repair_only_authority_is_current() -> bool:
+    admitted_target = resolve_existing_pr_repair_target(repo_name, pr_data) if repair_only_thread_ids is not None else None
+    admitted_base_sha = str(pr_data.get("base", {}).get("sha") or "")
+    admitted_head_repository = (pr_data.get("head", {}).get("repo") or {}).get("full_name")
+    admitted_base_repository = (pr_data.get("base", {}).get("repo") or {}).get("full_name")
+    reviewer_identity = resolve_reviewer_app_identity(repo_name) if repair_only_thread_ids is not None else None
+
+    def repair_only_authority_is_current(observed_reviewer: Optional[ReviewerAppIdentity] = None) -> bool:
+        if admitted_target is None or admitted_target.head_sha != head_sha or not admitted_base_sha:
+            return False
         metadata = github_client.get_pull_request_repair_metadata_strict(repo_name, pr_number)
-        current_report, error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head_sha, require_current_nonpass=True)
+        if (metadata.head_ref, metadata.base_ref, metadata.head_sha) != (admitted_target.head_branch, admitted_target.base_branch, admitted_target.head_sha):
+            return False
+        live = _strict_pull_request_target(github_client, repo_name, pr_number)
+        live_head, live_base = live["head"], live["base"]
+        if (live_head.get("ref"), live_base.get("ref"), live_head["sha"], live_base["sha"]) != (admitted_target.head_branch, admitted_target.base_branch, admitted_target.head_sha, admitted_base_sha):
+            return False
+        live_head_repository = (live_head.get("repo") or {}).get("full_name")
+        live_base_repository = (live_base.get("repo") or {}).get("full_name")
+        if (admitted_head_repository and live_head_repository != admitted_head_repository) or (admitted_base_repository and live_base_repository != admitted_base_repository) or (live_base_repository and live_base_repository != repo_name):
+            return False
+        observed_reviewer = observed_reviewer or resolve_reviewer_app_identity(repo_name)
+        current_report, error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head_sha, require_current_nonpass=True, reviewer_identity=observed_reviewer)
         origin = _resolve_cloud_task_origin(repo_name, pr_data, github_client).origin
         current_threads = [
             thread
             for thread in github_client.get_pr_review_threads_strict(repo_name, pr_number)
-            if thread.id in (repair_only_thread_ids or ()) and not thread.is_resolved and not thread.is_outdated and not thread.comments_truncated and thread.comments and is_authoritative_adversarial_thread(thread, repo_name)
+            if thread.id in (repair_only_thread_ids or ()) and not thread.is_resolved and not thread.is_outdated and not thread.comments_truncated and thread.comments and is_authoritative_adversarial_thread(thread, repo_name, observed_reviewer)
         ]
         roots_current = bool(canonical_owner_roots) and {thread.id for thread in current_threads} == set(repair_only_thread_ids or ()) and all(sum(thread.comments[0].database_id in roots for thread in current_threads) == 1 for roots in canonical_owner_roots.values())
         return (
@@ -12563,7 +12592,7 @@ def _deliver_adversarial_cloud_feedback(
             and _select_review_repair_route(repo_name, pr_data, github_client).disposition is ReviewRepairRouteDisposition.CLOUD
         )
 
-    if repair_only_thread_ids is not None and not repair_only_authority_is_current():
+    if repair_only_thread_ids is not None and not repair_only_authority_is_current(reviewer_identity):
         return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} lost its current verdict, target or owner"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
     try:
         review_threads = github_client.get_pr_review_threads_strict(repo_name, pr_number)
@@ -12576,7 +12605,7 @@ def _deliver_adversarial_cloud_feedback(
         for thread in review_threads
         if not thread.is_resolved
         and thread.comments
-        and (repair_only_thread_ids is None or (thread.id in repair_only_thread_ids and not thread.is_outdated and not thread.comments_truncated and is_authoritative_adversarial_thread(thread, repo_name)))
+        and (repair_only_thread_ids is None or (thread.id in repair_only_thread_ids and not thread.is_outdated and not thread.comments_truncated and is_authoritative_adversarial_thread(thread, repo_name, reviewer_identity)))
         and (canonical_roots is None or thread.comments[0].database_id in canonical_roots)
         and thread.comments[0].body.startswith(_ADVERSARIAL_THREAD_HEADINGS)
         and (
@@ -12692,7 +12721,7 @@ def _deliver_adversarial_cloud_feedback(
             return CloudReviewRepairResult([f"Adversarial feedback for PR #{pr_number} has an unresolved prior delivery; duplicate delivery was suppressed"], deferred=True, wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
         failed_correction = any(finding_identity in delivered for _body, finding_identity, _generation_identity in pending_feedback)
 
-        target = resolve_existing_pr_repair_target(repo_name, pr_data)
+        target = admitted_target if repair_only_thread_ids is not None else resolve_existing_pr_repair_target(repo_name, pr_data)
         if not target:
             return [f"Adversarial feedback was not delivered for PR #{pr_number}: PR head/base branch metadata is unavailable"]
         target = replace(target, head_sha=head_sha)

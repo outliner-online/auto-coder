@@ -4834,6 +4834,17 @@ wait is `DEFERRED`. These delivery events never clear the preceding gate or the
 blocked processing outcome. Existing public fact projection and stage detail
 rendering already support these facts; no schema or UI migration is needed.
 
+The restricted target fence also rejects a changed head branch, base branch,
+base SHA, repository identity or closed/unreadable PR at admission and the
+provider's actual sender callback. These cases retain the existing blocked gate
+and correction-wait facts; they emit no accepted handoff or confirmed receipt.
+`test_repair_only_target_is_fenced_through_actual_sender` in
+`tests/test_stale_blocked_canonical_repair.py` verifies both boundaries and an
+unchanged-target control. Identity reuse and earlier retained-read readiness
+change request counts only, without new stage fields or delivery authority;
+the large-native-fixture request-count and readiness regressions in the same
+file verify those bounds. Existing detail projection needs no renderer change.
+
 The runnable producer/deduplication oracles are
 `tests/test_stale_blocked_canonical_repair.py`. They combine real normal ordinary
 publication and retained source/canonical authority with reopened refusal state
