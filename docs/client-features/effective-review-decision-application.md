@@ -123,7 +123,7 @@ transport identity when a newly independently confirmed ordinary correction has
 accepted causal ownership of that same OPEN canonical blocker. The retained
 registered ordinary attempt must be the latest published and registered attempt
 for the exact current head, base, contract and policy. Its exact live native App
-REQUEST_CHANGES body must match the effective report with no newly attached roots;
+REQUEST_CHANGES body must match independently retained exact publication proof;
 the pinned publishing App, native commit, current review state and a unique
 publication must all be observable. This attempt must independently return one
 nonconflicting STILL_VALID disposition with rationale and concrete evidence for
@@ -132,6 +132,22 @@ App and uniquely associated with that selected open canonical owner. Legacy text
 matching, native resolved state, a model assertion alone, alternative open roots,
 missing or uncertain publication, and closed canonical records supply no such
 authority. The authority is re-read before transport and on replay.
+For a mixed review that also publishes new roots, the controller reads the unique
+completed canonical-ledger publication operation for that exact attempt. It uses
+the publisher's retained submitted body and accepted native review ID, preserving
+attachment counts and effective-decision decoration byte for byte. The operation
+must be CONFIRMED, name the same repository/PR/head/attempt, retain its request
+payload, and confirm every intended root under the attempt's accepted canonical
+owners. The live review must still have that exact ID/body, authenticated App,
+current commit and CHANGES_REQUESTED state, with no competing current or newer
+native review. This receipt is read again at the existing final transport fence.
+It never supplies independent STILL_VALID, ownership, generation, closure or
+merge authority. The established exact zero-inline comparison remains sufficient
+on its own; receipt lookup is required only for differently rendered publication
+shapes. Those shapes without usable exact proof, or with ambiguous/incomplete
+operations, fail closed; native body text is never
+accepted as its own proof. This lookup neither changes publication bytes nor
+reposts the review.
 For an already delivered resolved-root finding, only a genuinely advanced exact
 completed repair generation correlated to that finding by the existing owner
 observer can authorize another request. The persisted pre-validation snapshot for

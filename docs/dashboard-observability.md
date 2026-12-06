@@ -1,5 +1,19 @@
 # Dashboard observability verification
 
+Mixed ordinary reviews can bind their resolved-root repair to a completed exact
+publisher receipt without changing publication or rendering. The existing
+`pr.repair-delegation` stage still exposes `handoff`, `wait_reason`, canonical
+`blocker_ids` and `resolved_ordinary_root_count`; no event schema, processing
+origin, renderer or merge/closure meaning changes. Run
+`bash scripts/test.sh --ci-tests-only tests/test_resolved_ordinary_native_publication_binding.py tests/test_resolved_ordinary_repair_delivery.py`.
+The new production-path fixture publishes a decorated summary with one new root
+and one retained resolved finding, verifies dispatched facts, then restarts and
+replays without duplicate transport or publication. Native review edits, wrong
+IDs/authors/commits/states, missing or superseding reviews, unusable/ambiguous
+publication receipts and final-callback revocation remain waits. Unrelated new
+roots stay outside the correction. The existing resolved-root file retains the
+zero-inline and current authority/generation/unknown-transport controls.
+
 Fresh-attempt snapshot persistence precedes computation and every completed-result
 deferral. In `tests/test_deferred_pr_validation.py`,
 `test_prevalidation_completed_repair_survives_deferred_resolved_correction` uses a

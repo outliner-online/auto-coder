@@ -29,6 +29,16 @@ It never reopens the thread or renews accepted/uncertain delivery history. Missi
 ambiguous or stale evidence still waits; local execution is not authorized by
 this exception.
 
+When the same ordinary review also attaches new findings, native binding uses its
+unique completed publisher receipt in the canonical ledger: exact submitted body,
+accepted review ID, attempt/head/destination and complete confirmed root owners.
+It preserves the publisher's attachment counts and effective summary decoration.
+The authenticated live current review must still match exactly, including at the
+final sender callback. A new root outside the independently selected ordinary
+owners never enters this repair bundle. The established zero-inline exact-body
+check is unchanged; historical payload shapes lacking trusted exact receipts
+remain blocked rather than being reconstructed from native prose.
+
 An already delivered finding may receive a new resolved-root correction only
 when the producing attempt's persisted `validation_snapshots` entry contains a
 nonempty completed repair-turn token from the existing finding-correlated Codex
