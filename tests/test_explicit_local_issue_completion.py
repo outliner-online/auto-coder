@@ -18,6 +18,7 @@ from auto_coder.issue_dispatch import CandidateHandoff, DispatchOutcome, Dispatc
 from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authorization_ports
 from auto_coder.local_job_handoff import ContinuationState, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
+from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore
 from auto_coder.utils import CommandExecutor
 from tests.objective_submission_fakes import record_owner_submission
 
@@ -100,6 +101,15 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, attempt, "codex", "implement", execution)
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted
+    SpecificationPairStore().bind(
+        41,
+        attempt,
+        ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity("owner/repo", 1, accepted.implementation_target_branch),
+            ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+            "owner/specifications",
+        ),
+    )
     # An unrelated earlier job must remain untouched by --only.
     other_identity = IssueAttemptIdentity("owner", "repo", 42, "0")
     assert guard.reserve(other_identity, CandidateHandoff("codex", "local")).admitted
