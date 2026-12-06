@@ -36,8 +36,10 @@ from .review_thread_validation import (
     StaleReviewThreadRegistry,
     StaleReviewThreadResolutionError,
     _find_claimed_thread,
+    _rollback_sender,
 )
 from .runtime_locks import LockAcquisitionTimeout
+from .util.gh_cache import ReviewThreadAuthorizationRefusal, ReviewThreadMutationUncertain
 from .util.github_request_outcome import normalize_api_origin
 
 logger = get_logger(__name__)
@@ -1039,17 +1041,22 @@ def _execute_durable_thread_closures(
             for attempt in range(1, UNRESOLVE_ROLLBACK_MAX_ATTEMPTS + 1):
                 try:
                     assert_controller_authority(github_client, repo_name, author_set)
-                    github_client.unresolve_review_thread(thread_id)
+                    github_client.unresolve_review_thread(thread_id, stale_rollback=True)
                     assert_controller_authority(github_client, repo_name, author_set)
                     last_exc = None
                     break
                 except Exception as exc:
                     last_exc = exc
                     logger.error(f"Attempt {attempt}/{UNRESOLVE_ROLLBACK_MAX_ATTEMPTS} to unresolve thread {thread_id} failed: {exc}")
+                    if isinstance(exc, ReviewThreadMutationUncertain) or (isinstance(exc, ReviewThreadAuthorizationRefusal) and exc.thread_id == thread_id):
+                        break
 
             if last_exc is not None:
                 try:
-                    rollback_registry.record(repo_name, pr_number, thread_id)
+                    if isinstance(last_exc, ReviewThreadAuthorizationRefusal) and last_exc.thread_id == thread_id and claimed_thread.root_comment_database_id is not None:
+                        rollback_registry.record_refusal(repo_name, pr_number, thread_id, claimed_thread.root_comment_database_id, pending_receipt.operation_key, _rollback_sender(author_set))
+                    elif not isinstance(last_exc, ReviewThreadMutationUncertain):
+                        rollback_registry.record(repo_name, pr_number, thread_id)
                 except Exception:
                     pass
                 raise StaleReviewThreadResolutionError(thread_id, repo_name, pr_number) from last_exc

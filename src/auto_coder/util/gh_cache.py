@@ -228,6 +228,27 @@ class PartialPRChangedFilesError(RuntimeError):
         self.original_error = original_error
 
 
+_UNRESOLVE_REVIEW_THREAD_MUTATION = """
+    mutation($threadId: ID!) {
+      unresolveReviewThread(input: {threadId: $threadId}) {
+        thread { id isResolved }
+      }
+    }
+"""
+
+
+class ReviewThreadMutationUncertain(RuntimeError):
+    """An unresolve transport outcome requires native readback before retry."""
+
+
+class ReviewThreadAuthorizationRefusal(ValueError):
+    """Positive structured refusal of one exact unresolve effect."""
+
+    def __init__(self, thread_id: str) -> None:
+        self.thread_id = thread_id
+        super().__init__("GitHub refused unresolveReviewThread (FORBIDDEN); retry requires a verified sender change")
+
+
 @dataclass
 class ReviewThreadComment:
     """One comment within a PR review thread, in chronological order."""
@@ -1070,6 +1091,7 @@ class GitHubClient:
         *,
         repo_name: str | None = None,
         required_permissions: Mapping[str, str] | None = None,
+        stale_rollback: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes a GraphQL query against the GitHub API using a caching client.
@@ -1078,6 +1100,8 @@ class GitHubClient:
             query: The GraphQL query string.
             variables: A dictionary of variables for the query.
             extra_headers: Optional extra headers to include in the request.
+            stale_rollback: Preserve exact stale unresolve refusal/uncertainty for
+                the durable recovery owner instead of retrying transport here.
 
         Returns:
             The JSON response from the API as a dictionary.
@@ -1113,6 +1137,22 @@ class GitHubClient:
             data = response.json()
 
             if "errors" in data:
+                # Preserve only positive, exact mutation refusal evidence. HTTP
+                # failures, mixed errors and message text are not authorization.
+                errors = data["errors"]
+                if (
+                    stale_rollback
+                    and "".join(query.split()) == "".join(_UNRESOLVE_REVIEW_THREAD_MUTATION.split())
+                    and variables
+                    and isinstance(variables.get("threadId"), str)
+                    and response.status_code == 200
+                    and not getattr(response, "from_cache", False)
+                    and isinstance(errors, list)
+                    and errors
+                    and all(isinstance(error, dict) and error.get("type") == "FORBIDDEN" and error.get("path") == ["unresolveReviewThread"] for error in errors)
+                    and (data.get("data") is None or data.get("data") == {"unresolveReviewThread": None})
+                ):
+                    raise ReviewThreadAuthorizationRefusal(variables["threadId"])
                 error_messages = [err.get("message", "Unknown error") for err in data["errors"]]
                 logger.error(f"GraphQL query failed with errors: {', '.join(error_messages)}")
                 # For cache debugging, log if the response was from cache
@@ -1122,6 +1162,11 @@ class GitHubClient:
 
             return data
 
+        except (httpx.RequestError, httpx.StreamError) as exc:
+            if stale_rollback and "".join(query.split()) == "".join(_UNRESOLVE_REVIEW_THREAD_MUTATION.split()):
+                raise ReviewThreadMutationUncertain("Unresolve transport outcome is unknown; reconcile the exact native thread before retry") from exc
+            logger.error(f"An unexpected error occurred during GraphQL query: {exc}")
+            raise
         except httpx.HTTPStatusError as e:
             logger.error(f"GraphQL query failed with HTTP status {e.response.status_code}: {e.response.text}")
             raise
@@ -2795,29 +2840,25 @@ class GitHubClient:
         if thread.get("id") != thread_id or thread.get("isResolved") is not True:
             raise RuntimeError(f"GitHub did not confirm review thread {thread_id} as resolved")
 
-    def unresolve_review_thread(self, thread_id: str, *, repo_name: str | None = None) -> None:
+    def unresolve_review_thread(self, thread_id: str, *, repo_name: str | None = None, stale_rollback: bool = False) -> None:
         """Revert a GitHub PR review thread to unresolved via ``unresolveReviewThread``.
 
         Used to undo a resolution performed against a PR head that turned out
         to be stale by the time the mutation completed. Raises on any failure,
         including a response that does not confirm the thread is no longer
         resolved, so a caller cannot mistake a failed revert for success.
+
+        Only stale rollback owners opt in to typed refusal/uncertainty handling;
+        they must durably retain the outcome and reconcile before retrying.
+        Ordinary reopen callers retain the existing GraphQL retry/error contract.
         """
-        mutation = """
-            mutation($threadId: ID!) {
-              unresolveReviewThread(input: {threadId: $threadId}) {
-                thread {
-                  id
-                  isResolved
-                }
-              }
-            }
-        """
+        mutation = _UNRESOLVE_REVIEW_THREAD_MUTATION
         response = self.graphql_query(
             mutation,
             {"threadId": thread_id},
             repo_name=repo_name or self._auth_repository,
             required_permissions={"pull_requests": "write"},
+            **({"stale_rollback": True} if stale_rollback else {}),
         )
         thread = (((response or {}).get("data") or {}).get("unresolveReviewThread") or {}).get("thread") or {}
         # Fail closed on an ambiguous confirmation: a missing/empty payload or
