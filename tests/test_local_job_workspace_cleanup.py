@@ -31,6 +31,7 @@ from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublica
 from auto_coder.runtime_locks import ensure_lock_directory, file_lock
 from auto_coder.workspace_ownership import MARKER, verify_ownership
 
+from .specification_repository_fakes import bind_specification_pair
 from .test_issue_job_finalizer import _completed_job, claim, git, repository
 from .test_pr_repair_finalizer import completed_job as completed_pr_job
 from .test_pr_repair_finalizer import observer
@@ -56,6 +57,7 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
     guard = IssueDispatchGuard(tmp_path / f"dispatch-{owner}-{name}.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
     assert store.offer_issue(offer, identity, guard) is not None
+    bind_specification_pair(repository_name, number, attempt)
     acquired = store.claim(offer.job_id)
     assert acquired is not None and acquired.acquired
     slots = ImplementationSlotRepository(repository_name, 1, tmp_path / f"slots-{owner}-{name}.json", tmp_path / f"retired-{owner}-{name}.json")
@@ -388,6 +390,7 @@ def _published_muse_job(tmp_path: Path, number: int, *, live_writer: bool = Fals
     source, _head = repository(tmp_path)
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
     acquired = claim(store, number)
+    bind_specification_pair("owner/repo", number, "0")
     with store._connect() as connection:
         connection.execute("UPDATE local_jobs SET runner_owner='executor' WHERE job_id=?", (acquired.record.job_id,))
     record = store.get(acquired.record.job_id)

@@ -23,6 +23,7 @@ from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner, writer_group_settled
 
+from .specification_repository_fakes import bind_specification_pair
 from .test_issue_job_workspace import git
 from .test_muse_msp import _host, _repository
 
@@ -93,6 +94,7 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
     assert guard.reserve(identity, CandidateHandoff("muse", "local")).admitted
     accepted = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, "0", "muse", "Implement and preserve partial work", execution_id), identity, guard)
     assert accepted is not None
+    bind_specification_pair("owner/repo", 41, "0")
     ports = IssueJobAuthorizationPorts(SimpleNamespace(), "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
 
     def adapter_for(job_store):

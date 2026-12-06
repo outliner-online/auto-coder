@@ -13,6 +13,7 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 
+from .specification_repository_fakes import bind_specification_pair
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_issue_job_workspace import git, repository
 
@@ -50,6 +51,7 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
     offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 61, "attempt-61", "codex", "implement", execution), identity, guard)
     assert offered is not None
+    bind_specification_pair("owner/repo", 61, "attempt-61")
     claim = store.claim(offered.job_id)
     assert claim is not None
 
