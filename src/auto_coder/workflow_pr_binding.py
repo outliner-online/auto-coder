@@ -310,20 +310,21 @@ class WorkflowPrBindingRepository:
                 for current in bindings:
                     if current.state in {"reserved", "confirmed"} and current.purpose == purpose.value and current.implementation_repository == implementation_repository and set(current.members).intersection(normalized):
                         return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "an active binding already owns a selected Issue and purpose"), False
-                conflicting_claim = next(
-                    (
-                        claim
-                        for member in normalized
-                        if (
-                            claim := claims.get(
-                                self._member_claim_key(
-                                    implementation_repository,
-                                    purpose,
-                                    member,
-                                )
+                member_claims = tuple(
+                    claim
+                    for member in normalized
+                    if (
+                        claim := claims.get(
+                            self._member_claim_key(
+                                implementation_repository,
+                                purpose,
+                                member,
                             )
                         )
-                    ),
+                    )
+                )
+                conflicting_claim = next(
+                    (claim for claim in member_claims if not (isinstance(claim, dict) and claim.get("repository") == self.repository and claim.get("publication_attempt") == publication_attempt and claim.get("binding_id") not in records)),
                     None,
                 )
                 if conflicting_claim is not None:

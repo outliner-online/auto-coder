@@ -311,6 +311,27 @@ def test_active_lookup_keeps_equal_issue_numbers_in_different_implementation_rep
         assert qualified.binding == reservation.binding
 
 
+def test_reservation_replay_reclaims_same_attempt_after_binding_write_failure(tmp_path, monkeypatch):
+    path = tmp_path / "bindings.json"
+    claims = tmp_path / "claims.json"
+    store = WorkflowPrBindingRepository("owner/repo", path, claims)
+
+    def interrupt_binding_write(_value):
+        raise OSError("binding ledger write interrupted")
+
+    monkeypatch.setattr(store, "_write", interrupt_binding_write)
+    interrupted = _reserve(store, "send-1")
+    assert interrupted.disposition is WorkflowBindingDisposition.UNAVAILABLE
+
+    reopened = WorkflowPrBindingRepository("owner/repo", path, claims)
+    assert reopened.get_active(10, WorkflowPrPurpose.IMPLEMENTATION).disposition is WorkflowBindingDisposition.NOT_FOUND
+    replay = _reserve(reopened, "send-1")
+    assert replay.disposition is WorkflowBindingDisposition.RESERVED
+    assert replay.binding is not None
+    assert _reserve(reopened, "send-1") == replay
+    assert _reserve(reopened, "send-2").disposition is WorkflowBindingDisposition.CONFLICT
+
+
 def test_retired_binding_is_traceable_and_explicit_successor_can_replace_it(tmp_path):
     store = WorkflowPrBindingRepository("owner/repo", tmp_path / "bindings.json")
     first = _reserve(store, "first")

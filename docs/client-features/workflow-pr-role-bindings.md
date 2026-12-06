@@ -66,6 +66,10 @@ When the supplied pair is absent or invalid, the retry claim transaction itself
 forbids initial creation and reacquisition. A concurrent worker changing a
 retained claim to definitively unsent cannot turn reconciliation into a new
 claim, allocate an attempt, reserve a role, or start dispatch.
+Reservation replay is also idempotent across the member-claim and binding
+ledgers: if the claim persisted but the binding write failed before any create
+was sent, the same publication attempt reclaims that orphan and remains
+retryable; a different attempt remains fenced.
 
 Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late
