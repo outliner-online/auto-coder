@@ -952,6 +952,9 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     first = _dispatch_issue_candidates(REPO, issue, config, github, ["controlled-local"], local_job_store=jobs)
     assert first.result.outcome is DispatchOutcome.LOCAL_ACCEPTED
     assert len(jobs.discover_unsettled()) == 1
+    identity = IssueAttemptIdentity("owner", "repo", 73, "0")
+    active_authority = IssueDispatchGuard().inspect_local_job_authority(identity)
+    assert active_authority is not None
 
     binding_path = tmp_path / ".auto-coder" / "specification_repository_bindings.sqlite3"
     binding_path.unlink()
@@ -965,6 +968,7 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     assert len(jobs.discover_unsettled()) == 1
     assert SpecificationPairStore(binding_path).read(REPO, 73, "0") is None
     assert "owner/replacement" not in [call.args[0] for call in github.get_repository.call_args_list]
+    assert IssueDispatchGuard().inspect_local_job_authority(identity) == active_authority
 
     if provider_pair_state == "conflicting":
         SpecificationPairStore(binding_path).bind(
