@@ -473,7 +473,12 @@ class WorkflowPrBindingRepository:
                 return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND), False
             current = self._binding(raw)
             if current.state in {"withdrawn", "superseded"}:
-                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "binding is already retired"), False
+                # Retirement is a two-ledger transition: the binding record is
+                # persisted before its cross-repository member claim is
+                # released.  If claim persistence failed after that first
+                # write, a replay must finish the release rather than strand
+                # the retired binding's claim forever.
+                return WorkflowBindingResult(WorkflowBindingDisposition.CONFIRMED, current), False
             revision = int(value["revision"]) + 1
             retired = WorkflowPrBinding(**{**asdict(current), "members": current.members, "state": "superseded" if superseded else "withdrawn", "revision": revision})
             records[binding_id] = asdict(retired)

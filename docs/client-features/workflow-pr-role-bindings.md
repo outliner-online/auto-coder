@@ -70,6 +70,9 @@ claim, allocate an attempt, reserve a role, or start dispatch.
 Withdrawn and superseded records remain readable.  A replacement is allowed
 only as an explicit successor of an authoritatively retired record, and a late
 observation of the older PR cannot reactivate it or displace the successor.
+Retirement replay is idempotent across the binding and member-claim ledgers: if
+the binding was persisted as retired before claim release failed, replay
+finishes that release so an explicit successor is not permanently blocked.
 Readers can resolve confirmed roles by PR or find the active binding for an
 implementation-repository-qualified Issue and purpose. Equal Issue numbers in
 different implementation repositories remain separately addressable, while an

@@ -327,6 +327,36 @@ def test_retired_binding_is_traceable_and_explicit_successor_can_replace_it(tmp_
     assert store.get_active(10, WorkflowPrPurpose.IMPLEMENTATION).binding == successor.binding
 
 
+def test_retirement_replay_releases_claim_after_interrupted_claim_write(tmp_path, monkeypatch):
+    path = tmp_path / "bindings.json"
+    claims = tmp_path / "claims.json"
+    store = WorkflowPrBindingRepository("owner/repo", path, claims)
+    first = _reserve(store, "first")
+    assert first.binding is not None
+    confirmed = store.confirm(first.binding.binding_id, 80, repository="owner/repo", target_branch="main", head_repository="owner/repo", head_ref="issue-10-first")
+    assert confirmed.disposition is WorkflowBindingDisposition.CONFIRMED
+
+    def interrupt_claim_release(_value):
+        raise OSError("claim ledger write interrupted")
+
+    monkeypatch.setattr(store, "_write_member_claims", interrupt_claim_release)
+    interrupted = store.retire(first.binding.binding_id, superseded=True)
+    assert interrupted.disposition is WorkflowBindingDisposition.UNAVAILABLE
+
+    reopened = WorkflowPrBindingRepository("owner/repo", path, claims)
+    retained = reopened.get_by_pr(80)
+    assert retained.binding is not None and retained.binding.state == "superseded"
+    replay = reopened.retire(first.binding.binding_id, superseded=True)
+    assert replay.disposition is WorkflowBindingDisposition.CONFIRMED
+    assert replay.binding == retained.binding
+
+    successor = _reserve(reopened, "second", successor_of=first.binding.binding_id)
+    assert successor.disposition is WorkflowBindingDisposition.RESERVED
+    assert successor.binding is not None and successor.binding.successor_of == first.binding.binding_id
+    assert reopened.get_by_pr(80).binding == retained.binding
+    assert reopened.get_active(10, WorkflowPrPurpose.IMPLEMENTATION).binding == successor.binding
+
+
 def test_unknown_create_outcome_reuses_attempt_and_blocks_another_create(tmp_path):
     store = WorkflowPrBindingRepository("owner/repo", tmp_path / "bindings.json")
     first = _reserve(store, "send-1")
