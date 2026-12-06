@@ -132,6 +132,25 @@ App and uniquely associated with that selected open canonical owner. Legacy text
 matching, native resolved state, a model assertion alone, alternative open roots,
 missing or uncertain publication, and closed canonical records supply no such
 authority. The authority is re-read before transport and on replay.
+For an already delivered resolved-root finding, only a genuinely advanced exact
+completed repair generation correlated to that finding by the existing owner
+observer can authorize another request. The persisted pre-validation snapshot for
+the exact producing attempt, its matching token association and exact generation
+receipts govern this decision. A delivery-time association without that historical
+snapshot cannot authorize renewal. A retained
+`DISPATCHED` checkpoint alone cannot suppress readback of this route: older
+duplicate suppression could have recorded it without delivering that generation.
+Normal reconciliation preserves real deliveries and all prior unknown transport;
+it never resets the checkpoint or manufactures a new validation/completion token.
+Fresh attempts persist the original remediation capture before backend computation
+and before any completed-result acceptance can defer. The exact attempt marker
+already exists at registration and is identical to the later report binding.
+Resumption reads that entry unchanged, never a replacement observation; a snapshot
+write failure stops before backend execution and records operational failure.
+Coverage includes every selected root: an unknown prior request or an ineligible
+generation prevents both duplicate success and partial batch delivery. The former
+retains `INDETERMINATE_DELIVERY`; missing provenance retains
+`WAITING_FOR_ASSOCIATION_EVIDENCE`, rather than being misclassified as quota wait.
 The REST review projection retains native `commit_id`; this repair authority
 requests a complete uncached REST review listing and treats a pagination limit as uncertainty.
 Other review-reader consumers retain their existing pagination behavior.

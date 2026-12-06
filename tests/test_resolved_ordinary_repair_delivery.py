@@ -1,5 +1,6 @@
 """Repair-only delivery from exact current ordinary evidence over persisted stores."""
 
+import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -30,14 +31,36 @@ class BoundedProvider(FakeProvider):
         return self.send_followup(task_id, message, identities)
 
 
+class CompletedRepairProvider(BoundedProvider):
+    """Synthetic owner with exact accepted-request/completed-turn correlation."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests = []
+        self.completed_repairs = {}
+        self.before_final_check = None
+
+    def send_followup(self, task_id, message, identities=()):
+        self.requests.append(tuple(identities))
+        return super().send_followup(task_id, message, identities)
+
+    def get_completed_followup_remediation_turn(self, task_id, feedback_identity):
+        return self.completed_repairs.get((task_id, feedback_identity), "")
+
+    def send_existing_pr_followup(self, *args, **kwargs):
+        if self.before_final_check is not None:
+            self.before_final_check()
+        return super().send_existing_pr_followup(*args, **kwargs)
+
+
 def rest_response(payload):
     return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
 
 
-def prepare(flow_env, monkeypatch, *, origin="cloud", resolved=True, initial_delivery="quota", provider_name="claude-routine"):
+def prepare(flow_env, monkeypatch, *, origin="cloud", resolved=True, initial_delivery="quota", provider_name="claude-routine", provider=None):
     monkeypatch.setattr(pr_processor, "_two_tier_gate_inputs", lambda *_a, **_k: None)
     flow = make_flow(flow_env, monkeypatch, 7485, origin, saved_status=None, auto_status=True, provider_name=provider_name)
-    flow.provider = BoundedProvider()
+    flow.provider = provider or BoundedProvider()
     flow.production_thread_collection = True
     # Keep the real REST normalization in the production path: native commit
     # identity must survive it before repair admission can authenticate it.
@@ -74,6 +97,339 @@ def prepare(flow_env, monkeypatch, *, origin="cloud", resolved=True, initial_del
     flow.client.resolve_review_thread.reset_mock()
     flow.client.unresolve_review_thread.reset_mock()
     return flow, raw
+
+
+def prepare_completed_generation(flow_env, monkeypatch, *, prior="accepted"):
+    provider = CompletedRepairProvider()
+    flow, _ = prepare(flow_env, monkeypatch, initial_delivery=prior, provider_name="codex-cloud", provider=provider)
+    assert len(provider.requests) == 1 and len(provider.requests[0]) == 1
+    old_generation = provider.requests[0][0]
+    finding_identity = old_generation.partition(":remediation:")[0]
+    provider.completed_repairs[(flow.task_id, finding_identity)] = "synthetic-completed-repair-turn-2"
+    token = pr_processor._cloud_task_remediation_token(provider, flow.task_id, finding_identity)
+    assert token == hashlib.sha256(f"{flow.task_id}\ncompleted_assistant_turn:synthetic-completed-repair-turn-2".encode()).hexdigest()
+    flow.activity = {finding_identity: token}
+    new_generation = pr_processor._adversarial_feedback_generation_identity(finding_identity, token, "")
+    assert new_generation != old_generation
+    return flow, finding_identity, old_generation, new_generation
+
+
+@pytest.mark.parametrize("retained_association", [False, True])
+def test_missing_prevalidation_snapshot_cannot_use_completion_observed_on_replay(flow_env, monkeypatch, retained_association):
+    flow, fid, _old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch)
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    flow.quota_hold = True
+    flow.run(public_origin=True)
+    assert flow.model_calls == 2 and flow.handoffs == 1
+    report = pr_processor.format_adversarial_validation_comment(flow.retained().ordinary_correction.restore(), flow.head)
+    snapshot_id = pr_processor._adversarial_validation_snapshot_identity(report)
+    validation_id = pr_processor._adversarial_validation_delivery_identity(fid, report)
+    state = json.loads(path.read_text())
+    assert state["validation_snapshots"][snapshot_id][fid] == flow.activity[fid]
+    # A legacy copy lacks the historical capture; even a delivery-era hash is
+    # insufficient. Do not manufacture a replacement snapshot during replay.
+    snapshots = pr_processor._load_review_validation_snapshots(path)
+    del snapshots[snapshot_id]
+    associations = pr_processor._load_review_validation_generations(path)
+    if not retained_association:
+        del associations[validation_id]
+    pr_processor._record_review_feedback_state(path, set(), set(), associations, snapshots)
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    flow.quota_hold = False
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", flow.pr, origin="worker") as execution:
+        actions = flow.run(public_origin=True)
+    assert flow.handoffs == 1 and flow.model_calls == 2, list(actions)
+    assert flow.retained().handoff != HANDOFF_DISPATCHED
+    state = json.loads(path.read_text())
+    assert snapshot_id not in state["validation_snapshots"]
+    assert (validation_id in state["validation_generations"]) is retained_association
+    assert new_generation not in state["delivered_feedback"] + state["pending_feedback"]
+    assert any("ineligible=1" in action for action in actions)
+    trace = collector.get_snapshot(repository=REPO, item_type="pr", item_number=flow.pr)
+    rows = evidence_rows([event for event in trace.events if event.execution_id == execution.scope.execution_id and event.stage_id == "pr.repair-delegation"])
+    assert any(f"wait_reason: {pr_processor.WAIT_ASSOCIATION_EVIDENCE}" in row["facts"] and "handoff: WAITING" in row["facts"] for row in rows)
+    flow.merge.assert_not_called()
+
+
+def test_completion_during_validation_is_not_prevalidation_evidence(flow_env, monkeypatch):
+    flow, _ = prepare(flow_env, monkeypatch, initial_delivery="accepted", provider_name="codex-cloud", provider=CompletedRepairProvider())
+    fid = flow.provider.requests[0][0].partition(":remediation:")[0]
+
+    def complete_later():
+        flow.provider.completed_repairs[(flow.task_id, fid)] = "completed-after-validation-started"
+        flow.activity = {fid: pr_processor._cloud_task_remediation_token(flow.provider, flow.task_id, fid)}
+
+    actions = flow.run(public_origin=True, on_review=complete_later)
+    assert flow.handoffs == 1 and flow.model_calls == 2, list(actions)
+    report = pr_processor.format_adversarial_validation_comment(flow.retained().ordinary_correction.restore(), flow.head)
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    state = json.loads(path.read_text())
+    assert state["validation_snapshots"][pr_processor._adversarial_validation_snapshot_identity(report)] == {}
+    assert pr_processor._adversarial_validation_delivery_identity(fid, report) not in state["validation_generations"]
+    assert flow.retained().handoff != HANDOFF_DISPATCHED
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    flow.run(public_origin=True)
+    assert flow.handoffs == 1 and flow.model_calls == 2
+    flow.merge.assert_not_called()
+
+
+def test_exact_baseline_receipt_alone_never_authorizes_resolved_resend(flow_env, monkeypatch):
+    flow, _ = prepare(flow_env, monkeypatch, provider_name="codex-cloud", provider=CompletedRepairProvider())
+    root = next(thread for thread in flow.threads() if thread.id == flow.thread_id)
+    fid = pr_processor._review_feedback_identity(f"{REPO}#{flow.pr}:codex-cloud:{flow.task_id}:", root, 0)
+    generation = pr_processor._adversarial_feedback_generation_identity(fid, "", "")
+    flow.provider.send_followup(flow.task_id, "Synthetic accepted ordinary request with partial bookkeeping", (generation,))
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    pr_processor._record_review_feedback_state(path, {generation}, set())
+    actions = flow.run(public_origin=True)
+    assert flow.provider.requests == [(generation,)] and flow.model_calls == 2, list(actions)
+    assert flow.retained().handoff != HANDOFF_DISPATCHED
+    assert any("ineligible=1" in action for action in actions)
+    assert generation in json.loads(path.read_text())["delivered_feedback"]
+    flow.merge.assert_not_called()
+
+
+def test_confirmed_current_receipts_survive_missing_snapshot_without_resend(flow_env, monkeypatch):
+    flow, _fid, old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch)
+    flow.run(public_origin=True)
+    assert flow.provider.requests == [(old_generation,), (new_generation,)]
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    state = json.loads(path.read_text())
+    # An existing exact accepted delivery remains a fact even in a partial
+    # legacy copy. Snapshot loss cannot authorize sending it again.
+    pr_processor._record_review_feedback_state(path, set(), set(), validation_snapshots={})
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    actions = flow.run(public_origin=True)
+    assert flow.provider.requests == [(old_generation,), (new_generation,)] and flow.model_calls == 2, list(actions)
+    assert flow.retained().handoff == HANDOFF_DISPATCHED
+    assert json.loads(path.read_text())["delivered_feedback"] == state["delivered_feedback"]
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("new_validation", [False, True])
+def test_unresolved_selected_unknown_is_checked_before_duplicate_or_partial_delivery(flow_env, monkeypatch, mixed, new_validation):
+    flow, _ = prepare(flow_env, monkeypatch, initial_delivery="accepted", provider_name="codex-cloud", provider=CompletedRepairProvider())
+    flow.thread_resolved = False
+    old_generation = flow.provider.requests[0][0]
+    fid = old_generation.partition(":remediation:")[0]
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    unknown = fid + ":remediation:synthetic-older-unconfirmed-request"
+    pr_processor._record_review_feedback_state(path, set(), {unknown})
+    extra_body = "### Auto-Coder adversarial finding\nAn independent selected ordinary correction."
+    if mixed:
+        flow.extra_threads = (ReviewThread(id="selected-extra", comments=[ReviewThreadComment(database_id=19000, author_login="auto-coder-reviewer[bot]", body=extra_body)]),)
+    report = pr_processor.format_adversarial_validation_comment(flow.retained().ordinary_correction.restore(), flow.head)
+    if new_validation:
+        report = report.replace(f"<!-- auto-coder-adversarial-validation-attempt:v1:{flow.retained().attempt_sequence}:{flow.retained().attempt_id} -->", "<!-- auto-coder-adversarial-validation-attempt:v1:999:abcdef -->")
+
+    def deliver():
+        return pr_processor._send_adversarial_validation_feedback_to_cloud_task(REPO, flow.pr_data(), flow.head, report, flow.client, (flow.root_body, extra_body) if mixed else (flow.root_body,))
+
+    result = flow.run(entry=deliver)
+    assert flow.provider.requests == [(old_generation,)]
+    assert not result.delivered and result.wait_reason == pr_processor.WAIT_INDETERMINATE
+    assert f"selected={1 + int(mixed)}, current_receipts={int(not new_validation)}, settled_duplicates={int(new_validation)}, eligible={int(mixed)}, ineligible=0, unknown=1" in result[0]
+    assert pr_processor.classify_repair_handoff(result)[0] != HANDOFF_DISPATCHED
+    assert unknown in json.loads(path.read_text())["pending_feedback"]
+    # The provider now supplies a real accepted receipt for that prior request.
+    # Reconciliation may settle it; a known receipt is never treated as unknown.
+    flow.provider.send_followup(flow.task_id, "Synthetic prior ordinary correction", (unknown,))
+    before = flow.handoffs
+    settled = flow.run(entry=deliver)
+    assert settled.delivered and pr_processor.classify_repair_handoff(settled)[0] == HANDOFF_DISPATCHED
+    assert flow.handoffs == before + int(mixed), list(settled)
+    state = json.loads(path.read_text())
+    assert unknown in state["delivered_feedback"] and state["pending_feedback"] == []
+    flow.run(entry=deliver)
+    assert flow.handoffs == before + int(mixed)
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("unknown_prior", [False, True])
+def test_ineligible_resolved_root_prevents_partial_success_and_transport(flow_env, monkeypatch, mixed, unknown_prior):
+    flow, _ = prepare(flow_env, monkeypatch, initial_delivery="accepted", provider_name="codex-cloud", provider=CompletedRepairProvider())
+    with patch.object(pr_processor, "_send_adversarial_validation_feedback_to_cloud_task", wraps=pr_processor._send_adversarial_validation_feedback_to_cloud_task) as sender:
+        actions = flow.run(public_origin=True)
+    authority = sender.call_args.kwargs["resolved_root_authority"]
+    assert flow.handoffs == 1 and flow.model_calls == 2 and flow.retained().handoff != HANDOFF_DISPATCHED, list(actions)
+    extra_body = "### Auto-Coder adversarial finding\nAn independent selected ordinary correction."
+    if mixed:
+        flow.extra_threads = (ReviewThread(id="selected-extra", comments=[ReviewThreadComment(database_id=19000, author_login="auto-coder-reviewer[bot]", body=extra_body)]),)
+    report = pr_processor.format_adversarial_validation_comment(flow.retained().ordinary_correction.restore(), flow.head)
+    if unknown_prior:
+        fid = flow.provider.requests[0][0].partition(":remediation:")[0]
+        pr_processor._record_review_feedback_state(pr_processor._cloud_review_repair_state_path(REPO), set(), {fid + ":remediation:synthetic-unconfirmed-request"})
+
+    def deliver():
+        return pr_processor._send_adversarial_validation_feedback_to_cloud_task(REPO, flow.pr_data(), flow.head, report, flow.client, (flow.root_body, extra_body) if mixed else (flow.root_body,), resolved_root_authority=authority)
+
+    result = flow.run(entry=deliver)
+    assert flow.handoffs == 1 and not result.delivered
+    assert result.diagnostic_reason == ("unconfirmed_delivery_receipt" if unknown_prior else "incomplete_generation_coverage"), list(result)
+    assert f"selected={1 + int(mixed)}, current_receipts=0, settled_duplicates=0, eligible={int(mixed)}, ineligible=1, unknown={int(unknown_prior)}" in result[0]
+    handoff, reason = pr_processor.classify_repair_handoff(result)
+    assert handoff != HANDOFF_DISPATCHED and reason == (pr_processor.WAIT_INDETERMINATE if unknown_prior else pr_processor.WAIT_ASSOCIATION_EVIDENCE)
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_completed_exact_resolved_correction_delivers_new_request_once(flow_env, monkeypatch, checkpointed):
+    flow, fid, old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch)
+    original_owners = flow.retained().blocker_ids
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    if checkpointed:
+        # Retain a real published decision and its pre-validation snapshot using
+        # the supported quota wait, then synthesize the historical false state
+        # through the existing persistence API. Provider capability stays intact.
+        flow.quota_hold = True
+        actions = flow.run(public_origin=True)
+        assert flow.handoffs == 1 and flow.retained().handoff != HANDOFF_DISPATCHED, list(actions)
+        flow.run(entry=lambda: pr_processor.EffectiveDecisionStore(REPO).update(flow.pr, handoff=HANDOFF_DISPATCHED, wait_reason="", handoff_generation=flow.retained().handoff_generation + 1, handoff_observation=pr_processor._provider_observation_digest(REPO, flow.pr_data(), flow.client, ())))
+        assert flow.retained().handoff == HANDOFF_DISPATCHED
+        state = json.loads(path.read_text())
+        assert fid in state["delivered_feedback"] and old_generation in state["delivered_feedback"]
+        assert new_generation not in state["delivered_feedback"] + state["pending_feedback"]
+        assert len(state["validation_generations"]) == 2
+        assert len(set(state["validation_generations"]) - set(state["delivered_feedback"])) == 1
+        flow.env = flow.env.reconstructed()
+        flow.model_responses = []
+        flow.quota_hold = False
+
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", flow.pr, origin="worker") as execution:
+        actions = flow.run(public_origin=True)
+    assert flow.handoffs == 2 and flow.model_calls == 2 and len(flow.reviews) == 2, list(actions)
+    assert flow.provider.requests == [(old_generation,), (new_generation,)]
+    assert flow.provider.followups[-1][0] == flow.task_id
+    assert flow.retained().blocker_ids == original_owners
+    assert original_owners[0] in flow.handoff_text()
+    canonical = flow.env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    assert len(canonical.blockers) == 1 and canonical.blockers[0].disposition is BlockerDisposition.OPEN
+    assert sum(len(roots) for roots in flow.router.review_roots.values()) == 1
+    state = json.loads(path.read_text())
+    assert {fid, old_generation, new_generation} <= set(state["delivered_feedback"])
+    report = pr_processor.format_adversarial_validation_comment(flow.retained().ordinary_correction.restore(), flow.head)
+    assert state["validation_snapshots"][pr_processor._adversarial_validation_snapshot_identity(report)][fid] == flow.activity[fid]
+    validation_ids = set(state["validation_generations"])
+    assert len(validation_ids) == 2 and validation_ids <= set(state["delivered_feedback"])
+    assert state["pending_feedback"] == []
+    assert flow.retained().handoff == HANDOFF_DISPATCHED
+    snapshot = collector.get_snapshot(repository=REPO, item_type="pr", item_number=flow.pr)
+    rows = evidence_rows([event for event in snapshot.events if event.execution_id == execution.scope.execution_id and event.stage_id == "pr.repair-delegation"])
+    assert any("resolved_ordinary_root_count: 1" in row["facts"] and f"handoff: {HANDOFF_DISPATCHED}" in row["facts"] for row in rows)
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    again = flow.run(public_origin=True)
+    assert flow.provider.requests == [(old_generation,), (new_generation,)] and flow.model_calls == 2, list(again)
+    assert json.loads(path.read_text())["delivered_feedback"] == state["delivered_feedback"]
+    assert flow.thread_resolved
+    flow.merge.assert_not_called()
+    flow.client.unresolve_review_thread.assert_not_called()
+    flow.client.resolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_completed_generation_never_overrides_unknown_prior_transport(flow_env, monkeypatch, race):
+    flow, fid, old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch, prior="accepted" if race else "uncertain")
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    unknown = fid + ":remediation:older-unconfirmed-request"
+    if race:
+
+        def reserve_prior():
+            pr_processor._record_review_feedback_state(path, set(), {unknown})
+
+        flow.provider.before_final_check = reserve_prior
+    else:
+        unknown = old_generation
+        flow.provider.delivered_identities.clear()
+    actions = flow.run(public_origin=True)
+    assert flow.handoffs == 1 and flow.model_calls == 2, list(actions)
+    state = json.loads(path.read_text())
+    assert unknown in state["pending_feedback"]
+    assert new_generation not in state["delivered_feedback"] + state["pending_feedback"]
+    assert flow.retained().handoff != HANDOFF_DISPATCHED
+    flow.provider.before_final_check = None
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    flow.run(public_origin=True)
+    assert flow.handoffs == 1 and flow.model_calls == 2
+    assert unknown in json.loads(path.read_text())["pending_feedback"]
+    flow.merge.assert_not_called()
+
+
+def test_exact_generation_receipt_at_final_callback_prevents_resend(flow_env, monkeypatch):
+    flow, _fid, old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch)
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    flow.provider.before_final_check = lambda: pr_processor._record_review_feedback_state(path, {new_generation}, set())
+    actions = flow.run(public_origin=True)
+    assert flow.provider.requests == [(old_generation,)] and flow.model_calls == 2, list(actions)
+    state = json.loads(path.read_text())
+    assert new_generation in state["delivered_feedback"] and state["pending_feedback"] == []
+    flow.provider.before_final_check = None
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    flow.run(public_origin=True)
+    assert flow.provider.requests == [(old_generation,)] and flow.model_calls == 2
+    assert flow.retained().handoff == HANDOFF_DISPATCHED
+    assert new_generation in json.loads(path.read_text())["delivered_feedback"]
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("progress", ["head-only", "unrelated-owner-turn"])
+def test_branch_progress_without_correlated_repair_never_renews_delivery(flow_env, monkeypatch, progress):
+    flow, _ = prepare(flow_env, monkeypatch, initial_delivery="accepted", provider_name="codex-cloud", provider=CompletedRepairProvider())
+    old_generation = flow.provider.requests[0][0]
+    fid = old_generation.partition(":remediation:")[0]
+    flow.head = "d" * 40
+    flow.router.head_sha = flow.head
+    flow.provider.completed_at = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    if progress == "unrelated-owner-turn":
+        other = fid + "-unrelated-root"
+        flow.provider.completed_repairs[(flow.task_id, other)] = "unrelated-completed-turn"
+        flow.activity = {other: pr_processor._cloud_task_remediation_token(flow.provider, flow.task_id, other)}
+    actions = flow.run(public_origin=True)
+    assert flow.handoffs == 1 and flow.model_calls == 2 and len(flow.reviews) == 2, list(actions)
+    assert flow.provider.requests == [(old_generation,)]
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    flow.run(public_origin=True)
+    assert flow.handoffs == 1 and flow.model_calls == 2
+    flow.merge.assert_not_called()
+    flow.client.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["native-verdict", "owner", "head", "base", "contract", "canonical-owner"])
+def test_advanced_generation_still_requires_final_current_authority(flow_env, monkeypatch, change):
+    flow, _fid, _old_generation, new_generation = prepare_completed_generation(flow_env, monkeypatch)
+
+    def mutate():
+        if change == "native-verdict":
+            flow.router.review_records[-1]["state"] = "DISMISSED"
+        elif change == "owner":
+            pr_processor._resolve_cloud_task_origin.return_value = pr_processor.CloudTaskOriginResolution(origin=pr_processor.CloudTaskOrigin("codex-cloud", "other-owner", flow.provider))
+        elif change == "head":
+            flow.live_head = "f" * 40
+        elif change == "base":
+            flow.current_base = "e" * 40
+        elif change == "contract":
+            flow.requirement_text = "Preserve all state even after explicit deletion."
+        else:
+            snapshot = flow.env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+            flow.env.ledger.record_transition("https://api.github.com", REPO, flow.pr, "independent-close", snapshot.ledger_revision, flow.retained().blocker_ids[0], BlockerDisposition.VERIFIED_CORRECTION, "Independent canonical correction.")
+
+    flow.provider.before_final_check = mutate
+    actions = flow.run(public_origin=True)
+    assert flow.handoffs == 1 and flow.model_calls == 2, list(actions)
+    state = json.loads(pr_processor._cloud_review_repair_state_path(REPO).read_text())
+    assert new_generation not in state["delivered_feedback"] + state["pending_feedback"]
+    assert flow.retained().handoff != HANDOFF_DISPATCHED
+    flow.merge.assert_not_called()
 
 
 @pytest.mark.parametrize("provider_name", ["claude-routine", "codex-cloud"])

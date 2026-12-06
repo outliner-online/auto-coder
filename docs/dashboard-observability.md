@@ -1,5 +1,59 @@
 # Dashboard observability verification
 
+Fresh-attempt snapshot persistence precedes computation and every completed-result
+deferral. In `tests/test_deferred_pr_validation.py`,
+`test_prevalidation_completed_repair_survives_deferred_resolved_correction` uses a
+real deferred ordinary result and restart, changes the later observer, and verifies
+the original completed-turn token produces exactly one admitted resolved-root
+request with the existing `pr.repair-delegation` dispatched fact.
+`test_snapshot_persistence_failure_stops_fresh_review_before_backend` verifies the
+existing `pr.adversarial-validation` failed stage and `phase=remediation-snapshot`
+with no backend/publication/transport effect, followed by a normal fresh retry.
+`test_deferred_remediation_snapshot_cannot_leak_to_replacement_attempt` checks
+that a changed head gets its own capture and a newer admitted owner retains its
+existing wait without copying the superseded attempt's snapshot.
+Run the bounded deferred file with the resolved-root file below. The existing
+negative late-evidence test still preserves an empty original snapshot, and replay
+cannot populate it. No additional event fields, renderer, origin or merge/closure
+authority is introduced.
+
+Pre-validation provenance and complete delivery coverage use the same ordinary
+repair-delegation stage and renderer. Missing provenance returns
+`WAITING_FOR_ASSOCIATION_EVIDENCE`; any unknown selected-root transport returns
+`INDETERMINATE_DELIVERY` before duplicate-success claims or partial sends. Existing
+processing actions report selected/current-receipt/settled-duplicate/eligible/
+ineligible/unknown counts, without adding structured event fields. In
+`tests/test_resolved_ordinary_repair_delivery.py`, run
+`test_missing_prevalidation_snapshot_cannot_use_completion_observed_on_replay`,
+`test_completion_during_validation_is_not_prevalidation_evidence`,
+`test_unresolved_selected_unknown_is_checked_before_duplicate_or_partial_delivery`,
+`test_ineligible_resolved_root_prevents_partial_success_and_transport`,
+`test_exact_baseline_receipt_alone_never_authorizes_resolved_resend` and
+`test_confirmed_current_receipts_survive_missing_snapshot_without_resend` with the
+bounded file command below. These distinguish late capture, known current and
+historical receipts, mixed selections, exact-generation deduplication, and wait
+classification. The restart recovery test uses a real persisted snapshot and the
+existing `EffectiveDecisionStore.update` API to synthesize historical
+`DISPATCHED` state; it never disables a provider to create the state.
+`tests/test_deferred_pr_validation.py::test_deferred_ordinary_result_cannot_capture_later_remediation_as_prevalidation`
+also verifies the actual deferred-result resume path cannot retrofit historical
+capture; the first unresolved-root handoff remains available.
+
+Resolved ordinary corrections with an exact finding-correlated completed repair
+generation retain the same `pr.repair-delegation` emission and generic Decision
+Log renderer. `test_completed_exact_resolved_correction_delivers_new_request_once`
+checks the actual correction entry point, normal new transport and readback of
+an earlier false `DISPATCHED` checkpoint, including persisted exact receipts,
+restart deduplication and rendered `handoff`/`resolved_ordinary_root_count` facts.
+`test_completed_generation_never_overrides_unknown_prior_transport` checks
+unknown prior transport at intake and a reservation inserted at the final sender
+callback; both prevent transport and preserve the older reservation.
+`test_branch_progress_without_correlated_repair_never_renews_delivery` and
+`test_advanced_generation_still_requires_final_current_authority` keep unrelated
+head/owner activity and changed current authority non-authorizing. Run these
+with the bounded resolved-root file command below. No new event fields,
+processing origins, merge/closure outcomes or renderer code are needed.
+
 The integrated stale-gate and ordinary resolved-root routes retain separate
 admission and final-sender authority. The existing stale-rollback blocked stage
 remains blocked even when ordinary resolved-root evidence is current. The
