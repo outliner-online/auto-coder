@@ -5865,13 +5865,55 @@ def _resolved_ordinary_repair_roots(github_client: Any, repo_name: str, pr_numbe
     if type(retained.publication_identity_version) is not int or retained.publication_identity_version != 1 or type(retained.publication_publisher_app_id) is not int or retained.publication_publisher_app_id != identity.app_id:
         raise RuntimeError("resolved-root repair publisher binding changed")
     expected = format_adversarial_review_summary(result, head_sha, attached_finding_count=0, attached_test_oracle_gap_count=0)
+    expected_review_id: Optional[int] = None
     reviews = github_client.get_pr_reviews_strict(repo_name, pr_number, require_complete=True)
+    # Preserve the established exact zero-inline proof. A differently rendered
+    # review requires the publisher's independent completed receipt, never prose
+    # inferred from the native review itself.
+    publication_ids = () if any(_comment_value(review, "body") == expected for review in reviews) else ledger.get_publication_intent_ids_for_attempt("https://api.github.com", repo_name, pr_number, ordinary.attempt_id)
+    if publication_ids:
+        if len(publication_ids) != 1:
+            raise RuntimeError("resolved-root repair publication receipt is ambiguous")
+        publication = ledger.get_publication_intent("https://api.github.com", repo_name, pr_number, publication_ids[0])
+        event, body, comments_json, accepted_review_id = ledger.get_publication_recovery_payload("https://api.github.com", repo_name, pr_number, publication_ids[0])
+        submitted_comments = json.loads(comments_json)
+        marker = f"<!-- auto-coder-adversarial-validation-attempt:v1:{ordinary.attempt_sequence}:{ordinary.attempt_id} -->"
+        if (
+            publication is None
+            or publication.status != "CONFIRMED"
+            or (publication.destination_repo, publication.destination_pr, publication.reviewed_head_sha, publication.review_attempt_id) != (repo_name, pr_number, head_sha, ordinary.attempt_id)
+            or publication.reviewed_base_sha not in ("", ordinary.base_sha)
+            or not publication.blocker_ids
+            or set(publication.blocker_ids) != {blocker_id for blocker_id, _root_id in publication.confirmed_roots}
+            or len(publication.confirmed_roots) != len(publication.blocker_ids)
+            or not set(publication.blocker_ids).issubset(accepted_owners)
+            or any((blocker := snapshot.get_blocker(blocker_id)) is None or root_id not in blocker.get_root_comment_ids() for blocker_id, root_id in publication.confirmed_roots)
+            or event != "REQUEST_CHANGES"
+            or not body
+            or not isinstance(submitted_comments, list)
+            or not submitted_comments
+            or type(accepted_review_id) is not int
+            or accepted_review_id <= 0
+            or re.findall(r"<!-- auto-coder-adversarial-validation-attempt:v1:[^\r\n]+ -->", body) != [marker]
+        ):
+            raise RuntimeError("resolved-root repair lacks a completed exact publication receipt")
+        # The publisher verified these exact bytes and root associations before
+        # confirming the receipt. Never reconstruct decoration or inline counts.
+        expected, expected_review_id = body, accepted_review_id
     matches = [review for review in reviews if _comment_value(review, "body") == expected or (identity.matches_login(_comment_value(_comment_value(review, "user") or {}, "login")) and _adversarial_validation_attempt_sequence(str(_comment_value(review, "body", ""))) >= ordinary.attempt_sequence)]
     if len(matches) != 1:
         raise RuntimeError("resolved-root repair exact native verdict is missing or ambiguous")
     review = matches[0]
     review_id = _comment_value(review, "id")
-    if type(review_id) is not int or review_id <= 0 or _comment_value(review, "body") != expected or _comment_value(review, "commit_id") != head_sha or _comment_value(review, "state") != "CHANGES_REQUESTED" or not identity.matches_login(_comment_value(_comment_value(review, "user") or {}, "login")):
+    if (
+        type(review_id) is not int
+        or review_id <= 0
+        or (expected_review_id is not None and review_id != expected_review_id)
+        or _comment_value(review, "body") != expected
+        or _comment_value(review, "commit_id") != head_sha
+        or _comment_value(review, "state") != "CHANGES_REQUESTED"
+        or not identity.matches_login(_comment_value(_comment_value(review, "user") or {}, "login"))
+    ):
         raise RuntimeError("resolved-root repair native verdict is not current authenticated REQUEST_CHANGES")
     if len({thread.id for thread in threads}) != len(threads) or len({thread.comments[0].database_id for thread in selected}) != len(selected):
         raise RuntimeError("resolved-root repair discussion is ambiguous")
