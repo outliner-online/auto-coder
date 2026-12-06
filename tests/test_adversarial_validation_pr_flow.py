@@ -5081,7 +5081,7 @@ class TestClaimedReviewThreadValidationFlow:
         mock_merge_pr.assert_not_called()
         mock_exit_if_in_progress.assert_not_called()  # blocked before even reaching CI checks
         assert StaleReviewThreadRegistry().pending_for_pr("owner/repo", 123) == ["thread-1"]
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
         # Run 2: this time the retry succeeds, clearing the blocker; normal
         # processing (CI checks, etc.) resumes.
@@ -5093,7 +5093,7 @@ class TestClaimedReviewThreadValidationFlow:
         mock_exit_if_in_progress.assert_called_once()
         assert StaleReviewThreadRegistry().pending_for_pr("owner/repo", 123) == []
         assert client2.remote_threads[0].is_resolved is False
-        client2.unresolve_review_thread.assert_called_once_with("thread-1")
+        client2.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress")
     @patch("auto_coder.pr_processor._merge_pr")

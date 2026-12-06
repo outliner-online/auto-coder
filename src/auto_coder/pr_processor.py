@@ -8784,8 +8784,14 @@ def _handle_pr_merge(
                 _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.FAILED, {"reason": str(e), "phase": "stale-rollback-registry"})
                 return actions
             if pending_stale_threads:
+                refusals = StaleReviewThreadRegistry().refusals_for_pr(repo_name, pr_number)
+                refusal_reason = "GitHub authorization refused; retry requires a verified sender change; native unresolved readback and marker settlement remain required" if refusals else ""
+                if refusal_reason:
+                    actions.append(refusal_reason)
                 actions.append(f"Skipping merge for PR #{pr_number}: review thread(s) {', '.join(pending_stale_threads)} were resolved against a stale head and could not be reverted")
-                _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.BLOCKED, {"phase": "stale-rollback-pending", "thread_ids": list(pending_stale_threads)})
+                _record_pr_stage(
+                    pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.BLOCKED, {"phase": "stale-rollback-pending", "thread_ids": list(pending_stale_threads), **({"reason": refusal_reason, "authorization_refused_thread_ids": sorted(refusals)} if refusals else {})}
+                )
                 return actions
 
         # Apply every authorized review adjudication's owned effect (bounded

@@ -72,7 +72,7 @@ def _closure_client(claimed=None):
     def resolve(thread_id):
         next(thread for thread in threads if thread.id == thread_id).is_resolved = True
 
-    def unresolve(thread_id):
+    def unresolve(thread_id, *, stale_rollback=False):
         next(thread for thread in threads if thread.id == thread_id).is_resolved = False
 
     client.reply_to_review_thread.side_effect = reply
@@ -87,7 +87,7 @@ def _observe_legacy_marker_effects(client):
     """Make the legacy marker fixture confirm accepted native mutations."""
     threads = client.get_pr_review_threads_strict.return_value
 
-    def unresolve(thread_id):
+    def unresolve(thread_id, *, stale_rollback=False):
         next(thread for thread in threads if thread.id == thread_id).is_resolved = False
 
     def reply(_repo, _pr, root_id, body):
@@ -706,7 +706,7 @@ class TestResolveAddressedReviewThreads:
 
         assert resolved == []
         client.resolve_review_thread.assert_called_once_with("t1")
-        client.unresolve_review_thread.assert_called_once_with("t1")
+        client.unresolve_review_thread.assert_called_once_with("t1", stale_rollback=True)
 
     def test_rollback_retries_and_succeeds_on_a_later_attempt(self):
         """The first two unresolve attempts fail, the third succeeds: the
@@ -720,7 +720,7 @@ class TestResolveAddressedReviewThreads:
         successful_unresolve = client.unresolve_review_thread.side_effect
         failures = iter([RuntimeError("transient error 1"), RuntimeError("transient error 2"), None])
 
-        def unresolve(thread_id):
+        def unresolve(thread_id, *, stale_rollback=False):
             error = next(failures)
             if error is not None:
                 raise error
@@ -1007,7 +1007,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
             )
 
         assert resolved == []
-        first_client.unresolve_review_thread.assert_called_once_with("thread-1")
+        first_client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
         assert StaleReviewThreadRegistry(path=path).rollback_transitions_for_pr("owner/repo", 42) == {"thread-1": 101}
 
         fresh_client = _closure_client([ClaimedReviewThread(thread_id="thread-1", root_comment_database_id=101)])
@@ -1051,7 +1051,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
             still_blocked = retry_pending_stale_review_thread_rollbacks(first_client, "owner/repo", 42, registry=registry)
 
         assert still_blocked == ["thread-1"]
-        first_client.unresolve_review_thread.assert_called_once_with("thread-1")
+        first_client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
         assert StaleReviewThreadRegistry(path=path).rollback_transitions_for_pr("owner/repo", 42) == {"thread-1": 101}
 
     def test_restart_retries_transition_when_unresolve_never_ran(self, tmp_path):
@@ -1065,7 +1065,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         still_blocked = retry_pending_stale_review_thread_rollbacks(client, "owner/repo", 42, registry=registry)
 
         assert still_blocked == []
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
         client.reply_to_review_thread.assert_not_called()
         assert registry.rollback_transitions_for_pr("owner/repo", 42) == {}
 
@@ -1132,7 +1132,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         )
 
         assert resolved == []
-        first_client.unresolve_review_thread.assert_called_once_with("thread-1")
+        first_client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
         assert registry.marker_cleanup_pending_for_pr("owner/repo", 42) == {"thread-1": 101}
 
         fresh_client = _closure_client([ClaimedReviewThread(thread_id="thread-1", root_comment_database_id=101)])
@@ -1241,7 +1241,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         still_blocked = retry_pending_stale_review_thread_rollbacks(client, "owner/repo", 42, registry=registry)
 
         assert still_blocked == []
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     def test_cached_h1_cannot_dismiss_h1_marker_when_authoritative_head_is_h2(self, tmp_path):
         """[P1] The stale-marker oracle must bypass a cached H1 PR response;
@@ -1272,7 +1272,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
             call("owner/repo", 42),
             call("owner/repo", 42),
         ]
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     def test_head_aware_marker_lookup_failure_fails_closed(self, tmp_path):
         """If the current-head lookup itself fails, the marker's staleness
@@ -1320,7 +1320,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         assert still_blocked == []
         assert registry.pending_for_pr("owner/repo", 42) == []
         assert client.remote_threads[0].is_resolved is False
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
         client.reply_to_review_thread.assert_not_called()
 
     def test_local_pending_missing_target_stays_blocked_without_mutation(self, tmp_path):
@@ -1349,7 +1349,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         assert still_blocked == ["thread-1"]
         assert registry.pending_for_pr("owner/repo", 42) == ["thread-1"]
         assert client.remote_threads[0].is_resolved is True
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     def test_second_run_retries_and_succeeds_where_first_failed(self, tmp_path):
         """Models two separate processing runs: the first run's rollback
@@ -1363,7 +1363,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         failing_client.unresolve_review_thread.side_effect = Exception("still failing")
         first_run_result = retry_pending_stale_review_thread_rollbacks(failing_client, "owner/repo", 42, registry=registry)
         assert first_run_result == ["thread-1"]
-        failing_client.unresolve_review_thread.assert_called_once_with("thread-1")
+        failing_client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
         succeeding_client = _closure_client(claimed)
         succeeding_client.remote_threads[:] = deepcopy(failing_client.remote_threads)
@@ -1371,7 +1371,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         assert second_run_result == []
         assert registry.pending_for_pr("owner/repo", 42) == []
         assert succeeding_client.remote_threads[0].is_resolved is False
-        succeeding_client.unresolve_review_thread.assert_called_once_with("thread-1")
+        succeeding_client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     def test_github_side_marker_alone_is_discovered_and_blocks(self, tmp_path):
         """[P1] A blocker that exists only as a GitHub marker reply (e.g. the
@@ -1505,7 +1505,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         still_blocked = retry_pending_stale_review_thread_rollbacks(client, "owner/repo", 42, registry=registry)
 
         assert still_blocked == []
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     def test_prose_quoting_cleared_marker_does_not_clear_a_real_blocker(self, tmp_path):
         """[P1] A real BLOCKER marker followed by ordinary prose that merely
@@ -1536,7 +1536,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         still_blocked = retry_pending_stale_review_thread_rollbacks(client, "owner/repo", 42, registry=registry)
 
         assert still_blocked == []
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     def test_prose_quoting_blocker_marker_without_a_real_marker_does_not_unresolve(self, tmp_path):
         """[P1] Prose that merely quotes the BLOCKER marker text, with no
@@ -1587,7 +1587,7 @@ class TestRetryPendingStaleReviewThreadRollbacks:
         still_blocked = retry_pending_stale_review_thread_rollbacks(client, "owner/repo", 42, registry=registry)
 
         assert still_blocked == []
-        client.unresolve_review_thread.assert_called_once_with("thread-1")
+        client.unresolve_review_thread.assert_called_once_with("thread-1", stale_rollback=True)
 
     def test_untrusted_exact_blocker_marker_does_not_unresolve(self, tmp_path):
         """[P1] An unrelated author cannot create authoritative blocker

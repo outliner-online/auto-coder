@@ -4738,3 +4738,27 @@ wakes prevent notification from waiting for the entire residual drain. Repeated 
 between claim and transmission retain durable obligations. This proves local
 promotion/notification independence; it does not bypass origin-wide pacing for
 the worker's subsequent authoritative GitHub reads.
+
+Issue #3056 retains `pr.review-thread-gate` / `BLOCKED` with
+`phase: stale-rollback-pending` for refused stale-thread rollbacks. The producer
+in `_handle_pr_merge` now includes `reason` (authorization refusal and verified
+sender-change retry condition) and `authorization_refused_thread_ids`, alongside
+the existing blocked thread list. Processing actions expose the same condition.
+The existing stage detail projection displays these fields without a renderer
+or schema migration. Fresh exact unresolved readback still requires receipt and
+marker settlement before processing crosses this gate; failed cleanup remains
+blocked. The runnable production-emission and recovery oracles are
+`bash scripts/test.sh --ci-tests-only tests/test_review_thread_closure_receipt.py
+-k 'pr_refusal or pr_verified_sender_change or pr_nondefinitive or
+pr_ambiguous_or_unverified or pr_denial'`. These use real reopened local stores
+and synthetic native GraphQL/readback, with exact mutation counts and blocked
+stage assertions. See `docs/client-features/stale-thread-rollback-authorization-refusal.md`
+for classification and retry boundaries.
+
+The adapter’s refusal and uncertainty handling explicitly opts in at the normal stale rollback and head-advanced
+closure compensation call sites. It changes no event fields or dashboard
+projection: opted-in refusal still flows through the same durable blocked gate;
+ordinary reopen/publication compensation retains its original recovery contract.
+The adapter negative controls and publication handoff test in
+`tests/test_review_thread_closure_receipt.py` verify this boundary alongside the
+existing production emission tests above.
