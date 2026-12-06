@@ -511,7 +511,6 @@ def _bind_requirement_observations(
         retained_by_identity.setdefault((entry.requirement_id, entry.observation_id), []).append(entry)
     admitted_identities: set[tuple[str, str]] = set()
     for observation in observations:
-        scope_correspondence_undecided = False
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
             return f"unknown observation requirement {observation.requirement_id}"
@@ -540,7 +539,6 @@ def _bind_requirement_observations(
                 observation.outcome = "UNDECIDED"
                 observation.remaining_question = f"Does submitted scope '{submitted_scope}' denote the retained boundary " f"'{retained.scope}'?"
                 observation.limiting_condition = "The submitted canonical scope changed without controller-owned boundary correspondence."
-                scope_correspondence_undecided = True
             else:
                 # The submitted retained ID belongs to another canonical
                 # boundary. Admit the sibling under its own scope-derived ID.
@@ -567,11 +565,12 @@ def _bind_requirement_observations(
             if observation.scope != retained.scope:
                 return f"observation {observation.observation_id} does not preserve its retained canonical scope"
             reuses_evidence = observation.reuses_prior_evidence
+            current_assessment_open = observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
             if reuses_evidence:
                 # Carry-forward reassesses applicability; it does not rewrite
                 # what the selected historical execution actually established.
                 observation.evidence = retained.evidence
-                if not scope_correspondence_undecided:
+                if not current_assessment_open:
                     observation.outcome = retained.outcome
                     observation.remaining_question = retained.remaining_question
                     observation.limiting_condition = retained.limiting_condition

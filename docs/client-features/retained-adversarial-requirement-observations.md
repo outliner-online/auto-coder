@@ -39,6 +39,9 @@ question, or limiting condition. New evidence is recorded as a fresh execution.
 If the submitted canonical wording cannot be correlated to the retained scope,
 the current assessment stays undecided with its correspondence question even
 when the historical execution itself was established.
+Likewise, a current `PARTIAL`, `UNINSPECTED`, or `UNDECIDED` applicability
+assessment keeps its current question and limiting condition; historical
+positive evidence does not close unknown impact on new inputs.
 
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery
