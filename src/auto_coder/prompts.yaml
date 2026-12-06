@@ -972,7 +972,10 @@ pr:
     this review, inspect the current behavior and every relevant implementation,
     test, runtime/configuration, shared ordering/state, and evidence dependency;
     return the current observation with a concrete carry_forward_basis explaining
-    why those dependencies are unaffected. Otherwise leave that scope PARTIAL,
+    why those dependencies are unaffected and set reuses_prior_evidence to true.
+    A fresh execution sets it to false even when it has the same test path or
+    source label. For a retained identity, copy scope and scope_anchor exactly;
+    put harmless current wording in scope_description. Otherwise leave that scope PARTIAL,
     UNINSPECTED, or UNDECIDED with the precise remaining question. Preserve
     contrary facts and distinct subconditions; never let an observation create
     or close a finding, thread, repair owner, aggregate coverage entry, or PR
@@ -1083,6 +1086,7 @@ pr:
           "evidence_source": "<code, test, execution, or other provenance; required except for UNINSPECTED>",
           "remaining_question": "<precise missing observation; required for PARTIAL and UNDECIDED>",
           "limiting_condition": "<attempt or condition that prevented a decision, if any>",
+          "reuses_prior_evidence": false,
           "carry_forward_basis": "<for evidence originating on another input: current inspection proving all relevant dependencies unaffected>"
         }
       ],

@@ -11,18 +11,22 @@ the aggregate review remains inconclusive.
 
 The controller derives the identity of a newly reported boundary from its stable
 scope anchor. Later reviews copy the retained identity, anchor, and canonical
-scope anchor exactly. Changed scope wording with that anchor is retained as the
-current human-readable `scope_description` without changing the canonical scope
-or identity. A distinct sibling boundary uses its own stable anchor. If it is
-submitted with a retained sibling's ID, the controller assigns the boundary's
-scope-derived identity, keeping both evidence records distinguishable. An
+scope exactly; a harmless paraphrase is supplied separately as
+`scope_description`. Changed canonical scope text with a copied anchor cannot
+prove correspondence: it retains the identity but remains undecided until the
+boundary correspondence is established. A distinct sibling boundary uses its
+own stable anchor. If it is submitted with a retained sibling's ID, the
+controller assigns the boundary's scope-derived identity, keeping both evidence
+records distinguishable. An
 identity that is neither derived from the submitted new anchor nor present in
 the retained record is rejected during admission.
 
 When an accepted review carries prior evidence to different inputs, the retained
 execution remains bound to its original head, base, contract, and validation
 snapshot. The new review records its separate assessment inputs and must supply a
-current non-impact basis before prior positive evidence is applicable.
+current non-impact basis before prior positive evidence is applicable. Evidence
+reuse is declared explicitly with `reuses_prior_evidence`; an equal source name
+does not turn a fresh current execution into historical evidence.
 
 Observation records are evidence, not approval or correction authority. Distinct
 subconditions and contradictory evidence coexist, while an identical redelivery

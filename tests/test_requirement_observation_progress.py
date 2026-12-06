@@ -137,10 +137,13 @@ def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_
     assert copied_anchor.observation_id == retained.observation_id
     assert copied_anchor.scope == retained.scope
     assert copied_anchor.scope_description == "post-publication recovery"
+    assert copied_anchor.outcome == "UNDECIDED"
+    assert "Does submitted scope" in copied_anchor.remaining_question
 
     unjustified = replace(
         retained,
         scope_description="post-publication recovery",
+        reuses_prior_evidence=True,
     )
     assert (
         _bind_requirement_observations(
@@ -174,7 +177,7 @@ def test_carry_forward_matches_older_evidence_not_latest_scope_record() -> None:
         requirement_manifest_identity="manifest-a",
     )
     newer = replace(old, evidence="new execution passed", evidence_source="run-b", observed_head_sha="head-b")
-    submitted = replace(old)
+    submitted = replace(old, reuses_prior_evidence=True)
     arguments = dict(head_sha="head-c", base_sha="base-c", validation_snapshot="snapshot-c", manifest_identity="manifest-a", provenance="review-c")
     assert _bind_requirement_observations([submitted], [requirement], [old, newer], **arguments) == f"observation {old.observation_id} requires a current carry-forward basis"
     submitted.carry_forward_basis = "current dependencies inspected and unaffected"
@@ -199,7 +202,7 @@ def test_rephrased_execution_evidence_keeps_its_origin() -> None:
         validation_snapshot="snapshot-a",
         requirement_manifest_identity="manifest-a",
     )
-    submitted = replace(old, evidence="the restart execution succeeded")
+    submitted = replace(old, evidence="the restart execution succeeded", reuses_prior_evidence=True)
     arguments = dict(head_sha="head-b", base_sha="base-b", validation_snapshot="snapshot-b", manifest_identity="manifest-a", provenance="review-b")
     assert _bind_requirement_observations([submitted], [requirement], [old], **arguments) == f"observation {old.observation_id} requires a current carry-forward basis"
     submitted.carry_forward_basis = "current dependencies were inspected and are unaffected"
@@ -288,11 +291,46 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
     assert separated.requirement_observations[0].observation_id == sibling_id
     assert separated.requirement_observations[0].scope_anchor == sibling["scope_anchor"]
 
+    ambiguous_reuse = {
+        **original,
+        "observation_id": retained_id,
+        "scope": "recovery after reservation before offer",
+        "scope_anchor": original_scope,
+        "evidence": "reservation restart appeared successful",
+        "evidence_source": "test_reservation_restart@head-b",
+    }
+    ambiguous_manager = MagicMock()
+    ambiguous_manager.get_current_backend_identity.return_value = ("ambiguous", "codex", "strong")
+    ambiguous_manager._last_session_id = "provider-ambiguous"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-b"),
+        ),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([ambiguous_reuse], requirement.requirement_id),
+        ),
+    ):
+        ambiguous = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
+            AutomationConfig(),
+            backend_manager=ambiguous_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert ambiguous.result == "PASS"
+    assert ambiguous.requirement_observations[0].observation_id == retained_id
+    assert ambiguous.requirement_observations[0].outcome == "UNDECIDED"
+    assert "recovery after reservation before offer" in ambiguous.requirement_observations[0].remaining_question
+
     paraphrase = {
         **original,
         "observation_id": retained_id,
-        "scope": "post-publication recovery",
+        "scope": original_scope,
         "scope_anchor": original_scope,
+        "scope_description": "post-publication recovery",
+        "reuses_prior_evidence": True,
         "carry_forward_basis": "the current diff, tests, runtime configuration, and shared ordering do not affect publication recovery",
     }
     third_manager = MagicMock()
@@ -377,6 +415,7 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
     assert sibling_id in prompt
     assert "publication restart passed" in prompt
     assert "reservation restart passed" in prompt
+    assert "Does submitted scope" in prompt
     assert "post-publication recovery" in prompt
     assert "current publication trace contradicts the earlier successful execution" in prompt
     assert '"outcome": "ESTABLISHED"' in prompt
@@ -413,6 +452,108 @@ def test_registry_reloads_progress_across_provider_transports(tmp_path) -> None:
     assert len(sessions) == 1
     assert sessions[0].session_id == ""
     assert sessions[0].requirement_observations == [observation]
+
+
+def test_ordinary_review_binds_fresh_execution_with_repeated_source_to_current_inputs(tmp_path) -> None:
+    requirement = IssueRequirement("#3039/REQ-004", "Retain execution evidence with its actual inputs.")
+    context = AdversarialValidationContext(
+        pr_title="Bind observation execution inputs",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3039 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    scope = "publication recovery"
+    source = "tests/test_recovery.py::test_publication_restart"
+    original = {
+        "requirement_id": requirement.requirement_id,
+        "requirement_text": requirement.text,
+        "scope": scope,
+        "scope_anchor": scope,
+        "outcome": "ESTABLISHED",
+        "evidence": "execution on head A passed",
+        "evidence_source": source,
+        "remaining_question": "",
+        "limiting_condition": "",
+        "reuses_prior_evidence": False,
+        "carry_forward_basis": "",
+    }
+    path = tmp_path / "sessions.json"
+
+    first_manager = MagicMock()
+    first_manager.get_current_backend_identity.return_value = ("first", "codex", "strong")
+    first_manager._last_session_id = "provider-a"
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([original], requirement.requirement_id)),
+    ):
+        first = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=first_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert first.result == "PASS"
+
+    fresh = {
+        **original,
+        "observation_id": _observation_identity(requirement.requirement_id, scope),
+        "evidence": "a fresh execution on head B passed",
+    }
+    second_manager = MagicMock()
+    second_manager.get_current_backend_identity.return_value = ("second", "codex", "strong")
+    second_manager._last_session_id = "provider-b"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-b"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([fresh], requirement.requirement_id)),
+    ):
+        second = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-b"}, "base": {"sha": "base-b"}},
+            AutomationConfig(),
+            backend_manager=second_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert second.result == "PASS"
+    accepted = second.requirement_observations[0]
+    assert (accepted.observed_head_sha, accepted.observed_base_sha, accepted.validation_snapshot) == (
+        "head-b",
+        "base-b",
+        "snapshot-b",
+    )
+
+    final_manager = MagicMock()
+    final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")
+    final_manager._last_session_id = "provider-final"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([], requirement.requirement_id)) as final_invoke,
+    ):
+        final = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=final_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    prompt = final_invoke.call_args.args[0]
+    assert final.result == "PASS"
+    assert "execution on head A passed" in prompt
+    assert "a fresh execution on head B passed" in prompt
+    assert '"observed_head_sha": "head-a"' in prompt
+    assert '"observed_head_sha": "head-b"' in prompt
+    assert '"observed_base_sha": "base-a"' in prompt
+    assert '"observed_base_sha": "base-b"' in prompt
 
 
 def test_stale_checkpoint_cannot_overwrite_independently_accepted_observations(tmp_path) -> None:
@@ -601,6 +742,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
             "scope_description": "recovery in the unchanged publication-to-settlement boundary",
             "scope_anchor": first_observations[0]["scope"],
             "evidence": "the publication restart succeeded",
+            "reuses_prior_evidence": True,
             "carry_forward_basis": "the current diff and shared runtime ordering do not affect publication recovery",
         },
         {

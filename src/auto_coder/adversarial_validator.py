@@ -484,7 +484,7 @@ def _bind_requirement_observations(
         observation.scope_anchor = scope_anchor
         derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
         matches = retained_by_identity.get((observation.requirement_id, observation.observation_id), [])
-        evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
+        evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source] if observation.reuses_prior_evidence else []
         origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
         if len(origins) > 1:
             return f"observation {observation.observation_id} has ambiguous evidence origin"
@@ -492,18 +492,24 @@ def _bind_requirement_observations(
         if retained is not None and observation.scope != retained.scope:
             retained_anchor = retained.scope_anchor or retained.scope
             if scope_anchor == retained_anchor:
-                # Scope is display wording when the controller-owned anchor is
-                # unchanged. Preserve the canonical boundary and retain the
-                # current paraphrase separately.
+                # A provider cannot establish semantic equivalence merely by
+                # copying another boundary's controller-owned anchor. Keep the
+                # retained identity, but leave changed canonical wording
+                # undecided. An ordinary paraphrase belongs in
+                # scope_description while scope remains canonical.
+                submitted_scope = observation.scope
                 observation.scope_description = observation.scope_description or observation.scope
                 observation.scope = retained.scope
+                observation.outcome = "UNDECIDED"
+                observation.remaining_question = f"Does submitted scope '{submitted_scope}' denote the retained boundary " f"'{retained.scope}'?"
+                observation.limiting_condition = "The submitted canonical scope changed without controller-owned boundary correspondence."
             else:
                 # The submitted retained ID belongs to another canonical
                 # boundary. Admit the sibling under its own scope-derived ID.
                 derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
                 observation.observation_id = derived_identity
                 matches = retained_by_identity.get((observation.requirement_id, derived_identity), [])
-                evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source]
+                evidence_matches = [entry for entry in matches if observation.evidence_source and entry.evidence_source == observation.evidence_source] if observation.reuses_prior_evidence else []
                 origins = {(entry.observed_head_sha, entry.observed_base_sha, entry.validation_snapshot, entry.requirement_manifest_identity) for entry in evidence_matches}
                 if len(origins) > 1:
                     return f"observation {observation.observation_id} has ambiguous evidence origin"
@@ -520,7 +526,9 @@ def _bind_requirement_observations(
                 return f"observation {observation.observation_id} does not preserve its retained scope anchor"
             if observation.scope != retained.scope:
                 return f"observation {observation.observation_id} does not preserve its retained canonical scope"
-            reuses_evidence = bool(observation.evidence_source) and observation.evidence_source == retained.evidence_source
+            reuses_evidence = observation.reuses_prior_evidence
+            if reuses_evidence and not evidence_matches:
+                return f"observation {observation.observation_id} does not identify retained evidence to carry forward"
             inputs_changed = retained.observed_head_sha != head_sha or retained.observed_base_sha != base_sha or retained.validation_snapshot != validation_snapshot or retained.requirement_manifest_identity != manifest_identity
             if reuses_evidence and inputs_changed:
                 if observation.outcome == "ESTABLISHED" and not observation.carry_forward_basis:
@@ -2188,6 +2196,7 @@ def parse_adversarial_validation_response(
                     remaining_question = str(item.get("remaining_question", "")).strip()
                     limiting_condition = str(item.get("limiting_condition", "")).strip()
                     carry_forward_basis = str(item.get("carry_forward_basis", "")).strip()
+                    reuses_prior_evidence = item.get("reuses_prior_evidence", False)
                     supplied_id = str(item.get("observation_id", "")).strip()
                     observation_id = supplied_id or _observation_identity(requirement_id, scope_anchor)
                     if (
@@ -2198,6 +2207,7 @@ def parse_adversarial_validation_response(
                         or (outcome != "UNINSPECTED" and (not evidence or not evidence_source))
                         or (outcome in {"PARTIAL", "UNDECIDED"} and not remaining_question)
                         or (supplied_id and re.fullmatch(r"obs_[0-9a-f]{20}", supplied_id) is None)
+                        or not isinstance(reuses_prior_evidence, bool)
                     ):
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a valid new or retained stable identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
                     if observation_id in seen_observation_ids:
@@ -2216,6 +2226,7 @@ def parse_adversarial_validation_response(
                             evidence_source=evidence_source,
                             remaining_question=remaining_question,
                             limiting_condition=limiting_condition,
+                            reuses_prior_evidence=reuses_prior_evidence,
                             carry_forward_basis=carry_forward_basis,
                         )
                     )

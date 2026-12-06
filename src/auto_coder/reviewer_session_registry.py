@@ -30,6 +30,7 @@ class RequirementObservation:
     validation_snapshot: str = ""
     requirement_manifest_identity: str = ""
     provenance: str = ""
+    reuses_prior_evidence: bool = False
     carry_forward_basis: str = ""
     assessment_head_sha: str = ""
     assessment_base_sha: str = ""
