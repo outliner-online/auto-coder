@@ -1621,8 +1621,9 @@ def _apply_issue_actions_directly(
                         specification_repository = str(issue_data.get("specification_repository", ""))
                         specification_branch = str(issue_data.get("specification_branch", ""))
                         publication_attempt = implementation_attempt or f"local-synchronous:{repo_name}#{issue_number}:attempt:{current_attempt}"
+                        binding_store = WorkflowPrBindingRepository(repo_name)
                         try:
-                            publication_role = WorkflowPrBindingRepository(repo_name).reserve(
+                            publication_role = binding_store.reserve(
                                 target_branch=pr_base_branch,
                                 head_repository=repo_name,
                                 head_ref=target_branch,
@@ -1654,8 +1655,8 @@ def _apply_issue_actions_directly(
                             )
                             return actions
                         with ProgressStage("Creating PR"):
-                            pr_creation_result = cast(
-                                str,
+                            publication_evidence = cast(
+                                PrCreationEvidence,
                                 _create_pr_for_issue(
                                     repo_name=repo_name,
                                     issue_data=issue_data,
@@ -1664,10 +1665,31 @@ def _apply_issue_actions_directly(
                                     llm_response=response,
                                     github_client=github_client,
                                     config=config,
-                                    implementation_slots=implementation_slots,
+                                    implementation_slots=None,
+                                    return_publication_evidence=True,
                                     publication_attempt=publication_attempt,
                                 ),
                             )
+                        pr_creation_result = publication_evidence.diagnostic
+                        binding = publication_role.binding
+                        pr_number = publication_evidence.pr_number
+                        attributable_receipt = publication_evidence.disposition == "accepted"
+                        confirmed_replay = publication_evidence.disposition == "preexisting" and publication_role.disposition is WorkflowBindingDisposition.CONFIRMED and binding is not None and binding.pr_number == pr_number
+                        if binding is not None and isinstance(pr_number, int) and not isinstance(pr_number, bool) and (attributable_receipt or confirmed_replay):
+                            confirmed_role = binding_store.confirm(
+                                binding.binding_id,
+                                pr_number,
+                                repository=repo_name,
+                                target_branch=pr_base_branch,
+                                head_repository=repo_name,
+                                head_ref=target_branch,
+                            )
+                            if confirmed_role.disposition is not WorkflowBindingDisposition.CONFIRMED:
+                                pr_creation_result = f"Cannot associate PR #{pr_number} with issue #{issue_number}: workflow PR role confirmation is unavailable: {confirmed_role.diagnostic}"
+                            elif implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), pr_number):
+                                pr_creation_result = f"Cannot associate PR #{pr_number} with issue #{issue_number}: implementation ownership is unavailable"
+                        elif publication_evidence.disposition == "preexisting":
+                            pr_creation_result = f"Cannot associate pre-existing PR with issue #{issue_number}: it is not confirmed for this publication attempt"
                         actions.append(pr_creation_result)
 
                         # Retain the label if PR creation was successful

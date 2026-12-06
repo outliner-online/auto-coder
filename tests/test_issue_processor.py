@@ -8,8 +8,11 @@ import pytest
 
 from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.execution_trace import TraceCollector
+from src.auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from src.auto_coder.issue_context import extract_lifecycle_directive_issue_references
+from src.auto_coder.issue_job_finalizer import PrCreationEvidence
 from src.auto_coder.issue_processor import _apply_issue_actions_directly, _create_pr_for_issue
+from src.auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
 def _cmd_result(success=True, stdout="", stderr="", returncode=0):
@@ -1039,19 +1042,19 @@ class TestKeepLabelOnPRCreation:
     """Test that keep_label() is called on successful PR creation."""
 
     @pytest.mark.parametrize(
-        ("commit_action", "fetch_ok", "diff_code", "push_ok", "pr_result", "expects_pr", "expected_outcome"),
+        ("commit_action", "fetch_ok", "diff_code", "push_ok", "pr_result", "expects_pr", "keeps_label", "expected_outcome"),
         [
-            ("Successfully committed and pushed changes: issue", True, 0, True, "Successfully created PR", True, "completed"),
-            ("Failed to commit and push changes: rejected", True, 1, True, "Successfully created PR", False, "failed"),
-            ("No changes to commit", True, 1, True, "Successfully created PR", True, "completed"),
-            ("No changes to commit", True, 1, True, "PR already exists", True, "completed"),
-            ("No changes to commit", True, 0, True, "Successfully created PR", False, "skipped"),
-            ("No changes to commit", True, 1, False, "Successfully created PR", False, "failed"),
-            ("No changes to commit", False, 1, True, "Successfully created PR", False, "failed"),
-            ("No changes to commit", True, 128, True, "Successfully created PR", False, "failed"),
+            ("Successfully committed and pushed changes: issue", True, 0, True, "Successfully created PR", True, True, "completed"),
+            ("Failed to commit and push changes: rejected", True, 1, True, "Successfully created PR", False, False, "failed"),
+            ("No changes to commit", True, 1, True, "Successfully created PR", True, True, "completed"),
+            ("No changes to commit", True, 1, True, "PR already exists", True, False, "completed"),
+            ("No changes to commit", True, 0, True, "Successfully created PR", False, False, "skipped"),
+            ("No changes to commit", True, 1, False, "Successfully created PR", False, False, "failed"),
+            ("No changes to commit", False, 1, True, "Successfully created PR", False, False, "failed"),
+            ("No changes to commit", True, 128, True, "Successfully created PR", False, False, "failed"),
         ],
     )
-    def test_apply_issue_actions_creates_pr_only_after_published_change(self, tmp_path, monkeypatch, commit_action, fetch_ok, diff_code, push_ok, pr_result, expects_pr, expected_outcome):
+    def test_apply_issue_actions_creates_pr_only_after_published_change(self, tmp_path, monkeypatch, commit_action, fetch_ok, diff_code, push_ok, pr_result, expects_pr, keeps_label, expected_outcome):
         repo_name = "owner/repo"
         issue_number = 123
         issue_data = {
@@ -1109,7 +1112,12 @@ class TestKeepLabelOnPRCreation:
                                         patch("src.auto_coder.issue_processor.get_trace_collector", return_value=collector),
                                         collector.start_execution(repo_name, "issue", issue_number, origin="worker") as execution,
                                     ):
-                                        mock_create_pr.return_value = f"{pr_result} for issue #{issue_number}: Test PR"
+                                        disposition = "accepted" if pr_result.startswith("Successfully") else "preexisting"
+                                        mock_create_pr.return_value = PrCreationEvidence(
+                                            disposition,
+                                            f"{pr_result} for issue #{issue_number}: Test PR",
+                                            321,
+                                        )
 
                                         # Mock GitHub client
                                         github_client = MagicMock()
@@ -1131,7 +1139,7 @@ class TestKeepLabelOnPRCreation:
                                             )
 
         assert mock_create_pr.called is expects_pr
-        assert len(keep_label_called) == (1 if expects_pr else 0)
+        assert len(keep_label_called) == (1 if keeps_label else 0)
         github_client.close_issue.assert_not_called()
         assert not any(action.startswith(("Closed issue", "Added analysis comment")) for action in actions)
         snapshot = collector.get_snapshot(item_type="issue", item_number=issue_number)
@@ -1160,15 +1168,124 @@ class TestKeepLabelOnPRCreation:
             assert mock_create_pr.call_args.kwargs["work_branch"] == "issue-123"
             assert mock_create_pr.call_args.kwargs["base_branch"] == "main"
             assert mock_create_pr.call_args.kwargs["publication_attempt"] == "dispatch-attempt-123"
+            assert mock_create_pr.call_args.kwargs["implementation_slots"] is None
+            assert mock_create_pr.call_args.kwargs["return_publication_evidence"] is True
 
             from src.auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
             retained = WorkflowPrBindingRepository(repo_name).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION)
-            assert retained.disposition is WorkflowBindingDisposition.RESERVED
+            expected_disposition = WorkflowBindingDisposition.CONFIRMED if pr_result.startswith("Successfully") else WorkflowBindingDisposition.RESERVED
+            assert retained.disposition is expected_disposition
             assert retained.binding is not None
             assert retained.binding.publication_attempt == "dispatch-attempt-123"
             assert retained.binding.specification_repository == "owner/specifications"
             assert retained.binding.specification_branch == "main"
+
+    @pytest.mark.parametrize("confirmation_available", (True, False))
+    def test_synchronous_publisher_confirms_binding_before_slot_association(self, tmp_path, monkeypatch, confirmation_available):
+        """The synchronous production entry cannot expose an unconfirmed PR as slot membership."""
+        repo_name = "owner/repo"
+        issue_number = 123
+        issue_data = {
+            "number": issue_number,
+            "title": "Test Issue",
+            "body": "Test body",
+            "labels": [],
+            "specification_repository": "owner/specifications",
+            "specification_branch": "main",
+        }
+        config = AutomationConfig()
+        object.__setattr__(config, "PR_LABEL_COPYING_ENABLED", False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        slots = ImplementationSlotRepository(repo_name, 1, storage_path=tmp_path / "slots.json")
+        owner = ImplementationOwner("issue", issue_number)
+        assert slots.reserve(owner)
+        binding_store = WorkflowPrBindingRepository(
+            repo_name,
+            storage_path=tmp_path / "bindings.json",
+            member_claims_path=tmp_path / "claims.json",
+        )
+        original_record = slots.record_implementation_pr
+        association_states = []
+
+        def record_after_confirmation(record_owner, pr_number):
+            association_states.append(binding_store.get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION).disposition)
+            return original_record(record_owner, pr_number)
+
+        slots.record_implementation_pr = MagicMock(side_effect=record_after_confirmation)
+        if not confirmation_available:
+            binding_store.confirm = MagicMock(return_value=WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic="ledger unavailable"))
+
+        @contextmanager
+        def fake_branch_context(*_args, **_kwargs):
+            yield
+
+        @contextmanager
+        def fake_label_manager(*_args, **_kwargs):
+            class LabelContext:
+                def __bool__(self):
+                    return True
+
+                def keep_label(self):
+                    return None
+
+            yield LabelContext()
+
+        api = MagicMock()
+        api.pulls.create.return_value = {
+            "number": 321,
+            "html_url": "https://github.com/owner/repo/pull/321",
+            "user": {"login": "controller[bot]", "id": 99},
+        }
+        github_client = MagicMock()
+        github_client.token = "token"
+        github_client.find_pr_by_head_branch.return_value = None
+        github_client.get_pr_closing_issues.return_value = [issue_number]
+
+        class DummyLLM:
+            def _run_llm_cli(self, *_args, **_kwargs):
+                return "Implemented the issue"
+
+        command_results = [
+            _cmd_result(success=True, stdout="main", returncode=0),
+            _cmd_result(success=False, stderr="not found", returncode=1),
+        ]
+        with (
+            patch("src.auto_coder.issue_processor.cmd") as mock_cmd,
+            patch("src.auto_coder.issue_processor.LabelManager", fake_label_manager),
+            patch("src.auto_coder.issue_processor.BranchManager", fake_branch_context),
+            patch("src.auto_coder.issue_processor.commit_and_push_changes", return_value="Successfully committed and pushed changes: issue"),
+            patch("src.auto_coder.issue_processor.get_current_branch", return_value="main"),
+            patch("src.auto_coder.issue_processor.get_current_attempt", return_value=0),
+            patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()),
+            patch("src.auto_coder.issue_processor.WorkflowPrBindingRepository", return_value=binding_store),
+            patch("src.auto_coder.issue_processor.get_ghapi_client", return_value=api),
+            patch("src.auto_coder.issue_processor.run_llm_noedit_prompt", return_value='{"title":"Test PR","body":"Implemented"}'),
+            patch("src.auto_coder.issue_processor.validate_issue_references"),
+            patch("time.sleep"),
+        ):
+            mock_cmd.run_command.side_effect = command_results
+            actions = _apply_issue_actions_directly(
+                repo_name,
+                issue_data,
+                config,
+                github_client,
+                implementation_slots=slots,
+                implementation_attempt="dispatch-attempt-123",
+            )
+
+        api.pulls.create.assert_called_once()
+        active = binding_store.get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION)
+        if confirmation_available:
+            assert active.disposition is WorkflowBindingDisposition.CONFIRMED
+            assert association_states == [WorkflowBindingDisposition.CONFIRMED]
+            assert slots.has_qualifying_implementation_activity(owner)
+            assert any(action.startswith("Successfully created PR") for action in actions)
+        else:
+            assert active.disposition is WorkflowBindingDisposition.RESERVED
+            assert association_states == []
+            assert not slots.has_qualifying_implementation_activity(owner)
+            assert actions[-1] == "Cannot associate PR #321 with issue #123: workflow PR role confirmation is unavailable: ledger unavailable"
 
     def test_apply_issue_actions_does_not_call_keep_label_on_failed_pr(self):
         """Test that _apply_issue_actions_directly does not call keep_label when PR creation fails."""

@@ -70,3 +70,7 @@ observation of the older PR cannot reactivate it or displace the successor.
 Readers can resolve confirmed roles by PR or find the active binding for an
 Issue and purpose; unregistered external and dependency-update PRs have no
 workflow role merely because their visible metadata mentions an Issue.
+Synchronous local publication uses the same ordering boundary: the raw publisher
+has no implementation-slot write authority, and the controller confirms an
+accepted, attempt-specific binding before recording the PR in the Issue's slot.
+If confirmation is unavailable, the PR remains outside slot membership.
