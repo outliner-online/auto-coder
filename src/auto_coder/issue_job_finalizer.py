@@ -24,7 +24,7 @@ from .local_job_handoff import (
     LocalJobState,
     LocalJobStore,
 )
-from .specification_repository import SpecificationPairStore
+from .specification_repository import SpecificationPairStore, specification_pair_identity
 
 
 @dataclass(frozen=True)
@@ -143,6 +143,12 @@ class IssueJobFinalizer:
                 job_id,
                 "pending",
                 diagnostic=f"recorded specification repository pair is missing for {record.repository}#{record.target_number}; publication is deferred",
+            )
+        if not record.specification_pair_identity or specification_pair_identity(specification_pair) != record.specification_pair_identity:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic="recorded specification repository pair conflicts with the exact pair admitted for the durable job; publication is deferred",
             )
         if specification_pair.implementation.canonical_name.casefold() != record.repository.casefold() or specification_pair.implementation.target_branch != record.implementation_target_branch:
             return IssuePublicationResult(

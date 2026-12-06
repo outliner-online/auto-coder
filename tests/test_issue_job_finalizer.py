@@ -13,7 +13,7 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
-from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore
+from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
 
 from .test_issue_job_workspace import claim, git, repository
 
@@ -36,7 +36,12 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, number)
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+        "owner/specifications",
+    )
+    acquired = claim(store, number, attempt="0", specification_pair_identity=specification_pair_identity(pair))
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
     assert slots.reserve_new(ImplementationOwner("issue", number))
 
@@ -51,15 +56,7 @@ def _completed_job(tmp_path: Path, number: int = 41, *, tracked_ignored: bool = 
         return "ACTION_SUMMARY: implemented exact result"
 
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, "main", f"issue-{number}"), edit)
-    SpecificationPairStore().bind(
-        number,
-        "0",
-        ResolvedSpecificationPair(
-            ResolvedRepositoryIdentity("owner/repo", 1, "main"),
-            ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
-            "owner/specifications",
-        ),
-    )
+    SpecificationPairStore().bind(number, "0", pair)
     return source, remote, store, slots, checkpoint
 
 
@@ -73,9 +70,9 @@ def test_publication_defers_when_recorded_specification_pair_is_unavailable(tmp_
             52,
             "0",
             ResolvedSpecificationPair(
-                ResolvedRepositoryIdentity("owner/repo", 1, "release"),
-                ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
-                "owner/specifications",
+                ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+                ResolvedRepositoryIdentity("owner/replacement-specifications", 3, "next"),
+                "owner/replacement-specifications",
             ),
         )
     monkeypatch.setattr(finalizer_module, "git_commit_with_retry", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("publication must not commit")))
