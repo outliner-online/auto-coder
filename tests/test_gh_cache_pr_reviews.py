@@ -7,6 +7,7 @@ import pytest
 
 from auto_coder import pr_processor
 from auto_coder.github_app_reviewer import ReviewerAppIdentity
+from auto_coder.github_controller_auth import ControllerCredential
 from auto_coder.util import gh_cache
 
 REPO = "owner/repo"
@@ -38,6 +39,8 @@ def raw_review_reader(monkeypatch):
         client = gh_cache.GitHubClient("synthetic-token")
         monkeypatch.setattr(client, "_auth_provider", object())
         monkeypatch.setattr(client, "api_for", lambda *_args, **_kwargs: api)
+        monkeypatch.setattr(client, "_credential_for", lambda *_args: ControllerCredential("synthetic-token", "personal", repository=REPO))
+        monkeypatch.setattr(gh_cache, "_strict_request", lambda method, url, **kwargs: transport.request(method, url, **kwargs))
         yield client, pages, requests
 
 

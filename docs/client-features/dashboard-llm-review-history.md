@@ -344,3 +344,16 @@ that invocation only; it does not confirm publication, complete a correction or
 authorize merge. An earlier uncertain publication remains pending even if a
 later invocation fails before sending. Decision Log facts preserve the same
 certainty in the existing failed `pr.adversarial-validation` publication stage.
+
+Resolved historical roots admitted by exact current ordinary evidence remain
+repair-only. The existing `pr.repair-delegation` event records
+`resolved_ordinary_root_count` alongside `blocker_ids`, `handoff` and `wait_reason`.
+The count identifies selected transport roots, not completed corrections. Saved
+delivery uses `effect=adversarial-feedback-replay` with
+`additional_model_execution=false`; unavailable authority remains a wait. Decision
+Log facts expose these values through the existing generic detail view without
+claiming thread reopening, lifecycle closure, approval or merge completion.
+Last-mile native authority refusal remains a repair-delegation association wait;
+processing actions identify it as definitely not sent. It is not provider completion. Accepted or uncertain
+wire outcomes keep their existing receipt semantics even if later bookkeeping
+fails.

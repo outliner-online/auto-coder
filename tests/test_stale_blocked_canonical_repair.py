@@ -47,7 +47,13 @@ class BoundedProvider(FakeProvider):
 
 @pytest.fixture
 def canonical_repair(flow_env, refusal_recovery, raw_review_reader, monkeypatch):
+    from auto_coder.util import gh_cache
+
     scenario, _mode, _pr, _stages, _next_checks, _invoke = refusal_recovery
+    review_request = gh_cache._strict_request
+    # Both strict readers remain on synthetic transports: reviews use the real
+    # REST normalizer; rollback/metadata reads retain the receipt fixture.
+    monkeypatch.setattr(gh_cache, "_strict_request", lambda method, url, **kwargs: review_request(method, url, **kwargs) if url.split("?")[0].endswith("/reviews") else scenario.transport.strict_request(method, url, **kwargs))
     monkeypatch.setattr(processor, "_reject_unsafe_codex_cloud_pr", lambda _client, _repo, pr, _config: processor.UnsafeCodexCloudPRResult(authoritative_pr_data=pr))
     flow, script, _raw = _historical_root_with_current_violation(flow_env, monkeypatch, "cloud", "missing")
     scenario.transport.head = flow.head
@@ -132,7 +138,9 @@ def test_normal_generation_cannot_be_redelivered_under_stale_gate(canonical_repa
     assert flow.handoffs == before
 
 
-@pytest.mark.parametrize("case", ["shared-prose-sibling", "ambiguous-shared-prose", "resolved-current", "no-retained-authority", "missing-causal-alias", "unbound-attempt", "wrong-native-commit", "null-native-commit", "wrong-native-state", "changed-head", "no-owner", "local-route"])
+@pytest.mark.parametrize(
+    "case", ["shared-prose-sibling", "ambiguous-shared-prose", "resolved-current", "unknown-current", "no-retained-authority", "missing-causal-alias", "unbound-attempt", "wrong-native-commit", "null-native-commit", "wrong-native-state", "changed-head", "no-owner", "local-route"]
+)
 def test_stale_handoff_requires_exact_current_native_root_and_authority(canonical_repair, case):
     flow, _scenario, _stages, invoke = canonical_repair
     if case == "no-retained-authority":
@@ -167,6 +175,8 @@ def test_stale_handoff_requires_exact_current_native_root_and_authority(canonica
                     thread = replace(thread, id="PRRT_sibling", comments=[replace(thread.comments[0], database_id=9000001)])
                 elif case == "resolved-current":
                     thread = replace(thread, is_resolved=True)
+                elif case == "unknown-current":
+                    thread = replace(thread, is_resolved=None)
                 elif case == "ambiguous-shared-prose":
                     result.append(replace(thread, id="PRRT_ambiguous_sibling"))
             result.append(thread)
