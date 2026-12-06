@@ -761,9 +761,38 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
             backend_manager=conflict_manager,
             session_registry=ReviewerSessionRegistry(path),
         )
-    assert conflicted.result == "PASS"
+    assert conflicted.result == "INCONCLUSIVE"
+    assert conflicted.diagnostic_category == "conflicting_current_requirement_observations"
+    assert conflicted.requirement_coverage[0].status == "UNVERIFIED"
+    assert "Current scoped observations disagree" in conflicted.requirement_coverage[0].evidence
     assert conflicted.requirement_observations[0].observation_id == retained_id
     assert conflicted.requirement_observations[0].outcome == "VIOLATED"
+
+    restarted_manager = MagicMock()
+    restarted_manager.get_current_backend_identity.return_value = ("restarted", "codex", "strong")
+    restarted_manager._last_session_id = "provider-restarted"
+    with (
+        patch(
+            "auto_coder.adversarial_validator.build_adversarial_validation_context",
+            return_value=replace(context, validation_snapshot="snapshot-c"),
+        ),
+        patch(
+            "auto_coder.adversarial_validator.run_llm_prompt",
+            return_value=_response([], requirement.requirement_id),
+        ) as restarted_invoke,
+    ):
+        restarted = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3039, "head": {"sha": "head-c"}, "base": {"sha": "base-c"}},
+            AutomationConfig(),
+            backend_manager=restarted_manager,
+            session_registry=ReviewerSessionRegistry(path),
+        )
+    assert restarted.result == "INCONCLUSIVE"
+    assert restarted.requirement_coverage[0].status == "UNVERIFIED"
+    restarted_prompt = restarted_invoke.call_args.args[0]
+    assert "publication restart passed" in restarted_prompt
+    assert "current publication trace contradicts the earlier successful execution" in restarted_prompt
 
     final_manager = MagicMock()
     final_manager.get_current_backend_identity.return_value = ("final", "codex", "strong")

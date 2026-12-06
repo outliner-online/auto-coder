@@ -56,6 +56,13 @@ shared-state, ordering, and evidence dependencies are unaffected. Requirement
 coverage, findings, effective verdicts, review threads, and merge gates retain
 their existing ownership.
 
+When accepted `ESTABLISHED` and `VIOLATED` observations overlap on the same
+boundary and current assessment inputs, the controller retains both facts and
+surfaces the disagreement. It changes a model-supplied positive coverage entry
+for that requirement to `UNVERIFIED` and prevents `PASS`; observations still do
+not create a finding, and any demonstrated violation admitted through the
+existing finding path continues to own the corrective verdict.
+
 Focused regressions live in `tests/test_requirement_observation_progress.py` and
 exercise parsing, durable reload, duplicate delivery, conflicting evidence, and
 cross-provider PR projection.

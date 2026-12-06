@@ -630,6 +630,38 @@ def _merge_requirement_observations(*groups: Sequence[RequirementObservation]) -
     return merged
 
 
+def _conflicting_current_observation_requirements(
+    observations: Sequence[RequirementObservation],
+    retained_observations: Sequence[RequirementObservation],
+    *,
+    head_sha: str,
+    base_sha: str,
+    validation_snapshot: str,
+    manifest_identity: str,
+) -> set[str]:
+    """Return requirements with opposing facts for one current boundary."""
+
+    def current_key(observation: RequirementObservation) -> tuple[str, str, str, str, str, str]:
+        return (
+            observation.requirement_id,
+            observation.observation_id,
+            observation.assessment_head_sha,
+            observation.assessment_base_sha,
+            observation.assessment_validation_snapshot,
+            observation.assessment_requirement_manifest_identity,
+        )
+
+    current_target = (head_sha, base_sha, validation_snapshot, manifest_identity)
+    outcomes: dict[tuple[str, str, str, str, str, str], set[str]] = {}
+    for observation in [*retained_observations, *observations]:
+        if observation.outcome not in {"ESTABLISHED", "VIOLATED"}:
+            continue
+        key = current_key(observation)
+        if key[2:] == current_target:
+            outcomes.setdefault(key, set()).add(observation.outcome)
+    return {key[0] for key, scoped_outcomes in outcomes.items() if scoped_outcomes == {"ESTABLISHED", "VIOLATED"}}
+
+
 @dataclass
 class EvidenceRecoveryEntry:
     """Independent attempt to recover initially absent validator evidence."""
@@ -5519,6 +5551,27 @@ def run_adversarial_validation(
         result.diagnostic_category = "requirement_observation_admission_failed"
         result.diagnostic_reason = observation_admission_error
         result.requirement_observations = []
+    else:
+        conflicting_observation_requirements = _conflicting_current_observation_requirements(
+            result.requirement_observations,
+            retained_observations,
+            head_sha=head_sha,
+            base_sha=projection_target.base_sha,
+            validation_snapshot=context.validation_snapshot,
+            manifest_identity=context.requirement_manifest_identity,
+        )
+        if conflicting_observation_requirements:
+            conflicting_ids = ", ".join(sorted(conflicting_observation_requirements))
+            for coverage in result.requirement_coverage:
+                if coverage.requirement_id in conflicting_observation_requirements and coverage.status == "VERIFIED":
+                    coverage.status = "UNVERIFIED"
+                    coverage.evidence = f"Current scoped observations disagree; positive coverage requires reconciliation. Prior claim: {coverage.evidence}"
+            result.summary = f"{result.summary.rstrip()} Current scoped observations disagree for {conflicting_ids}; positive coverage remains undecided.".strip()
+            if result.result == "PASS":
+                result.result = "INCONCLUSIVE"
+            if result.result != "NEEDS_FIX":
+                result.diagnostic_category = "conflicting_current_requirement_observations"
+                result.diagnostic_reason = f"Opposing ESTABLISHED and VIOLATED observations describe the same current boundary for: {conflicting_ids}"
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
