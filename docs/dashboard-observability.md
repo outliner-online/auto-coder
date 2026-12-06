@@ -4762,3 +4762,45 @@ ordinary reopen/publication compensation retains its original recovery contract.
 The adapter negative controls and publication handoff test in
 `tests/test_review_thread_closure_receipt.py` verify this boundary alongside the
 existing production emission tests above.
+
+Independent current review repair under a stale blocker retains
+`pr.review-thread-gate` / `BLOCKED`. Its separate `pr.repair-delegation` event
+uses the normal `effect=adversarial-feedback-replay`,
+`phase=stale-blocked-review-intake`, evaluated `head_sha` and existing handoff
+facts (`review_disposition`, `handoff`, `wait_reason`, `blocker_ids`). A fresh
+confirmed handoff is `ACCEPTED_HANDOFF`; a retained confirmed handoff or evidence
+wait is `DEFERRED`. These delivery events never clear the preceding gate or the
+blocked processing outcome. Existing public fact projection and stage detail
+rendering already support these facts; no schema or UI migration is needed.
+
+Native review normalization retains REST `commit_id`, and repair-only verdict
+reads require an observed complete listing. Wrong/null commits and pagination
+truncation retain the same blocked gate and emit no accepted handoff or confirmed
+receipt, including when truncation appears at the actual sender callback. The
+normalizer/pagination tests in `tests/test_gh_cache_pr_reviews.py` and the raw-JSON
+canonical entry tests in `tests/test_stale_blocked_canonical_repair.py` exercise
+these production boundaries. The existing event schema and detail renderer are
+unchanged; default ordinary review listing policy is preserved.
+
+The restricted target fence also rejects a changed head branch, base branch,
+base SHA, repository identity or closed/unreadable PR at admission and the
+provider's actual sender callback. These cases retain the existing blocked gate
+and correction-wait facts; they emit no accepted handoff or confirmed receipt.
+`test_repair_only_target_is_fenced_through_actual_sender` in
+`tests/test_stale_blocked_canonical_repair.py` verifies both boundaries and an
+unchanged-target control. Identity reuse and earlier retained-read readiness
+change request counts only, without new stage fields or delivery authority;
+the large-native-fixture request-count and readiness regressions in the same
+file verify those bounds. Existing detail projection needs no renderer change.
+
+The runnable producer/deduplication oracles are
+`tests/test_stale_blocked_canonical_repair.py`. They combine real normal ordinary
+publication and retained source/canonical authority with reopened refusal state
+and synthetic GitHub/provider transport. They check one current canonical
+handoff, normal accepted/uncertain generation suppression and no extra handoff
+when the stale gate later settles. Shared-prose/ambiguous native roots and
+missing normal authority produce no send. The stage assertions distinguish a
+new handoff from retained delivery and preserve the unconditional blocked gate.
+Existing `test_app_provider_no_blockers_crosses_real_pr_recovery_gate` verifies
+unaffected normal entry. These are controlled local regressions, not live-target
+or deployment evidence.

@@ -3533,16 +3533,17 @@ class GitHubClient:
             logger.error(f"Failed to get reviews for PR #{pr_number}: {e}")
             return []
 
-    def get_pr_reviews_strict(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def get_pr_reviews_strict(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         """Get PR reviews while preserving REST lookup failures.
 
         Used for merge-critical persisted state lookups (e.g. adversarial
         validation) that must fail closed instead of treating an API error
-        as "no reviews".
+        as "no reviews". ``require_complete`` also rejects a listing that
+        reaches the pagination bound without an observed terminal page.
         """
-        return self._get_pr_reviews(repo_name, pr_number)
+        return self._get_pr_reviews(repo_name, pr_number, require_complete=require_complete)
 
-    def _get_pr_reviews(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def _get_pr_reviews(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         owner, repo = repo_name.split("/")
         api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
 
@@ -3564,6 +3565,7 @@ class GitHubClient:
                     {
                         "id": r.get("id"),
                         "state": r.get("state"),
+                        "commit_id": r.get("commit_id"),
                         "body": r.get("body"),
                         "submitted_at": submitted_at,
                         "user": {"login": user.get("login")} if user else None,
@@ -3574,7 +3576,10 @@ class GitHubClient:
                 break
             page += 1
         else:
-            logger.warning(f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages")
+            message = f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages"
+            if require_complete:
+                raise RuntimeError(message)
+            logger.warning(message)
 
         return result
 
