@@ -8,6 +8,11 @@ history lookup, and explicit pending-deployment approval. Credential acquisition
 or permission failure remains visible and does not fall back to a personal,
 reviewer, or unauthenticated identity.
 
+The ordinary PR handler passes that same repository-bound client through its CI
+effect checkpoint. Pending CI continues to defer independently of the checkpoint,
+and deployment approval remains limited to eligible waiting runs and the existing
+automation authority gate.
+
 Each request can renew an expired installation token. CI observation and
 same-process deployment-effect suppression use a stable, non-secret authority
 namespace containing the repository, controller principal, and effective

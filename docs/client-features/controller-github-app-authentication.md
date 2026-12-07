@@ -32,6 +32,36 @@ snapshots; it never substitutes a superset credential. Expiry and snapshot inval
 apply independently to each scope. Creating another provider still creates a separate
 memory cache; no process-global credential sharing or broader-credential fallback is added.
 
+Ordinary `resolveReviewThread` alone requests `pull_requests: write` and
+`contents: write` for the bound repository, matching the compatibility evidence in
+[github/gh-aw#35726](https://github.com/github/gh-aw/issues/35726). PR reads,
+comment writes, review publication and unresolve (including stale rollback) retain
+their existing scopes. This does not change App configuration or installation
+grants. If the existing installation cannot issue the exact credential, no resolve
+is sent under another credential. The existing closure error identifies both
+required capabilities and the sanitized authentication stage/category; an
+unavailable credential is not classified as a definitive mutation refusal.
+Current-head and discussion checks, exact-thread mutation confirmation, native
+closure reconciliation and the unresolved-thread merge gate still apply.
+`test_ordinary_closure_requests_exact_resolver_scope` in
+`tests/test_review_thread_closure_receipt.py` exercises ordinary closure through
+the real App provider with controlled issuance and mutation boundaries, including
+rejected issuance and insufficient returned permissions. These fixtures establish
+the request contract, not the grants of any deployed installation.
+Ordinary exact-head PR merges request only `contents:write` from the
+repository-bound Controller provider for the REST merge mutation. PR observation
+and delivery reconciliation retain `pull_requests:read`; required approval uses
+the distinct Reviewer App's `pull_requests:write` credential. An unavailable
+Contents write grant prevents the merge send and cannot settle the PR or linked
+Issues. This uses an existing installation grant, without changing installation
+permissions, branch protections, or historical authorization/refusal records.
+The repository-owned merge scheduler resumes normal PR processing through the
+same `_merge_pr` entry and adapter; it has no separate mutation credential path.
+Run `bash scripts/test.sh tests/test_controller_merge_permissions.py` for local
+synthetic issuer and HTTP coverage of exact repository/permission selection,
+actual adapter sends, correlated receipts, missing grants, retained forbidden
+blocks, separate approval, and read-only uncertain-delivery reconciliation.
+
 Authentication clients resolve the current process-wide request boundary at each wire
 attempt, including clients selected before the engine installs its governor. The admitting
 boundary also receives that attempt's response or failure even if configuration changes
@@ -64,8 +94,8 @@ receipts remain available for recovery with the original reply after proof succe
 adapter. Injected Issue and PR management callers use `GitHubClient.api_for`, which resolves a
 credential at every wire send (including later pages on a retained GhApi object) rather than
 copying an installation token into the process environment. The legacy singleton remains the
-startup default until the remaining CI and terminal merge senders adopt repository-scoped
-clients; Git, native reviewer-App publication, provider APIs and human-operator actions remain separate credential roles.
+startup default for consumers without an injected repository-scoped client; Git, native
+reviewer-App publication, provider APIs and human-operator actions remain separate credential roles.
 
 Controller-App PRs keep the local implementation marker and ordinary review/repair route. A
 `[bot]` suffix does not turn such a PR into a dependency update. Deployments with restrictive
@@ -76,6 +106,11 @@ renewal only; they do not prove that a live installation has deployment permissi
 This adapter change is observability-neutral: it retains the shared request outcome boundary
 and existing trace event schema, while changing only authorization selection immediately before
 the request is sent. Dashboard event names, outcomes, and fields are therefore unchanged.
+The ordinary resolver scope correction is also observability-neutral: it retains
+the same provider, transport and closure consumer. Credential checkout failures
+still populate the existing `resolve-confirmation` unfinished reason, while an
+inexact mutation confirmation still leaves closure pending; no admission,
+resumption or dashboard projection changes are introduced.
 Account proof failure retains the existing `pr.review-thread-gate` failure with
 `phase=stale-rollback-registry`; successful proof permits only the existing recovery
 and subsequent checks, without granting merge authority. Synthetic provider-to-handler
