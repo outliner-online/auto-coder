@@ -1,6 +1,8 @@
 import asyncio
 import threading
 
+import pytest
+
 from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -115,6 +117,41 @@ def test_unavailable_refresh_keeps_prior_snapshot_and_restart_observes_current_h
     current = PlanningPrObservationStore("owner/app", path).pending()[0]
     assert (current.head_sha, current.state, current.merged) == ("b" * 40, "closed", True)
     assert current.revision != first.revision
+
+
+def test_failed_current_refresh_keeps_durable_handoff_pending_without_offering_stale_role_work(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    observation_path(monkeypatch, tmp_path)
+    handoff_path = role_handoff_path(monkeypatch, tmp_path)
+
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    retained = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
+    assert [item.head_sha for item in retained] == ["a" * 40]
+
+    # GitHub now has B, but the authoritative read is unavailable. A remains
+    # durable for retry and must no longer be represented as current role work.
+    github.head = "b" * 40
+    github.fail = True
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert engine.current_planning_pr_observations("owner/app", "specification") == ()
+    assert [item.head_sha for item in PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")] == ["a" * 40]
+
+    async def stale_delivery_is_not_available():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.next_planning_pr_observation("specification"), 0.05)
+
+    asyncio.run(stale_delivery_is_not_available())
+
+    github.fail = False
+
+    async def refresh_and_receive_current():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    current = asyncio.run(refresh_and_receive_current())
+    assert current.head_sha == "b" * 40
 
 
 def test_acknowledgement_is_revision_fenced(tmp_path):

@@ -132,9 +132,10 @@ class PlanningPrRoleConsumer:
         self._current: dict[tuple[str, str], PlanningPrObservation] = {}
         self._offered: set[tuple[str, str]] = set()
 
-    def refresh(self) -> None:
-        """Consume the inbox into role-specific current work and wake waiters."""
-        pending = self.store.pending()
+    def refresh(self, authoritative: tuple[PlanningPrObservation, ...]) -> None:
+        """Offer only revisions authoritatively refreshed in the current pass."""
+        durable = {(item.binding_id, item.revision): item for item in self.store.pending()}
+        pending = tuple(durable[(item.binding_id, item.revision)] for item in authoritative if (item.binding_id, item.revision) in durable)
         current_identities = {(item.role, item.binding_id): item.revision for item in pending}
         for identity in tuple(self._current):
             if identity not in current_identities:

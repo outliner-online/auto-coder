@@ -20,8 +20,9 @@ role consumer that reads that inbox, retains current specification and cleanup
 work separately, and wakes the matching role lane for every new revision. A role
 stage acknowledges the exact revision it accepted; superseded offers are
 discarded against the consumer's durable current revision. A failed refresh
-leaves the prior snapshot pending and does not imply pass, closure, merge, or
-publication; a restart refreshes the registered identity from GitHub before
+leaves the prior snapshot pending for retry but withdraws it from current role
+delivery; it does not imply pass, closure, merge, or publication. A successful
+later pass or restart refreshes the registered identity from GitHub before
 delivery.
 
 This observer is not a second controller. It never lists planning-repository

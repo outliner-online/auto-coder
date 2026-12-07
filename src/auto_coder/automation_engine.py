@@ -3842,9 +3842,10 @@ class AutomationEngine:
         except Exception as exc:
             logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
             return
+        authoritative: list[PlanningPrObservation] = []
         for binding in bindings:
             try:
-                await asyncio.to_thread(observer.observe, binding)
+                authoritative.append(await asyncio.to_thread(observer.observe, binding))
             except Exception as exc:
                 # The last durable snapshot remains pending.  An unavailable
                 # read is never translated into a close/pass observation.
@@ -3856,7 +3857,7 @@ class AutomationEngine:
                     exc,
                 )
         if self.planning_pr_observation_consumer is None:
-            role_consumer.refresh()
+            role_consumer.refresh(tuple(authoritative))
 
     async def _producer_loop(self, repo_name: str) -> None:
         """Run time-based maintenance without polling GitHub for candidate work."""
