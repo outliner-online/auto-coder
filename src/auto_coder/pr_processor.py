@@ -1429,6 +1429,17 @@ def _resume_closure_before_admission(
     # not a published PASS, but the normalized assessment remains reusable.
     # Re-enter it through the existing retained-result path so duplicate
     # webhooks and restarts retry settlement rather than admit another model.
+    settlement_pending = True
+    if retained is not None and retained.ordinary_correction is not None:
+        try:
+            required_ids = {item.thread_id for item in retained.ordinary_correction.restore().thread_dispositions if item.status == "ADDRESSED"}
+            observed_threads = github_client.get_pr_review_threads_strict(repo_name, pr_number)
+            observed_by_id = {thread.id: thread for thread in observed_threads}
+            settlement_pending = any(thread_id not in observed_by_id or not observed_by_id[thread_id].is_resolved for thread_id in required_ids)
+        except Exception:
+            # Unknown readback must retain the completed assessment and fail
+            # closed rather than admit another reviewer.
+            settlement_pending = True
     if (
         retained is not None
         and retained.head_sha == head_sha
@@ -1437,6 +1448,12 @@ def _resume_closure_before_admission(
         and retained.next_action == EffectiveNextAction.NONE.value
         and retained.publication == PUBLICATION_PENDING
         and retained.ordinary_correction is not None
+        # This resumption is specifically for an assessment waiting on native
+        # settlement.  Once GitHub authoritatively reports no unresolved
+        # thread, let the established retained-publication/recovery path finish
+        # (or recover) its immutable effects instead of treating a missing
+        # historical disposition as a new settlement wait.
+        and settlement_pending
     ):
         ordinary = retained.ordinary_correction
         try:
@@ -8154,7 +8171,13 @@ def _coordinate_pr_review(
                     _enforce_unresolved_provenance_gate(val_result, claimed_review_threads, resolved_thread_ids)
 
                     settlement_only = bool(unfinished_closure_outcomes) and all(outcome.acceptance_state == "CONFIRMED" for outcome in unfinished_closure_outcomes)
-                    if unfinished_closure_outcomes and not settlement_only and val_result.is_pass:
+                    # A fresh semantic assessment and the new retained ordinary
+                    # carrier both own settlement deferral.  Legacy accepted
+                    # closure records keep their established publication and
+                    # binding-recovery lifecycle.
+                    correction_remains = bool(unfinished_closure_outcomes) and all(outcome.decision == "STILL_VALID" and not outcome.reason.startswith("Partial correction:") for outcome in unfinished_closure_outcomes)
+                    retained_semantic_assessment = isinstance(retained_reuse, OrdinaryCorrectionEvidence) or (retained_reuse is None and (settlement_only or correction_remains))
+                    if retained_semantic_assessment and unfinished_closure_outcomes and not settlement_only and val_result.is_pass:
                         # STILL_VALID is a completed semantic determination that
                         # the correction remains required.  Publish that
                         # correction-required result as a COMMENT so its durable
@@ -8162,7 +8185,6 @@ def _coordinate_pr_review(
                         # changes.  Missing, mismatched, or otherwise rejected
                         # dispositions are not completed assessments and must not
                         # publish any result from the PR-level PASS.
-                        correction_remains = all(outcome.decision == "STILL_VALID" and not outcome.reason.startswith("Partial correction:") for outcome in unfinished_closure_outcomes)
                         if correction_remains:
                             # Keep the retained semantic assessment immutable;
                             # this derived result controls only the publication
@@ -8177,7 +8199,7 @@ def _coordinate_pr_review(
                                 processing_status.error = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
                                 processing_status.outcome = PRProcessingOutcome.FAILED
                             return actions
-                    if settlement_only and val_result.is_pass:
+                    if retained_semantic_assessment and settlement_only and val_result.is_pass:
                         reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
                         actions.record_disposition(ReviewDisposition.THREAD_RESOLUTION_PENDING)
                         actions.append(f"VALIDATED — THREAD RESOLUTION PENDING for PR #{pr_number}: {reason}")
@@ -8320,6 +8342,13 @@ def _coordinate_pr_review(
                         _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.SUPERSEDED, {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "phase": "post-publication"})
                         record_effect(review_target, active_review_id, "superseded", {"phase": "post-publication"})
                         return actions
+            if unfinished_closure_outcomes and val_result.is_pass:
+                reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                if processing_status is not None:
+                    processing_status.error = reason
+                    processing_status.outcome = PRProcessingOutcome.FAILED
+                actions.append(f"Skipping merge for PR #{pr_number}: {reason}")
+                return actions
             if published_status == "PASS":
                 pass
             elif val_result.needs_fix:
