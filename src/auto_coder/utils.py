@@ -127,6 +127,39 @@ def _prepare_invocation_runtime(context: _SupervisedCommandContext, environment:
     return runtime
 
 
+def _prepare_editable_codex_uv_cache(boundary: "LocalExecutionBoundary", environment: Dict[str, str]) -> Optional[Path]:
+    """Preserve the package cache before the invocation HOME is replaced."""
+    if boundary.backend_type.lower() != "codex" or not boundary.editable:
+        return None
+
+    original_home = Path(environment.get("HOME", str(Path.home()))).resolve()
+    configured_cache = environment.get("UV_CACHE_DIR")
+    if configured_cache:
+        cache = Path(configured_cache)
+        if not cache.is_absolute():
+            cache = boundary.binding.workspace / cache
+    else:
+        xdg_cache = Path(environment.get("XDG_CACHE_HOME", ""))
+        cache = (xdg_cache if xdg_cache.is_absolute() else original_home / ".cache") / "uv"
+    cache = cache.resolve()
+
+    # Never create a cache inside protected caller state or grant an ancestor
+    # of the controller home, caller, or invocation workspace as a cache root.
+    binding = boundary.binding
+    for protected in (binding.caller_root, binding.caller_git_dir, binding.caller_common_dir):
+        protected = protected.resolve()
+        if cache.is_relative_to(protected) or protected.is_relative_to(cache):
+            raise OSError("uv cache overlaps protected caller data")
+    if original_home.is_relative_to(cache) or binding.workspace.resolve().is_relative_to(cache):
+        raise OSError("uv cache must be a dedicated package cache directory")
+    cache.mkdir(parents=True, exist_ok=True)
+    environment["UV_CACHE_DIR"] = str(cache)
+    # Package files in private environments must not be writable hardlinks
+    # into a cache that other invocations or the controller can reuse.
+    environment["UV_LINK_MODE"] = "copy"
+    return cache
+
+
 def prepare_retained_provider_environment(environment: Dict[str, str]) -> None:
     """Use the supervised OpenCode runtime for preflight and task commands alike."""
     context = _SUPERVISED_COMMAND.get()
@@ -994,6 +1027,7 @@ class CommandExecutor:
             if direct_mode:
                 worker_uid, worker_gid = os.geteuid(), os.getegid()
             private_runtime: Optional[Path] = None
+            uv_cache: Optional[Path] = None
             final_message_copy: Optional[tuple[Path, Path]] = None
             try:
                 if not direct_mode and worker_uid is not None and worker_gid is not None:
@@ -1002,7 +1036,8 @@ class CommandExecutor:
                     # caller or peer repositories.
                     _chown_tree(binding.workspace.parent, worker_uid, worker_gid)
                 # Provider CLIs need startup/cache state even for read-only reviews.
-                # Keep it writable only within this invocation's private runtime.
+                # Keep provider state private; editable Codex may reuse the package cache.
+                uv_cache = _prepare_editable_codex_uv_cache(boundary, launch_env)
                 private_runtime = _prepare_invocation_runtime(supervised, launch_env)
                 if boundary.backend_type.lower() == "codex" and Path(cmd[0]).name == "codex":
                     validate_codex_effective_directory(cmd[1:], binding.workspace)
@@ -1067,7 +1102,7 @@ class CommandExecutor:
                 backend_type=boundary.backend_type,
                 effective_mode="editable" if boundary.editable else "no-edit",
                 result_root=binding.workspace,
-                runtime_paths=(private_runtime,) if private_runtime is not None else (),
+                runtime_paths=tuple(path for path in (private_runtime, uv_cache) if path is not None),
                 executable=cmd[0],
                 arguments=tuple(cmd[1:]),
                 prompt_transport=PromptTransport.STDIN if stdin_text is not None else PromptTransport.INHERIT,
