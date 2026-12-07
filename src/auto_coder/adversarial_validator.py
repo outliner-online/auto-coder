@@ -729,6 +729,13 @@ def _add_absent_requirement_observations(
         if requirement.requirement_id in represented:
             continue
         coverage_entry = coverage.get(requirement.requirement_id)
+        # An omitted observation is outstanding only when the ordinary review
+        # itself left the authoritative requirement unverified.  A VERIFIED,
+        # VIOLATED, or IRRELEVANT coverage record is already a semantic
+        # observation at the whole-requirement boundary; manufacturing focused
+        # work for those records repeats completed review work.
+        if coverage_entry is None or coverage_entry.status != "UNVERIFIED":
+            continue
         scope = f"Authoritative requirement boundary for {requirement.requirement_id}"
         result.requirement_observations.append(
             RequirementObservation(
@@ -5850,7 +5857,7 @@ def run_adversarial_validation(
                     coverage.evidence = f"Accepted observation work remains unfinished. Prior claim: {coverage.evidence}"
             if result.result == "PASS":
                 result.result = "INCONCLUSIVE"
-            if result.result not in {"NEEDS_FIX", "NEEDS_TESTS"}:
+            if result.result not in {"NEEDS_FIX", "NEEDS_TESTS"} and result.diagnostic_category is None:
                 result.diagnostic_category = "unfinished_requirement_observations"
                 result.diagnostic_reason = "Accepted current-target observations remain unfinished for: " + ", ".join(sorted(unfinished_requirement_ids))
     result.review_input_context_identity = validation_input_identity(context)
