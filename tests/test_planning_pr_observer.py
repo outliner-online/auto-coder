@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
@@ -130,6 +131,49 @@ def test_acknowledgement_is_revision_fenced(tmp_path):
     delivered = []
     PlanningPrObserver(github, store, lambda observation: delivered.append(observation) or True).observe(binding())
     assert delivered == []
+
+
+def test_role_handoff_stale_acknowledgement_cannot_erase_newer_observation(tmp_path, monkeypatch):
+    from auto_coder.planning_pr_observer import PlanningPrObserver
+
+    path = tmp_path / "role-handoffs.json"
+    producer = PlanningPrRoleHandoffStore("owner/app", path)
+    consumer = PlanningPrRoleHandoffStore("owner/app", path)
+    github = Github()
+    first = PlanningPrObserver(github, PlanningPrObservationStore("owner/app", tmp_path / "staging.json")).observe(binding())
+    assert producer.accept(first) is True
+
+    acknowledgement_read = threading.Event()
+    finish_acknowledgement = threading.Event()
+    original_write = consumer._write
+
+    def pause_stale_acknowledgement(value):
+        acknowledgement_read.set()
+        assert finish_acknowledgement.wait(2)
+        original_write(value)
+
+    monkeypatch.setattr(consumer, "_write", pause_stale_acknowledgement)
+    acknowledgement_result = []
+    acknowledgement = threading.Thread(target=lambda: acknowledgement_result.append(consumer.acknowledge(first.binding_id, first.revision)))
+    acknowledgement.start()
+    assert acknowledgement_read.wait(2)
+
+    github.head = "b" * 40
+    second = PlanningPrObserver(github, PlanningPrObservationStore("owner/app", tmp_path / "second-staging.json")).observe(binding())
+    delivery_result = []
+    delivery = threading.Thread(target=lambda: delivery_result.append(producer.accept(second)))
+    delivery.start()
+    assert delivery.is_alive()
+
+    finish_acknowledgement.set()
+    acknowledgement.join(2)
+    delivery.join(2)
+    assert acknowledgement_result == [True]
+    assert delivery_result == [True]
+    reopened = PlanningPrRoleHandoffStore("owner/app", path)
+    assert [(item.head_sha, item.revision) for item in reopened.pending_for_role("specification")] == [("b" * 40, second.revision)]
+    assert reopened.acknowledge(first.binding_id, first.revision) is False
+    assert reopened.pending_for_role("specification")[0].revision == second.revision
 
 
 def test_reconciliation_return_to_acknowledged_revision_discards_newer_stale_pending(tmp_path, monkeypatch):

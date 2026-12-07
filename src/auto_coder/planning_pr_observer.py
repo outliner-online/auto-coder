@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .workflow_pr_binding import WorkflowPrBinding
 
 
@@ -38,7 +39,8 @@ class PlanningPrObservationStore:
     def __init__(self, repository: str, path: Optional[Path] = None) -> None:
         digest = hashlib.sha256(repository.casefold().encode()).hexdigest()
         self.path = path or Path.home() / ".auto-coder" / "repositories" / digest / "planning_pr_observations.json"
-        self._lock = threading.Lock()
+        self._lock_path = lock_path(repository, self.path, "planning-pr-observation-store")
+        ensure_lock_directory(self._lock_path)
 
     def _read(self) -> dict[str, object]:
         if not self.path.exists():
@@ -51,7 +53,7 @@ class PlanningPrObservationStore:
 
     def put(self, observation: PlanningPrObservation) -> bool:
         """Retain a new revision; return false when it was already acknowledged."""
-        with self._lock:
+        with file_lock(self._lock_path):
             value = self._read()
             observations = value["observations"]
             acknowledgements = value["acknowledgements"]
@@ -70,17 +72,18 @@ class PlanningPrObservationStore:
 
     def _write(self, value: dict[str, object]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
+        temporary = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         temporary.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(temporary, self.path)
 
     def pending(self) -> tuple[PlanningPrObservation, ...]:
-        observations = self._read()["observations"]
-        assert isinstance(observations, dict)
-        return tuple(PlanningPrObservation(**{**raw, "reviews": tuple(raw.get("reviews", ())), "checks": tuple(raw.get("checks", ()))}) for raw in observations.values() if isinstance(raw, dict))
+        with file_lock(self._lock_path):
+            observations = self._read()["observations"]
+            assert isinstance(observations, dict)
+            return tuple(PlanningPrObservation(**{**raw, "reviews": tuple(raw.get("reviews", ())), "checks": tuple(raw.get("checks", ()))}) for raw in observations.values() if isinstance(raw, dict))
 
     def acknowledge(self, binding_id: str, revision: str) -> bool:
-        with self._lock:
+        with file_lock(self._lock_path):
             value = self._read()
             observations = value["observations"]
             acknowledgements = value["acknowledgements"]
