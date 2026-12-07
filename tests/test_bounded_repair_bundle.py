@@ -601,9 +601,9 @@ def test_production_review_routes_and_resumes_observation_progress(
 ) -> None:
     """REQ-005: traverse production review ingress, routing, and saved-review replay."""
 
-    observation_ids = {name: _observation_identity("#2401/REQ-001", f"recovery-{name.lower()}") for name in ("A", "B", "C", "D")}
+    observation_ids = {name: _observation_identity("#2401/REQ-001", f"recovery-{name.lower()}") for name in ("A", "B", "C", "D", "E")}
 
-    def assert_focused_payload(payload: str, *, expect_uncertain: bool = True) -> None:
+    def assert_focused_payload(payload: str, *, uncertain: tuple[str, ...] = ("D", "E")) -> None:
         requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
         assert "Recovery B preserves the persisted state after restart." in requested
@@ -613,9 +613,10 @@ def test_production_review_routes_and_resumes_observation_progress(
         assert observation_ids["B"] in requested
         assert observation_ids["C"] in requested
         assert observation_ids["A"] in addressed
-        assert observation_ids["D"] not in requested
-        assert (observation_ids["D"] in payload) is expect_uncertain
-        assert ("UNRESOLVED OBSERVATION (NOT A CORRECTION INSTRUCTION)" in payload) is expect_uncertain
+        for name in ("D", "E"):
+            assert observation_ids[name] not in requested
+            assert (observation_ids[name] in payload) is (name in uncertain)
+        assert ("UNRESOLVED OBSERVATION (NOT A CORRECTION INSTRUCTION)" in payload) is bool(uncertain)
 
     def delivery_count(flow: Any) -> int:
         return len(flow.local_executions if origin == "local" else flow.provider.followups)
@@ -656,11 +657,16 @@ def test_production_review_routes_and_resumes_observation_progress(
             "The unrelated dashboard verification has not completed.",
             "Dashboard verification confirms the displayed state.",
         ),
+        (
+            "E",
+            "UNDECIDED",
+            "The recovery publication record is not current-head evidence.",
+            "Recovery publication preserves the accepted state.",
+        ),
     )
-    # The first local review retains an unrelated unanswered verification.  It
-    # becomes stale after the repair head advances and must neither disappear
-    # from review history nor re-enter the next corrective payload.
-    first_progress = (*all_outstanding, current_progress[-1]) if origin == "local" else current_progress
+    # D is an unrelated unanswered verification. E becomes stale after the
+    # local repair head advances; neither may become a correction instruction.
+    first_progress = (*all_outstanding, *current_progress[-2:]) if origin == "local" else current_progress
     initial = make_flow(
         production_flow_env,
         monkeypatch,
@@ -695,31 +701,41 @@ def test_production_review_routes_and_resumes_observation_progress(
         )
         initial_requested = initial.handoff_text().split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("\n\n**", 1)[0]
         assert observation_ids["D"] not in initial_requested
+        assert observation_ids["E"] not in initial_requested
         assert observation_ids["D"] in initial.handoff_text()
+        assert observation_ids["E"] in initial.handoff_text()
     else:
         assert_focused_payload(initial.handoff_text())
     initial_retained = initial.retained()
     assert initial_retained is not None
+    assert initial_retained.status == "NEEDS_TESTS"
     assert initial_retained.handoff == "DISPATCHED"
+    assert production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr).get_open_blockers()
     if origin == "local":
         _repair_to(initial, f"{origin}-partial-observation-progress")
         initial.model_responses = [
             observation_progress_response(
                 initial.thread_id,
                 initial_owner,
-                current_progress[:3],
+                current_progress[:4],
             )
         ]
         second_actions = initial.run()
         assert initial.model_calls == 2
         assert delivery_count(initial) == 2, "\n".join(second_actions)
-        assert_focused_payload(initial.handoff_text(), expect_uncertain=False)
+        assert_focused_payload(initial.handoff_text(), uncertain=("D",))
         assert "Recovery C preserves state after publication." in initial.handoff_text()
         sessions = production_flow_env.registry.sessions_for_pr(REPO, initial.pr)
-        stale_verifications = [observation for session in sessions for observation in session.requirement_observations if observation.observation_id == observation_ids["D"]]
+        stale_verifications = [observation for session in sessions for observation in session.requirement_observations if observation.observation_id == observation_ids["E"]]
         assert stale_verifications
         assert all(observation.observed_head_sha != initial.head for observation in stale_verifications)
         assert all(observation.targeted_verification_status == "DEFERRED" for observation in stale_verifications)
+        narrowed_retained = initial.retained()
+        assert narrowed_retained is not None
+        assert narrowed_retained.status == "NEEDS_TESTS"
+        assert narrowed_retained.handoff == "DISPATCHED"
+        narrowed_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr)
+        assert [blocker.blocker_id for blocker in narrowed_snapshot.get_open_blockers()] == [initial_snapshot.get_open_blockers()[0].blocker_id]
     initial.run()
     assert initial.model_calls == (2 if origin == "local" else 1)
     assert delivery_count(initial) == (2 if origin == "local" else 1)
@@ -783,7 +799,10 @@ def test_production_review_routes_and_resumes_observation_progress(
     assert_focused_payload(resumed.handoff_text())
     resumed_retained = resumed.retained()
     assert resumed_retained is not None
+    assert resumed_retained.status == "NEEDS_TESTS"
     assert resumed_retained.handoff == "DISPATCHED"
+    resumed_open = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, resumed.pr).get_open_blockers()
+    assert [blocker.blocker_id for blocker in resumed_open] == [resumed_snapshot.get_open_blockers()[0].blocker_id]
     resumed.run()
     assert resumed.model_calls == 1
     assert delivery_count(resumed) == 1
@@ -828,6 +847,9 @@ def test_production_review_with_only_verified_observation_dispatches_no_repair(
     retained = flow.retained()
     assert retained is not None
     assert retained.status != "PASS"
+    assert retained.handoff != "DISPATCHED"
+    open_blockers = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr).get_open_blockers()
+    assert [blocker.blocker_id for blocker in open_blockers] == [snapshot.get_open_blockers()[0].blocker_id]
 
 
 # ---------------------------------------------------------------------------
