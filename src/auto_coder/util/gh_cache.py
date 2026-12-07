@@ -2839,12 +2839,19 @@ class GitHubClient:
               }
             }
         """
-        response = self.graphql_query(
-            mutation,
-            {"threadId": thread_id},
-            repo_name=repo_name or self._auth_repository,
-            required_permissions={"pull_requests": "write"},
-        )
+        from ..github_controller_auth import ControllerAuthError
+
+        try:
+            # GitHub requires Contents write for this mutation even though
+            # neighboring review-comment writes only need Pull requests write.
+            response = self.graphql_query(
+                mutation,
+                {"threadId": thread_id},
+                repo_name=repo_name or self._auth_repository,
+                required_permissions={"pull_requests": "write", "contents": "write"},
+            )
+        except ControllerAuthError as exc:
+            raise RuntimeError(f"Could not obtain resolveReviewThread credential requiring pull_requests:write and contents:write from the existing repository-bound Controller provider ({exc.stage}/{exc.category})") from None
         thread = (((response or {}).get("data") or {}).get("resolveReviewThread") or {}).get("thread") or {}
         if thread.get("id") != thread_id or thread.get("isResolved") is not True:
             raise RuntimeError(f"GitHub did not confirm review thread {thread_id} as resolved")
