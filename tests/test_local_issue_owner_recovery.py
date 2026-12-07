@@ -10,16 +10,22 @@ from auto_coder.automation_engine import AutomationEngine
 from auto_coder.execution_trace import get_trace_collector
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotUnavailable
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 
-from .specification_repository_fakes import bind_specification_pair
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_issue_job_workspace import git, repository
 
 
 @pytest.fixture
-def retained_result(tmp_path: Path, monkeypatch, _use_real_commands, admitted_specification_repository_pair):
+def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     monkeypatch.setenv("HOME", str(tmp_path))
     git(tmp_path, "config", "--global", "user.email", "test@example.com")
     git(tmp_path, "config", "--global", "user.name", "Test")
@@ -28,8 +34,8 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands, admitted_sp
     github.get_issue_dispatch_snapshot_strict.return_value = snapshot
     github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {
         "number": 77,
-        "head": {"ref": branch},
-        "base": {"ref": "main"},
+        "head": {"ref": branch, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
         "body": "Closes #61",
     }
     engine = AutomationEngine(github, AutomationConfig())
@@ -49,9 +55,29 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands, admitted_sp
     identity = IssueAttemptIdentity("owner", "repo", 61, "attempt-61")
     guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
-    offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 61, "attempt-61", "codex", "implement", execution), identity, guard)
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+        "owner/specifications",
+    )
+    SpecificationPairStore().bind(61, "attempt-61", pair)
+    offered = store.offer_issue(
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            61,
+            "attempt-61",
+            "codex",
+            "implement",
+            execution,
+            "owner/specifications",
+            "main",
+            specification_pair_identity=specification_pair_identity(pair),
+        ),
+        identity,
+        guard,
+    )
     assert offered is not None
-    bind_specification_pair("owner/repo", 61, "attempt-61")
     claim = store.claim(offered.job_id)
     assert claim is not None
 
@@ -60,6 +86,16 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands, admitted_sp
         return "ACTION_SUMMARY: implemented and verified"
 
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(claim, IssueJobSource("owner/repo", source, "main", "issue-61"), implement)
+    # Model an accepted create whose response was lost.  The later strict
+    # lookup is reconciliation evidence, not attribution from metadata alone.
+    current = store.get(checkpoint.job_id)
+    assert current is not None
+    assert store.record_effect(
+        IssueJobFinalizer._claim(current),
+        "pr_dispatch",
+        "completed",
+        "accepted:77",
+    )
     return engine, slots, store, owner, execution, checkpoint, remote, snapshot
 
 

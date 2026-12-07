@@ -10,6 +10,12 @@ import pytest
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceError, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobStore
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 
 
 def git(path: Path, *args: str) -> str:
@@ -33,8 +39,24 @@ def repository(tmp_path: Path) -> tuple[Path, str]:
     return repo, git(repo, "rev-parse", "HEAD")
 
 
-def claim(store: LocalJobStore, target: int, *, attempt: str | None = None, specification_pair_identity: str = ""):
+def claim(
+    store: LocalJobStore,
+    target: int,
+    *,
+    attempt: str | None = None,
+    specification_repository: str = "",
+    specification_branch: str = "",
+):
     attempt = attempt or f"attempt-{target}"
+    pair_identity = ""
+    if specification_repository and specification_branch:
+        pair = ResolvedSpecificationPair(
+            ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+            ResolvedRepositoryIdentity(specification_repository, 2, specification_branch),
+            specification_repository,
+        )
+        pair_identity = specification_pair_identity(pair)
+        SpecificationPairStore().bind(target, attempt, pair)
     offer = LocalJobOffer(
         LocalJobKind.ISSUE_IMPLEMENTATION,
         "owner/repo",
@@ -42,7 +64,9 @@ def claim(store: LocalJobStore, target: int, *, attempt: str | None = None, spec
         attempt,
         "codex",
         f"prompt-{target}",
-        specification_pair_identity=specification_pair_identity,
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
+        specification_pair_identity=pair_identity,
     )
     identity = IssueAttemptIdentity("owner", "repo", target, attempt)
     guard = IssueDispatchGuard(store.path.with_name(f"dispatch-{target}-{attempt}.sqlite3"))

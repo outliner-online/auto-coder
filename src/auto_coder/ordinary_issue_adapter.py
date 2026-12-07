@@ -206,6 +206,8 @@ class OrdinaryIssueAdapterComposition:
                                 candidate.backend_name,
                                 prompt,
                                 request.implementation_execution_id,
+                                pair.specification.canonical_name if pair is not None else str(request.issue_data.get("specification_repository", "")),
+                                pair.specification.target_branch if pair is not None else str(request.issue_data.get("specification_branch", "")),
                                 implementation_branch,
                                 specification_pair_identity(pair),
                             ),

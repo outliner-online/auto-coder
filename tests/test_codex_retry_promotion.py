@@ -81,7 +81,7 @@ def _dispatch(authority: ImplementationRetryRequest, backend: str = "codex-alias
     ):
         return _process_issue_codex_cloud_mode(
             "owner/repo",
-            {"number": 2223, "title": "Retry safely", "body": "", "labels": []},
+            {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 2223, "title": "Retry safely", "body": "", "labels": []},
             config,
             MagicMock(),
             backend,
@@ -1151,7 +1151,7 @@ def test_ordinary_retry_dispatch_prefers_exact_receipt_over_predecessor_pointer(
     ):
         first = _dispatch_issue_candidates(
             "owner/repo",
-            {"number": 2223, "title": "Retry safely", "body": "", "labels": []},
+            {"number": 2223, "title": "Retry safely", "body": "", "labels": [], "specification_repository": "owner/spec", "specification_branch": "planning"},
             AutomationConfig(),
             MagicMock(),
             [alias, "local-fallback"],
@@ -1159,7 +1159,7 @@ def test_ordinary_retry_dispatch_prefers_exact_receipt_over_predecessor_pointer(
         )
         replay = _dispatch_issue_candidates(
             "owner/repo",
-            {"number": 2223, "title": "Retry safely", "body": "", "labels": []},
+            {"number": 2223, "title": "Retry safely", "body": "", "labels": [], "specification_repository": "owner/spec", "specification_branch": "planning"},
             AutomationConfig(),
             MagicMock(),
             [alias, "local-fallback"],

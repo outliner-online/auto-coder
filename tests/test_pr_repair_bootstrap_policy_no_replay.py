@@ -263,6 +263,8 @@ def test_codex_cloud_initial_dispatch_template_receives_all_three_policies_exact
 
 def _codex_issue(number: int = 1865) -> dict:
     return {
+        "specification_repository": "owner/spec",
+        "specification_branch": "planning",
         "number": number,
         "html_url": f"https://github.com/owner/repo/issues/{number}",
         "title": "Fix parser crash",

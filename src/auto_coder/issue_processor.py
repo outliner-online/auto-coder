@@ -5,11 +5,12 @@ Issue processing functionality for Auto-Coder automation engine.
 import hashlib
 import json
 import os
+import re
 import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, TypedDict, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, TypedDict, Union, cast
 
 from dateutil import parser
 
@@ -22,6 +23,7 @@ from .backend_manager import BackendManager, get_llm_backend_manager, parse_llm_
 from .branch_manager import BranchManager
 from .cloud_manager import CloudManager, CloudTaskBinding
 from .codex_cloud_task import canonical_codex_cloud_task_url
+from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
 from .exceptions import AutoCoderRetryableBackendError, AutoCoderUsageLimitError, CloudSubmissionNotStartedError
 from .execution_trace import EventKind, Outcome, get_trace_collector
 from .git_branch import branch_context, extract_attempt_from_branch
@@ -34,18 +36,20 @@ from .implementation_slots import ImplementationOwner, ImplementationSlotReposit
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
 from .issue_context import get_linked_issues_context, validate_issue_references
 from .issue_dispatch import AdapterOutcome
+from .issue_job_finalizer import PrCreationEvidence, publication_attempt_marker
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from .label_manager import LabelManager, LabelManagerContext, LabelOperationError, filter_legacy_auto_coder_label, resolve_pr_labels_with_priority
 from .logger_config import get_gh_logger, get_logger
 from .ordinary_issue_adapter import IssueDispatchExecution, OrdinaryIssueAdapterComposition, OrdinaryIssueAdapterEffects, OrdinaryIssueAdapterInput
 from .progress_footer import ProgressStage, newline_progress, set_progress_item
 from .prompt_loader import render_prompt
-from .retry_dispatch import RetryDispatchRepository
+from .retry_dispatch import RetryDispatchCreationBlocked, RetryDispatchRepository
 from .shutdown_context import new_work_allowed
 from .specification_repository import PairResolution, SpecificationRepositoryAdmission, format_specification_repository_binding
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 from .worktree_utils import LocalPreparationNotStartedError
 
 if TYPE_CHECKING:
@@ -54,6 +58,17 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 cmd = CommandExecutor()
+
+_CLOSING_REFERENCE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)" r"(?=(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+\b)",
+    re.IGNORECASE,
+)
+
+
+def _implementation_pr_body(generated_body: str, issue_number: int) -> str:
+    """Render generated prose with one controller-authorized closing reference."""
+    non_closing_body = _CLOSING_REFERENCE.sub("Refs ", generated_body).strip()
+    return f"Closes #{issue_number}\n\n{non_closing_body}"
 
 
 def _durable_retry_authority(
@@ -257,27 +272,17 @@ def _take_issue_actions(
             implementation_attempt=notification_attempt,
             github_client=github_client,
         ):
-            if specification_pair is None:
-                if implementation_slots is None:
-                    if raise_on_failure:
-                        action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, raise_on_failure=True)
-                    else:
-                        action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager)
-                elif raise_on_failure:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, raise_on_failure=True)
-                else:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots)
-            else:
-                action_results = _apply_issue_actions_directly(
-                    repo_name,
-                    issue_data,
-                    config,
-                    github_client,
-                    backend_manager=backend_manager,
-                    implementation_slots=implementation_slots,
-                    raise_on_failure=raise_on_failure,
-                    specification_pair=specification_pair,
-                )
+            action_results = _apply_issue_actions_directly(
+                repo_name,
+                issue_data,
+                config,
+                github_client,
+                backend_manager=backend_manager,
+                implementation_slots=implementation_slots,
+                implementation_attempt=implementation_attempt,
+                raise_on_failure=raise_on_failure,
+                specification_pair=specification_pair,
+            )
         actions.extend(action_results)
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(
@@ -552,6 +557,13 @@ def _process_issue_codex_cloud_mode(
     issue_number = issue_data["number"]
     issue_title = issue_data.get("title", "Unknown")
     implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
+    specification_repository = specification_pair.specification.canonical_name if specification_pair is not None else str(issue_data.get("specification_repository", ""))
+    specification_branch = specification_pair.specification.target_branch if specification_pair is not None else str(issue_data.get("specification_branch", ""))
+    pair_error = ""
+    if not specification_repository or not specification_branch:
+        pair_error = "resolved specification repository pair is required before submission"
+    elif specification_repository == repo_name:
+        pair_error = "specification repository must be distinct"
     if manual_retry and retry_authority is None:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: durable retry authority is required"]
 
@@ -572,6 +584,7 @@ def _process_issue_codex_cloud_mode(
                 backend_name,
                 {"base_branch": implementation_branch},
                 predecessor=predecessor,
+                allow_create=not pair_error,
             )
             retry_handoff = retry_dispatch.allocate_numeric_attempt(
                 retry_authority.request_id,
@@ -587,8 +600,12 @@ def _process_issue_codex_cloud_mode(
                         "base_branch": implementation_branch,
                         "publication_head_repository": repo_name,
                         "publication_head_ref": f"issue-{issue_number}-attempt-{attempt}-codex-cloud",
+                        "specification_repository": specification_repository,
+                        "specification_branch": specification_branch,
                     },
                 )
+        except RetryDispatchCreationBlocked:
+            return [f"Deferred Codex Cloud task for issue #{issue_number}: {pair_error}"]
         except Exception as exc:
             return [f"Deferred Codex Cloud task for issue #{issue_number}: retry dispatch authority is unavailable: {exc}"]
 
@@ -618,6 +635,8 @@ def _process_issue_codex_cloud_mode(
                     launch_identity=retry_authority.request_id,
                     publication_head_repository=str(retained_config.get("publication_head_repository", "")),
                     publication_head_ref=str(retained_config.get("publication_head_ref", "")),
+                    specification_repository=str(retained_config.get("specification_repository", "")),
+                    specification_branch=str(retained_config.get("specification_branch", "")),
                 )
                 try:
                     cloud_run_repo.repair_accepted(recovered)
@@ -692,6 +711,11 @@ def _process_issue_codex_cloud_mode(
     if csv_binding is not None and not manual_retry and retry_authority is None:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: legacy cloud.csv ownership has no authoritative Issue attempt; operator attention required"]
 
+    # Receipt/run recovery above consumes retained authority without starting work.
+    # Only a new submission needs the currently supplied resolved pair.
+    if pair_error:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: {pair_error}"]
+
     # Extract issue labels, excluding the retired "@auto-coder" legacy label
     # so it never reaches the LLM prompt (FTR-1792).
     issue_labels = filter_legacy_auto_coder_label(issue_data.get("labels", []))
@@ -712,6 +736,8 @@ def _process_issue_codex_cloud_mode(
         base_branch=implementation_branch,
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
         commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
         parent_issue_number=issue_data.get("parent_issue_number"),
         parent_issue_title=issue_data.get("parent_issue_title", ""),
@@ -736,7 +762,24 @@ def _process_issue_codex_cloud_mode(
         launch_identity=launch_identity,
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
     )
+    from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+    publication_role = WorkflowPrBindingRepository(repo_name).reserve(
+        target_branch=config.MAIN_BRANCH,
+        head_repository=repo_name,
+        head_ref=publication_head_ref,
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(issue_number,),
+        publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}",
+        implementation_repository=repo_name,
+        specification_repository=specification_repository,
+        specification_branch=specification_branch,
+    )
+    if publication_role.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+        return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
     from .codex_work_fence import production_codex_issue_fence
 
     try:
@@ -1188,7 +1231,9 @@ def _create_pr_for_issue(
     github_client: GitHubClient,
     config: AutomationConfig,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
-) -> str:
+    return_publication_evidence: bool = False,
+    publication_attempt: str = "",
+) -> Union[str, PrCreationEvidence]:
     """
     Create a pull request for the issue.
 
@@ -1207,6 +1252,7 @@ def _create_pr_for_issue(
     issue_number = issue_data.get("number", "unknown")
     issue_title = issue_data.get("title", "Unknown")
     issue_body = issue_data.get("body", "")
+    create_request_entered = False
 
     try:
         pr_title: Optional[str] = None
@@ -1246,15 +1292,17 @@ def _create_pr_for_issue(
                 pr_body_parts.append(issue_body[:200])
             pr_body = "\n\n".join(pr_body_parts)
 
-        # Ensure PR body contains "Closes #<issue_number>" for automatic linking
-        closes_keyword = f"Closes #{issue_number}"
-        if closes_keyword not in pr_body:
-            pr_body = f"{closes_keyword}\n\n{pr_body}"
+        # Generated prose is not closure authority. Render every generated
+        # closing directive as a non-closing reference, then add the sole
+        # implementation owner at the outgoing publication boundary.
+        pr_body = _implementation_pr_body(pr_body, int(issue_number))
 
         # Inject local LLM marker so PR is unambiguously recognized as local LLM PR
         local_marker = "<!-- auto-coder:local-llm -->"
         if local_marker not in pr_body:
             pr_body = f"{local_marker}\n\n{pr_body}"
+        if publication_attempt:
+            pr_body = f"{publication_attempt_marker(publication_attempt)}\n\n{pr_body}"
 
         # Validate issue references in PR body
         try:
@@ -1262,14 +1310,22 @@ def _create_pr_for_issue(
         except ValueError as e:
             logger.error(f"Validation failed for issue PR: {e}")
             _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.BLOCKED, {"reason": str(e)})
-            return f"Validation failed for issue PR: {e}"
+            message = f"Validation failed for issue PR: {e}"
+            return PrCreationEvidence("definitely_unsent", message) if return_publication_evidence else message
 
         # Create PR using GhApi
         try:
             owner, repo = repo_name.split("/")
 
             # Check if PR already exists
-            existing_pr = github_client.find_pr_by_head_branch(repo_name, work_branch)
+            # Publication must distinguish an authoritative absence from an
+            # unavailable lookup.  The compatibility lookup intentionally
+            # collapses read failures to ``None`` for observational callers,
+            # which would incorrectly authorize a create at this boundary.
+            if isinstance(github_client, GitHubClient):
+                existing_pr = github_client.find_pr_by_head_branch_strict(repo_name, work_branch)
+            else:
+                existing_pr = github_client.find_pr_by_head_branch(repo_name, work_branch)
             if existing_pr:
                 pr_number = existing_pr["number"]
                 if implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), int(pr_number)):
@@ -1277,7 +1333,8 @@ def _create_pr_for_issue(
                 pr_url = existing_pr.get("html_url", f"https://github.com/{repo_name}/pull/{pr_number}")
                 logger.info(f"PR already exists for issue #{issue_number}: {pr_url}")
                 _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.COMPLETED, {"pr_number": pr_number, "pr_url": pr_url, "already_existed": True})
-                return f"PR already exists for issue #{issue_number}: {pr_url}"
+                message = f"PR already exists for issue #{issue_number}: {pr_url}"
+                return PrCreationEvidence("preexisting", message, int(pr_number)) if return_publication_evidence else message
 
             if isinstance(github_client, GitHubClient):
                 controller_app_id = github_client.configured_controller_app_id(repo_name)
@@ -1297,6 +1354,10 @@ def _create_pr_for_issue(
 
             # Create the PR
             logger.info(f"Creating PR for issue #{issue_number} via GhApi: {pr_title}")
+            # This assignment is the authoritative boundary between a
+            # definitely-unsent preparation failure and an ambiguous provider
+            # result. Nothing before the following call can have created a PR.
+            create_request_entered = True
             pr_response = api.pulls.create(owner, repo, title=pr_title, body=pr_body, head=work_branch, base=base_branch)
 
             # If successful, we get a response dict
@@ -1386,16 +1447,20 @@ def _create_pr_for_issue(
             if observed_author is not None:
                 publication_facts["pr_author"] = observed_author
             _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.COMPLETED, publication_facts)
-            return f"Successfully created PR for issue #{issue_number}: {pr_title}"
+            message = f"Successfully created PR for issue #{issue_number}: {pr_title}"
+            return PrCreationEvidence("accepted", message, int(pr_number) if isinstance(pr_number, int) else None) if return_publication_evidence else message
         except Exception as e:
             logger.error(f"Failed to create PR via GhApi for issue #{issue_number}: {e}")
             _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": str(e)})
-            return f"Failed to create PR for issue #{issue_number}: {e}"
+            message = f"Failed to create PR for issue #{issue_number}: {e}"
+            disposition = "unknown" if create_request_entered else "definitely_unsent"
+            return PrCreationEvidence(disposition, message) if return_publication_evidence else message
 
     except Exception as e:
         logger.error(f"Error creating PR for issue #{issue_number}: {e}")
         _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.FAILED, {"reason": str(e)})
-        return f"Error creating PR for issue #{issue_number}: {e}"
+        message = f"Error creating PR for issue #{issue_number}: {e}"
+        return PrCreationEvidence("definitely_unsent", message) if return_publication_evidence else message
 
 
 def _apply_issue_actions_directly(
@@ -1405,6 +1470,7 @@ def _apply_issue_actions_directly(
     github_client: GitHubClient,
     backend_manager: Optional[BackendManager] = None,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
+    implementation_attempt: Optional[str] = None,
     raise_on_failure: bool = False,
     specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
@@ -1653,17 +1719,127 @@ def _apply_issue_actions_directly(
 
                     # Create PR if this is a regular issue (not a PR)
                     if "head_branch" not in issue_data and target_branch and commit_outcome is Outcome.COMPLETED:
-                        with ProgressStage("Creating PR"):
-                            pr_creation_result = _create_pr_for_issue(
-                                repo_name=repo_name,
-                                issue_data=issue_data,
-                                work_branch=target_branch,
-                                base_branch=pr_base_branch,
-                                llm_response=response,
-                                github_client=github_client,
-                                config=config,
-                                implementation_slots=implementation_slots,
+                        specification_repository = str(issue_data.get("specification_repository", ""))
+                        specification_branch = str(issue_data.get("specification_branch", ""))
+                        publication_attempt = implementation_attempt or f"local-synchronous:{repo_name}#{issue_number}:attempt:{current_attempt}"
+                        binding_store = WorkflowPrBindingRepository(repo_name)
+                        try:
+                            publication_role = binding_store.reserve(
+                                target_branch=pr_base_branch,
+                                head_repository=repo_name,
+                                head_ref=target_branch,
+                                purpose=WorkflowPrPurpose.IMPLEMENTATION,
+                                members=(int(issue_number),),
+                                publication_attempt=publication_attempt,
+                                implementation_repository=repo_name,
+                                specification_repository=specification_repository,
+                                specification_branch=specification_branch,
                             )
+                        except (TypeError, ValueError) as exc:
+                            publication_role = None
+                            publication_diagnostic = str(exc)
+                        else:
+                            assert publication_role is not None
+                            publication_diagnostic = publication_role.diagnostic
+                        if publication_role is None or publication_role.disposition not in {
+                            WorkflowBindingDisposition.RESERVED,
+                            WorkflowBindingDisposition.CONFIRMED,
+                        }:
+                            reason = f"Cannot create PR for issue #{issue_number}: workflow PR role is unavailable: {publication_diagnostic}"
+                            actions.append(reason)
+                            _record_dispatch_stage(
+                                issue_number,
+                                "issue.pr-publication",
+                                f"issue#{issue_number} PR publication",
+                                Outcome.BLOCKED,
+                                {"reason": reason},
+                            )
+                            return actions
+                        dispatch_identity = DispatchIdentity(
+                            repo_name=repo_name,
+                            pr_number=int(issue_number),
+                            head_sha=publication_attempt,
+                            workflow_id=f"synchronous-pr:{pr_base_branch}:{target_branch}",
+                        )
+                        dispatch_store = get_dispatch_claim_store()
+                        dispatch_claim = dispatch_store.try_acquire_claim(dispatch_identity)
+                        if dispatch_claim.acquired:
+                            with ProgressStage("Creating PR"):
+                                publication_evidence = cast(
+                                    PrCreationEvidence,
+                                    _create_pr_for_issue(
+                                        repo_name=repo_name,
+                                        issue_data=issue_data,
+                                        work_branch=target_branch,
+                                        base_branch=pr_base_branch,
+                                        llm_response=response,
+                                        github_client=github_client,
+                                        config=config,
+                                        implementation_slots=None,
+                                        return_publication_evidence=True,
+                                        publication_attempt=publication_attempt,
+                                    ),
+                                )
+                            outcome = {
+                                "accepted": DispatchOutcome.ACCEPTED,
+                                "definitely_unsent": DispatchOutcome.REJECTED,
+                            }.get(publication_evidence.disposition, DispatchOutcome.INDETERMINATE)
+                            dispatch_store.record_outcome(dispatch_identity, outcome, dispatch_claim.holder_id)
+                        else:
+                            try:
+                                existing_pr = github_client.find_pr_by_head_branch(repo_name, target_branch)
+                            except Exception as exc:
+                                existing_pr = None
+                                reconciliation_diagnostic = f"lookup unavailable: {exc}"
+                            else:
+                                reconciliation_diagnostic = "no attributable PR is visible"
+                            marker = publication_attempt_marker(publication_attempt)
+                            observed_coordinates = None
+                            if existing_pr is not None:
+                                base = existing_pr.get("base")
+                                head = existing_pr.get("head")
+                                if isinstance(base, Mapping) and isinstance(head, Mapping):
+                                    base_repo = base.get("repo")
+                                    head_repo = head.get("repo")
+                                    if isinstance(base_repo, Mapping) and isinstance(head_repo, Mapping):
+                                        coordinates = (base_repo.get("full_name"), base.get("ref"), head_repo.get("full_name"), head.get("ref"))
+                                        if all(isinstance(value, str) and value for value in coordinates):
+                                            observed_coordinates = coordinates
+                            expected_coordinates = (repo_name, pr_base_branch, repo_name, target_branch)
+                            if existing_pr is not None and marker in str(existing_pr.get("body") or "") and observed_coordinates == expected_coordinates:
+                                existing_number = existing_pr.get("number")
+                                publication_evidence = PrCreationEvidence(
+                                    "reconciled",
+                                    f"PR already exists for issue #{issue_number}: {existing_pr.get('html_url', f'https://github.com/{repo_name}/pull/{existing_number}')}",
+                                    existing_number if isinstance(existing_number, int) and not isinstance(existing_number, bool) else None,
+                                )
+                            else:
+                                if existing_pr is not None and marker in str(existing_pr.get("body") or ""):
+                                    reconciliation_diagnostic = f"observed PR coordinates {observed_coordinates!r} contradict reserved coordinates {expected_coordinates!r}"
+                                publication_evidence = PrCreationEvidence(
+                                    "fenced",
+                                    f"Cannot create PR for issue #{issue_number}: prior publication outcome is unresolved ({dispatch_claim.reason}; {reconciliation_diagnostic})",
+                                )
+                        pr_creation_result = publication_evidence.diagnostic
+                        binding = publication_role.binding
+                        pr_number = publication_evidence.pr_number
+                        attributable_receipt = publication_evidence.disposition in {"accepted", "reconciled"}
+                        confirmed_replay = publication_evidence.disposition == "preexisting" and publication_role.disposition is WorkflowBindingDisposition.CONFIRMED and binding is not None and binding.pr_number == pr_number
+                        if binding is not None and isinstance(pr_number, int) and not isinstance(pr_number, bool) and (attributable_receipt or confirmed_replay):
+                            confirmed_role = binding_store.confirm(
+                                binding.binding_id,
+                                pr_number,
+                                repository=repo_name,
+                                target_branch=pr_base_branch,
+                                head_repository=repo_name,
+                                head_ref=target_branch,
+                            )
+                            if confirmed_role.disposition is not WorkflowBindingDisposition.CONFIRMED:
+                                pr_creation_result = f"Cannot associate PR #{pr_number} with issue #{issue_number}: workflow PR role confirmation is unavailable: {confirmed_role.diagnostic}"
+                            elif implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), pr_number):
+                                pr_creation_result = f"Cannot associate PR #{pr_number} with issue #{issue_number}: implementation ownership is unavailable"
+                        elif publication_evidence.disposition == "preexisting":
+                            pr_creation_result = f"Cannot associate pre-existing PR with issue #{issue_number}: it is not confirmed for this publication attempt"
                         actions.append(pr_creation_result)
 
                         # Retain the label if PR creation was successful

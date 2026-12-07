@@ -6,7 +6,8 @@ import pytest
 
 from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.issue_context import extract_linked_issues_from_pr_body
-from src.auto_coder.pr_processor import _close_linked_issues, _merge_pr
+from src.auto_coder.pr_processor import _close_linked_issues, _finalize_merge_success, _merge_pr
+from src.auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.pr_automation_fakes import install_pr_history
 
 
@@ -207,6 +208,63 @@ class TestCloseLinkedIssues:
 
         mock_api.issues.create_comment.assert_called_once()
         mock_api.issues.update.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("purpose", "members", "expected"),
+        [
+            (WorkflowPrPurpose.SPECIFICATION, (123, 456), ()),
+            (WorkflowPrPurpose.CANCELLATION_CLEANUP, (123,), ()),
+            (WorkflowPrPurpose.IMPLEMENTATION, (123,), (123,)),
+        ],
+    )
+    def test_confirmed_managed_role_authorizes_exact_closure_set(self, tmp_path, purpose, members, expected):
+        ledger = WorkflowPrBindingRepository("test/repo", tmp_path / "bindings.json")
+        qualified_role = (
+            {
+                "implementation_repository": "test/repo",
+                "specification_repository": "test/spec",
+                "specification_branch": "main",
+            }
+            if purpose is WorkflowPrPurpose.IMPLEMENTATION
+            else {
+                "implementation_repository": "test/product",
+                "specification_repository": "test/repo",
+                "specification_branch": "main",
+                "family_issue": 100 if len(members) > 1 else None,
+            }
+        )
+        reserved = ledger.reserve(
+            target_branch="main",
+            head_repository="test/repo",
+            head_ref="managed",
+            purpose=purpose,
+            members=members,
+            publication_attempt=f"attempt-{purpose.value}",
+            member_family_issues=(tuple((member, 100) for member in members) if purpose is WorkflowPrPurpose.SPECIFICATION and len(members) > 1 else ()),
+            **qualified_role,
+        )
+        assert reserved.binding is not None
+        assert (
+            ledger.confirm(
+                reserved.binding.binding_id,
+                789,
+                repository="test/repo",
+                target_branch="main",
+                head_repository="test/repo",
+                head_ref="managed",
+            ).binding
+            is not None
+        )
+        api = Mock()
+        api.pulls.get.return_value = {"body": "Closes #123 and fixes #456"}
+        client = Mock()
+        client.api_for.return_value = api
+
+        with patch("src.auto_coder.pr_processor.WorkflowPrBindingRepository", return_value=ledger):
+            assert _finalize_merge_success("test/repo", 789, "squash", client)
+
+        closed = tuple(call.args[2] for call in api.issues.update.call_args_list)
+        assert closed == expected
 
 
 class TestMergePRWithIssueClosing:

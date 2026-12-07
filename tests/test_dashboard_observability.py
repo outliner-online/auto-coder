@@ -1136,7 +1136,9 @@ def test_codex_app_server_failure_remains_deferred_in_detail_view(mock_ui, tmp_p
         collector.start_execution("owner/repo", "issue", 3501, origin="worker"),
     ):
         with pytest.raises(AutoCoderUsageLimitError):
-            _process_issue_codex_cloud_mode("owner/repo", {"number": 3501, "title": "Fix", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": []}, AutomationConfig(), github, "codex-cloud")
+            _process_issue_codex_cloud_mode(
+                "owner/repo", {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 3501, "title": "Fix", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": []}, AutomationConfig(), github, "codex-cloud"
+            )
         assert CloudRunRepository("owner/repo").get(3501, 0) is None
     submit.assert_not_called()
     github.add_comment_to_issue.assert_not_called()
@@ -1166,7 +1168,15 @@ def test_cloud_submission_slot_cleanup_reaches_detail_view(mock_ui, tmp_path, mo
     labels = [{"name": "implementation-ready"}]
     if route == "high-score-cloud":
         labels.append({"name": "difficult"})
-    issue = {"number": 1982, "title": "Implement", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Return a value.", "state": "open", "labels": labels}
+    issue = {
+        "specification_repository": "owner/spec",
+        "specification_branch": "planning",
+        "number": 1982,
+        "title": "Implement",
+        "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Return a value.",
+        "state": "open",
+        "labels": labels,
+    }
     github = MagicMock(token="token")
     github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_: dict(issue)
     github.get_item_type_strict.return_value = "issue"

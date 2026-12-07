@@ -24,6 +24,8 @@ def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_pa
     config = AutomationConfig()
     config.MAIN_BRANCH = "release/次"
     issue = {
+        "specification_repository": "owner/spec",
+        "specification_branch": "planning",
         "number": 1865,
         "html_url": "https://github.com/owner/repo/issues/1865",
         "title": "Full title — no truncation",

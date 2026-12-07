@@ -275,6 +275,8 @@ class TestNonDifficultCloudIssueRouting:
                     "state": "open",
                     "labels": [{"name": "bug"}] if mapped_label else [],
                     "user": {"login": "allowed"},
+                    "specification_repository": "owner/spec",
+                    "specification_branch": "planning",
                 },
                 config,
                 MagicMock(),
@@ -290,6 +292,10 @@ class TestNonDifficultCloudIssueRouting:
         assert accepted.state is LocalJobState.PENDING
         assert accepted.upstream_attempt == "4"
         assert accepted.backend_name == "local-team"
+        assert (accepted.specification_repository, accepted.specification_branch) == (
+            "owner/specifications",
+            "main",
+        )
         assert contract in accepted.invocation_input
         assert parent in accepted.invocation_input
         assert "ACTION_SUMMARY: <brief description of implementation and verification>" in accepted.invocation_input
@@ -525,7 +531,14 @@ class TestNonDifficultCloudIssueRouting:
             "https://chatgpt.com/codex/tasks/task_provider_2078",
         )
         github = MagicMock()
-        issue = {"number": 2078, "title": "Dispatch adapters", "body": "Implement requirements", "labels": []}
+        issue = {
+            "number": 2078,
+            "title": "Dispatch adapters",
+            "body": "Implement requirements",
+            "labels": [],
+            "specification_repository": "owner/spec",
+            "specification_branch": "planning",
+        }
         automation_config = AutomationConfig()
         automation_config.MAIN_BRANCH = "release"
 
@@ -573,8 +586,28 @@ class TestNonDifficultCloudIssueRouting:
             patch("auto_coder.issue_processor.get_commit_log", return_value=""),
             patch("auto_coder.cli_helpers.build_backend_manager") as fallback,
         ):
-            first = _dispatch_issue_candidates("owner/repo", {"number": 2081, "title": "Notify", "body": "", "labels": []}, AutomationConfig(), github, [alias, "local-fallback"])
-            replay = _dispatch_issue_candidates("owner/repo", {"number": 2081, "title": "Notify", "body": "", "labels": []}, AutomationConfig(), github, [alias, "local-fallback"])
+            issue = {
+                "number": 2081,
+                "title": "Notify",
+                "body": "",
+                "labels": [],
+                "specification_repository": "owner/spec",
+                "specification_branch": "planning",
+            }
+            first = _dispatch_issue_candidates(
+                "owner/repo",
+                issue,
+                AutomationConfig(),
+                github,
+                [alias, "local-fallback"],
+            )
+            replay = _dispatch_issue_candidates(
+                "owner/repo",
+                issue,
+                AutomationConfig(),
+                github,
+                [alias, "local-fallback"],
+            )
 
         assert first.result.outcome is DispatchOutcome.REMOTE_ACCEPTED
         assert first.result.provider_reference == "task-notified-late"
@@ -652,19 +685,88 @@ backend_type = "codex-cloud"
 
     @patch("auto_coder.issue_processor.CloudManager")
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    def test_codex_cloud_dispatch_requires_specification_pair_before_submission(
+        self,
+        mock_client_type,
+        mock_cloud_manager_type,
+        tmp_path,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        actions = _process_issue_codex_cloud_mode(
+            "owner/repo",
+            {"number": 9, "title": "Simple fix", "body": "Fix it", "labels": []},
+            AutomationConfig(),
+            MagicMock(),
+            backend_name="codex-cloud-luna",
+        )
+
+        assert actions == ["Deferred Codex Cloud task for issue #9: resolved specification " "repository pair is required before submission"]
+        mock_client_type.assert_not_called()
+        mock_cloud_manager_type.assert_called_once_with("owner/repo")
+        mock_cloud_manager_type.return_value.read_bindings_strict.assert_called_once_with()
+
+        from auto_coder.cloud_run import CloudRunRepository
+        from auto_coder.workflow_pr_binding import (
+            WorkflowBindingDisposition,
+            WorkflowPrBindingRepository,
+            WorkflowPrPurpose,
+        )
+
+        assert CloudRunRepository("owner/repo").get(9, 0) is None
+        role = WorkflowPrBindingRepository("owner/repo").get_active(
+            9,
+            WorkflowPrPurpose.IMPLEMENTATION,
+        )
+        assert role.disposition is WorkflowBindingDisposition.NOT_FOUND
+
+    @patch("auto_coder.issue_processor.CloudManager")
+    @patch("auto_coder.codex_cloud_client.CodexCloudClient")
     def test_codex_cloud_dispatch_persists_and_comments_task_url(self, mock_client_type, mock_cloud_manager_type, tmp_path, monkeypatch):
         """A successful asynchronous dispatch must publish its task on the issue."""
         monkeypatch.setenv("HOME", str(tmp_path))
         client = mock_client_type.return_value
         client.environment_id = "env-test"
-        client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task_e_123", "https://chatgpt.com/codex/tasks/task_e_123")
+
+        def submit_after_reservation(*_args, **_kwargs):
+            from auto_coder.workflow_pr_binding import (
+                WorkflowBindingDisposition,
+                WorkflowPrBindingRepository,
+                WorkflowPrPurpose,
+            )
+
+            role = WorkflowPrBindingRepository("owner/repo").get_active(
+                10,
+                WorkflowPrPurpose.IMPLEMENTATION,
+            )
+            assert role.disposition is WorkflowBindingDisposition.RESERVED
+            assert role.binding is not None
+            assert (
+                role.binding.specification_repository,
+                role.binding.specification_branch,
+            ) == ("owner/spec", "planning")
+            return CodexSubmissionResult(
+                CodexSubmissionOutcome.ACCEPTED,
+                "task_e_123",
+                "https://chatgpt.com/codex/tasks/task_e_123",
+            )
+
+        client.submit_task.side_effect = submit_after_reservation
         github_client = MagicMock()
         label_context = MagicMock()
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
             actions = _process_issue_codex_cloud_mode(
                 "owner/repo",
-                {"number": 10, "title": "Simple fix", "body": "Fix it", "labels": []},
+                {
+                    "number": 10,
+                    "title": "Simple fix",
+                    "body": "Fix it",
+                    "labels": [],
+                    "specification_repository": "owner/spec",
+                    "specification_branch": "planning",
+                },
                 AutomationConfig(),
                 github_client,
                 backend_name="codex-cloud-luna",

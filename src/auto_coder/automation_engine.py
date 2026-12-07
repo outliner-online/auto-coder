@@ -3356,7 +3356,18 @@ class AutomationEngine:
             issue = self.github.get_issue(repo_name, record.target_number)
             if not isinstance(issue, dict):
                 issue = {"number": record.target_number, "title": getattr(issue, "title", "Unknown"), "body": getattr(issue, "body", "") or "", "labels": getattr(issue, "labels", []) or []}
-            return _create_pr_for_issue(repo_name, issue, record.work_branch, record.implementation_target_branch, summary, self.github, self.config, None)
+            return _create_pr_for_issue(
+                repo_name,
+                issue,
+                record.work_branch,
+                record.implementation_target_branch,
+                summary,
+                self.github,
+                self.config,
+                None,
+                return_publication_evidence=True,
+                publication_attempt=record.job_id,
+            )
 
         def observe(result: IssuePublicationResult, origin: str, owner_restored: bool) -> None:
             outcome = Outcome.COMPLETED if result.disposition in {"published", "no_change"} else Outcome.FAILED if result.disposition in {"cannot_fix", "failed", "interrupted"} else Outcome.DEFERRED
