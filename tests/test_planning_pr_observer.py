@@ -348,22 +348,53 @@ def test_normal_controller_durably_delivers_head_review_and_close_without_webhoo
     # No planning webhook and no test callback are installed. The ordinary
     # reconciliation path must use its production role-specific handoff.
     assert engine.planning_pr_observation_consumer is None
-    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+
+    async def reconcile_and_receive():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    first_delivery = asyncio.run(reconcile_and_receive())
     handoffs = PlanningPrRoleHandoffStore("owner/app", handoff_path)
     first = handoffs.pending_for_role("specification")
     assert len(first) == 1
+    assert first_delivery == first[0]
     assert (first[0].repository, first[0].pr_number, first[0].head_sha, first[0].state) == ("owner/spec", 17, "a" * 40, "open")
     assert PlanningPrObservationStore("owner/app", staging_path).pending() == ()
+    assert engine.acknowledge_planning_pr_observation(first_delivery) is True
 
     github.head = "b" * 40
-    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    changed_delivery = asyncio.run(reconcile_and_receive())
     changed = handoffs.pending_for_role("specification")
     assert len(changed) == 1
+    assert changed_delivery == changed[0]
     assert changed[0].head_sha == "b" * 40
     assert changed[0].reviews[0]["commit_id"] == "b" * 40
+    assert engine.acknowledge_planning_pr_observation(changed_delivery) is True
 
     github.state = "closed"
-    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    closed_delivery = asyncio.run(reconcile_and_receive())
     closed = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
     assert len(closed) == 1
+    assert closed_delivery == closed[0]
     assert (closed[0].head_sha, closed[0].state) == ("b" * 40, "closed")
+
+
+def test_normal_controller_routes_cleanup_observation_only_to_cleanup_role_lane(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(
+        engine,
+        "_registered_planning_bindings",
+        lambda repository: iter((binding(purpose="cancellation_cleanup"),)),
+    )
+    observation_path(monkeypatch, tmp_path)
+    role_handoff_path(monkeypatch, tmp_path)
+
+    async def reconcile_and_receive():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("cancellation_cleanup")
+
+    delivered = asyncio.run(reconcile_and_receive())
+    assert delivered.role == "cancellation_cleanup"
+    assert engine._planning_pr_role_queues["specification"].empty()
+    assert engine.acknowledge_planning_pr_observation(delivered) is True

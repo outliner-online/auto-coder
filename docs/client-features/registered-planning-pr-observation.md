@@ -15,9 +15,13 @@ actual head, base repository/branch, open/closed and native merge state, and a
 content revision. The controller durably accepts it into a repository-qualified,
 role-specific specification/cleanup handoff inbox; producer staging is
 acknowledged only after that acceptance, and the inbox retains the revision
-until the role consumer acknowledges it. A failed refresh leaves the prior snapshot pending and
-does not imply pass, closure, merge, or publication; a restart refreshes the
-registered identity from GitHub before delivery.
+until the role consumer acknowledges it. The normal controller reads that inbox
+and offers each current revision on the matching specification or cleanup role
+lane. A consumer acknowledges the exact revision it accepted; superseded queued
+entries are discarded against the durable current revision. A failed refresh
+leaves the prior snapshot pending and does not imply pass, closure, merge, or
+publication; a restart refreshes the registered identity from GitHub before
+delivery.
 
 This observer is not a second controller. It never lists planning-repository
 work, creates candidates, dispatches implementation, or consumes an

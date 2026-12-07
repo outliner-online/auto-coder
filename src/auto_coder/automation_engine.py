@@ -1134,6 +1134,11 @@ class AutomationEngine:
         # cannot turn the producer into a cleanup retry hot loop.
         self._next_local_job_workspace_reclamation = time.monotonic() + LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS
         self.planning_pr_observation_consumer: Optional[Callable[[PlanningPrObservation], bool]] = None
+        self._planning_pr_role_queues: Dict[str, asyncio.Queue[PlanningPrObservation]] = {
+            "specification": asyncio.Queue(),
+            "cancellation_cleanup": asyncio.Queue(),
+        }
+        self._queued_planning_pr_revisions: set[tuple[str, str]] = set()
 
         # Note: Report directories are created per repository,
         # so we do not create one here (created in _save_report)
@@ -3800,6 +3805,35 @@ class AutomationEngine:
             binding_store = WorkflowPrBindingRepository(pair.specification.canonical_name)
             yield from binding_store.active_registered_planning_prs(repo_name)
 
+    def _enqueue_pending_planning_role_handoffs(self, role_handoffs: PlanningPrRoleHandoffStore) -> None:
+        """Offer each durable current revision to its registered role lane."""
+        for observation in role_handoffs.pending():
+            queue = self._planning_pr_role_queues.get(observation.role)
+            if queue is None:
+                continue
+            identity = (observation.binding_id, observation.revision)
+            if identity not in self._queued_planning_pr_revisions:
+                self._queued_planning_pr_revisions.add(identity)
+                queue.put_nowait(observation)
+
+    async def next_planning_pr_observation(self, role: str) -> PlanningPrObservation:
+        """Receive the current durable observation for a registered role."""
+        if role not in self._planning_pr_role_queues:
+            raise ValueError("unsupported planning PR role")
+        queue = self._planning_pr_role_queues[role]
+        while True:
+            observation = await queue.get()
+            current = {item.binding_id: item.revision for item in PlanningPrRoleHandoffStore(observation.implementation_repository).pending_for_role(role)}
+            if current.get(observation.binding_id) == observation.revision:
+                return observation
+            self._queued_planning_pr_revisions.discard((observation.binding_id, observation.revision))
+
+    def acknowledge_planning_pr_observation(self, observation: PlanningPrObservation) -> bool:
+        """Acknowledge only the exact revision accepted by its role consumer."""
+        acknowledged = PlanningPrRoleHandoffStore(observation.implementation_repository).acknowledge(observation.binding_id, observation.revision)
+        self._queued_planning_pr_revisions.discard((observation.binding_id, observation.revision))
+        return acknowledged
+
     async def _reconcile_registered_planning_prs(self, repo_name: str) -> None:
         """Refresh registered planning PRs without admitting planning candidates."""
         role_handoffs = PlanningPrRoleHandoffStore(repo_name)
@@ -3826,6 +3860,8 @@ class AutomationEngine:
                     binding.binding_id,
                     exc,
                 )
+        if self.planning_pr_observation_consumer is None:
+            self._enqueue_pending_planning_role_handoffs(role_handoffs)
 
     async def _producer_loop(self, repo_name: str) -> None:
         """Run time-based maintenance without polling GitHub for candidate work."""
