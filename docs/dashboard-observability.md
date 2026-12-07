@@ -508,6 +508,17 @@ from the actual local repair outcome. Run `bash scripts/test.sh
 tests/test_local_review_repair.py` for fresh, saved, and reworded root matching
 with unrelated threads excluded. This changes no event fields or dashboard view.
 
+Ordinary Controller-App merge credential selection (issue #3078) is
+observability-neutral: only the requested mutation permission changes to
+`contents:write`. Processing origins, admission, durable resumption, sender
+bindings and event schemas are unchanged. `pr.merge-delivery` still reports
+`COMPLETED` only for a correlated receipt; uncertain delivery retains its
+existing `DEFERRED` result. Missing grants use the existing failed merge path,
+without a completion or Issue settlement. No dashboard renderer change is
+needed. Run `bash scripts/test.sh tests/test_controller_merge_permissions.py
+tests/test_merge_operation_adapter.py` for exact-head send/receipt, missing-grant,
+historical refusal and matching/mismatched read-only reconciliation coverage.
+
 Merge-operation resumption now refuses foreign repositories before opening a
 trace. Accepted resumptions retain the stored operation repository in the
 `merge-operation-resumption` execution, strict GitHub refresh and normal candidate
