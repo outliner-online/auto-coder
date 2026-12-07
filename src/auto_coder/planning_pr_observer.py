@@ -161,8 +161,28 @@ class PlanningPrObserver:
         if not isinstance(head_sha, str) or not head_sha:
             raise RuntimeError("GitHub returned incomplete planning PR head")
         checks = self.github.get_check_runs_for_ref_strict(binding.repository, head_sha)
+        confirmed_payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
+        if self._authoritative_identity(payload) != self._authoritative_identity(confirmed_payload):
+            raise RuntimeError("planning PR changed while its observation was being assembled")
         observation = self._snapshot(binding, payload, reviews, checks)
         pending = self.store.put(observation)
         if pending and self.consumer is not None and self.consumer(observation):
             self.store.acknowledge(observation.binding_id, observation.revision)
         return observation
+
+    @staticmethod
+    def _authoritative_identity(payload: dict[str, Any]) -> tuple[object, ...]:
+        """Identify every live PR field represented as current in a snapshot."""
+        head = payload.get("head") if isinstance(payload, dict) else None
+        base = payload.get("base") if isinstance(payload, dict) else None
+        head_repository = head.get("repo") if isinstance(head, dict) else None
+        base_repository = base.get("repo") if isinstance(base, dict) else None
+        return (
+            head.get("sha") if isinstance(head, dict) else None,
+            head.get("ref") if isinstance(head, dict) else None,
+            head_repository.get("full_name") if isinstance(head_repository, dict) else None,
+            base.get("ref") if isinstance(base, dict) else None,
+            base_repository.get("full_name") if isinstance(base_repository, dict) else None,
+            payload.get("state") if isinstance(payload, dict) else None,
+            payload.get("merged") is True if isinstance(payload, dict) else None,
+        )

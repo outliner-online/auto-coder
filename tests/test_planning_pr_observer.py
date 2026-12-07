@@ -31,6 +31,7 @@ class Github:
         self.state = "open"
         self.merged = False
         self.fail = False
+        self.change_head_during_reviews = False
         self.reads: list[tuple[str, int]] = []
 
     def get_pull_request_metadata_strict(self, repository, number):
@@ -47,10 +48,12 @@ class Github:
 
     def get_pr_reviews_strict(self, repository, number, *, require_complete=False):
         assert require_complete is True
+        if self.change_head_during_reviews:
+            self.head = "b" * 40
+            self.change_head_during_reviews = False
         return [{"id": 7, "state": "APPROVED", "commit_id": self.head}]
 
     def get_check_runs_for_ref_strict(self, repository, head_sha):
-        assert head_sha == self.head
         return [{"id": 91, "head_sha": head_sha, "status": "completed", "conclusion": "success"}]
 
 
@@ -71,7 +74,7 @@ def test_registered_planning_pr_is_refreshed_and_delivered_by_full_identity(tmp_
     monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
     path = observation_path(monkeypatch, tmp_path)
     asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
-    assert github.reads == [("owner/spec", 17)]
+    assert github.reads == [("owner/spec", 17), ("owner/spec", 17)]
     assert [(item.repository, item.pr_number, item.implementation_repository, item.role) for item in observed] == [("owner/spec", 17, "owner/app", "specification")]
     assert (observed[0].base_repository, observed[0].base_branch, observed[0].checks[0]["id"]) == ("owner/spec", "planning", 91)
     assert len(PlanningPrObservationStore("owner/app", path).pending()) == 1
@@ -141,3 +144,28 @@ def test_reconciliation_return_to_acknowledged_revision_discards_newer_stale_pen
     asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
     assert deliveries == ["a" * 40, "b" * 40]
     assert PlanningPrObservationStore("owner/app", path).pending() == ()
+
+
+def test_reconciliation_rejects_mixed_head_observation_then_delivers_next_stable_head(tmp_path, monkeypatch):
+    github = Github()
+    github.change_head_during_reviews = True
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    path = observation_path(monkeypatch, tmp_path)
+    deliveries = []
+    engine.planning_pr_observation_consumer = lambda snapshot: deliveries.append(snapshot) or False
+
+    # Metadata starts at A, while the complete review read observes the push to
+    # B. The final authoritative read detects the change before persistence or
+    # delivery, even though reviews and checks both returned complete results.
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert deliveries == []
+    assert PlanningPrObservationStore("owner/app", path).pending() == ()
+
+    # The normal next reconciliation cadence obtains a stable B snapshot.
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert len(deliveries) == 1
+    assert deliveries[0].head_sha == "b" * 40
+    assert deliveries[0].reviews[0]["commit_id"] == "b" * 40
+    assert deliveries[0].checks[0]["head_sha"] == "b" * 40
+    assert PlanningPrObservationStore("owner/app", path).pending() == (deliveries[0],)
