@@ -2291,7 +2291,6 @@ def parse_adversarial_validation_response(
                             "requirement coverage entries must be objects",
                         )
                     requirement_id = str(item.get("requirement_id", "")).strip()
-                    owner_concern_id = str(item.get("owner_concern_id", "")).strip()
                     status = str(item.get("status", "")).strip().upper()
                     evidence = str(item.get("evidence", "")).strip()
                     if not requirement_id or status not in valid_coverage_statuses or not evidence:
@@ -2327,6 +2326,7 @@ def parse_adversarial_validation_response(
                     if not isinstance(item, dict):
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "requirement observation entries must be objects")
                     requirement_id = str(item.get("requirement_id", "")).strip()
+                    owner_concern_id = str(item.get("owner_concern_id", "")).strip()
                     requirement_text = str(item.get("requirement_text", "")).strip()
                     scope = str(item.get("scope", "")).strip()
                     scope_anchor = str(item.get("scope_anchor", "")).strip() or scope
