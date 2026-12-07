@@ -13422,7 +13422,9 @@ def _merge_pr(
                 return reconcile_fn(store, mutation_token, identity, observation_api=api)
             _authorize_new_merge_effect()
             if effect_name is EffectName.MERGE and isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
-                controller_credential = client._credential_for(repo_name, {"pull_requests": "write"})
+                # The REST merge mutation requires Contents write; PR reads
+                # and the separate Reviewer approval keep their own scopes.
+                controller_credential = client._credential_for(repo_name, {"contents": "write"})
                 mutation_token = controller_credential.token
                 if controller_credential.mode == "app":
                     controller = client.get_authenticated_controller_identity(repo_name)
