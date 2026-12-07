@@ -351,6 +351,7 @@ def test_normal_controller_durably_delivers_head_review_and_close_without_webhoo
 
     async def reconcile_and_receive():
         await engine._reconcile_registered_planning_prs("owner/app")
+        assert len(engine.current_planning_pr_observations("owner/app", "specification")) == 1
         return await engine.next_planning_pr_observation("specification")
 
     first_delivery = asyncio.run(reconcile_and_receive())
@@ -392,9 +393,11 @@ def test_normal_controller_routes_cleanup_observation_only_to_cleanup_role_lane(
 
     async def reconcile_and_receive():
         await engine._reconcile_registered_planning_prs("owner/app")
+        assert engine.current_planning_pr_observations("owner/app", "specification") == ()
+        assert len(engine.current_planning_pr_observations("owner/app", "cancellation_cleanup")) == 1
         return await engine.next_planning_pr_observation("cancellation_cleanup")
 
     delivered = asyncio.run(reconcile_and_receive())
     assert delivered.role == "cancellation_cleanup"
-    assert engine._planning_pr_role_queues["specification"].empty()
     assert engine.acknowledge_planning_pr_observation(delivered) is True
+    assert engine.current_planning_pr_observations("owner/app", "cancellation_cleanup") == ()

@@ -15,10 +15,11 @@ actual head, base repository/branch, open/closed and native merge state, and a
 content revision. The controller durably accepts it into a repository-qualified,
 role-specific specification/cleanup handoff inbox; producer staging is
 acknowledged only after that acceptance, and the inbox retains the revision
-until the role consumer acknowledges it. The normal controller reads that inbox
-and offers each current revision on the matching specification or cleanup role
-lane. A consumer acknowledges the exact revision it accepted; superseded queued
-entries are discarded against the durable current revision. A failed refresh
+until the role consumer acknowledges it. The normal controller owns a production
+role consumer that reads that inbox, retains current specification and cleanup
+work separately, and wakes the matching role lane for every new revision. A role
+stage acknowledges the exact revision it accepted; superseded offers are
+discarded against the consumer's durable current revision. A failed refresh
 leaves the prior snapshot pending and does not imply pass, closure, merge, or
 publication; a restart refreshes the registered identity from GitHub before
 delivery.

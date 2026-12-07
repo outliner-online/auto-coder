@@ -136,7 +136,7 @@ from .merge_operation_state import MergeOperation
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
-from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver, PlanningPrRoleHandoffStore
+from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver, PlanningPrRoleConsumer, PlanningPrRoleHandoffStore
 from .pr_automation_guard import PRAutomationRefused
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
 from .pr_processor import _create_pr_analysis_prompt as _engine_pr_prompt
@@ -1134,11 +1134,7 @@ class AutomationEngine:
         # cannot turn the producer into a cleanup retry hot loop.
         self._next_local_job_workspace_reclamation = time.monotonic() + LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS
         self.planning_pr_observation_consumer: Optional[Callable[[PlanningPrObservation], bool]] = None
-        self._planning_pr_role_queues: Dict[str, asyncio.Queue[PlanningPrObservation]] = {
-            "specification": asyncio.Queue(),
-            "cancellation_cleanup": asyncio.Queue(),
-        }
-        self._queued_planning_pr_revisions: set[tuple[str, str]] = set()
+        self._planning_pr_role_consumers: Dict[str, PlanningPrRoleConsumer] = {}
 
         # Note: Report directories are created per repository,
         # so we do not create one here (created in _save_report)
@@ -3805,38 +3801,37 @@ class AutomationEngine:
             binding_store = WorkflowPrBindingRepository(pair.specification.canonical_name)
             yield from binding_store.active_registered_planning_prs(repo_name)
 
-    def _enqueue_pending_planning_role_handoffs(self, role_handoffs: PlanningPrRoleHandoffStore) -> None:
-        """Offer each durable current revision to its registered role lane."""
-        for observation in role_handoffs.pending():
-            queue = self._planning_pr_role_queues.get(observation.role)
-            if queue is None:
-                continue
-            identity = (observation.binding_id, observation.revision)
-            if identity not in self._queued_planning_pr_revisions:
-                self._queued_planning_pr_revisions.add(identity)
-                queue.put_nowait(observation)
+    def _planning_pr_role_consumer(self, repo_name: str, role_handoffs: Optional[PlanningPrRoleHandoffStore] = None) -> PlanningPrRoleConsumer:
+        consumer = self._planning_pr_role_consumers.get(repo_name.casefold())
+        if consumer is None:
+            consumer = PlanningPrRoleConsumer(role_handoffs or PlanningPrRoleHandoffStore(repo_name))
+            self._planning_pr_role_consumers[repo_name.casefold()] = consumer
+        return consumer
 
-    async def next_planning_pr_observation(self, role: str) -> PlanningPrObservation:
+    def current_planning_pr_observations(self, repo_name: str, role: str) -> tuple[PlanningPrObservation, ...]:
+        """Expose work already accepted by the production registered-role consumer."""
+        return self._planning_pr_role_consumer(repo_name).current(role)
+
+    async def next_planning_pr_observation(self, role: str, repo_name: Optional[str] = None) -> PlanningPrObservation:
         """Receive the current durable observation for a registered role."""
-        if role not in self._planning_pr_role_queues:
-            raise ValueError("unsupported planning PR role")
-        queue = self._planning_pr_role_queues[role]
-        while True:
-            observation = await queue.get()
-            current = {item.binding_id: item.revision for item in PlanningPrRoleHandoffStore(observation.implementation_repository).pending_for_role(role)}
-            if current.get(observation.binding_id) == observation.revision:
-                return observation
-            self._queued_planning_pr_revisions.discard((observation.binding_id, observation.revision))
+        selected = repo_name or self.config.repo_name
+        consumer = self._planning_pr_role_consumers.get(selected.casefold()) if selected else None
+        if consumer is None and repo_name is None and len(self._planning_pr_role_consumers) == 1:
+            consumer = next(iter(self._planning_pr_role_consumers.values()))
+        if consumer is None:
+            if not selected:
+                raise RuntimeError("planning PR consumer repository is unavailable")
+            consumer = self._planning_pr_role_consumer(selected)
+        return await consumer.receive(role)
 
     def acknowledge_planning_pr_observation(self, observation: PlanningPrObservation) -> bool:
         """Acknowledge only the exact revision accepted by its role consumer."""
-        acknowledged = PlanningPrRoleHandoffStore(observation.implementation_repository).acknowledge(observation.binding_id, observation.revision)
-        self._queued_planning_pr_revisions.discard((observation.binding_id, observation.revision))
-        return acknowledged
+        return self._planning_pr_role_consumer(observation.implementation_repository).acknowledge(observation)
 
     async def _reconcile_registered_planning_prs(self, repo_name: str) -> None:
         """Refresh registered planning PRs without admitting planning candidates."""
         role_handoffs = PlanningPrRoleHandoffStore(repo_name)
+        role_consumer = self._planning_pr_role_consumer(repo_name, role_handoffs)
         observer = PlanningPrObserver(
             self.github,
             PlanningPrObservationStore(repo_name),
@@ -3861,7 +3856,7 @@ class AutomationEngine:
                     exc,
                 )
         if self.planning_pr_observation_consumer is None:
-            self._enqueue_pending_planning_role_handoffs(role_handoffs)
+            role_consumer.refresh()
 
     async def _producer_loop(self, repo_name: str) -> None:
         """Run time-based maintenance without polling GitHub for candidate work."""

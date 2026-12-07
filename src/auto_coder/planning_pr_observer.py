@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -117,6 +118,58 @@ class PlanningPrRoleHandoffStore(PlanningPrObservationStore):
 
     def pending_for_role(self, role: str) -> tuple[PlanningPrObservation, ...]:
         return tuple(observation for observation in self.pending() if observation.role == role)
+
+
+class PlanningPrRoleConsumer:
+    """Production role consumer backed by the durable handoff inbox."""
+
+    def __init__(self, store: PlanningPrRoleHandoffStore) -> None:
+        self.store = store
+        self._queues: dict[str, asyncio.Queue[PlanningPrObservation]] = {
+            "specification": asyncio.Queue(),
+            "cancellation_cleanup": asyncio.Queue(),
+        }
+        self._current: dict[tuple[str, str], PlanningPrObservation] = {}
+        self._offered: set[tuple[str, str]] = set()
+
+    def refresh(self) -> None:
+        """Consume the inbox into role-specific current work and wake waiters."""
+        pending = self.store.pending()
+        current_identities = {(item.role, item.binding_id): item.revision for item in pending}
+        for identity in tuple(self._current):
+            if identity not in current_identities:
+                del self._current[identity]
+        for observation in pending:
+            identity = (observation.role, observation.binding_id)
+            self._current[identity] = observation
+            offered = (observation.binding_id, observation.revision)
+            if offered not in self._offered:
+                self._offered.add(offered)
+                self._queues[observation.role].put_nowait(observation)
+
+    def current(self, role: str) -> tuple[PlanningPrObservation, ...]:
+        if role not in self._queues:
+            raise ValueError("unsupported planning PR role")
+        return tuple(item for (item_role, _), item in self._current.items() if item_role == role)
+
+    async def receive(self, role: str) -> PlanningPrObservation:
+        """Return only a revision that remains current in the durable inbox."""
+        if role not in self._queues:
+            raise ValueError("unsupported planning PR role")
+        while True:
+            observation = await self._queues[role].get()
+            current = self._current.get((role, observation.binding_id))
+            if current is not None and current.revision == observation.revision:
+                return observation
+            self._offered.discard((observation.binding_id, observation.revision))
+
+    def acknowledge(self, observation: PlanningPrObservation) -> bool:
+        """Acknowledge only the exact revision accepted by the role stage."""
+        acknowledged = self.store.acknowledge(observation.binding_id, observation.revision)
+        self._offered.discard((observation.binding_id, observation.revision))
+        if acknowledged:
+            self._current.pop((observation.role, observation.binding_id), None)
+        return acknowledged
 
 
 class PlanningPrObserver:
