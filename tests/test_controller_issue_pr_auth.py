@@ -524,7 +524,12 @@ def test_review_thread_mutations_use_repository_installation_credentials():
         "bearer installation-two",
         "bearer installation-two",
     ]
-    assert provider.requests == [("owner/repo", {"pull_requests": "write"})] * 4
+    assert provider.requests == [
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "write", "contents": "write"}),
+        ("owner/repo", {"pull_requests": "write"}),
+    ]
 
 
 def test_issue_pr_publication_retains_server_author_observation():
@@ -868,7 +873,7 @@ def test_merge_entry_and_rejection_recheck_use_installation_pr_reads(tmp_path):
     assert [call.kwargs["headers"]["Authorization"] for call in transport.request.call_args_list] == ["Bearer installation-one", "Bearer installation-two"]
     assert provider.requests == [
         ("owner/repo", {"pull_requests": "read"}),
-        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"contents": "write"}),
         ("owner/repo", {"pull_requests": "read"}),
     ]
 
