@@ -2455,6 +2455,9 @@ class CanonicalPRBlockerLedger:
                     "unmet_reasons": list(b.unmet_reasons),
                     "unmet_concern_ids": list(b.unmet_concern_ids),
                     "non_authoritative_context": list(b.non_authoritative_context),
+                    "outstanding_concerns": [asdict(item) for item in b.outstanding_concerns],
+                    "addressed_concerns": [asdict(item) for item in b.addressed_concerns],
+                    "uncertain_concern_ids": list(b.uncertain_concern_ids),
                 }
             )
         blockers_json = json.dumps(blockers_data, sort_keys=True)
@@ -2501,7 +2504,7 @@ class CanonicalPRBlockerLedger:
                 conn.close()
 
     def _row_to_repair_bundle(self, row: Any, api_origin: str = "https://api.github.com") -> Any:
-        from .bounded_repair_bundle import BoundedBlockerHandoff, RepairHandoffBundle
+        from .bounded_repair_bundle import BoundedBlockerHandoff, ConcernHandoff, RepairHandoffBundle
 
         blockers_raw = json.loads(row[9])
         blockers = []
@@ -2526,6 +2529,9 @@ class CanonicalPRBlockerLedger:
                     unmet_reasons=tuple(bd.get("unmet_reasons", ())),
                     unmet_concern_ids=tuple(bd.get("unmet_concern_ids", ())),
                     non_authoritative_context=tuple(bd.get("non_authoritative_context", ())),
+                    outstanding_concerns=tuple(ConcernHandoff(**item) for item in bd.get("outstanding_concerns", ())),
+                    addressed_concerns=tuple(ConcernHandoff(**item) for item in bd.get("addressed_concerns", ())),
+                    uncertain_concern_ids=tuple(bd.get("uncertain_concern_ids", ())),
                 )
             )
         return RepairHandoffBundle(

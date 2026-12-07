@@ -58,6 +58,7 @@ from .attempt_manager import build_pr_attempt_trigger, get_current_attempt, incr
 from .automation_config import AutomationConfig, EmptyPRResult, ExplicitTargetOutcome, ProcessedPRResult, PRProcessingOutcome
 from .base_update_execution import BaseUpdateConflictExecutionService, BaseUpdateExecutionRequest
 from .bounded_repair_bundle import (
+    BundleDataAbsentError,
     build_repair_handoff_bundle,
     render_bounded_repair_payload,
     validate_repair_handoff_bundle,
@@ -6414,7 +6415,9 @@ def _dispatch_confirmed_effective_correction(
             store.update(pr_number, blocker_ids=sorted(blocker_ids), handoff=retained.handoff if set(retained.blocker_ids) == set(blocker_ids) else HANDOFF_PENDING)
         except Exception as exc:
             return _correction_dispatch_wait(pr_number, exc)
-    result = _send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, head_sha, report, github_client, feedback, config=config, canonical_blocker_ids=blocker_ids, repair_only_thread_ids=repair_only_thread_ids, resolved_root_authority=resolved_root_authority)
+    result = _send_adversarial_validation_feedback_to_cloud_task(
+        repo_name, pr_data, head_sha, report, github_client, feedback, config=config, canonical_blocker_ids=blocker_ids, repair_only_thread_ids=repair_only_thread_ids, resolved_root_authority=resolved_root_authority, requirement_observations=val_result.requirement_observations
+    )
     handoff, wait_reason = _record_handoff_state(repo_name, pr_data, github_client, result)
     facts = {
         "review_disposition": (ReviewDisposition.CORRECTIVE_HANDOFF if handoff == HANDOFF_DISPATCHED else ReviewDisposition.CORRECTION_WAITING).value,
@@ -11263,6 +11266,8 @@ def _delegate_cloud_review_thread_repair(
     validated_feedback: Sequence[str] = (),
     validated_head_sha: str = "",
     canonical_blocker_ids: Sequence[str] = (),
+    canonical_owner_roots: Optional[Mapping[str, Set[int]]] = None,
+    validated_feedback_carries_canonical_scope: bool = False,
     allow_current_head_reassessment: bool = False,
     allow_no_commit_checkpoint: bool = True,
 ) -> CloudReviewRepairResult:
@@ -11303,7 +11308,13 @@ def _delegate_cloud_review_thread_repair(
                     if not thread.is_resolved and thread.comments:
                         root_body = thread.comments[0].body
                         gap_id = extract_test_oracle_gap_id(root_body)
-                        current_feedback = next((body for body in validated_feedback if _adversarial_feedback_matches_request(root_body, {body}) or (gap_id and extract_test_oracle_gap_id(body) == gap_id)), None)
+                        root_id = thread.comments[0].database_id
+                        canonical_owners = {blocker_id for blocker_id, root_ids in (canonical_owner_roots or {}).items() if root_id in root_ids}
+                        canonical_payloads = [body for body in validated_feedback if canonical_owners and (len(validated_feedback) == 1 or any(f"`{blocker_id}`" in body for blocker_id in canonical_owners))]
+                        current_feedback = next(
+                            (body for body in validated_feedback if _adversarial_feedback_matches_request(root_body, {body}) or (gap_id and extract_test_oracle_gap_id(body) == gap_id)),
+                            canonical_payloads[0] if len(canonical_payloads) == 1 else None,
+                        )
                         if current_feedback is None:
                             continue
                         # Independent validation overrides an implementer's addressed
@@ -11341,7 +11352,10 @@ def _delegate_cloud_review_thread_repair(
             except Exception as exc:
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback identity is unavailable: {exc}"], route_disposition="LOCAL_REQUIRED")
             feedback = "\n\n".join(f"Thread `{thread_id}`:\n{body}" for thread_id, body, _identity in feedback_entries)
-            bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, tuple(canonical_blocker_ids) + tuple(sorted(external_ids)), target)
+            scope_blocker_ids = tuple(sorted(external_ids))
+            if not validated_feedback_carries_canonical_scope:
+                scope_blocker_ids = tuple(canonical_blocker_ids) + scope_blocker_ids
+            bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, scope_blocker_ids, target)
             if external_ids and not bounded_scope:
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback scope is unavailable"], route_disposition="LOCAL_REQUIRED")
             if bounded_scope:
@@ -12603,6 +12617,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     canonical_blocker_ids: Sequence[str] = (),
     repair_only_thread_ids: Optional[Tuple[str, ...]] = None,
     resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None,
+    requirement_observations: Sequence[Any] = (),
 ) -> List[str]:
     """Route validated findings to explicit-local repair or the owning task.
 
@@ -12672,6 +12687,30 @@ def _send_adversarial_validation_feedback_to_cloud_task(
                 )
             )
         )
+        if canonical_blocker_ids and requirement_observations:
+            target = resolve_existing_pr_repair_target(repo_name, pr_data)
+            if target is None:
+                return CloudReviewRepairResult([f"Adversarial feedback was not delivered for PR #{pr_number}: PR head/base branch metadata is unavailable"], route_disposition="UNAVAILABLE")
+            try:
+                local_bundle = build_repair_handoff_bundle(
+                    snapshot=selected_snapshot,
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    head_branch=target.head_branch,
+                    base_branch=target.base_branch,
+                    reviewed_head_sha=head_sha,
+                    requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
+                    target_blocker_ids=canonical_blocker_ids,
+                    requirement_observations=requirement_observations,
+                )
+            except BundleDataAbsentError as exc:
+                return CloudReviewRepairResult(
+                    [f"No new corrective task was sent for PR #{pr_number}: {exc.message}"],
+                    route_disposition="LOCAL_REQUIRED",
+                    no_pending_feedback=True,
+                )
+            requested_feedback = (render_bounded_repair_payload(local_bundle),)
+            CanonicalPRBlockerLedger().record_repair_bundle(local_bundle, rendered_payload=requested_feedback[0])
         if not requested_feedback:
             return CloudReviewRepairResult([f"Cannot identify actionable adversarial feedback for PR #{pr_number}; local repair was not attempted"], route_disposition="UNAVAILABLE")
         return _delegate_cloud_review_thread_repair(
@@ -12683,6 +12722,8 @@ def _send_adversarial_validation_feedback_to_cloud_task(
             validated_feedback=requested_feedback,
             validated_head_sha=head_sha,
             canonical_blocker_ids=canonical_blocker_ids,
+            canonical_owner_roots=canonical_owner_roots,
+            validated_feedback_carries_canonical_scope=bool(canonical_blocker_ids and requirement_observations),
         )
     feedback_marker = adversarial_validation_codex_feedback_marker(head_sha)
     source_validation_report = validation_report
@@ -12720,6 +12761,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
                 repair_only_thread_ids=repair_only_thread_ids,
                 resolved_repair_roots=resolved_roots,
                 resolved_root_authority=resolved_root_authority,
+                requirement_observations=requirement_observations,
             )
     except ControllerIdentityHistoryError as exc:
         logger.warning("Controller authority unavailable for adversarial feedback on PR #{}: {}", pr_number, exc)
@@ -12742,6 +12784,7 @@ def _deliver_adversarial_cloud_feedback(
     repair_only_thread_ids: Optional[Tuple[str, ...]] = None,
     resolved_repair_roots: Sequence[int] = (),
     resolved_root_authority: Optional[Callable[[], Tuple[int, ...]]] = None,
+    requirement_observations: Sequence[Any] = (),
 ) -> List[str]:
     """Observe, dispatch and settle one adversarial feedback authority snapshot."""
     pr_number = int(pr_data["number"])
@@ -13003,17 +13046,24 @@ def _deliver_adversarial_cloud_feedback(
                             ("The latest corrective attempt did not establish the required observable outcome. " "A pass body, renamed test, green helper test, or source-text assertion does not prove completion; " "the recorded production-boundary regression oracle remains unsatisfied.",),
                         )
 
-            repair_bundle = build_repair_handoff_bundle(
-                snapshot=snapshot,
-                repo_name=repo_name,
-                pr_number=pr_number,
-                head_branch=target.head_branch,
-                base_branch=target.base_branch,
-                reviewed_head_sha=head_sha,
-                requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
-                target_blocker_ids=sorted(matched_bids),
-                failed_corrections=failed_corrections if failed_corrections else None,
-            )
+            try:
+                repair_bundle = build_repair_handoff_bundle(
+                    snapshot=snapshot,
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    head_branch=target.head_branch,
+                    base_branch=target.base_branch,
+                    reviewed_head_sha=head_sha,
+                    requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
+                    target_blocker_ids=sorted(matched_bids),
+                    failed_corrections=failed_corrections if failed_corrections else None,
+                    requirement_observations=requirement_observations,
+                )
+            except BundleDataAbsentError as exc:
+                return CloudReviewRepairResult(
+                    [f"No new corrective task was sent for PR #{pr_number}: {exc.message}"],
+                    no_pending_feedback=True,
+                )
             val_res = validate_repair_handoff_bundle(repair_bundle, head_sha, pr_data.get("requirement_manifest_revision", ""), snapshot)
             if not val_res.is_valid:
                 return [f"Deferred adversarial correction feedback for PR #{pr_number}: bundle {repair_bundle.bundle_id} is stale ({val_res.reason})"]

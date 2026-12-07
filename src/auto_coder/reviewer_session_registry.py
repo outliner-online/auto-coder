@@ -15,11 +15,13 @@ class RequirementObservation:
     """Accepted, observation-sized review evidence owned by the controller."""
 
     observation_id: str = ""
+    owner_concern_id: str = ""
     requirement_id: str = ""
     requirement_text: str = ""
     scope: str = ""
     scope_anchor: str = ""
     scope_description: str = ""
+    expected_correction_outcome: str = ""
     outcome: str = "UNINSPECTED"
     evidence: str = ""
     evidence_source: str = ""

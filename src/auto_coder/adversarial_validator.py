@@ -532,6 +532,29 @@ def _distinct_retained_evidence_facts(observations: Sequence[RequirementObservat
     }
 
 
+def _observation_concern_owners(
+    result: AdversarialValidationResult,
+    retained_observations: Sequence[RequirementObservation],
+) -> dict[str, set[str]]:
+    """Collect controller-admitted correction owners for observation binding."""
+    owners: dict[str, set[str]] = {}
+    for finding in result.findings:
+        for identity in (finding.finding_identity, finding.correction_identity):
+            if identity:
+                owners.setdefault(identity, set()).update(finding.all_requirement_ids)
+    for gap in result.open_test_oracle_gaps:
+        for identity in (gap.gap_id, gap.correction_identity):
+            if identity:
+                owners.setdefault(identity, set()).add(gap.requirement_id)
+    if result.correction_reference_context is not None:
+        for reference in result.correction_reference_context.references:
+            owners.setdefault(reference.correction_identity, set()).update(reference.requirement_ids)
+    for item in retained_observations:
+        if item.owner_concern_id:
+            owners.setdefault(item.owner_concern_id, set()).add(item.requirement_id)
+    return owners
+
+
 def _bind_requirement_observations(
     observations: Sequence[RequirementObservation],
     requirements: Sequence[IssueRequirement],
@@ -542,6 +565,7 @@ def _bind_requirement_observations(
     validation_snapshot: str,
     manifest_identity: str,
     provenance: str,
+    concern_owners: Optional[dict[str, set[str]]] = None,
 ) -> Optional[str]:
     """Bind model evidence to controller inputs or return its admission error."""
     manifest = {entry.requirement_id: entry.text for entry in requirements}
@@ -549,12 +573,15 @@ def _bind_requirement_observations(
     for entry in retained_observations:
         retained_by_identity.setdefault((entry.requirement_id, entry.observation_id), []).append(entry)
     admitted_identities: set[tuple[str, str]] = set()
+    accepted_owners = concern_owners or {}
     for observation in observations:
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
             return f"unknown observation requirement {observation.requirement_id}"
         if observation.requirement_text != authoritative_text:
             return f"observation {observation.observation_id} does not quote its authoritative requirement text exactly"
+        if observation.owner_concern_id and observation.requirement_id not in accepted_owners.get(observation.owner_concern_id, set()):
+            return f"observation {observation.observation_id} concern identity " f"{observation.owner_concern_id!r} does not own {observation.requirement_id}"
         scope_anchor = observation.scope_anchor or observation.scope
         observation.scope_anchor = scope_anchor
         derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
@@ -605,6 +632,8 @@ def _bind_requirement_observations(
             return f"observation {observation.observation_id} resolves to a duplicate canonical boundary"
         admitted_identities.add(admitted_identity)
         if retained is not None:
+            if observation.owner_concern_id != retained.owner_concern_id:
+                return f"observation {observation.observation_id} does not preserve its retained correction owner"
             retained_anchor = retained.scope_anchor or retained.scope
             if scope_anchor != retained_anchor:
                 return f"observation {observation.observation_id} does not preserve its retained scope anchor"
@@ -2532,10 +2561,12 @@ def parse_adversarial_validation_response(
                     if not isinstance(item, dict):
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "requirement observation entries must be objects")
                     requirement_id = str(item.get("requirement_id", "")).strip()
+                    owner_concern_id = str(item.get("owner_concern_id", "")).strip()
                     requirement_text = str(item.get("requirement_text", "")).strip()
                     scope = str(item.get("scope", "")).strip()
                     scope_anchor = str(item.get("scope_anchor", "")).strip() or scope
                     scope_description = str(item.get("scope_description", "")).strip()
+                    expected_correction_outcome = str(item.get("expected_correction_outcome", "")).strip()
                     outcome = str(item.get("outcome", "")).strip().upper()
                     evidence = str(item.get("evidence", "")).strip()
                     evidence_source = str(item.get("evidence_source", "")).strip()
@@ -2572,11 +2603,13 @@ def parse_adversarial_validation_response(
                     requirement_observations.append(
                         RequirementObservation(
                             observation_id=observation_id,
+                            owner_concern_id=owner_concern_id,
                             requirement_id=requirement_id,
                             requirement_text=requirement_text,
                             scope=scope,
                             scope_anchor=scope_anchor,
                             scope_description=scope_description,
+                            expected_correction_outcome=expected_correction_outcome,
                             outcome=outcome,
                             evidence=evidence,
                             evidence_source=evidence_source,
@@ -5767,6 +5800,7 @@ def run_adversarial_validation(
         validation_snapshot=context.validation_snapshot,
         manifest_identity=context.requirement_manifest_identity,
         provenance=reviewer_provenance,
+        concern_owners=_observation_concern_owners(result, retained_observations),
     )
     if observation_admission_error is None:
         observations_prebound = True
@@ -5851,6 +5885,7 @@ def run_adversarial_validation(
                     validation_snapshot=context.validation_snapshot,
                     manifest_identity=context.requirement_manifest_identity,
                     provenance=reviewer_provenance,
+                    concern_owners=_observation_concern_owners(result, retained_observations),
                 )
                 if focused_bind_error is not None:
                     raise RuntimeError(focused_bind_error)
@@ -5926,6 +5961,7 @@ def run_adversarial_validation(
             validation_snapshot=context.validation_snapshot,
             manifest_identity=context.requirement_manifest_identity,
             provenance=reviewer_provenance,
+            concern_owners=_observation_concern_owners(result, retained_observations),
         )
     if observation_admission_error is not None:
         result.result = "ERROR"

@@ -11,7 +11,9 @@ Implements and validates GitHub Issue #2139 (Stage S5 of #2134):
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
@@ -24,8 +26,12 @@ from auto_coder.adversarial_validator import (
     RequirementCoverageEntry,
     SpecificationGap,
     TestOracleGap,
+    _bind_requirement_observations,
+    _observation_identity,
     assemble_adversarial_repair_prompt,
+    parse_adversarial_validation_response,
 )
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.bounded_repair_bundle import (
     BoundedBlockerHandoff,
     BundleDataAbsentError,
@@ -50,18 +56,44 @@ from auto_coder.canonical_pr_blocker_ledger import (
     EvidenceAvailability,
     QualifiedRequirement,
 )
+from auto_coder.pr_finding_reconciliation import (
+    HistoricalRootParseResult,
+    reconcile_pr_findings_before_publication,
+)
+from auto_coder.pr_processor import (
+    ReviewRepairRouteDecision,
+    ReviewRepairRouteDisposition,
+    _dispatch_confirmed_effective_correction,
+    _send_adversarial_validation_feedback_to_cloud_task,
+)
 from auto_coder.pr_repair import (
     ExistingPrRepairTarget,
     build_bounded_existing_pr_repair_prompt,
     build_existing_pr_repair_prompt,
 )
+from auto_coder.pr_review_resumption import replay_saved_nonpass_review
 from auto_coder.prompt_loader import get_prompt_template, render_prompt
+from auto_coder.reviewer_session_registry import RequirementObservation
+from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
+from tests.test_accepted_finding_bridge import REPO, Env, env  # noqa: F401
+from tests.test_effective_decision_pr_flow import (
+    SimulatedCrash,
+    _repair_to,
+    make_flow,
+    observation_progress_response,
+)
 
 
 @pytest.fixture
 def tmp_ledger(tmp_path: Path) -> CanonicalPRBlockerLedger:
     db_file = tmp_path / "blockers.db"
     return CanonicalPRBlockerLedger(db_path=db_file)
+
+
+@pytest.fixture
+def production_flow_env(env: Env) -> Env:  # noqa: F811
+    """Use the production-default ledger shared by all PR flow participants."""
+    return replace(env, ledger=CanonicalPRBlockerLedger())
 
 
 def _admit_test_blocker(
@@ -110,6 +142,784 @@ def _admit_test_blocker(
         if b.blocker_id == blocker_id:
             return b
     return snap.blockers[-1]
+
+
+def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger: CanonicalPRBlockerLedger):
+    blocker = _admit_test_blocker(
+        tmp_ledger,
+        concerns=("reservation", "restart", "publication"),
+        required_outcome="Add the missing production-boundary regression",
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+
+    def observation(concern_id: str, outcome: str, evidence: str) -> RequirementObservation:
+        return RequirementObservation(
+            observation_id=f"obs_{concern_id}",
+            owner_concern_id=concern_id,
+            requirement_id="#10/REQ-001",
+            requirement_text="Exercise every recovery boundary.",
+            scope=f"{concern_id} recovery",
+            scope_anchor=concern_id,
+            expected_correction_outcome=f"The {concern_id} recovery regression passes at the production boundary.",
+            outcome=outcome,
+            evidence=evidence,
+            remaining_question=f"The {concern_id} regression is still missing.",
+            assessment_head_sha="current-head",
+        )
+
+    bundle = build_repair_handoff_bundle(
+        snapshot,
+        "owner/repo",
+        10,
+        "feature",
+        "main",
+        "current-head",
+        "",
+        target_blocker_ids=(blocker.blocker_id,),
+        requirement_observations=(
+            observation("reservation", "VIOLATED", "No reservation/offer test exists."),
+            observation("restart", "VIOLATED", "No restart recovery test exists."),
+            observation("publication", "ESTABLISHED", "The production publication recovery test passes."),
+        ),
+    )
+
+    handoff = bundle.blockers[0]
+    assert [item.concern_id for item in handoff.outstanding_concerns] == ["obs_reservation", "obs_restart"]
+    assert [item.concern_id for item in handoff.addressed_concerns] == ["obs_publication"]
+    payload = render_bounded_repair_payload(bundle)
+    actionable = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
+    assert "reservation" in actionable and "restart" in actionable
+    assert "publication" not in actionable
+    assert "DO NOT REQUEST AGAIN" in payload
+
+    tmp_ledger.record_repair_bundle(bundle, payload)
+    restored = tmp_ledger.get_repair_bundle(bundle.bundle_id)
+    assert restored is not None
+    assert restored.blockers[0].outstanding_concerns == handoff.outstanding_concerns
+
+
+def test_uncertain_observation_does_not_become_a_repair_instruction(tmp_ledger: CanonicalPRBlockerLedger):
+    blocker = _admit_test_blocker(tmp_ledger, concerns=("only-verification",), head_sha="current-head")
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    uncertain = RequirementObservation(
+        observation_id="obs_only_verification",
+        requirement_id="#10/REQ-001",
+        scope="dashboard projection",
+        outcome="UNDECIDED",
+        remaining_question="Did the event reach the dashboard?",
+        assessment_head_sha="current-head",
+    )
+
+    with pytest.raises(BundleDataAbsentError, match="No currently demonstrated actionable concerns"):
+        build_repair_handoff_bundle(
+            snapshot,
+            "owner/repo",
+            10,
+            "feature",
+            "main",
+            "current-head",
+            "",
+            target_blocker_ids=(blocker.blocker_id,),
+            requirement_observations=(uncertain,),
+        )
+
+
+def test_boundary_description_cannot_substitute_for_expected_correction_outcome(tmp_ledger: CanonicalPRBlockerLedger):
+    blocker = _admit_test_blocker(tmp_ledger, concerns=("owned-recovery",), head_sha="current-head")
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    boundary_only = RequirementObservation(
+        observation_id="obs_boundary_only",
+        owner_concern_id="owned-recovery",
+        requirement_id="#10/REQ-001",
+        scope="post-publication recovery",
+        scope_description="recovery B",
+        expected_correction_outcome="recovery B",
+        outcome="VIOLATED",
+        evidence="Recovery B still fails.",
+        assessment_head_sha="current-head",
+    )
+
+    with pytest.raises(BundleDataAbsentError, match="No currently demonstrated actionable concerns"):
+        build_repair_handoff_bundle(
+            snapshot,
+            "owner/repo",
+            10,
+            "feature",
+            "main",
+            "current-head",
+            "",
+            target_blocker_ids=(blocker.blocker_id,),
+            requirement_observations=(boundary_only,),
+        )
+
+
+@pytest.mark.parametrize("outcome", ["VIOLATED", "ESTABLISHED"])
+def test_same_requirement_without_exact_concern_ownership_is_not_progress(tmp_ledger: CanonicalPRBlockerLedger, outcome: str):
+    blocker = _admit_test_blocker(
+        tmp_ledger,
+        concerns=("owned-recovery",),
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    unrelated = RequirementObservation(
+        observation_id="obs_unrelated_recovery",
+        owner_concern_id="different-concern-owner",
+        requirement_id="#10/REQ-001",
+        scope="similarly named recovery",
+        scope_anchor="different-concern-owner",
+        scope_description="Correct a different recovery",
+        outcome=outcome,
+        evidence="Evidence concerns a different behavior under the same requirement.",
+        assessment_head_sha="current-head",
+    )
+
+    with pytest.raises(BundleDataAbsentError, match="No currently demonstrated actionable concerns"):
+        build_repair_handoff_bundle(
+            snapshot,
+            "owner/repo",
+            10,
+            "feature",
+            "main",
+            "current-head",
+            "",
+            target_blocker_ids=(blocker.blocker_id,),
+            requirement_observations=(unrelated,),
+        )
+
+
+def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: CanonicalPRBlockerLedger):
+    stale_blocker = _admit_test_blocker(
+        tmp_ledger,
+        boundary="stale.py",
+        req_id="REQ-STALE",
+        concerns=("owned-finding-identity",),
+        head_sha="current-head",
+    )
+    current_blocker = _admit_test_blocker(
+        tmp_ledger,
+        boundary="current.py",
+        req_id="REQ-CURRENT",
+        concerns=("other-owned-finding",),
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    stale = RequirementObservation(
+        observation_id="obs_stale_normal_identity",
+        requirement_id="#10/REQ-STALE",
+        scope="stale concern",
+        outcome="VIOLATED",
+        evidence="Evidence belongs to an earlier reviewed head.",
+        assessment_head_sha="old-head",
+    )
+    current = RequirementObservation(
+        observation_id="obs_current_normal_identity",
+        owner_concern_id="other-owned-finding",
+        requirement_id="#10/REQ-CURRENT",
+        scope="current concern",
+        scope_anchor="other-owned-finding",
+        expected_correction_outcome="The current concern no longer reproduces at its production boundary.",
+        outcome="VIOLATED",
+        evidence="Current failure remains reproducible.",
+        assessment_head_sha="current-head",
+    )
+
+    bundle = build_repair_handoff_bundle(
+        snapshot,
+        "owner/repo",
+        10,
+        "feature",
+        "main",
+        "current-head",
+        "",
+        target_blocker_ids=(stale_blocker.blocker_id, current_blocker.blocker_id),
+        requirement_observations=(stale, current),
+    )
+
+    assert [item.blocker_id for item in bundle.blockers] == [current_blocker.blocker_id]
+    payload = render_bounded_repair_payload(bundle)
+    assert "obs_current_normal_identity" in payload
+    assert "owned-finding-identity" not in payload
+
+
+def test_exact_concern_owners_proceed_when_selected_blockers_share_requirement(
+    tmp_ledger: CanonicalPRBlockerLedger,
+):
+    first = _admit_test_blocker(
+        tmp_ledger,
+        boundary="first.py",
+        concerns=("first-correction",),
+        head_sha="current-head",
+    )
+    second = _admit_test_blocker(
+        tmp_ledger,
+        boundary="second.py",
+        concerns=("second-correction",),
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    observations = tuple(
+        RequirementObservation(
+            observation_id=f"obs_{identity}",
+            owner_concern_id=identity,
+            requirement_id="#10/REQ-001",
+            scope=f"{identity} scope",
+            scope_anchor=f"{identity} scope",
+            expected_correction_outcome=f"The {identity} correction passes its production-boundary regression.",
+            outcome="VIOLATED",
+            evidence=f"{identity} remains reproducible",
+            assessment_head_sha="current-head",
+        )
+        for identity in ("first-correction", "second-correction")
+    )
+
+    bundle = build_repair_handoff_bundle(
+        snapshot,
+        "owner/repo",
+        10,
+        "feature",
+        "main",
+        "current-head",
+        "",
+        target_blocker_ids=(first.blocker_id, second.blocker_id),
+        requirement_observations=observations,
+    )
+
+    assert [item.blocker_id for item in bundle.blockers] == [first.blocker_id, second.blocker_id]
+    assert [item.outstanding_concerns[0].concern_id for item in bundle.blockers] == [
+        "obs_first-correction",
+        "obs_second-correction",
+    ]
+
+
+def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledger: CanonicalPRBlockerLedger):
+    finding = AdversarialValidationFinding(
+        requirement_id="#10/REQ-001",
+        requirement_ids=["#10/REQ-001"],
+        finding_identity="compound-recovery-finding",
+        correction_identity="compound-recovery",
+        violated_requirement="Exercise every recovery boundary.",
+        reachability="ordinary review route",
+        required_behavior="Correct recovery A and recovery B",
+        actual_behavior="Recovery A passes while recovery B remains absent.",
+        evidence="Focused recovery inspection",
+        counterexample="Recovery B is not exercised.",
+        anchor_path="recovery.py",
+    )
+    reconciled = reconcile_pr_findings_before_publication(
+        tmp_ledger,
+        "https://api.github.com",
+        "owner/repo",
+        10,
+        10,
+        "current-head",
+        "base-head",
+        AdversarialValidationResult(result="NEEDS_FIX", findings=[finding]),
+        HistoricalRootParseResult(),
+        attempt_id="compound-review",
+    )
+    assert reconciled.snapshot is not None
+    blocker_id = reconciled.blocker_for_finding[0][1]
+    blocker = reconciled.snapshot.get_blocker(blocker_id)
+    assert blocker is not None
+    assert blocker.concern_ids == ("compound-recovery-finding",)
+    rooted = replace(
+        blocker,
+        aliases=(BlockerAlias("github_root_comment", "123", blocker.blocker_id),),
+    )
+    snapshot = replace(
+        reconciled.snapshot,
+        blockers=(rooted,),
+    )
+    parsed = parse_adversarial_validation_response(
+        json.dumps(
+            {
+                "result": "PASS",
+                "summary": "Recovery observations completed.",
+                "requirement_coverage": [{"requirement_id": "#10/REQ-001", "status": "VERIFIED", "evidence": "ordinary review"}],
+                "requirement_observations": [
+                    {
+                        "owner_concern_id": "compound-recovery-finding",
+                        "requirement_id": "#10/REQ-001",
+                        "requirement_text": "Exercise every recovery boundary.",
+                        "scope": f"{name} recovery",
+                        "scope_anchor": f"recovery-{name.lower()}",
+                        "scope_description": f"Current {name} recovery boundary",
+                        "expected_correction_outcome": f"The {name} recovery regression passes through the ordinary repair boundary.",
+                        "outcome": outcome,
+                        "evidence": evidence,
+                        "evidence_source": "ordinary production review",
+                        "remaining_question": f"{name} is still missing" if outcome == "VIOLATED" else "",
+                    }
+                    for name, outcome, evidence in (
+                        ("A", "ESTABLISHED", "recovery A passes"),
+                        ("B", "VIOLATED", "recovery B regression absent"),
+                    )
+                ],
+                "findings": [],
+                "test_oracle_gaps": [],
+                "evidence_recovery": [],
+                "decision_critical_evidence_gaps": [],
+                "specification_gaps": [],
+                "unexplained_changes": [],
+                "thread_dispositions": [],
+            }
+        )
+    )
+    assert parsed.result == "PASS"
+    observations = tuple(parsed.requirement_observations)
+    assert (
+        _bind_requirement_observations(
+            observations,
+            (IssueRequirement("#10/REQ-001", "Exercise every recovery boundary."),),
+            head_sha="current-head",
+            base_sha="base-head",
+            validation_snapshot="snapshot",
+            manifest_identity="",
+            provenance="ordinary-review",
+            concern_owners={"compound-recovery-finding": {"#10/REQ-001"}},
+        )
+        is None
+    )
+    ledger = MagicMock()
+    ledger.get_snapshot.return_value = snapshot
+    github = MagicMock()
+    github.get_pr_review_threads_strict.return_value = [
+        ReviewThread(
+            id="compound-thread",
+            is_resolved=False,
+            comments=[ReviewThreadComment(database_id=123, body="root feedback")],
+        )
+    ]
+    pr_data = {
+        "number": 10,
+        "head": {"ref": "feature", "sha": "current-head", "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main"},
+        "body": "Closes #10",
+    }
+    evidence = PullRequestRoutingMetadata(
+        "https://api.github.com",
+        "owner/repo",
+        10,
+        "open",
+        "Closes #10",
+        "owner/repo",
+        "feature",
+        "current-head",
+    )
+    route = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "local", evidence)
+    retained = SimpleNamespace(
+        head_sha="current-head",
+        handoff="PENDING",
+        blocker_ids=(),
+        pending_closure_source_identities=(),
+        pending_reconciliation_source_identities=(),
+        ordinary_correction=SimpleNamespace(restore=lambda: SimpleNamespace(requirement_observations=observations)),
+    )
+    decision_store = MagicMock()
+    decision_store.load.return_value = retained
+    record = SimpleNamespace(source_identity="accepted-finding", canonical_blocker_id=blocker.blocker_id)
+    application = SimpleNamespace(
+        projection=SimpleNamespace(records=(record,)),
+        decision=SimpleNamespace(corrections=(SimpleNamespace(source_identity="accepted-finding"),)),
+    )
+
+    with (
+        patch("auto_coder.pr_processor.CanonicalPRBlockerLedger", return_value=ledger),
+        patch("auto_coder.pr_processor._select_review_repair_route", return_value=route),
+        patch("auto_coder.pr_processor._revalidate_local_review_repair_route", return_value=route),
+        patch("auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None),
+        patch("auto_coder.pr_processor.get_linked_issues_context", return_value="#10/REQ-001"),
+        patch("auto_coder.local_review_repair.admit_local_repair_allowance", return_value=(object(), "")),
+        patch("auto_coder.local_review_repair.select_local_review_repair_candidates", return_value=("codex",)),
+        patch("auto_coder.pr_correction_job.offer_pr_correction_job", return_value=MagicMock(job_id="job-10")) as offer,
+        patch("auto_coder.pr_finding_reconciliation.ordinary_observation_owners", return_value=(blocker.blocker_id,)),
+        patch("auto_coder.pr_processor._resolved_ordinary_repair_roots", return_value=()),
+        patch("auto_coder.pr_processor._compose_actionable_feedback", return_value=(("root feedback",), (blocker.blocker_id,))),
+        patch("auto_coder.pr_processor.EffectiveDecisionStore", return_value=decision_store),
+        patch("auto_coder.pr_processor._record_handoff_state", return_value=("DISPATCHED", "")),
+    ):
+        first, first_facts = _dispatch_confirmed_effective_correction(
+            github,
+            "owner/repo",
+            pr_data,
+            "current-head",
+            "report",
+            parsed,
+            application,
+            AutomationConfig(),
+            (),
+        )
+
+        ports = SimpleNamespace(
+            outstanding_records=lambda _projection: (),
+            EffectiveDecisionStore=lambda _repo: SimpleNamespace(load=lambda _pr: retained),
+            _compose_actionable_feedback=lambda *_args: (("root feedback",), (blocker.blocker_id,)),
+            _send_adversarial_validation_feedback_to_cloud_task=_send_adversarial_validation_feedback_to_cloud_task,
+            _record_handoff_state=lambda *_args: None,
+            logger=MagicMock(),
+        )
+        resumed, revalidate = replay_saved_nonpass_review(
+            ports,
+            github,
+            "owner/repo",
+            pr_data,
+            "current-head",
+            "report",
+            None,
+            AutomationConfig(),
+        )
+
+    assert first.local_phase == "pending", list(first)
+    assert first_facts["handoff"] == "DISPATCHED"
+    assert resumed.local_phase == "pending" and not revalidate
+    assert offer.call_count == 2
+    delivered_prompts = [call.args[0].prompt for call in offer.call_args_list]
+    assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delivered_prompts)
+    assert all("DO NOT REQUEST AGAIN" in payload for payload in delivered_prompts)
+    assert all("The A recovery regression passes through the ordinary repair boundary." not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0] for payload in delivered_prompts)
+    assert all("The B recovery regression passes through the ordinary repair boundary." in payload for payload in delivered_prompts)
+    assert all("root feedback" not in payload for payload in delivered_prompts)
+    for payload in delivered_prompts:
+        assert payload.count("BOUNDED REPAIR HANDOFF BUNDLE:") == 1
+        assert "**Required Corrective Outcome:** Correct recovery A and recovery B" not in payload
+        requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("\n\n**", 1)[0]
+        addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
+        assert "The B recovery regression passes through the ordinary repair boundary." in requested
+        assert "The A recovery regression passes through the ordinary repair boundary." not in requested
+        assert "Current A recovery boundary" in addressed
+        assert "Non-instructional provenance (do not implement as whole scope)" in payload
+        assert "Correct recovery A and recovery B" not in requested
+    assert blocker.disposition is BlockerDisposition.OPEN
+
+
+@pytest.mark.parametrize("origin", ["local", "cloud"])
+def test_production_review_routes_and_resumes_observation_progress(
+    production_flow_env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+) -> None:
+    """REQ-005: traverse production review ingress, routing, and saved-review replay."""
+
+    observation_ids = {name: _observation_identity("#2401/REQ-001", f"recovery-{name.lower()}") for name in ("A", "B", "C", "D", "E")}
+
+    def assert_focused_payload(payload: str, *, uncertain: tuple[str, ...] = ("D", "E")) -> None:
+        requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
+        addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
+        assert "Recovery B preserves the persisted state after restart." in requested
+        assert "Recovery A remains passing through the published repair path." not in requested
+        assert "Recovery A now passes through the published repair path." in addressed
+        assert "Recovery B still loses the persisted state." in requested
+        assert observation_ids["B"] in requested
+        assert observation_ids["C"] in requested
+        assert observation_ids["A"] in addressed
+        for name in ("D", "E"):
+            assert observation_ids[name] not in requested
+            assert (observation_ids[name] in payload) is (name in uncertain)
+        assert ("UNRESOLVED OBSERVATION (NOT A CORRECTION INSTRUCTION)" in payload) is bool(uncertain)
+
+    def delivery_count(flow: Any) -> int:
+        return len(flow.local_executions if origin == "local" else flow.provider.followups)
+
+    pr_offset = 0 if origin == "local" else 10
+    all_outstanding = (
+        (
+            "A",
+            "VIOLATED",
+            "Recovery A still loses the published state.",
+            "Recovery A preserves the published state.",
+        ),
+        (
+            "B",
+            "VIOLATED",
+            "Recovery B still loses the persisted state.",
+            "Recovery B preserves the persisted state after restart.",
+        ),
+        (
+            "C",
+            "VIOLATED",
+            "Recovery C still loses the post-publication state.",
+            "Recovery C preserves state after publication.",
+        ),
+    )
+    current_progress = (
+        (
+            "A",
+            "ESTABLISHED",
+            "Recovery A now passes through the published repair path.",
+            "Recovery A remains passing through the published repair path.",
+        ),
+        all_outstanding[1],
+        all_outstanding[2],
+        (
+            "D",
+            "UNDECIDED",
+            "The unrelated dashboard verification has not completed.",
+            "Dashboard verification confirms the displayed state.",
+        ),
+        (
+            "E",
+            "UNDECIDED",
+            "The recovery publication record is not current-head evidence.",
+            "Recovery publication preserves the accepted state.",
+        ),
+    )
+    # D is an unrelated unanswered verification. E becomes stale after the
+    # local repair head advances; neither may become a correction instruction.
+    first_progress = (*all_outstanding, *current_progress[-2:]) if origin == "local" else current_progress
+    initial = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8120 + pr_offset,
+        origin,
+        saved_status=None,
+        auto_status=True,
+    )
+    initial.accept_finding()
+    initial_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr)
+    initial_owner = initial_snapshot.get_open_blockers()[0].concern_ids[0]
+    initial.model_responses = [
+        observation_progress_response(
+            initial.thread_id,
+            initial_owner,
+            first_progress,
+        )
+    ]
+
+    initial_actions = initial.run()
+
+    assert initial.model_calls == 1
+    assert delivery_count(initial) == 1, "\n".join(initial_actions)
+    if origin == "local":
+        assert all(
+            outcome in initial.handoff_text()
+            for outcome in (
+                "Recovery A preserves the published state.",
+                "Recovery B preserves the persisted state after restart.",
+                "Recovery C preserves state after publication.",
+            )
+        )
+        initial_requested = initial.handoff_text().split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("\n\n**", 1)[0]
+        assert observation_ids["D"] not in initial_requested
+        assert observation_ids["E"] not in initial_requested
+        assert observation_ids["D"] in initial.handoff_text()
+        assert observation_ids["E"] in initial.handoff_text()
+    else:
+        assert_focused_payload(initial.handoff_text())
+    initial_retained = initial.retained()
+    assert initial_retained is not None
+    assert initial_retained.status == "NEEDS_TESTS"
+    assert initial_retained.handoff == "DISPATCHED"
+    assert production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr).get_open_blockers()
+    if origin == "local":
+        _repair_to(initial, f"{origin}-partial-observation-progress")
+        initial.model_responses = [
+            observation_progress_response(
+                initial.thread_id,
+                initial_owner,
+                current_progress[:4],
+            )
+        ]
+        second_actions = initial.run()
+        assert initial.model_calls == 2
+        assert delivery_count(initial) == 2, "\n".join(second_actions)
+        assert_focused_payload(initial.handoff_text(), uncertain=("D",))
+        assert "Recovery C preserves state after publication." in initial.handoff_text()
+        sessions = production_flow_env.registry.sessions_for_pr(REPO, initial.pr)
+        stale_verifications = [observation for session in sessions for observation in session.requirement_observations if observation.observation_id == observation_ids["E"]]
+        assert stale_verifications
+        assert all(observation.observed_head_sha != initial.head for observation in stale_verifications)
+        assert all(observation.targeted_verification_status == "DEFERRED" for observation in stale_verifications)
+        narrowed_retained = initial.retained()
+        assert narrowed_retained is not None
+        assert narrowed_retained.status == "NEEDS_TESTS"
+        assert narrowed_retained.handoff == "DISPATCHED"
+        narrowed_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr)
+        assert [blocker.blocker_id for blocker in narrowed_snapshot.get_open_blockers()] == [initial_snapshot.get_open_blockers()[0].blocker_id]
+    initial.run()
+    assert initial.model_calls == (2 if origin == "local" else 1)
+    assert delivery_count(initial) == (2 if origin == "local" else 1)
+
+    resumed = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8121 + pr_offset,
+        origin,
+        saved_status=None,
+        auto_status=True,
+    )
+    resumed.accept_finding()
+    resumed_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, resumed.pr)
+    resumed_owner = resumed_snapshot.get_open_blockers()[0].concern_ids[0]
+    resumed.model_responses = [
+        observation_progress_response(
+            resumed.thread_id,
+            resumed_owner,
+            current_progress,
+        )
+    ]
+    if origin == "local":
+        # Cross the production decision/reservation path, then fail exactly at
+        # the durable correction-job offer.  Resume must use the saved review
+        # and its observation set rather than invoking the reviewer again.
+        real_offer = resumed._local_offer
+
+        def crash_before_offer(*_args: Any, **_kwargs: Any):
+            raise SimulatedCrash
+
+        resumed._local_offer = crash_before_offer
+        with pytest.raises(SimulatedCrash):
+            resumed.run()
+        resumed._local_offer = real_offer
+    else:
+        import auto_coder.pr_processor as processor
+
+        real_dispatch = processor._dispatch_effective_correction
+        interrupted: list[bool] = []
+
+        def crash_before_cloud_dispatch(*args: Any, **kwargs: Any):
+            if not interrupted:
+                interrupted.append(True)
+                raise SimulatedCrash
+            return real_dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(processor, "_dispatch_effective_correction", crash_before_cloud_dispatch)
+        with pytest.raises(SimulatedCrash):
+            resumed.run()
+    assert resumed.model_calls == 1
+    assert delivery_count(resumed) == 0
+    interrupted_retained = resumed.retained()
+    assert interrupted_retained is not None
+    assert interrupted_retained.handoff == "PENDING"
+
+    resumed.run()
+
+    assert resumed.model_calls == 1
+    assert delivery_count(resumed) == 1
+    assert_focused_payload(resumed.handoff_text())
+    resumed_retained = resumed.retained()
+    assert resumed_retained is not None
+    assert resumed_retained.status == "NEEDS_TESTS"
+    assert resumed_retained.handoff == "DISPATCHED"
+    resumed_open = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, resumed.pr).get_open_blockers()
+    assert [blocker.blocker_id for blocker in resumed_open] == [resumed_snapshot.get_open_blockers()[0].blocker_id]
+    resumed.run()
+    assert resumed.model_calls == 1
+    assert delivery_count(resumed) == 1
+
+
+def test_production_review_with_only_verified_observation_dispatches_no_repair(
+    production_flow_env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-005: verification-only progress cannot manufacture a corrective task."""
+    flow = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8140,
+        "local",
+        saved_status=None,
+        auto_status=True,
+    )
+    flow.accept_finding()
+    snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    owner = snapshot.get_open_blockers()[0].concern_ids[0]
+    flow.model_responses = [
+        observation_progress_response(
+            flow.thread_id,
+            owner,
+            (
+                (
+                    "A",
+                    "ESTABLISHED",
+                    "Recovery A now passes through the published repair path.",
+                    "Recovery A remains passing through the published repair path.",
+                ),
+            ),
+        )
+    ]
+
+    actions = flow.run()
+
+    assert flow.model_calls == 1
+    assert flow.local_executions == []
+    assert any("No currently demonstrated actionable concerns are available for repair" in action for action in actions)
+    retained = flow.retained()
+    assert retained is not None
+    assert retained.status != "PASS"
+    assert retained.handoff != "DISPATCHED"
+    open_blockers = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr).get_open_blockers()
+    assert [blocker.blocker_id for blocker in open_blockers] == [snapshot.get_open_blockers()[0].blocker_id]
+
+
+@pytest.mark.parametrize("origin", ["local", "cloud"])
+def test_production_review_with_outstanding_verification_only_dispatches_no_repair(
+    production_flow_env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+) -> None:
+    """REQ-005: unresolved verification is retained, not delivered as a repair."""
+    flow = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8141 if origin == "local" else 8142,
+        origin,
+        saved_status=None,
+        auto_status=True,
+    )
+    flow.accept_finding()
+    snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    blocker = snapshot.get_open_blockers()[0]
+    owner = blocker.concern_ids[0]
+    observation_id = _observation_identity("#2401/REQ-001", "recovery-d")
+    flow.model_responses = [
+        observation_progress_response(
+            flow.thread_id,
+            owner,
+            (
+                (
+                    "D",
+                    "UNDECIDED",
+                    "The review has not established whether recovery D preserves state.",
+                    "Recovery D preserves state after restart.",
+                ),
+            ),
+        )
+    ]
+
+    def assert_verification_only_state() -> None:
+        assert flow.local_executions == []
+        assert flow.provider.followups == []
+        retained = flow.retained()
+        assert retained is not None
+        assert retained.status != "PASS"
+        assert retained.handoff != "DISPATCHED"
+        sessions = production_flow_env.registry.sessions_for_pr(REPO, flow.pr)
+        observations = [observation for session in sessions for observation in session.requirement_observations if observation.observed_head_sha == flow.head]
+        assert [observation.observation_id for observation in observations] == [observation_id]
+        observation = observations[0]
+        assert observation.owner_concern_id == owner
+        assert observation.requirement_id == "#2401/REQ-001"
+        assert observation.outcome == "UNDECIDED"
+        assert observation.remaining_question == "What current evidence establishes recovery D?"
+        open_blockers = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr).get_open_blockers()
+        assert [entry.blocker_id for entry in open_blockers] == [blocker.blocker_id]
+        assert not flow.thread_resolved
+        flow.merge.assert_not_called()
+
+    actions = flow.run()
+
+    assert flow.model_calls == 1
+    assert any("No currently demonstrated actionable concerns are available for repair" in action for action in actions)
+    assert_verification_only_state()
+
+    # Resume the retained non-passing decision without allowing a new review to
+    # manufacture another correction or discard the unanswered observation.
+    flow.model_responses = []
+    replay_actions = flow.run()
+    assert flow.model_calls == 1
+    assert any("No currently demonstrated actionable concerns are available for repair" in action for action in replay_actions), replay_actions
+    assert_verification_only_state()
 
 
 # ---------------------------------------------------------------------------

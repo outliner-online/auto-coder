@@ -139,6 +139,59 @@ def ordinary_response(thread_id: str, status: str = "STILL_VALID", *, result: st
     )
 
 
+def observation_progress_response(
+    thread_id: str,
+    owner_concern_id: str,
+    progress: tuple[tuple[str, str, str, str], ...] | None = None,
+) -> str:
+    """Ordinary-review output with one completed and one outstanding owned concern."""
+    from tests.test_adversarial_validator import _demonstrated_finding_with_anchor
+
+    payload = json.loads(ordinary_response(thread_id))
+    current_finding = _demonstrated_finding_with_anchor(40)
+    current_finding.update(
+        requirement_id="#2401/REQ-001",
+        finding_identity=owner_concern_id,
+        correction_identity=owner_concern_id,
+        violated_requirement="Preserve accepted findings.",
+    )
+    payload["result"] = "NEEDS_FIX"
+    payload["findings"] = [current_finding]
+    payload["requirement_observations"] = [
+        {
+            "owner_concern_id": owner_concern_id,
+            "requirement_id": "#2401/REQ-001",
+            "requirement_text": "Preserve accepted findings.",
+            "scope": f"recovery {name}",
+            "scope_anchor": f"recovery-{name.lower()}",
+            "scope_description": f"Current recovery {name} boundary",
+            "expected_correction_outcome": outcome,
+            "outcome": status,
+            "evidence": evidence,
+            "evidence_source": "ordinary production review",
+            "remaining_question": (f"What current evidence establishes recovery {name}?" if status not in {"ESTABLISHED", "VIOLATED"} else ""),
+        }
+        for name, status, evidence, outcome in (
+            progress
+            or (
+                (
+                    "A",
+                    "ESTABLISHED",
+                    "Recovery A now passes through the published repair path.",
+                    "Recovery A remains passing through the published repair path.",
+                ),
+                (
+                    "B",
+                    "VIOLATED",
+                    "Recovery B still loses the persisted state.",
+                    "Recovery B preserves the persisted state after restart.",
+                ),
+            )
+        )
+    ]
+    return json.dumps(payload)
+
+
 @dataclass
 class Flow:
     """One PR whose accepted Strong finding is published and unresolved."""
