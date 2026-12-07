@@ -8250,16 +8250,17 @@ def _coordinate_pr_review(
                         # after a later authoritative read confirms settlement.
                         return actions
 
-                    if retained_reuse is None and not reuse_assessment.recovery_key and unfinished_closure_outcomes and val_result.is_pass:
+                    if retained_reuse is None and unfinished_closure_outcomes and val_result.is_pass:
                         # A fresh PR-level PASS cannot be published when any
                         # required per-thread disposition is missing, rejected,
                         # or otherwise cannot be matched to the current PR.
                         # Publication is irreversible; the merge-only guard
-                        # below is therefore too late for this case.  Retained
-                        # legacy closure records deliberately continue through
-                        # their established one-shot binding-recovery lifecycle;
-                        # withholding publication must not discard or bypass
-                        # that already-admitted recovery input.
+                        # below is therefore too late for this case.  A spent
+                        # recovery key authorizes one bounded reassessment, not
+                        # publication of an assessment that still omitted or
+                        # rejected required thread settlement.  Withholding the
+                        # result preserves that recovery bookkeeping and its
+                        # prior bindings for the next authoritative readback.
                         reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
                         reported_thread_ids = {item.thread_id for item in val_result.thread_dispositions}
                         missing_thread_ids = tuple(outcome.thread_id for outcome in unfinished_closure_outcomes if outcome.thread_id and outcome.thread_id not in reported_thread_ids)
