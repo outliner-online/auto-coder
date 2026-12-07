@@ -1516,6 +1516,45 @@ pr:
     resolved thread is not decisive evidence. Keep a valid current OPEN gap
     actionable. Preserve independently demonstrated findings and other blockers.
 
+  adversarial_validation_observation_completion: |-
+    Perform one bounded verification pass for the controller-selected unfinished
+    requirement observations. This is not a new whole-PR review and it cannot
+    authorize a PR verdict, merge, thread disposition, finding, or correction.
+
+    Repository/PR: $repo_name#$pr_number
+    Current head: $head_sha
+    Current base: $base_sha
+    Validation snapshot: $validation_snapshot
+    Requirement manifest identity: $requirement_manifest_identity
+    Current Issue Requirement manifest:
+    $requirement_manifest
+
+    Selected observation work (the complete allowed scope):
+    $selected_observations
+
+    Current changed tests: $changed_tests
+    Current changed files: $changed_files
+    Current authoritative CI execution evidence: $ci_execution_evidence
+
+    For every selected item, investigate only its exact remaining question at
+    its named target. Preserve its observation_id, qualified requirement_id,
+    exact requirement_text, canonical scope, scope_anchor, and any already
+    supported evidence. A shared check may inform several selected items, but
+    report a conclusion separately only where that check establishes the named
+    behavior. Do not return unselected observations or repeat equivalent work
+    already described in an item's evidence and limiting condition.
+
+    Return the complete adversarial JSON schema with `requirement_observations`
+    containing only selected items for which this pass produced a semantic
+    result. Use ESTABLISHED or VIOLATED only for supported outcomes. Otherwise
+    retain PARTIAL, UNINSPECTED, or UNDECIDED, preserve successful partial
+    evidence, state the exact next verification step when one remains available,
+    and state the specific exhausted limit, missing evidence, unavailable
+    capability, refusal, or timeout when no eligible method remains. A verifier
+    failure is not evidence that product behavior is absent. Keep findings,
+    test_oracle_gaps, thread_dispositions, and dynamic requests empty; the
+    controller preserves the native whole-PR result independently.
+
   adversarial_validation_followup: |-
     You are an expert adversarial software correctness reviewer.
     You previously evaluated PR #$pr_number in $repo_name and requested a focused dynamic check: '$check_target'.
