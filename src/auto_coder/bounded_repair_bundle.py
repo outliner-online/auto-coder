@@ -318,10 +318,35 @@ def build_repair_handoff_bundle(
             outcomes = {item.outcome for item in observations}
             if outcomes == {"VIOLATED"}:
                 latest = observations[-1]
-                outstanding.append(ConcernHandoff(concern_id, latest.requirement_id, latest.remaining_question or latest.scope, latest.evidence, b.required_correction_outcome))
+                # The blocker's immutable outcome can cover several concerns.  It
+                # is provenance, not a safe substitute for the correction that
+                # this particular observation establishes.  The accepted
+                # observation's scoped description is the narrowest controller-
+                # owned statement of that outcome.
+                expected_outcome = latest.scope_description or latest.scope
+                if expected_outcome:
+                    outstanding.append(
+                        ConcernHandoff(
+                            concern_id,
+                            latest.requirement_id,
+                            latest.remaining_question or latest.scope,
+                            latest.evidence,
+                            expected_outcome,
+                        )
+                    )
+                else:
+                    uncertain.append(concern_id)
             elif outcomes == {"ESTABLISHED"}:
                 latest = observations[-1]
-                addressed.append(ConcernHandoff(concern_id, latest.requirement_id, latest.scope, latest.evidence, b.required_correction_outcome))
+                addressed.append(
+                    ConcernHandoff(
+                        concern_id,
+                        latest.requirement_id,
+                        latest.scope,
+                        latest.evidence,
+                        latest.scope_description or latest.scope,
+                    )
+                )
             elif observations:
                 uncertain.append(concern_id)
 
@@ -548,10 +573,17 @@ def render_bounded_repair_payload(bundle: RepairHandoffBundle) -> str:
         b_lines.append(f"- **Authoritative Boundary:** `{b.authoritative_boundary}`")
         req_refs = ", ".join(f"Issue #{qr.issue_number} `{qr.requirement_id}`" for qr in b.qualified_requirements)
         b_lines.append(f"- **Qualified Requirements:** {req_refs}")
-        b_lines.append(f"- **Original Accepted Scope:** {b.original_correction_scope}")
-        b_lines.append(f"- **Owned Concern IDs:** {', '.join(f'`{cid}`' for cid in b.owned_concern_ids)}")
-        b_lines.append(f"- **Required Corrective Outcome:** {b.required_corrective_outcome}")
-        b_lines.append(f"- **Production-Boundary Oracle Info:** {b.production_boundary_oracle}")
+        if b.outstanding_concerns:
+            b_lines.append("- **Non-instructional provenance (do not implement as whole scope):**")
+            b_lines.append(f"  - Original Accepted Scope: {b.original_correction_scope}")
+            b_lines.append(f"  - Owned Concern IDs: {', '.join(f'`{cid}`' for cid in b.owned_concern_ids)}")
+            b_lines.append(f"  - Original Corrective Outcome: {b.required_corrective_outcome}")
+            b_lines.append(f"  - Production-Boundary Oracle Info: {b.production_boundary_oracle}")
+        else:
+            b_lines.append(f"- **Original Accepted Scope:** {b.original_correction_scope}")
+            b_lines.append(f"- **Owned Concern IDs:** {', '.join(f'`{cid}`' for cid in b.owned_concern_ids)}")
+            b_lines.append(f"- **Required Corrective Outcome:** {b.required_corrective_outcome}")
+            b_lines.append(f"- **Production-Boundary Oracle Info:** {b.production_boundary_oracle}")
 
         if b.outstanding_concerns:
             b_lines.append("\n**CURRENT OUTSTANDING CORRECTIONS:**")
@@ -562,7 +594,7 @@ def render_bounded_repair_payload(bundle: RepairHandoffBundle) -> str:
         if b.addressed_concerns:
             b_lines.append("\n**INDEPENDENTLY ADDRESSED (CONTEXT ONLY — DO NOT REQUEST AGAIN):**")
             for concern in b.addressed_concerns:
-                b_lines.append(f"- `{concern.concern_id}`: {concern.observable_state} Evidence: {concern.evidence}")
+                b_lines.append(f"- `{concern.concern_id}`: {concern.observable_state} " f"Prior expected outcome: {concern.expected_outcome}. Evidence: {concern.evidence}")
         if b.uncertain_concern_ids:
             b_lines.append("\n**UNRESOLVED OBSERVATION (NOT A CORRECTION INSTRUCTION):** " + ", ".join(f"`{item}`" for item in b.uncertain_concern_ids))
 

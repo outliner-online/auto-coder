@@ -258,6 +258,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     blocker = _admit_test_blocker(
         tmp_ledger,
         concerns=("admitted-finding-identity",),
+        required_outcome="Correct recovery A and recovery B",
         head_sha="current-head",
     )
     rooted = replace(
@@ -274,15 +275,15 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
             requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{name} recovery",
+            scope_description=f"Correct only {name} recovery",
             outcome=outcome,
             evidence=evidence,
             remaining_question=f"{name} is still missing" if outcome == "VIOLATED" else "",
             assessment_head_sha="current-head",
         )
         for name, outcome, evidence in (
-            ("reservation", "VIOLATED", "reservation regression absent"),
-            ("restart", "VIOLATED", "restart regression absent"),
-            ("publication", "ESTABLISHED", "publication recovery passes"),
+            ("A", "ESTABLISHED", "recovery A passes"),
+            ("B", "VIOLATED", "recovery B regression absent"),
         )
     )
     assert (
@@ -367,8 +368,17 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     assert resumed == ["delivered"] and not revalidate
     assert len(delegated) == 2
     assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delegated)
-    assert all(observations[2].observation_id in payload and "DO NOT REQUEST AGAIN" in payload for payload in delegated)
+    assert all("DO NOT REQUEST AGAIN" in payload for payload in delegated)
     assert all("admitted-finding-identity" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1] for payload in delegated)
+    for payload in delegated:
+        requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
+        addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
+        assert "Correct only B recovery" in requested
+        assert "Correct only A recovery" not in requested
+        assert "Correct only A recovery" in addressed
+        assert "Non-instructional provenance (do not implement as whole scope)" in payload
+        assert payload.count("Correct recovery A and recovery B") == 1
+        assert "Correct recovery A and recovery B" not in requested
 
 
 # ---------------------------------------------------------------------------

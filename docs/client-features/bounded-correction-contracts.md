@@ -73,7 +73,9 @@ For an admitted ordinary review on the current target, a bounded handoff preserv
 observation's own identity and associates it only when the selected canonical scope has one
 blocker owner for its qualified requirement. The original finding concern remains immutable
 provenance rather than being treated as an observation ID. Demonstrated violations are rendered
-as the current requested corrections, while
+as the current requested corrections using that observation's scoped expected outcome. The
+blocker's original compound scope and outcome remain explicitly non-instructional provenance and
+are never substituted for a narrower observation outcome, while
 independently established concerns are retained as completed context and are explicitly not
 requested again. Contradictory, stale, partial, or otherwise undecided observations do not
 silently remove an owner and do not become guessed correction instructions. If scoped evidence
