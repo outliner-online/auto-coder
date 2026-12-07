@@ -1,9 +1,14 @@
 import json
+from unittest.mock import MagicMock, patch
 
 from auto_coder.adversarial_validator import (
+    AdversarialValidationContext,
+    IssueRequirement,
     _unfinished_observation_targets,
     _validate_targeted_observation_results,
+    run_adversarial_validation,
 )
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.reviewer_session_registry import RequirementObservation
 
 
@@ -23,13 +28,27 @@ def observation(requirement: str, identity: str, *, outcome: str = "UNINSPECTED"
 
 def test_selection_skips_terminal_and_equivalent_attempts_without_starving_later_work():
     already_tried = observation("#3040/REQ-001", "obs_00000000000000000001", evidence="same source evidence")
+    already_tried.targeted_verification_status = "DEFERRED"
     retained = [observation("#3040/REQ-001", "obs_00000000000000000001", evidence="same source evidence")]
+    retained[0].targeted_verification_status = "DEFERRED"
     complete = observation("#3040/REQ-002", "obs_00000000000000000002", outcome="ESTABLISHED", evidence="passing production-boundary check")
     unexamined = observation("#3040/REQ-003", "obs_00000000000000000003")
 
     selected = _unfinished_observation_targets([already_tried, complete, unexamined], retained)
 
     assert [(item.requirement_id, item.observation_id) for item in selected] == [("#3040/REQ-003", "obs_00000000000000000003")]
+
+
+def test_retained_but_undispatched_ninth_observation_remains_eligible():
+    retained = [observation(f"#3040/REQ-{index:03d}", f"obs_{index:020d}") for index in range(1, 10)]
+    for entry in retained[:8]:
+        entry.targeted_verification_status = "DEFERRED"
+        entry.targeted_verification_detail = "first bounded batch did not finish"
+        entry.targeted_verification_next_step = "use independent evidence"
+
+    selected = _unfinished_observation_targets([retained[-1]], retained)
+
+    assert selected == [retained[-1]]
 
 
 def test_targeted_results_are_confined_to_selected_requirement_boundary():
@@ -43,6 +62,8 @@ def test_targeted_results_are_confined_to_selected_requirement_boundary():
     changed_scope = observation("#3040/REQ-001", "obs_00000000000000000001", outcome="ESTABLISHED", evidence="focused execution passed")
     changed_scope.scope = "a different production boundary"
     assert _validate_targeted_observation_results([selected], [changed_scope]) == "targeted result changed the selected boundary for obs_00000000000000000001"
+
+    assert _validate_targeted_observation_results([selected], [selected]) == "targeted result left unfinished observation obs_00000000000000000001 without a deferred or exhausted disposition"
 
 
 def test_parser_distinguishes_deferred_and_exhausted_targeted_verification():
@@ -84,3 +105,60 @@ def test_parser_distinguishes_deferred_and_exhausted_targeted_verification():
     payload["requirement_observations"][0]["targeted_verification_status"] = "EXHAUSTED"
     exhausted_with_next_step = parse_adversarial_validation_response(json.dumps(payload))
     assert exhausted_with_next_step.result == "ERROR"
+
+
+def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_path):
+    requirement = IssueRequirement("#3040/REQ-001", "Observe every authoritative requirement boundary.")
+    context = AdversarialValidationContext(
+        repo_name="owner/repo",
+        pr_number=3040,
+        pr_title="Observe omitted requirements",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3040 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    empty_pass = json.dumps(
+        {
+            "result": "PASS",
+            "summary": "coverage claimed complete",
+            "requirement_coverage": [{"requirement_id": requirement.requirement_id, "status": "VERIFIED", "evidence": "aggregate inspection"}],
+            "requirement_observations": [],
+            "findings": [],
+            "test_oracle_gaps": [],
+            "evidence_recovery": [],
+            "decision_critical_evidence_gaps": [],
+            "specification_gaps": [],
+            "unexplained_changes": [],
+            "thread_dispositions": [],
+        }
+    )
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
+    manager._last_session_id = "session-a"
+    manager.continue_session.return_value = empty_pass
+
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=empty_pass),
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
+    ):
+        result = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3040, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=manager,
+        )
+
+    assert result.result == "INCONCLUSIVE"
+    assert result.requirement_coverage[0].status == "UNVERIFIED"
+    assert len(result.requirement_observations) == 1
+    outstanding = result.requirement_observations[0]
+    assert outstanding.requirement_id == requirement.requirement_id
+    assert outstanding.outcome == "UNINSPECTED"
+    assert outstanding.targeted_verification_status == "DEFERRED"
+    assert "no semantic result" in outstanding.targeted_verification_detail
+    assert outstanding.targeted_verification_next_step

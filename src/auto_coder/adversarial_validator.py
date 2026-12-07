@@ -693,7 +693,7 @@ def _unfinished_observation_targets(
     terminal = {"ESTABLISHED", "VIOLATED"}
     attempted: set[tuple[str, str, str, str]] = set()
     for entry in retained_observations:
-        if entry.outcome in terminal:
+        if entry.outcome in terminal or not entry.targeted_verification_status:
             continue
         attempted.add(
             (
@@ -718,6 +718,34 @@ def _unfinished_observation_targets(
     return selected
 
 
+def _add_absent_requirement_observations(
+    result: AdversarialValidationResult,
+    requirements: Sequence[IssueRequirement],
+) -> None:
+    """Represent authoritative requirements omitted by the reviewer as open work."""
+    represented = {entry.requirement_id for entry in result.requirement_observations}
+    coverage = {entry.requirement_id: entry for entry in result.requirement_coverage}
+    for requirement in requirements:
+        if requirement.requirement_id in represented:
+            continue
+        coverage_entry = coverage.get(requirement.requirement_id)
+        scope = f"Authoritative requirement boundary for {requirement.requirement_id}"
+        result.requirement_observations.append(
+            RequirementObservation(
+                observation_id=_observation_identity(requirement.requirement_id, scope),
+                requirement_id=requirement.requirement_id,
+                requirement_text=requirement.text,
+                scope=scope,
+                scope_anchor=scope,
+                outcome="UNINSPECTED",
+                evidence=coverage_entry.evidence if coverage_entry is not None else "",
+                evidence_source="ordinary requirement coverage" if coverage_entry is not None else "",
+                remaining_question=f"What current evidence establishes the required behavior: {requirement.text}",
+                limiting_condition="The admitted ordinary response omitted an observation for this authoritative requirement.",
+            )
+        )
+
+
 def _validate_targeted_observation_results(
     selected: Sequence[RequirementObservation],
     returned: Sequence[RequirementObservation],
@@ -735,7 +763,23 @@ def _validate_targeted_observation_results(
         seen.add(identity)
         if entry.requirement_text != original.requirement_text or entry.scope != original.scope or (entry.scope_anchor or entry.scope) != (original.scope_anchor or original.scope):
             return f"targeted result changed the selected boundary for {entry.observation_id}"
+        if entry.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"} and not entry.targeted_verification_status:
+            return f"targeted result left unfinished observation {entry.observation_id} without a deferred or exhausted disposition"
     return None
+
+
+def _record_omitted_targeted_results(
+    selected: Sequence[RequirementObservation],
+    returned: Sequence[RequirementObservation],
+) -> None:
+    """Give every dispatched observation a truthful non-semantic disposition."""
+    returned_ids = {(entry.requirement_id, entry.observation_id) for entry in returned}
+    for entry in selected:
+        if (entry.requirement_id, entry.observation_id) in returned_ids:
+            continue
+        entry.targeted_verification_status = "DEFERRED"
+        entry.targeted_verification_detail = "The focused reviewer returned no semantic result for this selected observation."
+        entry.targeted_verification_next_step = "Retry the exact remaining question with an eligible independent method or materially new evidence."
 
 
 def _conflicting_current_observation_requirements(
@@ -5605,6 +5649,7 @@ def run_adversarial_validation(
     # paths: it consumes their accepted semantic record and never starts those
     # operations a second time.
     observations_prebound = False
+    _add_absent_requirement_observations(result, context.issue_requirements)
     observation_admission_error = _bind_requirement_observations(
         result.requirement_observations,
         context.issue_requirements,
@@ -5668,6 +5713,7 @@ def run_adversarial_validation(
                     focused_error = "focused observation completion attempted to create whole-PR effects"
                 if focused_error is not None:
                     raise RuntimeError(focused_error)
+                _record_omitted_targeted_results(selected_observations, focused.requirement_observations)
                 focused_bind_error = _bind_requirement_observations(
                     focused.requirement_observations,
                     context.issue_requirements,
@@ -5779,6 +5825,34 @@ def run_adversarial_validation(
             if result.result != "NEEDS_FIX":
                 result.diagnostic_category = "conflicting_current_requirement_observations"
                 result.diagnostic_reason = f"Opposing ESTABLISHED and VIOLATED observations describe the same current boundary for: {conflicting_ids}"
+        current_target = (
+            head_sha,
+            projection_target.base_sha,
+            context.validation_snapshot,
+            context.requirement_manifest_identity,
+        )
+        unfinished_requirement_ids = {
+            observation.requirement_id
+            for observation in result.requirement_observations
+            if observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
+            and (
+                observation.assessment_head_sha,
+                observation.assessment_base_sha,
+                observation.assessment_validation_snapshot,
+                observation.assessment_requirement_manifest_identity,
+            )
+            == current_target
+        }
+        if unfinished_requirement_ids:
+            for coverage in result.requirement_coverage:
+                if coverage.requirement_id in unfinished_requirement_ids and coverage.status == "VERIFIED":
+                    coverage.status = "UNVERIFIED"
+                    coverage.evidence = f"Accepted observation work remains unfinished. Prior claim: {coverage.evidence}"
+            if result.result == "PASS":
+                result.result = "INCONCLUSIVE"
+            if result.result not in {"NEEDS_FIX", "NEEDS_TESTS"}:
+                result.diagnostic_category = "unfinished_requirement_observations"
+                result.diagnostic_reason = "Accepted current-target observations remain unfinished for: " + ", ".join(sorted(unfinished_requirement_ids))
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
