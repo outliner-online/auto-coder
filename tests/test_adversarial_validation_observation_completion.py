@@ -463,7 +463,7 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
             backend_manager=manager,
         )
 
-    expected_result = "NEEDS_FIX" if focused_outcome == "VIOLATED" else "PASS" if focused_outcome == "ESTABLISHED" else "INCONCLUSIVE"
+    expected_result = "ERROR" if focused_outcome == "VIOLATED" else "PASS" if focused_outcome == "ESTABLISHED" else "INCONCLUSIVE"
     expected_coverage = "VIOLATED" if focused_outcome == "VIOLATED" else "VERIFIED" if focused_outcome == "ESTABLISHED" else "UNVERIFIED"
     assert result.result == expected_result
     assert result.requirement_coverage[0].status == expected_coverage
@@ -474,6 +474,9 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
         assert "publication recovery already passed" in result.requirement_observations[0].evidence
         assert "production pass boundary completed successfully" in result.requirement_observations[0].evidence
         assert result.requirement_observations[0].evidence_source == "existing production execution; focused production execution"
+        if focused_outcome == "VIOLATED":
+            assert result.findings == []
+            assert result.diagnostic_category == "violated_requirement_without_finding"
     else:
         assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
         assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail

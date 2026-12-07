@@ -5968,10 +5968,11 @@ def run_adversarial_validation(
                 if coverage.requirement_id in violated_requirement_ids:
                     coverage.status = "VIOLATED"
                     coverage.evidence = "Accepted focused observation demonstrates a violation. " + coverage.evidence
-            result.result = "NEEDS_FIX"
-            if result.diagnostic_category is None:
-                result.diagnostic_category = "violated_requirement_observation"
-                result.diagnostic_reason = "Accepted current-target observations demonstrate violations for: " + ", ".join(sorted(violated_requirement_ids))
+            # Focused verification supplies evidence, not an independent
+            # correction authority. Re-enter the ordinary whole-PR gate so a
+            # negative observation cannot synthesize NEEDS_FIX without the
+            # concrete finding and correction binding that verdict requires.
+            result = _apply_coverage_and_verdict_precedence(result, context)
         current_target = (
             head_sha,
             projection_target.base_sha,
