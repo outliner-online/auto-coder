@@ -873,7 +873,7 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
             session_registry=ReviewerSessionRegistry(path),
         )
     prompt = final_invoke.call_args.args[0]
-    assert final.result == "INCONCLUSIVE"
+    assert final.result == "PASS"
     assert retained_id in prompt
     assert sibling_id in prompt
     assert "publication restart passed" in prompt
@@ -1045,7 +1045,7 @@ def test_ordinary_review_binds_fresh_execution_with_repeated_source_to_current_i
             session_registry=ReviewerSessionRegistry(path),
         )
     prompt = final_invoke.call_args.args[0]
-    assert final.result == "INCONCLUSIVE"
+    assert final.result == "PASS"
     assert "execution on head A passed" in prompt
     assert "a fresh execution on head B passed" in prompt
     assert '"observed_head_sha": "head-a"' in prompt
@@ -1315,7 +1315,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
         )
 
     prompt = final_invoke.call_args.args[0]
-    assert final.result == "INCONCLUSIVE"
+    assert final.result == "PASS"
     assert "publication restart passed" in prompt
     assert "the publication restart succeeded" not in prompt
     assert "test_publication_restart@head-a" in prompt

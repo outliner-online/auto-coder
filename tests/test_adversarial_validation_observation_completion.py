@@ -199,8 +199,70 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
     assert outstanding.requirement_id == requirement.requirement_id
     assert outstanding.outcome == "UNINSPECTED"
     assert outstanding.targeted_verification_status == "DEFERRED"
-    assert "no semantic result" in outstanding.targeted_verification_detail
+    assert "non-passing decision" in outstanding.targeted_verification_detail
     assert outstanding.targeted_verification_next_step
     explicit_open = next(item for item in result.requirement_observations if item.requirement_id == open_requirement.requirement_id)
     assert explicit_open.targeted_verification_status == "DEFERRED"
     assert next(item for item in result.requirement_coverage if item.requirement_id == open_requirement.requirement_id).status == "UNVERIFIED"
+    manager.continue_session.assert_not_called()
+
+
+def test_explicit_open_observation_prevents_pass_after_empty_focused_result():
+    requirement = IssueRequirement("#3040/REQ-005", "Keep unfinished observations non-passing.")
+    context = AdversarialValidationContext(
+        repo_name="owner/repo",
+        pr_number=3040,
+        pr_title="Keep open observations non-passing",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3040 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    payload = {
+        "result": "PASS",
+        "summary": "whole-requirement coverage claimed complete",
+        "requirement_coverage": [{"requirement_id": requirement.requirement_id, "status": "VERIFIED", "evidence": "aggregate inspection"}],
+        "requirement_observations": [
+            {
+                "observation_id": _observation_identity(requirement.requirement_id, "production pass boundary"),
+                "requirement_id": requirement.requirement_id,
+                "requirement_text": requirement.text,
+                "scope": "production pass boundary",
+                "scope_anchor": "production pass boundary",
+                "outcome": "UNINSPECTED",
+                "remaining_question": "Does unfinished work prevent PASS?",
+            }
+        ],
+        "findings": [],
+        "test_oracle_gaps": [],
+        "evidence_recovery": [],
+        "decision_critical_evidence_gaps": [],
+        "specification_gaps": [],
+        "unexplained_changes": [],
+        "thread_dispositions": [],
+    }
+    focused = {**payload, "summary": "focused transport returned no semantic result", "requirement_observations": []}
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
+    manager._last_session_id = "session-a"
+    manager.continue_session.return_value = json.dumps(focused)
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(payload)),
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
+    ):
+        result = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3040, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=manager,
+        )
+
+    assert result.result == "INCONCLUSIVE"
+    assert result.requirement_coverage[0].status == "UNVERIFIED"
+    assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
+    assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail
+    manager.continue_session.assert_called_once()

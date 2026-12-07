@@ -5670,7 +5670,22 @@ def run_adversarial_validation(
     if observation_admission_error is None:
         observations_prebound = True
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
-        if selected_observations and not verification_terminal and not result.is_exhausted and result.result != "ERROR":
+        observation_session_id = getattr(backend_manager, "_last_session_id", None)
+        observation_retained_local = bool(isinstance(observation_session_id, str) and observation_session_id and used_type.lower() not in CLOUD_BACKEND_TYPES and backend_manager.has_retained_local_session(observation_session_id))
+        observation_session_available = bool(isinstance(observation_session_id, str) and observation_session_id and (used_type.lower() in CLOUD_BACKEND_TYPES or observation_retained_local))
+        if selected_observations and not observation_session_available:
+            for entry in selected_observations:
+                entry.targeted_verification_status = "DEFERRED"
+                entry.targeted_verification_detail = "The admitted reviewer session is unavailable for bounded continuation."
+                entry.targeted_verification_next_step = "Continue the exact remaining question when the admitted reviewer session is available."
+            selected_observations = []
+        if selected_observations and result.result != "PASS":
+            for entry in selected_observations:
+                entry.targeted_verification_status = "DEFERRED"
+                entry.targeted_verification_detail = "The ordinary review already has a non-passing decision; focused work did not delay its existing disposition."
+                entry.targeted_verification_next_step = "Continue the exact remaining question during an eligible later verification continuation."
+            selected_observations = []
+        if selected_observations and not verification_terminal and not result.is_exhausted:
             observation_prompt = render_prompt(
                 "pr.adversarial_validation_observation_completion",
                 repo_name=repo_name,
@@ -5688,18 +5703,14 @@ def run_adversarial_validation(
             validation_evidence.observe_prompt("requirement_observation_completion", observation_prompt, _manifest_input(context))
             try:
                 verify_execution_target("requirement observation completion")
-                observation_session_id = getattr(backend_manager, "_last_session_id", None)
-                observation_retained_local = bool(isinstance(observation_session_id, str) and observation_session_id and used_type.lower() not in CLOUD_BACKEND_TYPES and backend_manager.has_retained_local_session(observation_session_id))
-                if isinstance(observation_session_id, str) and observation_session_id and (used_type.lower() in CLOUD_BACKEND_TYPES or observation_retained_local):
-                    observation_response = _continue_reviewer_session(
-                        backend_manager,
-                        observation_session_id,
-                        observation_prompt,
-                        retained_local=observation_retained_local,
-                        response_check=lambda response: check_reviewer_response(response, canonical_recorded_gaps),
-                    )
-                else:
-                    observation_response = run_llm_prompt(observation_prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
+                assert isinstance(observation_session_id, str)
+                observation_response = _continue_reviewer_session(
+                    backend_manager,
+                    observation_session_id,
+                    observation_prompt,
+                    retained_local=observation_retained_local,
+                    response_check=lambda response: check_reviewer_response(response, canonical_recorded_gaps),
+                )
                 check_reviewer_response(observation_response, canonical_recorded_gaps)
                 verify_execution_target("requirement observation completion response")
                 if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
@@ -5855,9 +5866,10 @@ def run_adversarial_validation(
                 if coverage.requirement_id in unfinished_requirement_ids and coverage.status == "VERIFIED":
                     coverage.status = "UNVERIFIED"
                     coverage.evidence = f"Accepted observation work remains unfinished. Prior claim: {coverage.evidence}"
-            if result.result == "PASS":
+            prevented_pass = result.result == "PASS"
+            if prevented_pass:
                 result.result = "INCONCLUSIVE"
-            if result.result not in {"NEEDS_FIX", "NEEDS_TESTS"} and result.diagnostic_category is None:
+            if prevented_pass and result.diagnostic_category is None:
                 result.diagnostic_category = "unfinished_requirement_observations"
                 result.diagnostic_reason = "Accepted current-target observations remain unfinished for: " + ", ".join(sorted(unfinished_requirement_ids))
     result.review_input_context_identity = validation_input_identity(context)
