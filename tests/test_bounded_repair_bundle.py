@@ -583,7 +583,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     for payload in delivered_prompts:
         assert payload.count("BOUNDED REPAIR HANDOFF BUNDLE:") == 1
         assert "**Required Corrective Outcome:** Correct recovery A and recovery B" not in payload
-        requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
+        requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("\n\n**", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
         assert "The B recovery regression passes through the ordinary repair boundary." in requested
         assert "The A recovery regression passes through the ordinary repair boundary." not in requested
@@ -601,13 +601,21 @@ def test_production_review_routes_and_resumes_observation_progress(
 ) -> None:
     """REQ-005: traverse production review ingress, routing, and saved-review replay."""
 
-    def assert_focused_payload(payload: str) -> None:
+    observation_ids = {name: _observation_identity("#2401/REQ-001", f"recovery-{name.lower()}") for name in ("A", "B", "C", "D")}
+
+    def assert_focused_payload(payload: str, *, expect_uncertain: bool = True) -> None:
         requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
         assert "Recovery B preserves the persisted state after restart." in requested
         assert "Recovery A remains passing through the published repair path." not in requested
         assert "Recovery A now passes through the published repair path." in addressed
         assert "Recovery B still loses the persisted state." in requested
+        assert observation_ids["B"] in requested
+        assert observation_ids["C"] in requested
+        assert observation_ids["A"] in addressed
+        assert observation_ids["D"] not in requested
+        assert (observation_ids["D"] in payload) is expect_uncertain
+        assert ("UNRESOLVED OBSERVATION (NOT A CORRECTION INSTRUCTION)" in payload) is expect_uncertain
 
     def delivery_count(flow: Any) -> int:
         return len(flow.local_executions if origin == "local" else flow.provider.followups)
@@ -642,8 +650,17 @@ def test_production_review_routes_and_resumes_observation_progress(
         ),
         all_outstanding[1],
         all_outstanding[2],
+        (
+            "D",
+            "UNDECIDED",
+            "The unrelated dashboard verification has not completed.",
+            "Dashboard verification confirms the displayed state.",
+        ),
     )
-    first_progress = all_outstanding if origin == "local" else current_progress
+    # The first local review retains an unrelated unanswered verification.  It
+    # becomes stale after the repair head advances and must neither disappear
+    # from review history nor re-enter the next corrective payload.
+    first_progress = (*all_outstanding, current_progress[-1]) if origin == "local" else current_progress
     initial = make_flow(
         production_flow_env,
         monkeypatch,
@@ -676,6 +693,9 @@ def test_production_review_routes_and_resumes_observation_progress(
                 "Recovery C preserves state after publication.",
             )
         )
+        initial_requested = initial.handoff_text().split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("\n\n**", 1)[0]
+        assert observation_ids["D"] not in initial_requested
+        assert observation_ids["D"] in initial.handoff_text()
     else:
         assert_focused_payload(initial.handoff_text())
     initial_retained = initial.retained()
@@ -687,14 +707,19 @@ def test_production_review_routes_and_resumes_observation_progress(
             observation_progress_response(
                 initial.thread_id,
                 initial_owner,
-                current_progress,
+                current_progress[:3],
             )
         ]
         second_actions = initial.run()
         assert initial.model_calls == 2
         assert delivery_count(initial) == 2, "\n".join(second_actions)
-        assert_focused_payload(initial.handoff_text())
+        assert_focused_payload(initial.handoff_text(), expect_uncertain=False)
         assert "Recovery C preserves state after publication." in initial.handoff_text()
+        sessions = production_flow_env.registry.sessions_for_pr(REPO, initial.pr)
+        stale_verifications = [observation for session in sessions for observation in session.requirement_observations if observation.observation_id == observation_ids["D"]]
+        assert stale_verifications
+        assert all(observation.observed_head_sha != initial.head for observation in stale_verifications)
+        assert all(observation.targeted_verification_status == "DEFERRED" for observation in stale_verifications)
     initial.run()
     assert initial.model_calls == (2 if origin == "local" else 1)
     assert delivery_count(initial) == (2 if origin == "local" else 1)

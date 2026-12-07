@@ -169,7 +169,7 @@ def observation_progress_response(
             "outcome": status,
             "evidence": evidence,
             "evidence_source": "ordinary production review",
-            "remaining_question": "",
+            "remaining_question": (f"What current evidence establishes recovery {name}?" if status not in {"ESTABLISHED", "VIOLATED"} else ""),
         }
         for name, status, evidence, outcome in (
             progress
