@@ -140,6 +140,7 @@ def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger
             requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{concern_id} recovery",
+            scope_anchor=concern_id,
             outcome=outcome,
             evidence=evidence,
             remaining_question=f"The {concern_id} regression is still missing.",
@@ -203,6 +204,39 @@ def test_uncertain_observation_does_not_become_a_repair_instruction(tmp_ledger: 
         )
 
 
+@pytest.mark.parametrize("outcome", ["VIOLATED", "ESTABLISHED"])
+def test_same_requirement_without_exact_concern_ownership_is_not_progress(tmp_ledger: CanonicalPRBlockerLedger, outcome: str):
+    blocker = _admit_test_blocker(
+        tmp_ledger,
+        concerns=("owned-recovery",),
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    unrelated = RequirementObservation(
+        observation_id="obs_unrelated_recovery",
+        requirement_id="#10/REQ-001",
+        scope="similarly named recovery",
+        scope_anchor="different-concern-owner",
+        scope_description="Correct a different recovery",
+        outcome=outcome,
+        evidence="Evidence concerns a different behavior under the same requirement.",
+        assessment_head_sha="current-head",
+    )
+
+    with pytest.raises(BundleDataAbsentError, match="No currently demonstrated actionable concerns"):
+        build_repair_handoff_bundle(
+            snapshot,
+            "owner/repo",
+            10,
+            "feature",
+            "main",
+            "current-head",
+            "",
+            target_blocker_ids=(blocker.blocker_id,),
+            requirement_observations=(unrelated,),
+        )
+
+
 def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: CanonicalPRBlockerLedger):
     stale_blocker = _admit_test_blocker(
         tmp_ledger,
@@ -231,6 +265,7 @@ def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: Cano
         observation_id="obs_current_normal_identity",
         requirement_id="#10/REQ-CURRENT",
         scope="current concern",
+        scope_anchor="other-owned-finding",
         outcome="VIOLATED",
         evidence="Current failure remains reproducible.",
         assessment_head_sha="current-head",
@@ -257,7 +292,7 @@ def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: Cano
 def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledger: CanonicalPRBlockerLedger):
     blocker = _admit_test_blocker(
         tmp_ledger,
-        concerns=("admitted-finding-identity",),
+        concerns=("recovery-a", "recovery-b"),
         required_outcome="Correct recovery A and recovery B",
         head_sha="current-head",
     )
@@ -271,10 +306,11 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     )
     observations = tuple(
         RequirementObservation(
-            observation_id=_observation_identity("#10/REQ-001", f"{name} recovery"),
+            observation_id=_observation_identity("#10/REQ-001", f"recovery-{name.lower()}"),
             requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{name} recovery",
+            scope_anchor=f"recovery-{name.lower()}",
             scope_description=f"Correct only {name} recovery",
             outcome=outcome,
             evidence=evidence,
@@ -369,7 +405,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     assert len(delegated) == 2
     assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delegated)
     assert all("DO NOT REQUEST AGAIN" in payload for payload in delegated)
-    assert all("admitted-finding-identity" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1] for payload in delegated)
+    assert all("recovery-a" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1] for payload in delegated)
     for payload in delegated:
         requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]

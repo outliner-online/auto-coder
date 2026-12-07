@@ -260,12 +260,15 @@ def build_repair_handoff_bundle(
 
     requirement_owners: Dict[str, set[str]] = {}
     blocker_requirement_aliases: Dict[str, set[str]] = {}
+    concern_owners: Dict[str, set[str]] = {}
     for blocker in available_blockers:
         aliases = set(requirement_identities(blocker.qualified_requirements))
         aliases.update(item.requirement_id for item in blocker.qualified_requirements)
         blocker_requirement_aliases[blocker.blocker_id] = aliases
         for identity in aliases:
             requirement_owners.setdefault(identity, set()).add(blocker.blocker_id)
+        for concern_id in blocker.concern_ids:
+            concern_owners.setdefault(concern_id, set()).add(blocker.blocker_id)
 
     for b in available_blockers:
         # Resolve qualified requirement texts
@@ -295,18 +298,20 @@ def build_repair_handoff_bundle(
 
         non_auth = tuple(contexts.get(b.blocker_id, ()))
 
-        # Ordinary observations intentionally have their own stable obs_* IDs;
-        # canonical blockers retain the finding identity that admitted them.
-        # Associate the two only when the current handoff has one canonical
-        # owner for the observation's qualified requirement.  This preserves
-        # the blocker as authority without pretending the two identities are
-        # interchangeable or joining on prose.
+        # Ordinary observations intentionally have their own stable obs_* IDs.
+        # Their controller-bound scope anchor must identify one exact concern
+        # owned by this blocker; sharing a requirement is not ownership proof.
+        # This keeps sibling concerns under the same requirement independent.
         requirement_aliases = blocker_requirement_aliases[b.blocker_id]
         relevant_observations = [observation for observation in requirement_observations if observation.requirement_id in requirement_aliases]
         current_observations = [
             observation
             for observation in relevant_observations
-            if requirement_owners.get(observation.requirement_id) == {b.blocker_id} and observation.assessment_head_sha == reviewed_head_sha and (not requirement_manifest_revision or observation.assessment_requirement_manifest_identity == requirement_manifest_revision)
+            if requirement_owners.get(observation.requirement_id) == {b.blocker_id}
+            and concern_owners.get(observation.scope_anchor) == {b.blocker_id}
+            and observation.scope_anchor in b.concern_ids
+            and observation.assessment_head_sha == reviewed_head_sha
+            and (not requirement_manifest_revision or observation.assessment_requirement_manifest_identity == requirement_manifest_revision)
         ]
         by_concern: Dict[str, List[RequirementObservation]] = {}
         for observation in current_observations:
@@ -356,8 +361,9 @@ def build_repair_handoff_bundle(
         # subset uncertain: it must not silently fall back to the whole scope.
         # Independently and uniquely associated blockers continue normally.
         has_supplied_progress = bool(relevant_observations)
-        if has_supplied_progress and not current_observations:
-            uncertain.extend(item.observation_id for item in relevant_observations)
+        linked_observation_ids = {item.observation_id for item in current_observations}
+        if has_supplied_progress:
+            uncertain.extend(item.observation_id for item in relevant_observations if item.observation_id not in linked_observation_ids)
         if has_supplied_progress and not outstanding:
             continue
         if is_unmet and outstanding:
