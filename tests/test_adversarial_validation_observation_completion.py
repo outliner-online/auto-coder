@@ -12,7 +12,7 @@ from auto_coder.adversarial_validator import (
     run_adversarial_validation,
 )
 from auto_coder.automation_config import AutomationConfig
-from auto_coder.reviewer_session_registry import RequirementObservation
+from auto_coder.reviewer_session_registry import RequirementObservation, ReviewerSessionRegistry
 
 
 def observation(requirement: str, identity: str, *, outcome: str = "UNINSPECTED", evidence: str = "") -> RequirementObservation:
@@ -229,9 +229,55 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
     manager.continue_session.assert_not_called()
     assert _unfinished_observation_targets(result.requirement_observations, result.reviewer_session_checkpoint.requirement_observations) == result.requirement_observations
 
+    registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
+    registry.save(result.reviewer_session_checkpoint)
+    focused_observations = []
+    for entry in result.requirement_observations:
+        focused_observations.append(
+            {
+                "observation_id": entry.observation_id,
+                "requirement_id": entry.requirement_id,
+                "requirement_text": entry.requirement_text,
+                "scope": entry.scope,
+                "scope_anchor": entry.scope_anchor,
+                "outcome": "ESTABLISHED",
+                "evidence": f"focused evidence for {entry.requirement_id}",
+                "evidence_source": "focused production execution",
+                "remaining_question": "",
+            }
+        )
+    focused_response = json.dumps(
+        {
+            **json.loads(focused_empty),
+            "summary": "the deferred observations were examined on continuation",
+            "requirement_observations": focused_observations,
+        }
+    )
+    continued_manager = MagicMock()
+    continued_manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
+    continued_manager._last_session_id = "session-b"
+    continued_manager.has_retained_local_session.side_effect = lambda session_id: session_id == "session-b"
+    continued_manager.continue_session.return_value = focused_response
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=initial_response),
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
+    ):
+        continued = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3040, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=continued_manager,
+            session_registry=registry,
+        )
 
-@pytest.mark.parametrize("focused_establishes_question", [False, True])
-def test_explicit_open_observation_controls_pass_after_focused_result(focused_establishes_question):
+    continued_manager.continue_session.assert_called_once()
+    assert {entry.outcome for entry in continued.requirement_observations} == {"ESTABLISHED"}
+    assert all(entry.targeted_verification_dispatched for entry in continued.requirement_observations)
+
+
+@pytest.mark.parametrize("focused_outcome", [None, "ESTABLISHED", "VIOLATED"])
+def test_explicit_open_observation_controls_pass_after_focused_result(focused_outcome):
     requirement = IssueRequirement("#3040/REQ-005", "Keep unfinished observations non-passing.")
     context = AdversarialValidationContext(
         repo_name="owner/repo",
@@ -256,7 +302,9 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_es
                 "requirement_text": requirement.text,
                 "scope": "production pass boundary",
                 "scope_anchor": "production pass boundary",
-                "outcome": "UNINSPECTED",
+                "outcome": "PARTIAL",
+                "evidence": "publication recovery already passed",
+                "evidence_source": "existing production execution",
                 "remaining_question": "Does unfinished work prevent PASS?",
             }
         ],
@@ -269,11 +317,11 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_es
         "thread_dispositions": [],
     }
     focused_observations = []
-    if focused_establishes_question:
+    if focused_outcome:
         focused_observations = [
             {
                 **payload["requirement_observations"][0],
-                "outcome": "ESTABLISHED",
+                "outcome": focused_outcome,
                 "evidence": "production pass boundary completed successfully",
                 "evidence_source": "focused production execution",
                 "remaining_question": "",
@@ -296,12 +344,16 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_es
             backend_manager=manager,
         )
 
-    assert result.result == ("PASS" if focused_establishes_question else "INCONCLUSIVE")
-    assert result.requirement_coverage[0].status == ("VERIFIED" if focused_establishes_question else "UNVERIFIED")
+    expected_result = "NEEDS_FIX" if focused_outcome == "VIOLATED" else "PASS" if focused_outcome == "ESTABLISHED" else "INCONCLUSIVE"
+    expected_coverage = "VIOLATED" if focused_outcome == "VIOLATED" else "VERIFIED" if focused_outcome == "ESTABLISHED" else "UNVERIFIED"
+    assert result.result == expected_result
+    assert result.requirement_coverage[0].status == expected_coverage
     assert len(result.requirement_observations) == 1
-    if focused_establishes_question:
-        assert result.requirement_observations[0].outcome == "ESTABLISHED"
+    if focused_outcome:
+        assert result.requirement_observations[0].outcome == focused_outcome
         assert result.requirement_observations[0].targeted_verification_dispatched
+        assert "publication recovery already passed" in result.requirement_observations[0].evidence
+        assert "production pass boundary completed successfully" in result.requirement_observations[0].evidence
     else:
         assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
         assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail

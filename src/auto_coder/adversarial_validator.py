@@ -689,6 +689,32 @@ def _merge_targeted_observation_results(
     focused: Sequence[RequirementObservation],
 ) -> List[RequirementObservation]:
     """Replace the selected current assessment with its accepted focused result."""
+    original_by_assessment = {
+        (
+            entry.requirement_id,
+            entry.observation_id,
+            entry.assessment_head_sha,
+            entry.assessment_base_sha,
+            entry.assessment_validation_snapshot,
+            entry.assessment_requirement_manifest_identity,
+        ): entry
+        for entry in observations
+    }
+    for entry in focused:
+        key = (
+            entry.requirement_id,
+            entry.observation_id,
+            entry.assessment_head_sha,
+            entry.assessment_base_sha,
+            entry.assessment_validation_snapshot,
+            entry.assessment_requirement_manifest_identity,
+        )
+        original = original_by_assessment.get(key)
+        if original is None or not original.evidence or original.evidence == entry.evidence:
+            continue
+        entry.evidence = f"Previously supported evidence: {original.evidence}\nFocused verification evidence: {entry.evidence}"
+        if original.evidence_source and original.evidence_source != entry.evidence_source:
+            entry.evidence_source = f"{original.evidence_source}; {entry.evidence_source}"
     replaced = {
         (
             entry.requirement_id,
@@ -5716,7 +5742,8 @@ def run_adversarial_validation(
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
         observation_session_id = getattr(backend_manager, "_last_session_id", None)
         observation_retained_local = False
-        if selected_observations and result.result != "PASS":
+        deferred_continuations = {(entry.requirement_id, entry.observation_id) for entry in retained_observations if entry.targeted_verification_status == "DEFERRED" and not entry.targeted_verification_dispatched}
+        if selected_observations and result.result != "PASS" and not any((entry.requirement_id, entry.observation_id) in deferred_continuations for entry in selected_observations):
             for entry in selected_observations:
                 entry.targeted_verification_status = "DEFERRED"
                 entry.targeted_verification_detail = "The ordinary review already has a non-passing decision; focused work did not delay its existing disposition."
@@ -5893,6 +5920,32 @@ def run_adversarial_validation(
             if result.result != "NEEDS_FIX":
                 result.diagnostic_category = "conflicting_current_requirement_observations"
                 result.diagnostic_reason = f"Opposing ESTABLISHED and VIOLATED observations describe the same current boundary for: {conflicting_ids}"
+        violated_requirement_ids = {
+            observation.requirement_id
+            for observation in result.requirement_observations
+            if observation.outcome == "VIOLATED"
+            and (
+                observation.assessment_head_sha,
+                observation.assessment_base_sha,
+                observation.assessment_validation_snapshot,
+                observation.assessment_requirement_manifest_identity,
+            )
+            == (
+                head_sha,
+                projection_target.base_sha,
+                context.validation_snapshot,
+                context.requirement_manifest_identity,
+            )
+        }
+        if violated_requirement_ids:
+            for coverage in result.requirement_coverage:
+                if coverage.requirement_id in violated_requirement_ids:
+                    coverage.status = "VIOLATED"
+                    coverage.evidence = "Accepted focused observation demonstrates a violation. " + coverage.evidence
+            result.result = "NEEDS_FIX"
+            if result.diagnostic_category is None:
+                result.diagnostic_category = "violated_requirement_observation"
+                result.diagnostic_reason = "Accepted current-target observations demonstrate violations for: " + ", ".join(sorted(violated_requirement_ids))
         current_target = (
             head_sha,
             projection_target.base_sha,
