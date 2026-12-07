@@ -156,6 +156,47 @@ def test_failed_current_refresh_keeps_durable_handoff_pending_without_offering_s
     assert current.head_sha == "b" * 40
 
 
+def test_failed_binding_enumeration_withdraws_stale_role_offer_until_current_refresh(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    observation_path(monkeypatch, tmp_path)
+    handoff_path = role_handoff_path(monkeypatch, tmp_path)
+
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    retained = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
+    assert [item.head_sha for item in retained] == ["a" * 40]
+    assert [item.head_sha for item in engine.current_planning_pr_observations("owner/app", "specification")] == ["a" * 40]
+
+    # GitHub has advanced, but the durable binding ledger cannot currently be
+    # enumerated. A remains pending for retry and must no longer be offered as
+    # an authoritative current observation.
+    github.head = "b" * 40
+
+    def unavailable_bindings(repository):
+        raise RuntimeError("binding ledger unavailable")
+
+    monkeypatch.setattr(engine, "_registered_planning_bindings", unavailable_bindings)
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert engine.current_planning_pr_observations("owner/app", "specification") == ()
+    assert [item.head_sha for item in PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")] == ["a" * 40]
+
+    async def stale_delivery_is_not_available():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.next_planning_pr_observation("specification"), 0.05)
+
+    asyncio.run(stale_delivery_is_not_available())
+
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+
+    async def refresh_and_receive_current():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    current = asyncio.run(refresh_and_receive_current())
+    assert current.head_sha == "b" * 40
+
+
 def test_acknowledgement_is_revision_fenced(tmp_path):
     from auto_coder.planning_pr_observer import PlanningPrObserver
 

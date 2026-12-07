@@ -3840,6 +3840,12 @@ class AutomationEngine:
         try:
             bindings = await asyncio.to_thread(lambda: tuple(self._registered_planning_bindings(repo_name)))
         except Exception as exc:
+            # Enumeration is part of the authoritative refresh.  Keep the
+            # durable handoff pending, but do not continue offering a snapshot
+            # from an earlier pass as current while the registered set is
+            # unavailable.
+            if self.planning_pr_observation_consumer is None:
+                role_consumer.refresh(())
             logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
             return
         authoritative: list[PlanningPrObservation] = []
