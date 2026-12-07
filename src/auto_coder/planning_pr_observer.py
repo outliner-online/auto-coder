@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import threading
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -32,6 +33,7 @@ class PlanningPrObservation:
     reviews: tuple[dict[str, object], ...]
     checks: tuple[dict[str, object], ...]
     revision: str
+    delivery_id: str = ""
 
 
 class PlanningPrObservationStore:
@@ -52,24 +54,38 @@ class PlanningPrObservationStore:
         value.setdefault("acknowledgements", {})
         return value
 
-    def put(self, observation: PlanningPrObservation) -> bool:
-        """Retain a new revision; return false when it was already acknowledged."""
+    def put(self, observation: PlanningPrObservation) -> Optional[PlanningPrObservation]:
+        """Retain and return an occurrence, or none when already acknowledged."""
         with file_lock(self._lock_path):
             value = self._read()
             observations = value["observations"]
             acknowledgements = value["acknowledgements"]
             assert isinstance(observations, dict)
             assert isinstance(acknowledgements, dict)
-            if acknowledgements.get(observation.binding_id) == observation.revision:
-                return False
+            acknowledged = acknowledgements.get(observation.binding_id)
+            acknowledged_revision = acknowledged.get("revision") if isinstance(acknowledged, dict) else acknowledged
+            if acknowledged_revision == observation.revision:
+                return None
+            current = observations.get(observation.binding_id)
+            if isinstance(current, dict) and current.get("revision") == observation.revision:
+                if not current.get("delivery_id"):
+                    current["delivery_id"] = uuid.uuid4().hex
+                    self._write(value)
+                return self._observation(current)
             # An acknowledgement fences only an uninterrupted occurrence of
             # that revision. Once another authoritative revision is observed,
             # a later return is a new state transition which must be offered
             # for reevaluation rather than mistaken for duplicate delivery.
             acknowledgements.pop(observation.binding_id, None)
-            observations[observation.binding_id] = asdict(observation)
+            retained = PlanningPrObservation(
+                **{
+                    **asdict(observation),
+                    "delivery_id": observation.delivery_id or uuid.uuid4().hex,
+                }
+            )
+            observations[observation.binding_id] = asdict(retained)
             self._write(value)
-            return True
+            return retained
 
     def _write(self, value: dict[str, object]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,9 +97,20 @@ class PlanningPrObservationStore:
         with file_lock(self._lock_path):
             observations = self._read()["observations"]
             assert isinstance(observations, dict)
-            return tuple(PlanningPrObservation(**{**raw, "reviews": tuple(raw.get("reviews", ())), "checks": tuple(raw.get("checks", ()))}) for raw in observations.values() if isinstance(raw, dict))
+            return tuple(self._observation(raw) for raw in observations.values() if isinstance(raw, dict))
 
-    def acknowledge(self, binding_id: str, revision: str) -> bool:
+    @staticmethod
+    def _observation(raw: dict[str, object]) -> PlanningPrObservation:
+        return PlanningPrObservation(
+            **{
+                **raw,
+                "reviews": tuple(raw.get("reviews", ())),
+                "checks": tuple(raw.get("checks", ())),
+                "delivery_id": str(raw.get("delivery_id", "")),
+            }
+        )
+
+    def acknowledge(self, binding_id: str, revision: str, delivery_id: str) -> bool:
         with file_lock(self._lock_path):
             value = self._read()
             observations = value["observations"]
@@ -91,10 +118,10 @@ class PlanningPrObservationStore:
             assert isinstance(observations, dict)
             assert isinstance(acknowledgements, dict)
             current = observations.get(binding_id)
-            if not isinstance(current, dict) or current.get("revision") != revision:
+            if not isinstance(current, dict) or current.get("revision") != revision or not delivery_id or current.get("delivery_id") != delivery_id:
                 return False
             del observations[binding_id]
-            acknowledgements[binding_id] = revision
+            acknowledgements[binding_id] = {"revision": revision, "delivery_id": delivery_id}
             self._write(value)
             return True
 
@@ -134,23 +161,35 @@ class PlanningPrRoleConsumer:
 
     def refresh(self, authoritative: tuple[PlanningPrObservation, ...]) -> None:
         """Offer only revisions authoritatively refreshed in the current pass."""
-        # Current offers are valid only for one successful authoritative pass.
-        # Withdraw them before touching the durable inbox so an unavailable
-        # inbox cannot leave an older revision exposed as current.  In
-        # particular, an empty pass needs no durable read merely to withdraw
-        # every offer.
-        self._current.clear()
         if not authoritative:
+            self._withdraw_offers()
             return
-        durable = {(item.binding_id, item.revision): item for item in self.store.pending()}
+        try:
+            durable = {(item.binding_id, item.revision): item for item in self.store.pending()}
+        except Exception:
+            # A failed inbox read cannot leave an offer from an earlier pass
+            # represented as current. The durable file itself is untouched.
+            self._withdraw_offers()
+            raise
         pending = tuple(durable[(item.binding_id, item.revision)] for item in authoritative if (item.binding_id, item.revision) in durable)
+        current_identities = {(item.role, item.binding_id) for item in pending}
+        for identity in tuple(self._current):
+            if identity not in current_identities:
+                del self._current[identity]
         for observation in pending:
             identity = (observation.role, observation.binding_id)
             self._current[identity] = observation
-            offered = (observation.binding_id, observation.revision)
+            offered = (observation.binding_id, observation.delivery_id)
             if offered not in self._offered:
                 self._offered.add(offered)
                 self._queues[observation.role].put_nowait(observation)
+
+    def _withdraw_offers(self) -> None:
+        self._current.clear()
+        self._offered.clear()
+        for queue in self._queues.values():
+            while not queue.empty():
+                queue.get_nowait()
 
     def current(self, role: str) -> tuple[PlanningPrObservation, ...]:
         if role not in self._queues:
@@ -166,12 +205,12 @@ class PlanningPrRoleConsumer:
             current = self._current.get((role, observation.binding_id))
             if current is not None and current.revision == observation.revision:
                 return observation
-            self._offered.discard((observation.binding_id, observation.revision))
+            self._offered.discard((observation.binding_id, observation.delivery_id))
 
     def acknowledge(self, observation: PlanningPrObservation) -> bool:
         """Acknowledge only the exact revision accepted by the role stage."""
-        acknowledged = self.store.acknowledge(observation.binding_id, observation.revision)
-        self._offered.discard((observation.binding_id, observation.revision))
+        acknowledged = self.store.acknowledge(observation.binding_id, observation.revision, observation.delivery_id)
+        self._offered.discard((observation.binding_id, observation.delivery_id))
         if acknowledged:
             self._current.pop((observation.role, observation.binding_id), None)
         return acknowledged
@@ -244,9 +283,9 @@ class PlanningPrObserver:
             raise RuntimeError("planning PR changed while its observation was being assembled")
         observation = self._snapshot(binding, payload, reviews, checks)
         pending = self.store.put(observation)
-        if pending and self.consumer is not None and self.consumer(observation):
-            self.store.acknowledge(observation.binding_id, observation.revision)
-        return observation
+        if pending is not None and self.consumer is not None and self.consumer(pending):
+            self.store.acknowledge(pending.binding_id, pending.revision, pending.delivery_id)
+        return pending or observation
 
     @staticmethod
     def _authoritative_identity(payload: dict[str, Any]) -> tuple[object, ...]:

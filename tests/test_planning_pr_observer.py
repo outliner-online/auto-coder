@@ -242,6 +242,44 @@ def test_unavailable_role_inbox_withdraws_stale_offer_until_current_handoff(tmp_
     assert [item.head_sha for item in PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")] == ["b" * 40]
 
 
+def test_withdrawn_consumed_offer_is_requeued_after_role_inbox_recovers(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    observation_path(monkeypatch, tmp_path)
+    role_handoff_path(monkeypatch, tmp_path)
+
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    unavailable = False
+    original_read = PlanningPrRoleHandoffStore._read
+
+    def read_or_fail(store):
+        if unavailable:
+            raise OSError("role inbox unavailable")
+        return original_read(store)
+
+    monkeypatch.setattr(PlanningPrRoleHandoffStore, "_read", read_or_fail)
+    unavailable = True
+    with pytest.raises(OSError, match="role inbox unavailable"):
+        asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert engine.current_planning_pr_observations("owner/app", "specification") == ()
+
+    async def withdrawn_delivery_is_not_available():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.next_planning_pr_observation("specification"), 0.05)
+
+    asyncio.run(withdrawn_delivery_is_not_available())
+
+    unavailable = False
+
+    async def refresh_and_receive_outstanding():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    recovered = asyncio.run(refresh_and_receive_outstanding())
+    assert recovered.head_sha == "a" * 40
+
+
 def test_acknowledgement_is_revision_fenced(tmp_path):
     from auto_coder.planning_pr_observer import PlanningPrObserver
 
@@ -250,8 +288,8 @@ def test_acknowledgement_is_revision_fenced(tmp_path):
     first = PlanningPrObserver(github, store).observe(binding())
     github.head = "b" * 40
     second = PlanningPrObserver(github, store).observe(binding())
-    assert store.acknowledge(first.binding_id, first.revision) is False
-    assert store.acknowledge(second.binding_id, second.revision) is True
+    assert store.acknowledge(first.binding_id, first.revision, first.delivery_id) is False
+    assert store.acknowledge(second.binding_id, second.revision, second.delivery_id) is True
     assert store.pending() == ()
     delivered = []
     PlanningPrObserver(github, store, lambda observation: delivered.append(observation) or True).observe(binding())
@@ -279,7 +317,7 @@ def test_role_handoff_stale_acknowledgement_cannot_erase_newer_observation(tmp_p
 
     monkeypatch.setattr(consumer, "_write", pause_stale_acknowledgement)
     acknowledgement_result = []
-    acknowledgement = threading.Thread(target=lambda: acknowledgement_result.append(consumer.acknowledge(first.binding_id, first.revision)))
+    acknowledgement = threading.Thread(target=lambda: acknowledgement_result.append(consumer.acknowledge(first.binding_id, first.revision, first.delivery_id)))
     acknowledgement.start()
     assert acknowledgement_read.wait(2)
 
@@ -297,8 +335,33 @@ def test_role_handoff_stale_acknowledgement_cannot_erase_newer_observation(tmp_p
     assert delivery_result == [True]
     reopened = PlanningPrRoleHandoffStore("owner/app", path)
     assert [(item.head_sha, item.revision) for item in reopened.pending_for_role("specification")] == [("b" * 40, second.revision)]
-    assert reopened.acknowledge(first.binding_id, first.revision) is False
+    assert reopened.acknowledge(first.binding_id, first.revision, first.delivery_id) is False
     assert reopened.pending_for_role("specification")[0].revision == second.revision
+
+
+def test_stale_acknowledgement_cannot_erase_later_occurrence_of_same_revision(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    observation_path(monkeypatch, tmp_path)
+    handoff_path = role_handoff_path(monkeypatch, tmp_path)
+
+    async def reconcile_and_receive():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    first_a = asyncio.run(reconcile_and_receive())
+    github.head = "b" * 40
+    asyncio.run(reconcile_and_receive())
+    github.head = "a" * 40
+    later_a = asyncio.run(reconcile_and_receive())
+
+    assert first_a.revision == later_a.revision
+    assert first_a.delivery_id != later_a.delivery_id
+    assert engine.acknowledge_planning_pr_observation(first_a) is False
+    pending = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
+    assert pending == (later_a,)
+    assert engine.acknowledge_planning_pr_observation(later_a) is True
 
 
 def test_reconciliation_return_to_acknowledged_revision_discards_newer_stale_pending(tmp_path, monkeypatch):

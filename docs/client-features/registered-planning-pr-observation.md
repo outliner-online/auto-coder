@@ -19,7 +19,9 @@ until the role consumer acknowledges it. The normal controller owns a production
 role consumer that reads that inbox, retains current specification and cleanup
 work separately, and wakes the matching role lane for every new revision. A role
 stage acknowledges the exact revision it accepted; superseded offers are
-discarded against the consumer's durable current revision. A failed refresh
+discarded against the consumer's durable current occurrence. Distinct returns
+to identical PR content receive distinct delivery identities, so an
+acknowledgement from an earlier occurrence cannot erase later work. A failed refresh
 or binding-ledger enumeration leaves the prior snapshot pending for retry but
 withdraws it from current role delivery. An unavailable role inbox likewise
 withdraws current offers without requiring a read merely to do so; it does not
