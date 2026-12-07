@@ -610,6 +610,10 @@ def _bind_requirement_observations(
                 return f"observation {observation.observation_id} does not preserve its retained scope anchor"
             if observation.scope != retained.scope:
                 return f"observation {observation.observation_id} does not preserve its retained canonical scope"
+            if not observation.targeted_verification_status:
+                observation.targeted_verification_status = retained.targeted_verification_status
+                observation.targeted_verification_detail = retained.targeted_verification_detail
+                observation.targeted_verification_next_step = retained.targeted_verification_next_step
             reuses_evidence = observation.reuses_prior_evidence
             current_assessment_open = observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
             if reuses_evidence:
@@ -2387,6 +2391,9 @@ def parse_adversarial_validation_response(
                     remaining_question = str(item.get("remaining_question", "")).strip()
                     limiting_condition = str(item.get("limiting_condition", "")).strip()
                     carry_forward_basis = str(item.get("carry_forward_basis", "")).strip()
+                    targeted_verification_status = str(item.get("targeted_verification_status", "")).strip().upper()
+                    targeted_verification_detail = str(item.get("targeted_verification_detail", "")).strip()
+                    targeted_verification_next_step = str(item.get("targeted_verification_next_step", "")).strip()
                     reuses_prior_evidence = item.get("reuses_prior_evidence", False)
                     supplied_id = str(item.get("observation_id", "")).strip()
                     observation_id = supplied_id or _observation_identity(requirement_id, scope_anchor)
@@ -2401,6 +2408,10 @@ def parse_adversarial_validation_response(
                         or (evidence_origin_id and re.fullmatch(r"evidence_[0-9a-f]{20}", evidence_origin_id) is None)
                         or (evidence_origin_id and not reuses_prior_evidence)
                         or not isinstance(reuses_prior_evidence, bool)
+                        or targeted_verification_status not in {"", "DEFERRED", "EXHAUSTED"}
+                        or (targeted_verification_status and not targeted_verification_detail)
+                        or (targeted_verification_status == "DEFERRED" and not targeted_verification_next_step)
+                        or (targeted_verification_status == "EXHAUSTED" and targeted_verification_next_step)
                     ):
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a valid new or retained stable identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
                     if observation_id in seen_observation_ids:
@@ -2422,6 +2433,9 @@ def parse_adversarial_validation_response(
                             limiting_condition=limiting_condition,
                             reuses_prior_evidence=reuses_prior_evidence,
                             carry_forward_basis=carry_forward_basis,
+                            targeted_verification_status=targeted_verification_status,
+                            targeted_verification_detail=targeted_verification_detail,
+                            targeted_verification_next_step=targeted_verification_next_step,
                         )
                     )
 
@@ -5670,9 +5684,10 @@ def run_adversarial_validation(
             except ReviewChangesProduced:
                 raise
             except Exception as exc:
-                reason = f"Targeted verification did not finish: {exc}"
                 for entry in selected_observations:
-                    entry.limiting_condition = f"{entry.limiting_condition}; {reason}".strip("; ")
+                    entry.targeted_verification_status = "DEFERRED"
+                    entry.targeted_verification_detail = f"Targeted verification did not finish: {exc}"
+                    entry.targeted_verification_next_step = "Retry the exact remaining question with an available independent method or materially new evidence."
 
     # Recovery installation, reuse consumption, invalidation, and the final
     # adjudication share one target snapshot. This check is intentionally after

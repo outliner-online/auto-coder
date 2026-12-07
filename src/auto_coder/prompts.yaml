@@ -1091,6 +1091,9 @@ pr:
           "evidence_origin_id": "<when reusing prior evidence, copy the exact retained evidence_ identity; otherwise omit>",
           "remaining_question": "<precise missing observation; required for PARTIAL and UNDECIDED>",
           "limiting_condition": "<attempt or condition that prevented a decision, if any>",
+          "targeted_verification_status": "DEFERRED | EXHAUSTED | empty when no targeted attempt has ended without a semantic conclusion",
+          "targeted_verification_detail": "<specific limit, missing evidence, unavailable capability, refusal, or timeout>",
+          "targeted_verification_next_step": "<exact available next verification step for DEFERRED; empty for EXHAUSTED>",
           "reuses_prior_evidence": false,
           "carry_forward_basis": "<for evidence originating on another input: current inspection proving all relevant dependencies unaffected>"
         }
@@ -1551,7 +1554,11 @@ pr:
     evidence, state the exact next verification step when one remains available,
     and state the specific exhausted limit, missing evidence, unavailable
     capability, refusal, or timeout when no eligible method remains. A verifier
-    failure is not evidence that product behavior is absent. Keep findings,
+    failure is not evidence that product behavior is absent. Set
+    targeted_verification_status to DEFERRED with targeted_verification_detail
+    and targeted_verification_next_step when an eligible later method remains;
+    set it to EXHAUSTED with detail and an empty next step when this admitted
+    review has no eligible method or resource left. Keep findings,
     test_oracle_gaps, thread_dispositions, and dynamic requests empty; the
     controller preserves the native whole-PR result independently.
 

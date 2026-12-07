@@ -180,6 +180,9 @@ def test_ordinary_review_cannot_promote_partial_retained_execution_during_carry_
             session_registry=ReviewerSessionRegistry(path),
         )
     retained = first.requirement_observations[0]
+    assert retained.targeted_verification_status == "DEFERRED"
+    assert "did not finish" in retained.targeted_verification_detail
+    assert "exact remaining question" in retained.targeted_verification_next_step
 
     promoted = {
         **partial,

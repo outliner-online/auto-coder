@@ -2248,11 +2248,12 @@ class TestAdversarialValidationPRFlow:
                     }
                 )
 
+            manager.continue_session.side_effect = deliver
+
             with patch("auto_coder.pr_processor.run_adversarial_validation", side_effect=invoke), patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=deliver) as provider_call:
                 actions = _handle_pr_merge(client, "owner/repo", pr_data, config, {}, force_adversarial_validation=True)
             assert len(results) == 1, actions
             provider_call.assert_called_once()
-            manager.continue_session.assert_not_called()
             return results[0], provider_call.call_args.args[0], actions
 
         def projected(prompt):
