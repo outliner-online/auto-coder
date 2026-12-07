@@ -213,7 +213,7 @@ class PlanningPrRoleConsumer:
         while True:
             observation = await self._queues[role].get()
             current = self._current.get((role, observation.binding_id))
-            if current is not None and current.revision == observation.revision:
+            if current is not None and current.revision == observation.revision and current.delivery_id == observation.delivery_id:
                 return observation
             self._offered.discard((observation.binding_id, observation.delivery_id))
 

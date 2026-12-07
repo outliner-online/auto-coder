@@ -369,6 +369,39 @@ def test_stale_acknowledgement_cannot_erase_later_occurrence_of_same_revision(tm
     assert engine.acknowledge_planning_pr_observation(later_a) is True
 
 
+def test_role_receive_skips_superseded_same_revision_occurrence(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    observation_path(monkeypatch, tmp_path)
+    handoff_path = role_handoff_path(monkeypatch, tmp_path)
+
+    # Leave all three successful offers queued. A2 has identical content to
+    # A1, but is a distinct current occurrence after the intervening B.
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    github.head = "b" * 40
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    github.head = "a" * 40
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+
+    durable = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
+    assert len(durable) == 1
+
+    async def receive_current():
+        return await engine.next_planning_pr_observation("specification")
+
+    delivered = asyncio.run(receive_current())
+    assert delivered == durable[0]
+    assert delivered.head_sha == "a" * 40
+    assert engine.acknowledge_planning_pr_observation(delivered) is True
+
+    async def duplicate_delivery_is_not_available():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.next_planning_pr_observation("specification"), 0.05)
+
+    asyncio.run(duplicate_delivery_is_not_available())
+
+
 def test_reconciliation_return_to_acknowledged_revision_discards_newer_stale_pending(tmp_path, monkeypatch):
     github = Github()
     engine = AutomationEngine(github)

@@ -27,7 +27,9 @@ withdraws it from current role delivery. An unavailable role inbox likewise
 withdraws current offers without requiring a read merely to do so; it does not
 acknowledge or delete durable work. Unavailability never implies pass, closure,
 merge, or publication. A successful later pass or restart refreshes the
-registered identity from GitHub before delivery.
+registered identity from GitHub before delivery. Queued offers are compared by
+both revision and delivery identity, so a superseded identical-content
+occurrence is never returned as current work.
 
 This observer is not a second controller. It never lists planning-repository
 work, creates candidates, dispatches implementation, or consumes an
