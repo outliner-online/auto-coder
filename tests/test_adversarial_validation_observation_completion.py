@@ -209,7 +209,11 @@ def test_changed_head_gets_current_target_verification_after_prior_attempt(tmp_p
             backend_manager=first_manager,
         )
 
-    assert prior.requirement_observations[0].targeted_verification_dispatched
+    prior_observation = prior.requirement_observations[0]
+    assert prior_observation.targeted_verification_dispatched
+    assert prior_observation.observation_id == observation_payload["observation_id"]
+    assert prior_observation.remaining_question == observation_payload["remaining_question"]
+    assert prior_observation.evidence == observation_payload["evidence"]
     registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
     registry.save(prior.reviewer_session_checkpoint)
     established = {
@@ -244,6 +248,7 @@ def test_changed_head_gets_current_target_verification_after_prior_attempt(tmp_p
 
     current_manager.continue_session.assert_called_once()
     assert current.requirement_observations[0].outcome == "ESTABLISHED"
+    assert current.requirement_observations[0].observation_id == prior_observation.observation_id
     assert current.requirement_observations[0].assessment_head_sha == "head-b"
     assert current.requirement_observations[0].assessment_validation_snapshot == "snapshot-b"
 
