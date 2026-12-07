@@ -742,22 +742,39 @@ def test_production_review_routes_and_resumes_observation_progress(
             current_progress,
         )
     ]
-    import auto_coder.pr_processor as processor
+    if origin == "local":
+        # Cross the production decision/reservation path, then fail exactly at
+        # the durable correction-job offer.  Resume must use the saved review
+        # and its observation set rather than invoking the reviewer again.
+        real_offer = resumed._local_offer
 
-    real_dispatch = processor._dispatch_effective_correction
-    interrupted: list[bool] = []
-
-    def crash_once(*args: Any, **kwargs: Any):
-        if not interrupted:
-            interrupted.append(True)
+        def crash_before_offer(*_args: Any, **_kwargs: Any):
             raise SimulatedCrash
-        return real_dispatch(*args, **kwargs)
 
-    monkeypatch.setattr(processor, "_dispatch_effective_correction", crash_once)
-    with pytest.raises(SimulatedCrash):
-        resumed.run()
+        resumed._local_offer = crash_before_offer
+        with pytest.raises(SimulatedCrash):
+            resumed.run()
+        resumed._local_offer = real_offer
+    else:
+        import auto_coder.pr_processor as processor
+
+        real_dispatch = processor._dispatch_effective_correction
+        interrupted: list[bool] = []
+
+        def crash_before_cloud_dispatch(*args: Any, **kwargs: Any):
+            if not interrupted:
+                interrupted.append(True)
+                raise SimulatedCrash
+            return real_dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(processor, "_dispatch_effective_correction", crash_before_cloud_dispatch)
+        with pytest.raises(SimulatedCrash):
+            resumed.run()
     assert resumed.model_calls == 1
     assert delivery_count(resumed) == 0
+    interrupted_retained = resumed.retained()
+    assert interrupted_retained is not None
+    assert interrupted_retained.handoff == "PENDING"
 
     resumed.run()
 
