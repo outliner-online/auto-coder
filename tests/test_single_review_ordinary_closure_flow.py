@@ -396,16 +396,25 @@ def test_unbounded_scope_requires_a_renewed_strong_audit_and_never_authorizes_me
     assert flow.merge.call_count == 0
 
 
-def test_omitted_or_open_disposition_never_authorizes_closure(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("disposition", ["omitted", "rejected"])
+def test_omitted_or_open_disposition_never_authorizes_closure(flow_env: Env, monkeypatch: pytest.MonkeyPatch, disposition: str) -> None:
     flow = _repaired_flow(flow_env, monkeypatch, 7306)
     calls_before = flow.model_calls
-    script = ClosureScript(status="STILL_VALID")
+    reviews_before = len(flow.reviews)
+    response = json.loads(ordinary_response(flow.thread_id, status="INCONCLUSIVE"))
+    if disposition == "omitted":
+        response["thread_dispositions"] = []
+    flow.model_responses = [json.dumps(response)]
+    script = ClosureScript(status="FIXED")
 
     flow.run(closure=script)
 
     assert flow.model_calls == calls_before + 1 and script.closure_only_calls == []
     snapshot = flow_env.cycle.snapshot(7306)
-    assert snapshot.accepted_closure is None and [item.finding_id for item in snapshot.open_findings] == ["finding-a"]
+    assert snapshot.completion is None
+    publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in publications].count("APPROVE") == 0
+    assert not any("## Auto-Coder adversarial validation: PASS" in review["body"] for review in publications)
     assert flow.merge.call_count == 0
 
 
@@ -499,22 +508,37 @@ def test_nonpassing_independent_gate_blocks_merge_after_valid_bounded_closure(fl
     assert flow.merge.call_count == 0 and any("post-validation CI" in action for action in actions)  # the remaining gate is named, not hidden
 
 
-def test_unresolved_thread_blocks_merge_after_valid_bounded_closure(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unresolved_thread_reuses_semantic_pass_until_authoritative_resolution(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     flow = _repaired_flow(flow_env, monkeypatch, 7310, resolve_on_approve=False)  # the accepted thread is never confirmed resolved
+    reviews_before = len(flow.reviews)
+    calls_before = flow.model_calls
 
     with patch("auto_coder.pr_processor._record_pr_stage", wraps=_record_pr_stage) as stages:
-        actions = flow.run(closure=ClosureScript(status="FIXED"))
+        first_actions = flow.run(closure=ClosureScript(status="FIXED"))
+        second_actions = flow.run(closure=ClosureScript(status="FIXED"))
+
+        # Reopen every durable owner before the third pending entry.  Reusing the
+        # in-memory Flow alone would not prove that the retained semantic result
+        # survives a worker restart.
+        _reconstruct_flow_stores(flow)
+        restarted_actions = flow.run(closure=ClosureScript(status="FIXED"))
 
     snapshot = flow_env.cycle.snapshot(7310)
     assert snapshot.accepted_closure is not None and snapshot.accepted_closure.publication_status == "PENDING"
     assert snapshot.completion is None
     assert flow.merge.call_count == 0
-    assert any(f"Review-thread closure remains unfinished for 1 thread(s): {flow.thread_id}" in action for action in actions), actions
-    assert flow.status.outcome is PRProcessingOutcome.FAILED
+    assert flow.model_calls == calls_before + 1, restarted_actions
+    assert any("VALIDATED — THREAD RESOLUTION PENDING" in action for action in first_actions), first_actions
+    assert any("VALIDATED — THREAD RESOLUTION PENDING" in action for action in second_actions), second_actions
+    assert any("VALIDATED — THREAD RESOLUTION PENDING" in action for action in restarted_actions), restarted_actions
+    pending_publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in pending_publications].count("APPROVE") == 0
+    assert sum(f"auto-coder-adversarial-validation:v11:{flow.head}" in review["body"] for review in pending_publications) == 0
+    assert flow.status.outcome is PRProcessingOutcome.DEFERRED
     closure_events = [event for event in stages.call_args_list if event.args[1] == "pr.review-thread-closure"]
-    assert len(closure_events) == 2
+    assert len(closure_events) == 4
     assert all(event.args[3].value == "blocked" for event in closure_events)
-    ordinary_facts, receipt_facts = [event.args[4] for event in closure_events]
+    ordinary_facts, receipt_facts, repeated_receipt_facts, restarted_receipt_facts = [event.args[4] for event in closure_events]
     assert ordinary_facts["effect"] == "accepted-ordinary-closure"
     assert ordinary_facts["unfinished"][0]["thread_id"] == flow.thread_id
     assert ordinary_facts["unfinished"][0]["phase"] == "effect-confirmation"
@@ -523,7 +547,71 @@ def test_unresolved_thread_blocks_merge_after_valid_bounded_closure(flow_env: En
     assert unfinished[0]["thread_id"] == flow.thread_id
     assert unfinished[0]["phase"] == "marker-cleanup"
     assert unfinished[0]["reason"] == "GitHub has not confirmed the receipt's resolved outcome"
+    assert repeated_receipt_facts == receipt_facts
+    assert restarted_receipt_facts == receipt_facts
     assert flow.threads()[0].is_resolved is False
+
+    flow._set_thread_resolved(flow.thread_id, True)
+    final_actions = flow.run(closure=ClosureScript(status="FIXED"))
+
+    assert flow.model_calls == calls_before + 1, final_actions
+    final_publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in final_publications].count("APPROVE") == 1
+    assert sum(f"auto-coder-adversarial-validation:v11:{flow.head}" in review["body"] for review in final_publications) == 1
+    assert flow.merge.call_count == 1
+    assert flow.retained().publication == "CONFIRMED", flow.retained()
+
+    flow.auto_status = True
+    _reconstruct_flow_stores(flow)
+    repeated_final = flow.run(closure=ClosureScript(status="FIXED"))
+    assert flow.model_calls == calls_before + 1, repeated_final
+    repeated_publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in repeated_publications].count("APPROVE") == 1, repeated_final
+    assert sum(f"auto-coder-adversarial-validation:v11:{flow.head}" in review["body"] for review in repeated_publications) == 1
+
+
+def test_pending_semantic_pass_reassesses_changed_discussion_after_restart(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    flow = _repaired_flow(flow_env, monkeypatch, 7312, resolve_on_approve=False)
+    flow.production_thread_collection = True
+    reviews_before = len(flow.reviews)
+    flow.run(closure=ClosureScript(status="FIXED"))
+    pending_calls = flow.model_calls
+    _reconstruct_flow_stores(flow)
+
+    counterexample = "A new same-scope counterexample changes the pending settlement input."
+    flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 100, author_id=703, author_login="reviewer[bot]", body=counterexample, in_reply_to_id=flow.root_id))
+    flow.model_responses = [ordinary_response(flow.thread_id, status="STILL_VALID", evidence="The current discussion still demonstrates the original invariant violation")]
+
+    actions = flow.run(closure=ClosureScript(status="STILL_VALID"))
+
+    assert flow.model_calls == pending_calls + 1, actions
+    assert flow.merge.call_count == 0
+    publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in publications].count("APPROVE") == 0
+
+
+def test_pending_semantic_pass_does_not_settle_from_ambiguous_thread_readback(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    flow = _repaired_flow(flow_env, monkeypatch, 7313, resolve_on_approve=False)
+    reviews_before = len(flow.reviews)
+    flow.run(closure=ClosureScript(status="FIXED"))
+    pending_calls = flow.model_calls
+    _reconstruct_flow_stores(flow)
+    observed = tuple(replace(thread, comments_truncated=True) for thread in flow.threads())
+    monkeypatch.setattr(flow, "threads", lambda: observed)
+
+    actions = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+
+    snapshot = flow_env.cycle.snapshot(flow.pr)
+    assert snapshot.accepted_closure is not None and snapshot.accepted_closure.publication_status == "PENDING"
+    assert snapshot.completion is None
+    assert flow.model_calls == pending_calls, actions
+    assert flow.merge.call_count == 0
+    publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in publications].count("APPROVE") == 0
+    assert sum(f"auto-coder-adversarial-validation:v11:{flow.head}" in review["body"] for review in publications) == 0
+    assert not any("Adversarial validation passed" in action for action in actions)
 
 
 def test_authority_state_is_the_owning_cycle_not_a_helper_flag(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

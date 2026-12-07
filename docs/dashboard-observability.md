@@ -3677,6 +3677,25 @@ checks both retained resolved closures and pending publication, fresh
 STILL_VALID/ADDRESSED outcomes, and refusal of replacement records with changed
 scope, missing source coverage or missing/mismatched thread evidence.
 
+### Semantic PASS awaiting native thread settlement
+
+A completed ordinary semantic PASS with unfinished required GitHub thread
+effects emits `pr.adversarial-validation` as `DEFERRED` with
+`phase=thread-settlement` and the visible review disposition
+`VALIDATED — THREAD RESOLUTION PENDING`. The retained attempt and normalized
+assessment are reused across ordinary reentry and reconstruction; repeated
+settlement reads emit the existing `pr.review-thread-closure` unfinished facts
+without another reviewer execution. Neither this disposition nor a semantic
+PASS renders review completion, approval, or merge completion. After
+authoritative settlement confirmation, the same attempt emits the existing
+final review publication and merge events once. No event schema or processing
+origin changes.
+
+Run `bash scripts/test.sh tests/test_single_review_ordinary_closure_flow.py -k
+unresolved_thread_reuses_semantic_pass_until_authoritative_resolution` for the
+production coordinator, durable assessment reuse, pending visibility, final
+publication, and merge-boundary regression.
+
 ### Recorded open-target enumeration
 
 `AutomationEngine._reconcile_open_github_entities` supplies the dashboard's

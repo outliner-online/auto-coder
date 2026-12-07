@@ -1400,7 +1400,19 @@ def _resume_closure_before_admission(
         return None, True
     try:
         retained = EffectiveDecisionStore(repo_name).load(pr_number)
-        ordinary = retained.ordinary_correction if retained is not None else None
+    except Exception as exc:
+        reason = f"retained ordinary discussion is unavailable: {exc}"
+        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
+        return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
+    # Fresh validation has no retained settlement effect, but the established
+    # resumption service must still run: it owns accepted-Strong-finding repair,
+    # publication recovery, and the other pre-admission gates that are not
+    # represented by an effective-decision record.
+    if retained is None:
+        result = _saved_review_service().resume_before_admission(_saved_review_request(github_client, repo_name, pr_data, head_sha, force, actions, processing_status, config))
+        return result.retained_closure, result.stop_processing
+    try:
+        ordinary = retained.ordinary_correction
         if retained is not None and ordinary is not None and retained.requires_handoff:
             selected = _saved_correction_discussion_changes(github_client, repo_name, pr_number, retained, head_sha, str((pr_data.get("base") or {}).get("sha") or ""))
             if selected:
@@ -1421,8 +1433,71 @@ def _resume_closure_before_admission(
         reason = f"retained ordinary discussion is unavailable: {exc}"
         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
         return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
-    if retained is not None and retained.discussion_revalidation_thread_ids and retained.ordinary_correction is None:
+    if retained is not None and retained.discussion_revalidation_thread_ids and (retained.ordinary_correction is None or retained.discussion_revalidation_preserves_authority):
         return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason="an unfinished discussion reassessment remains"), False
+    # A semantic PASS is retained before its native thread effects.  Until all
+    # required thread effects are authoritatively confirmed it is deliberately
+    # not a published PASS, but the normalized assessment remains reusable.
+    # Re-enter it through the existing retained-result path so duplicate
+    # webhooks and restarts retry settlement rather than admit another model.
+    settlement_pending = True
+    if retained is not None and retained.ordinary_correction is not None:
+        try:
+            required_ids = {item.thread_id for item in retained.ordinary_correction.restore().thread_dispositions if item.status == "ADDRESSED"}
+            observed_threads = github_client.get_pr_review_threads_strict(repo_name, pr_number)
+            observed_by_id = {thread.id: thread for thread in observed_threads}
+            settlement_pending = any(thread_id not in observed_by_id or not observed_by_id[thread_id].is_resolved for thread_id in required_ids)
+        except Exception:
+            # Unknown readback must retain the completed assessment and fail
+            # closed rather than admit another reviewer.
+            settlement_pending = True
+    if (
+        retained is not None
+        and retained.head_sha == head_sha
+        and retained.base_sha == str((pr_data.get("base") or {}).get("sha") or "")
+        and retained.status == "PASS"
+        and retained.next_action == EffectiveNextAction.NONE.value
+        and retained.publication == PUBLICATION_PENDING
+        and retained.ordinary_correction is not None
+        # This resumption is specifically for an assessment waiting on native
+        # settlement.  Once GitHub authoritatively reports no unresolved
+        # thread, let the established retained-publication/recovery path finish
+        # (or recover) its immutable effects instead of treating a missing
+        # historical disposition as a new settlement wait.
+        and settlement_pending
+    ):
+        ordinary = retained.ordinary_correction
+        try:
+            target_binding = _ordinary_target_binding(github_client, repo_name, pr_number, ordinary, config)
+            if target_binding != (retained.head_sha, retained.base_sha, ordinary.contract_identity, ordinary.policy_identity):
+                raise _OrdinaryCorrectionInputsChanged("the retained semantic assessment target changed")
+            _assert_ordinary_discussion_current(github_client, repo_name, pr_number, ordinary.restore())
+            attempts = AdversarialValidationAttemptRepository(repo_name)
+            registered = attempts.get(ordinary.attempt_id)
+            if registered is None or (registered.pr_number, registered.head_sha, registered.sequence) != (pr_number, head_sha, ordinary.attempt_sequence):
+                raise DecisionRetentionError("the retained semantic assessment attempt is unavailable")
+            if attempts.latest_sequence(pr_number, head_sha) != ordinary.attempt_sequence:
+                raise _OrdinaryCorrectionInputsChanged("a newer independent assessment exists")
+        except _OrdinaryDiscussionChanged:
+            selected = tuple(item.thread_id for item in ordinary.restore().thread_dispositions if item.status == "ADDRESSED")
+            _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)
+            return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=selected, reason="the retained semantic assessment discussion changed"), False
+        except _OrdinaryCorrectionInputsChanged:
+            selected = tuple(item.thread_id for item in ordinary.restore().thread_dispositions if item.status == "ADDRESSED")
+            _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)
+            return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=selected, reason="the retained semantic assessment inputs changed"), False
+        except Exception as exc:
+            reason = f"retained semantic assessment authority is unavailable: {exc}"
+            _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
+            return RetainedClosureResumption(unavailable=True, reason=reason), True
+        return (
+            RetainedClosureResumption(
+                ordinary_pass_retained=True,
+                retained_record=ordinary,
+                reason="semantic validation completed; required review-thread settlement is pending",
+            ),
+            False,
+        )
     result = _saved_review_service().resume_before_admission(_saved_review_request(github_client, repo_name, pr_data, head_sha, force, actions, processing_status, config))
     return result.retained_closure, result.stop_processing
 
@@ -1533,8 +1608,20 @@ def _invalidate_retained_discussion_authority(repo_name: str, pr_number: int, th
         pending_closure_source_identities=[],
         pending_reconciliation_source_identities=[],
         discussion_revalidation_thread_ids=sorted(pending),
+        discussion_revalidation_preserves_authority=False,
         next_action=EffectiveNextAction.NONE.value,
     )
+
+
+def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str]) -> bool:
+    """Record bounded follow-up inputs without revoking their producing binding."""
+    store = EffectiveDecisionStore(repo_name)
+    retained = store.load(pr_number)
+    if retained is None:
+        return False
+    pending = sorted(set(retained.discussion_revalidation_thread_ids).union(thread_ids))
+    store.update(pr_number, discussion_revalidation_thread_ids=pending, discussion_revalidation_preserves_authority=True)
+    return True
 
 
 def _repair_strong_findings_before_validation(
@@ -7381,7 +7468,7 @@ def _coordinate_pr_review(
             resumption, resume_stop = _resume_closure_before_admission(github_client, repo_name, pr_data, head_sha, force_adversarial_validation, actions, processing_status, config)
             if resume_stop:
                 return actions
-            retained_reuse: Optional[ClosureEvidenceRecord] = None
+            retained_reuse: Optional[ClosureEvidenceRecord | OrdinaryCorrectionEvidence] = None
             if resumption is not None:
                 if resumption.ordinary_pass_retained and published_status != "PASS":
                     retained_reuse = resumption.retained_record
@@ -7393,7 +7480,7 @@ def _coordinate_pr_review(
             if resumption is not None and resumption.discussion_changed:
                 selected = resumption.revalidate_thread_ids
                 if resumption.retained_record is not None:
-                    prior = restore_ordinary_result(resumption.retained_record)
+                    prior = resumption.retained_record.restore() if isinstance(resumption.retained_record, OrdinaryCorrectionEvidence) else restore_ordinary_result(resumption.retained_record)
                     selected = tuple(sorted(set(selected).union(item.thread_id for item in prior.thread_dispositions if item.status == "ADDRESSED")))
                 rebound = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config, revalidate_resolved_thread_ids=selected)
                 if rebound.lookup_error:
@@ -7711,7 +7798,7 @@ def _coordinate_pr_review(
                         )
                     elif retained_reuse is not None:
                         # The accepted closure's own ordinary result is consumed without a reviewer.
-                        val_result = restore_ordinary_result(retained_reuse)
+                        val_result = retained_reuse.restore() if isinstance(retained_reuse, OrdinaryCorrectionEvidence) else restore_ordinary_result(retained_reuse)
                         active_review_id = record_reused(
                             review_target,
                             policy_identity=review_policy_identity,
@@ -8034,9 +8121,11 @@ def _coordinate_pr_review(
                             if resolved_thread_ids:
                                 retained_discussion = EffectiveDecisionStore(repo_name).load(pr_number)
                                 if retained_discussion is not None and set(retained_discussion.discussion_revalidation_thread_ids).intersection(resolved_thread_ids):
+                                    remaining_revalidation_ids = sorted(set(retained_discussion.discussion_revalidation_thread_ids).difference(resolved_thread_ids))
                                     EffectiveDecisionStore(repo_name).update(
                                         pr_number,
-                                        discussion_revalidation_thread_ids=sorted(set(retained_discussion.discussion_revalidation_thread_ids).difference(resolved_thread_ids)),
+                                        discussion_revalidation_thread_ids=remaining_revalidation_ids,
+                                        discussion_revalidation_preserves_authority=bool(remaining_revalidation_ids) and retained_discussion.discussion_revalidation_preserves_authority,
                                     )
                                 actions.append(f"Resolved {len(resolved_thread_ids)} claimed review thread(s) for PR #{pr_number} after independent validation")
                             if unfinished_closure_outcomes:
@@ -8105,6 +8194,86 @@ def _coordinate_pr_review(
                             return actions
 
                     _enforce_unresolved_provenance_gate(val_result, claimed_review_threads, resolved_thread_ids)
+
+                    settlement_only = bool(unfinished_closure_outcomes) and all(outcome.acceptance_state == "CONFIRMED" for outcome in unfinished_closure_outcomes)
+                    # A fresh semantic assessment and the new retained ordinary
+                    # carrier both own settlement deferral.  Legacy accepted
+                    # closure records keep their established publication and
+                    # binding-recovery lifecycle.
+                    correction_remains = bool(unfinished_closure_outcomes) and all(outcome.decision == "STILL_VALID" and not outcome.reason.startswith("Partial correction:") for outcome in unfinished_closure_outcomes)
+                    retained_semantic_assessment = isinstance(retained_reuse, OrdinaryCorrectionEvidence) or (retained_reuse is None and (settlement_only or correction_remains))
+                    if retained_semantic_assessment and unfinished_closure_outcomes and not settlement_only and val_result.is_pass:
+                        # STILL_VALID is a completed semantic determination that
+                        # the correction remains required.  Publish that
+                        # correction-required result as a COMMENT so its durable
+                        # discussion binding can be revalidated when the thread
+                        # changes.  Missing, mismatched, or otherwise rejected
+                        # dispositions are not completed assessments and must not
+                        # publish any result from the PR-level PASS.
+                        if correction_remains:
+                            # Keep the retained semantic assessment immutable;
+                            # this derived result controls only the publication
+                            # event and the current run's merge disposition.
+                            val_result = replace(val_result)
+                            val_result.result = "NEEDS_FIX"
+                            val_result.summary = f"{val_result.summary.rstrip()} Review-thread correction remains required after independent reassessment.".strip()
+                            val_result.diagnostic_category = "review_thread_correction_still_valid"
+                            val_result.diagnostic_reason = f"Correction remains required for thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                        else:
+                            if processing_status is not None:
+                                processing_status.error = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                                processing_status.outcome = PRProcessingOutcome.FAILED
+                            return actions
+                    if retained_semantic_assessment and settlement_only and val_result.is_pass:
+                        reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                        actions.record_disposition(ReviewDisposition.THREAD_RESOLUTION_PENDING)
+                        actions.append(f"VALIDATED — THREAD RESOLUTION PENDING for PR #{pr_number}: {reason}")
+                        _record_pr_stage(
+                            pr_number,
+                            "pr.adversarial-validation",
+                            f"pr#{pr_number} adversarial validation",
+                            Outcome.DEFERRED,
+                            {
+                                "attempt_id": attempt.attempt_id,
+                                "examined_head": head_sha,
+                                "phase": "thread-settlement",
+                                "reason": reason,
+                                "review_disposition": ReviewDisposition.THREAD_RESOLUTION_PENDING.value,
+                            },
+                        )
+                        if processing_status is not None:
+                            processing_status.error = None
+                            processing_status.outcome = PRProcessingOutcome.DEFERRED
+                        # The retained ordinary payload is the durable semantic
+                        # assessment.  Publication and mark_published happen only
+                        # after a later authoritative read confirms settlement.
+                        return actions
+
+                    if retained_reuse is None and unfinished_closure_outcomes and val_result.is_pass:
+                        # A fresh PR-level PASS cannot be published when any
+                        # required per-thread disposition is missing, rejected,
+                        # or otherwise cannot be matched to the current PR.
+                        # Publication is irreversible; the merge-only guard
+                        # below is therefore too late for this case.  A spent
+                        # recovery key authorizes one bounded reassessment, not
+                        # publication of an assessment that still omitted or
+                        # rejected required thread settlement.  Withholding the
+                        # result preserves that recovery bookkeeping and its
+                        # prior bindings for the next authoritative readback.
+                        reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                        reported_thread_ids = {item.thread_id for item in val_result.thread_dispositions}
+                        missing_thread_ids = tuple(outcome.thread_id for outcome in unfinished_closure_outcomes if outcome.thread_id and outcome.thread_id not in reported_thread_ids)
+                        if missing_thread_ids:
+                            # An omission withholds this publication, but does
+                            # not prove that the producing discussion binding is
+                            # stale.  Preserve it while retaining the inputs for
+                            # the existing one-shot reconciliation admission.
+                            _retain_pending_discussion_revalidation(repo_name, pr_number, missing_thread_ids)
+                        if processing_status is not None:
+                            processing_status.error = reason
+                            processing_status.outcome = PRProcessingOutcome.FAILED
+                        actions.append(f"Withholding final PASS publication for PR #{pr_number}: {reason}")
+                        return actions
 
                     publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
                     if publication.policy_refusal is True:
