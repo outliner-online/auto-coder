@@ -7,6 +7,7 @@ remain in the causal path; no live GitHub or model execution is claimed.
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -326,6 +327,8 @@ def app_recovery(receipt_scenario, monkeypatch):
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(f'[github-app-auto-coder-controller]\napp_id = 123\nprivate_key_path = "{key_path}"\n[github-controller-identity-history]\nprior_logins = []\n')
     account = {"login": CONTROLLER_LOGIN, "id": 701}
+    issuance_requests = []
+    issued_scopes = {}
     reads = []
 
     def wire(request):
@@ -333,19 +336,37 @@ def app_recovery(receipt_scenario, monkeypatch):
         if request.url.path == "/app":
             return httpx.Response(200, json={"id": 123, "slug": "auto-coder-controller"})
         if request.url.path.endswith("/installation"):
+            assert request.url.path == f"/repos/{REPOSITORY}/installation"
             return httpx.Response(200, json={"id": 456})
         if request.url.path.endswith("/access_tokens"):
-            import json
-
-            permissions = json.loads(request.read())["permissions"]
-            return httpx.Response(201, json={"token": "synthetic-installation", "expires_at": "2027-01-15T08:02:00Z", "permissions": permissions, "repository_selection": "selected", "repositories": [{"full_name": REPOSITORY}]})
+            body = json.loads(request.read())
+            issuance_requests.append(body)
+            permissions = body["permissions"]
+            if "contents" in permissions and account.get("deny_contents"):
+                return httpx.Response(422, json={"message": "Synthetic unavailable grant"})
+            if "contents" in permissions and account.get("transient_issuance"):
+                return httpx.Response(503, json={"message": "Synthetic temporary outage"})
+            granted = dict(permissions)
+            if "contents" in permissions and account.get("omit_contents"):
+                granted.pop("contents")
+            token = "synthetic-resolver" if "contents" in permissions else "synthetic-installation"
+            issued_scopes[token] = granted
+            return httpx.Response(201, json={"token": token, "expires_at": "2027-01-15T08:02:00Z", "permissions": granted, "repository_selection": "selected", "repositories": [{"full_name": REPOSITORY}]})
         assert request.url.path == f"/users/{CONTROLLER_LOGIN}"
-        assert request.headers["Authorization"] == "Bearer synthetic-installation"
+        assert request.headers["Authorization"].removeprefix("Bearer ") in issued_scopes
         return httpx.Response(503 if account.get("unavailable") else 200, json=account)
 
     provider = select_controller_auth(REPOSITORY, home=scenario.path, client=httpx.Client(transport=httpx.MockTransport(wire)), clock=lambda: 1_800_000_000.0)
     client = create_controller_client(REPOSITORY, auth_provider=provider)
-    monkeypatch.setattr(gh_cache, "get_ghapi_client", lambda _token, **_kwargs: scenario.transport)
+
+    def api(_token, **kwargs):
+        if "credential_source" in kwargs:
+            kwargs["credential_source"]()
+        return scenario.transport
+
+    monkeypatch.setattr(gh_cache, "get_ghapi_client", api)
+    account["issuance_requests"] = issuance_requests
+    account["issued_scopes"] = issued_scopes
     next_checks = []
     stages = []
     pr = {"number": PR_NUMBER, "head": {"sha": HEAD, "ref": "feature"}, "base": {"sha": BASE, "ref": "main"}, "state": "open"}
@@ -365,6 +386,73 @@ def app_recovery(receipt_scenario, monkeypatch):
         return processor._handle_pr_merge(client, REPOSITORY, pr, AutomationConfig(), {})
 
     return scenario, client, account, reads, next_checks, stages, invoke
+
+
+@pytest.mark.parametrize("grant,confirmation", [("permitted", "exact"), ("denied", "exact"), ("insufficient", "exact"), ("transient", "exact"), ("permitted", "wrong-thread"), ("permitted", "missing-state")])
+def test_ordinary_closure_requests_exact_resolver_scope(app_recovery, monkeypatch, grant, confirmation):
+    """Real ordinary closure and App issuance, with independent remote scope enforcement."""
+    scenario, client, account, _reads, _next_checks, _stages, _invoke = app_recovery
+    account["deny_contents"] = grant == "denied"
+    account["omit_contents"] = grant == "insufficient"
+    account["transient_issuance"] = grant == "transient"
+    mutations = []
+    confirmations = []
+
+    def boundary(transport, method, url, **kwargs):
+        query = kwargs["json"]["query"]
+        if "resolveReviewThread" in query:
+            assert url == f"{API_ORIGIN}/graphql"
+            assert kwargs["json"]["variables"] == {"threadId": THREAD_ID}
+            token = kwargs["headers"]["Authorization"].split(" ", 1)[1]
+            # Independent fake GitHub authority: the old PR-only scope must fail.
+            assert account["issued_scopes"][token] == {"pull_requests": "write", "contents": "write"}
+            mutations.append(THREAD_ID)
+        response = scenario.transport.caching_request(transport, method, url, **kwargs)
+        if "resolveReviewThread" in query:
+            confirmations.append(response.json()["data"]["resolveReviewThread"]["thread"])
+            if confirmation != "exact":
+                thread = {"id": "other-thread", "isResolved": True} if confirmation == "wrong-thread" else {"id": THREAD_ID}
+                return scenario.transport._response(url, {"data": {"resolveReviewThread": {"thread": thread}}})
+        return response
+
+    monkeypatch.setattr(gh_cache, "_caching_request", boundary)
+    result = scenario.close(client=client)
+    resolver_requests = [body for body in account["issuance_requests"] if "contents" in body["permissions"]]
+    assert resolver_requests == [{"repositories": ["repo"], "permissions": {"contents": "write", "pull_requests": "write"}}]
+    assert all(body["repositories"] == ["repo"] for body in account["issuance_requests"])
+    assert {"repositories": ["repo"], "permissions": {"pull_requests": "write"}} in account["issuance_requests"]
+    receipt = observe_closure_receipt(client, REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+    assert receipt is not None
+    if grant == "permitted" and confirmation == "exact":
+        assert result.resolved_thread_ids == (THREAD_ID,)
+        assert result.unresolved_thread_ids == ()
+        assert result.errors == ()
+        assert mutations == [THREAD_ID]
+        assert confirmations == [{"id": THREAD_ID, "isResolved": True}]
+        assert scenario.transport.effects.count("resolve") == 1
+        assert receipt.phase == "RESOLVED"
+        assert not client.has_unresolved_review_threads(REPOSITORY, PR_NUMBER)
+    elif grant != "permitted":
+        assert result.resolved_thread_ids == ()
+        assert result.unresolved_thread_ids == (THREAD_ID,)
+        assert mutations == confirmations == []
+        assert "resolve" not in scenario.transport.effects
+        assert scenario.transport.resolved is False
+        assert receipt.phase == "PENDING"
+        assert client.has_unresolved_review_threads(REPOSITORY, PR_NUMBER)
+        assert len(result.errors) == 1
+        assert "requiring pull_requests:write and contents:write" in result.errors[0]
+        assert "synthetic-resolver" not in result.errors[0]
+        assert "synthetic-installation" not in result.errors[0]
+        assert "refus" not in result.errors[0].lower()
+    else:
+        # A native effect with an inexact receipt cannot settle this closure.
+        assert mutations == [THREAD_ID]
+        assert result.resolved_thread_ids == ()
+        assert result.unresolved_thread_ids == (THREAD_ID,)
+        assert receipt.phase == "PENDING"
+        assert len(result.errors) == 1
+        assert f"did not confirm review thread {THREAD_ID} as resolved" in result.errors[0]
 
 
 def test_app_provider_no_blockers_crosses_real_pr_recovery_gate(app_recovery):

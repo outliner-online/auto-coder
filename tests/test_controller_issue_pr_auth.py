@@ -524,7 +524,12 @@ def test_review_thread_mutations_use_repository_installation_credentials():
         "bearer installation-two",
         "bearer installation-two",
     ]
-    assert provider.requests == [("owner/repo", {"pull_requests": "write"})] * 4
+    assert provider.requests == [
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "write"}),
+        ("owner/repo", {"pull_requests": "write", "contents": "write"}),
+        ("owner/repo", {"pull_requests": "write"}),
+    ]
 
 
 def test_issue_pr_publication_retains_server_author_observation():
