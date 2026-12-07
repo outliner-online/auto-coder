@@ -43,6 +43,7 @@ class RequirementObservation:
     targeted_verification_status: str = ""
     targeted_verification_detail: str = ""
     targeted_verification_next_step: str = ""
+    targeted_verification_dispatched: bool = False
 
 
 @dataclass

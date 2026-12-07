@@ -614,6 +614,7 @@ def _bind_requirement_observations(
                 observation.targeted_verification_status = retained.targeted_verification_status
                 observation.targeted_verification_detail = retained.targeted_verification_detail
                 observation.targeted_verification_next_step = retained.targeted_verification_next_step
+            observation.targeted_verification_dispatched = observation.targeted_verification_dispatched or retained.targeted_verification_dispatched
             reuses_evidence = observation.reuses_prior_evidence
             current_assessment_open = observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
             if reuses_evidence:
@@ -683,6 +684,38 @@ def _merge_requirement_observations(*groups: Sequence[RequirementObservation]) -
     return merged
 
 
+def _merge_targeted_observation_results(
+    observations: Sequence[RequirementObservation],
+    focused: Sequence[RequirementObservation],
+) -> List[RequirementObservation]:
+    """Replace the selected current assessment with its accepted focused result."""
+    replaced = {
+        (
+            entry.requirement_id,
+            entry.observation_id,
+            entry.assessment_head_sha,
+            entry.assessment_base_sha,
+            entry.assessment_validation_snapshot,
+            entry.assessment_requirement_manifest_identity,
+        )
+        for entry in focused
+    }
+    retained = [
+        entry
+        for entry in observations
+        if (
+            entry.requirement_id,
+            entry.observation_id,
+            entry.assessment_head_sha,
+            entry.assessment_base_sha,
+            entry.assessment_validation_snapshot,
+            entry.assessment_requirement_manifest_identity,
+        )
+        not in replaced
+    ]
+    return _merge_requirement_observations(retained, focused)
+
+
 def _unfinished_observation_targets(
     observations: Sequence[RequirementObservation],
     retained_observations: Sequence[RequirementObservation],
@@ -691,16 +724,19 @@ def _unfinished_observation_targets(
 ) -> list[RequirementObservation]:
     """Select distinct unfinished boundaries without repeating equivalent work."""
     terminal = {"ESTABLISHED", "VIOLATED"}
-    attempted: set[tuple[str, str, str, str]] = set()
+    attempted: set[tuple[str, ...]] = set()
     for entry in retained_observations:
-        if entry.outcome in terminal or not entry.targeted_verification_status:
+        if entry.outcome in terminal or not entry.targeted_verification_dispatched:
             continue
         attempted.add(
             (
                 entry.requirement_id,
                 entry.observation_id,
+                entry.requirement_text,
+                entry.remaining_question,
                 entry.evidence_source,
                 entry.assessment_evidence_source or entry.evidence,
+                entry.targeted_verification_next_step,
             )
         )
 
@@ -708,7 +744,14 @@ def _unfinished_observation_targets(
     seen: set[tuple[str, str]] = set()
     for entry in observations:
         identity = (entry.requirement_id, entry.observation_id)
-        method_identity = (*identity, entry.evidence_source, entry.assessment_evidence_source or entry.evidence)
+        method_identity = (
+            *identity,
+            entry.requirement_text,
+            entry.remaining_question,
+            entry.evidence_source,
+            entry.assessment_evidence_source or entry.evidence,
+            entry.targeted_verification_next_step,
+        )
         if entry.outcome in terminal or identity in seen or method_identity in attempted:
             continue
         seen.add(identity)
@@ -784,6 +827,7 @@ def _record_omitted_targeted_results(
     for entry in selected:
         if (entry.requirement_id, entry.observation_id) in returned_ids:
             continue
+        entry.targeted_verification_dispatched = True
         entry.targeted_verification_status = "DEFERRED"
         entry.targeted_verification_detail = "The focused reviewer returned no semantic result for this selected observation."
         entry.targeted_verification_next_step = "Retry the exact remaining question with an eligible independent method or materially new evidence."
@@ -5706,6 +5750,8 @@ def run_adversarial_validation(
             try:
                 verify_execution_target("requirement observation completion")
                 assert isinstance(observation_session_id, str)
+                for entry in selected_observations:
+                    entry.targeted_verification_dispatched = True
                 observation_response = _continue_reviewer_session(
                     backend_manager,
                     observation_session_id,
@@ -5734,6 +5780,8 @@ def run_adversarial_validation(
                 if focused_error is not None:
                     raise RuntimeError(focused_error)
                 _record_omitted_targeted_results(selected_observations, focused.requirement_observations)
+                for entry in focused.requirement_observations:
+                    entry.targeted_verification_dispatched = True
                 focused_bind_error = _bind_requirement_observations(
                     focused.requirement_observations,
                     context.issue_requirements,
@@ -5746,7 +5794,7 @@ def run_adversarial_validation(
                 )
                 if focused_bind_error is not None:
                     raise RuntimeError(focused_bind_error)
-                result.requirement_observations = _merge_requirement_observations(result.requirement_observations, focused.requirement_observations)
+                result.requirement_observations = _merge_targeted_observation_results(result.requirement_observations, focused.requirement_observations)
             except ReviewChangesProduced:
                 raise
             except Exception as exc:

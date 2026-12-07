@@ -1,6 +1,8 @@
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from auto_coder.adversarial_validator import (
     AdversarialValidationContext,
     IssueRequirement,
@@ -30,8 +32,10 @@ def observation(requirement: str, identity: str, *, outcome: str = "UNINSPECTED"
 def test_selection_skips_terminal_and_equivalent_attempts_without_starving_later_work():
     already_tried = observation("#3040/REQ-001", "obs_00000000000000000001", evidence="same source evidence")
     already_tried.targeted_verification_status = "DEFERRED"
+    already_tried.targeted_verification_dispatched = True
     retained = [observation("#3040/REQ-001", "obs_00000000000000000001", evidence="same source evidence")]
     retained[0].targeted_verification_status = "DEFERRED"
+    retained[0].targeted_verification_dispatched = True
     complete = observation("#3040/REQ-002", "obs_00000000000000000002", outcome="ESTABLISHED", evidence="passing production-boundary check")
     unexamined = observation("#3040/REQ-003", "obs_00000000000000000003")
 
@@ -46,10 +50,27 @@ def test_retained_but_undispatched_ninth_observation_remains_eligible():
         entry.targeted_verification_status = "DEFERRED"
         entry.targeted_verification_detail = "first bounded batch did not finish"
         entry.targeted_verification_next_step = "use independent evidence"
+        entry.targeted_verification_dispatched = True
 
     selected = _unfinished_observation_targets([retained[-1]], retained)
 
     assert selected == [retained[-1]]
+
+
+def test_undispatched_deferral_and_changed_question_remain_eligible():
+    deferred = observation("#3040/REQ-001", "obs_00000000000000000001", evidence="same source evidence")
+    deferred.targeted_verification_status = "DEFERRED"
+    deferred.targeted_verification_detail = "session unavailable before dispatch"
+    deferred.targeted_verification_next_step = "use the retained reviewer session"
+
+    assert _unfinished_observation_targets([deferred], [deferred]) == [deferred]
+
+    deferred.targeted_verification_dispatched = True
+    changed = observation("#3040/REQ-001", deferred.observation_id, evidence="same source evidence")
+    changed.remaining_question = "Does the changed obligation preserve state after restart?"
+    changed.targeted_verification_next_step = "run the restart-boundary method"
+
+    assert _unfinished_observation_targets([changed], [deferred]) == [changed]
 
 
 def test_targeted_results_are_confined_to_selected_requirement_boundary():
@@ -199,15 +220,18 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
     assert outstanding.requirement_id == requirement.requirement_id
     assert outstanding.outcome == "UNINSPECTED"
     assert outstanding.targeted_verification_status == "DEFERRED"
+    assert not outstanding.targeted_verification_dispatched
     assert "non-passing decision" in outstanding.targeted_verification_detail
     assert outstanding.targeted_verification_next_step
     explicit_open = next(item for item in result.requirement_observations if item.requirement_id == open_requirement.requirement_id)
     assert explicit_open.targeted_verification_status == "DEFERRED"
     assert next(item for item in result.requirement_coverage if item.requirement_id == open_requirement.requirement_id).status == "UNVERIFIED"
     manager.continue_session.assert_not_called()
+    assert _unfinished_observation_targets(result.requirement_observations, result.reviewer_session_checkpoint.requirement_observations) == result.requirement_observations
 
 
-def test_explicit_open_observation_prevents_pass_after_empty_focused_result():
+@pytest.mark.parametrize("focused_establishes_question", [False, True])
+def test_explicit_open_observation_controls_pass_after_focused_result(focused_establishes_question):
     requirement = IssueRequirement("#3040/REQ-005", "Keep unfinished observations non-passing.")
     context = AdversarialValidationContext(
         repo_name="owner/repo",
@@ -244,7 +268,18 @@ def test_explicit_open_observation_prevents_pass_after_empty_focused_result():
         "unexplained_changes": [],
         "thread_dispositions": [],
     }
-    focused = {**payload, "summary": "focused transport returned no semantic result", "requirement_observations": []}
+    focused_observations = []
+    if focused_establishes_question:
+        focused_observations = [
+            {
+                **payload["requirement_observations"][0],
+                "outcome": "ESTABLISHED",
+                "evidence": "production pass boundary completed successfully",
+                "evidence_source": "focused production execution",
+                "remaining_question": "",
+            }
+        ]
+    focused = {**payload, "summary": "focused transport completed", "requirement_observations": focused_observations}
     manager = MagicMock()
     manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
     manager._last_session_id = "session-a"
@@ -261,8 +296,13 @@ def test_explicit_open_observation_prevents_pass_after_empty_focused_result():
             backend_manager=manager,
         )
 
-    assert result.result == "INCONCLUSIVE"
-    assert result.requirement_coverage[0].status == "UNVERIFIED"
-    assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
-    assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail
+    assert result.result == ("PASS" if focused_establishes_question else "INCONCLUSIVE")
+    assert result.requirement_coverage[0].status == ("VERIFIED" if focused_establishes_question else "UNVERIFIED")
+    assert len(result.requirement_observations) == 1
+    if focused_establishes_question:
+        assert result.requirement_observations[0].outcome == "ESTABLISHED"
+        assert result.requirement_observations[0].targeted_verification_dispatched
+    else:
+        assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
+        assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail
     manager.continue_session.assert_called_once()
