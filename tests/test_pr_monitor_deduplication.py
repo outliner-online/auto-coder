@@ -152,8 +152,9 @@ def test_production_dispatch_uses_controller_auth_and_suppresses_uncertain_retry
                 "Bearer controller-dispatch-token",
             )
         ], (first_actions, second_actions, provider.requests)
-        assert provider.requests == [("owner/repo", {"actions": "write"})]
-        assert renewed_provider.requests == []
+        ci_read_permissions = ("owner/repo", {"actions": "read", "checks": "read"})
+        assert provider.requests == [ci_read_permissions, ci_read_permissions, ("owner/repo", {"actions": "write"})]
+        assert renewed_provider.requests == [ci_read_permissions, ci_read_permissions]
         assert any("outcome=indeterminate" in action for action in first_actions)
         assert any("dispatch already claimed" in action for action in second_actions)
 
@@ -169,7 +170,12 @@ def test_production_dispatch_422_repair_uses_controller_credentials_and_preserve
             self.requests.append((repo_name, permissions))
             if self.deny_repair and "contents" in permissions:
                 raise RuntimeError("controller repair grants unavailable")
-            token = "controller-actions-token" if permissions == {"actions": "write"} else "controller-repair-token"
+            if permissions == {"actions": "write"}:
+                token = "controller-actions-token"
+            elif permissions == {"actions": "read", "checks": "read"}:
+                token = "controller-observation-token"
+            else:
+                token = "controller-repair-token"
             return ControllerCredential(
                 token,
                 "app",
@@ -253,6 +259,8 @@ def test_production_dispatch_422_repair_uses_controller_credentials_and_preserve
     assert update["branch"] == "feature"
     assert "workflow_dispatch:" in base64.b64decode(update["content"]).decode()
     assert permission_requests == [
+        ("owner/repo", {"actions": "read", "checks": "read"}),
+        ("owner/repo", {"actions": "read", "checks": "read"}),
         ("owner/repo", {"actions": "write"}),
         ("owner/repo", {"contents": "write", "workflows": "write"}),
         ("owner/repo", {"contents": "write", "workflows": "write"}),

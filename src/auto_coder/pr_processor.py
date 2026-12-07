@@ -9082,7 +9082,7 @@ def _handle_pr_merge(
             repo_name=repo_name,
             pr_data=pr_data,
             config=config,  # type: ignore[arg-type]
-            github_client=None,
+            github_client=github_client,
             switch_branch_on_in_progress=False,
             item_number=pr_number,
             item_type="PR",
