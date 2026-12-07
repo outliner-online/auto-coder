@@ -61,9 +61,9 @@ from auto_coder.pr_finding_reconciliation import (
     reconcile_pr_findings_before_publication,
 )
 from auto_coder.pr_processor import (
-    CloudReviewRepairResult,
     ReviewRepairRouteDecision,
     ReviewRepairRouteDisposition,
+    _dispatch_confirmed_effective_correction,
     _send_adversarial_validation_feedback_to_cloud_task,
 )
 from auto_coder.pr_repair import (
@@ -495,6 +495,21 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         "current-head",
     )
     route = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "local", evidence)
+    retained = SimpleNamespace(
+        head_sha="current-head",
+        handoff="PENDING",
+        blocker_ids=(),
+        pending_closure_source_identities=(),
+        pending_reconciliation_source_identities=(),
+        ordinary_correction=SimpleNamespace(restore=lambda: SimpleNamespace(requirement_observations=observations)),
+    )
+    decision_store = MagicMock()
+    decision_store.load.return_value = retained
+    record = SimpleNamespace(source_identity="accepted-finding", canonical_blocker_id=blocker.blocker_id)
+    application = SimpleNamespace(
+        projection=SimpleNamespace(records=(record,)),
+        decision=SimpleNamespace(corrections=(SimpleNamespace(source_identity="accepted-finding"),)),
+    )
 
     with (
         patch("auto_coder.pr_processor.CanonicalPRBlockerLedger", return_value=ledger),
@@ -505,25 +520,24 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         patch("auto_coder.local_review_repair.admit_local_repair_allowance", return_value=(object(), "")),
         patch("auto_coder.local_review_repair.select_local_review_repair_candidates", return_value=("codex",)),
         patch("auto_coder.pr_correction_job.offer_pr_correction_job", return_value=MagicMock(job_id="job-10")) as offer,
+        patch("auto_coder.pr_finding_reconciliation.ordinary_observation_owners", return_value=(blocker.blocker_id,)),
+        patch("auto_coder.pr_processor._resolved_ordinary_repair_roots", return_value=()),
+        patch("auto_coder.pr_processor._compose_actionable_feedback", return_value=(("root feedback",), (blocker.blocker_id,))),
+        patch("auto_coder.pr_processor.EffectiveDecisionStore", return_value=decision_store),
+        patch("auto_coder.pr_processor._record_handoff_state", return_value=("DISPATCHED", "")),
     ):
-        first = _send_adversarial_validation_feedback_to_cloud_task(
+        first, first_facts = _dispatch_confirmed_effective_correction(
+            github,
             "owner/repo",
             pr_data,
             "current-head",
             "report",
-            github,
-            ("root feedback",),
-            config=AutomationConfig(),
-            canonical_blocker_ids=(blocker.blocker_id,),
-            requirement_observations=observations,
+            parsed,
+            application,
+            AutomationConfig(),
+            (),
         )
 
-        retained = SimpleNamespace(
-            head_sha="current-head",
-            pending_closure_source_identities=(),
-            pending_reconciliation_source_identities=(),
-            ordinary_correction=SimpleNamespace(restore=lambda: SimpleNamespace(requirement_observations=observations)),
-        )
         ports = SimpleNamespace(
             outstanding_records=lambda _projection: (),
             EffectiveDecisionStore=lambda _repo: SimpleNamespace(load=lambda _pr: retained),
@@ -544,6 +558,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         )
 
     assert first.local_phase == "pending", list(first)
+    assert first_facts["handoff"] == "DISPATCHED"
     assert resumed.local_phase == "pending" and not revalidate
     assert offer.call_count == 2
     delivered_prompts = [call.args[0].prompt for call in offer.call_args_list]
