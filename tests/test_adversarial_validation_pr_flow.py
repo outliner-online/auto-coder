@@ -395,7 +395,15 @@ def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_s
 
     resolves = []
     merges = []
+    fail_refusal_clear = {"armed": False}
+    original_clear = StaleReviewThreadRegistry.clear
     base_request = scenario.transport.caching_request
+
+    def clear(registry, repository, thread_id):
+        if fail_refusal_clear["armed"]:
+            fail_refusal_clear["armed"] = False
+            raise OSError("controlled interruption after resolved receipt")
+        return original_clear(registry, repository, thread_id)
 
     def request(transport, method, url, **kwargs):
         query = kwargs["json"]["query"]
@@ -406,6 +414,7 @@ def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_s
         return base_request(transport, method, url, **kwargs)
 
     monkeypatch.setattr(gh_cache, "_caching_request", request)
+    monkeypatch.setattr(StaleReviewThreadRegistry, "clear", clear)
 
     with (
         patch.object(GitHubClient, "get_issue", return_value=issue),
@@ -446,6 +455,13 @@ def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_s
         assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].state == "resolution_authorization_refused"
         assert merges == []
         scenario.transport.resolved = True
+        fail_refusal_clear["armed"] = True
+        interrupted_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
+        assert resolves == [THREAD_ID]
+        assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].state == "resolution_authorization_refused"
+        assert merges == []
+        assert any("controlled interruption after resolved receipt" in action for action in interrupted_actions)
+
         settled_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
         assert resolves == [THREAD_ID]
         assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
