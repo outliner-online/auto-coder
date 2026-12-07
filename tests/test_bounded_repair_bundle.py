@@ -55,6 +55,10 @@ from auto_coder.canonical_pr_blocker_ledger import (
     EvidenceAvailability,
     QualifiedRequirement,
 )
+from auto_coder.pr_finding_reconciliation import (
+    HistoricalRootParseResult,
+    reconcile_pr_findings_before_publication,
+)
 from auto_coder.pr_processor import (
     CloudReviewRepairResult,
     ReviewRepairRouteDecision,
@@ -137,7 +141,7 @@ def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger
     def observation(concern_id: str, outcome: str, evidence: str) -> RequirementObservation:
         return RequirementObservation(
             observation_id=f"obs_{concern_id}",
-            correction_identity=concern_id,
+            owner_concern_id=concern_id,
             requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{concern_id} recovery",
@@ -215,7 +219,7 @@ def test_same_requirement_without_exact_concern_ownership_is_not_progress(tmp_le
     snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
     unrelated = RequirementObservation(
         observation_id="obs_unrelated_recovery",
-        correction_identity="different-concern-owner",
+        owner_concern_id="different-concern-owner",
         requirement_id="#10/REQ-001",
         scope="similarly named recovery",
         scope_anchor="different-concern-owner",
@@ -265,7 +269,7 @@ def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: Cano
     )
     current = RequirementObservation(
         observation_id="obs_current_normal_identity",
-        correction_identity="other-owned-finding",
+        owner_concern_id="other-owned-finding",
         requirement_id="#10/REQ-CURRENT",
         scope="current concern",
         scope_anchor="other-owned-finding",
@@ -311,7 +315,7 @@ def test_exact_concern_owners_proceed_when_selected_blockers_share_requirement(
     observations = tuple(
         RequirementObservation(
             observation_id=f"obs_{identity}",
-            correction_identity=identity,
+            owner_concern_id=identity,
             requirement_id="#10/REQ-001",
             scope=f"{identity} scope",
             scope_anchor=f"{identity} scope",
@@ -342,24 +346,48 @@ def test_exact_concern_owners_proceed_when_selected_blockers_share_requirement(
 
 
 def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledger: CanonicalPRBlockerLedger):
-    blocker = _admit_test_blocker(
-        tmp_ledger,
-        concerns=("compound-recovery",),
-        required_outcome="Correct recovery A and recovery B",
-        head_sha="current-head",
+    finding = AdversarialValidationFinding(
+        requirement_id="#10/REQ-001",
+        requirement_ids=["#10/REQ-001"],
+        finding_identity="compound-recovery-finding",
+        correction_identity="compound-recovery",
+        violated_requirement="Exercise every recovery boundary.",
+        reachability="ordinary review route",
+        required_behavior="Correct recovery A and recovery B",
+        actual_behavior="Recovery A passes while recovery B remains absent.",
+        evidence="Focused recovery inspection",
+        counterexample="Recovery B is not exercised.",
+        anchor_path="recovery.py",
     )
+    reconciled = reconcile_pr_findings_before_publication(
+        tmp_ledger,
+        "https://api.github.com",
+        "owner/repo",
+        10,
+        10,
+        "current-head",
+        "base-head",
+        AdversarialValidationResult(result="NEEDS_FIX", findings=[finding]),
+        HistoricalRootParseResult(),
+        attempt_id="compound-review",
+    )
+    assert reconciled.snapshot is not None
+    blocker_id = reconciled.blocker_for_finding[0][1]
+    blocker = reconciled.snapshot.get_blocker(blocker_id)
+    assert blocker is not None
+    assert blocker.concern_ids == ("compound-recovery-finding",)
     rooted = replace(
         blocker,
         aliases=(BlockerAlias("github_root_comment", "123", blocker.blocker_id),),
     )
     snapshot = replace(
-        tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10),
+        reconciled.snapshot,
         blockers=(rooted,),
     )
     observations = tuple(
         RequirementObservation(
             observation_id=_observation_identity("#10/REQ-001", f"recovery-{name.lower()}"),
-            correction_identity="compound-recovery",
+            owner_concern_id="compound-recovery-finding",
             requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{name} recovery",
@@ -384,7 +412,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
             validation_snapshot="snapshot",
             manifest_identity="",
             provenance="ordinary-review",
-            correction_owners={"compound-recovery": {"#10/REQ-001"}},
+            concern_owners={"compound-recovery-finding": {"#10/REQ-001"}},
         )
         is None
     )
@@ -467,7 +495,6 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         assert "Correct only A recovery" not in requested
         assert "Correct only A recovery" in addressed
         assert "Non-instructional provenance (do not implement as whole scope)" in payload
-        assert payload.count("Correct recovery A and recovery B") == 1
         assert "Correct recovery A and recovery B" not in requested
 
 

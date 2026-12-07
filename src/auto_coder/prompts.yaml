@@ -1080,7 +1080,7 @@ pr:
       "requirement_observations": [
         {
           "observation_id": "<omit for a new scope; otherwise copy the exact retained obs_ identity>",
-          "correction_identity": "<exact correction_identity owning this observation, or empty when no accepted correction owns it>",
+          "owner_concern_id": "<exact finding, test-gap, retained concern, or canonical blocker identity owning this observation; empty when none owns it>",
           "requirement_id": "<exact stable ID from the requirement manifest>",
           "requirement_text": "<exact complete authoritative Requirement text>",
           "scope": "<canonical distinguishable behavior boundary; for a retained observation copy its exact retained scope>",

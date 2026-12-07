@@ -305,7 +305,7 @@ def build_repair_handoff_bundle(
         current_observations = [
             observation
             for observation in relevant_observations
-            if (concern_owners.get(observation.correction_identity) == {b.blocker_id} or observation.correction_identity == f"{CANONICAL_CORRECTION_PREFIX}{b.blocker_id}")
+            if (concern_owners.get(observation.owner_concern_id) == {b.blocker_id} or observation.owner_concern_id == f"{CANONICAL_CORRECTION_PREFIX}{b.blocker_id}")
             and observation.assessment_head_sha == reviewed_head_sha
             and (not requirement_manifest_revision or observation.assessment_requirement_manifest_identity == requirement_manifest_revision)
         ]
