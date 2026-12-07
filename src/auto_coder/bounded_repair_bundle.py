@@ -22,7 +22,7 @@ from .canonical_pr_blocker_ledger import (
     QualifiedRequirement,
 )
 from .logger_config import get_logger
-from .ordinary_correction_references import requirement_identities
+from .ordinary_correction_references import CANONICAL_CORRECTION_PREFIX, requirement_identities
 from .reviewer_session_registry import RequirementObservation
 from .util.github_request_outcome import normalize_api_origin
 
@@ -258,15 +258,12 @@ def build_repair_handoff_bundle(
     handoff_blockers: List[BoundedBlockerHandoff] = []
     has_failed_correction = False
 
-    requirement_owners: Dict[str, set[str]] = {}
     blocker_requirement_aliases: Dict[str, set[str]] = {}
     concern_owners: Dict[str, set[str]] = {}
     for blocker in available_blockers:
         aliases = set(requirement_identities(blocker.qualified_requirements))
         aliases.update(item.requirement_id for item in blocker.qualified_requirements)
         blocker_requirement_aliases[blocker.blocker_id] = aliases
-        for identity in aliases:
-            requirement_owners.setdefault(identity, set()).add(blocker.blocker_id)
         for concern_id in blocker.concern_ids:
             concern_owners.setdefault(concern_id, set()).add(blocker.blocker_id)
 
@@ -299,17 +296,16 @@ def build_repair_handoff_bundle(
         non_auth = tuple(contexts.get(b.blocker_id, ()))
 
         # Ordinary observations intentionally have their own stable obs_* IDs.
-        # Their controller-bound scope anchor must identify one exact concern
-        # owned by this blocker; sharing a requirement is not ownership proof.
-        # This keeps sibling concerns under the same requirement independent.
+        # Their admitted correction identity must identify one exact canonical
+        # owner. Distinct observation anchors can therefore describe compound
+        # subconcerns without collapsing their stable observation identities.
+        # Sharing a requirement is never ownership proof.
         requirement_aliases = blocker_requirement_aliases[b.blocker_id]
         relevant_observations = [observation for observation in requirement_observations if observation.requirement_id in requirement_aliases]
         current_observations = [
             observation
             for observation in relevant_observations
-            if requirement_owners.get(observation.requirement_id) == {b.blocker_id}
-            and concern_owners.get(observation.scope_anchor) == {b.blocker_id}
-            and observation.scope_anchor in b.concern_ids
+            if (concern_owners.get(observation.correction_identity) == {b.blocker_id} or observation.correction_identity == f"{CANONICAL_CORRECTION_PREFIX}{b.blocker_id}")
             and observation.assessment_head_sha == reviewed_head_sha
             and (not requirement_manifest_revision or observation.assessment_requirement_manifest_identity == requirement_manifest_revision)
         ]

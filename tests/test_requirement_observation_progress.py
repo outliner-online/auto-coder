@@ -539,6 +539,7 @@ def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_
             validation_snapshot="snapshot-b",
             manifest_identity="manifest-a",
             provenance="review-b",
+            correction_owners={"compound-recovery": {requirement.requirement_id}},
         )
         is None
     )
@@ -546,6 +547,36 @@ def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_
         requirement.requirement_id,
         "reservation recovery",
     )
+
+
+def test_observation_correction_owner_must_be_admitted_and_is_immutable() -> None:
+    requirement = IssueRequirement("#3039/REQ-001", "Keep correction ownership exact.")
+    retained = RequirementObservation(
+        observation_id=_observation_identity(requirement.requirement_id, "recovery-a"),
+        correction_identity="compound-recovery",
+        requirement_id=requirement.requirement_id,
+        requirement_text=requirement.text,
+        scope="recovery A",
+        scope_anchor="recovery-a",
+        outcome="ESTABLISHED",
+        evidence="recovery A passes",
+        evidence_source="test-a",
+    )
+    arguments = dict(
+        head_sha="head-a",
+        base_sha="base-a",
+        validation_snapshot="snapshot-a",
+        manifest_identity="manifest-a",
+        provenance="review-a",
+        correction_owners={"compound-recovery": {requirement.requirement_id}},
+    )
+    assert _bind_requirement_observations([retained], [requirement], **arguments) is None
+
+    fabricated = replace(retained, correction_identity="unowned-correction")
+    assert _bind_requirement_observations([fabricated], [requirement], **arguments) == f"observation {retained.observation_id} correction identity 'unowned-correction' " f"does not own {requirement.requirement_id}"
+    rebound = replace(retained, correction_identity="other-correction")
+    rebound_arguments = {**arguments, "correction_owners": {"other-correction": {requirement.requirement_id}}}
+    assert _bind_requirement_observations([rebound], [requirement], [retained], **rebound_arguments) == f"observation {retained.observation_id} does not preserve its retained correction owner"
 
     copied_anchor = replace(
         retained,
@@ -561,6 +592,7 @@ def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_
             validation_snapshot="snapshot-a",
             manifest_identity="manifest-a",
             provenance="review-b",
+            correction_owners={"compound-recovery": {requirement.requirement_id}},
         )
         is None
     )
@@ -585,6 +617,7 @@ def test_retained_identity_separates_sibling_scope_and_requires_justified_carry_
             validation_snapshot="snapshot-b",
             manifest_identity="manifest-a",
             provenance="review-b",
+            correction_owners={"compound-recovery": {requirement.requirement_id}},
         )
         == f"observation {retained.observation_id} requires a current carry-forward basis"
     )

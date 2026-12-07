@@ -137,6 +137,7 @@ def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger
     def observation(concern_id: str, outcome: str, evidence: str) -> RequirementObservation:
         return RequirementObservation(
             observation_id=f"obs_{concern_id}",
+            correction_identity=concern_id,
             requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{concern_id} recovery",
@@ -214,6 +215,7 @@ def test_same_requirement_without_exact_concern_ownership_is_not_progress(tmp_le
     snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
     unrelated = RequirementObservation(
         observation_id="obs_unrelated_recovery",
+        correction_identity="different-concern-owner",
         requirement_id="#10/REQ-001",
         scope="similarly named recovery",
         scope_anchor="different-concern-owner",
@@ -263,6 +265,7 @@ def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: Cano
     )
     current = RequirementObservation(
         observation_id="obs_current_normal_identity",
+        correction_identity="other-owned-finding",
         requirement_id="#10/REQ-CURRENT",
         scope="current concern",
         scope_anchor="other-owned-finding",
@@ -289,10 +292,59 @@ def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: Cano
     assert "owned-finding-identity" not in payload
 
 
+def test_exact_concern_owners_proceed_when_selected_blockers_share_requirement(
+    tmp_ledger: CanonicalPRBlockerLedger,
+):
+    first = _admit_test_blocker(
+        tmp_ledger,
+        boundary="first.py",
+        concerns=("first-correction",),
+        head_sha="current-head",
+    )
+    second = _admit_test_blocker(
+        tmp_ledger,
+        boundary="second.py",
+        concerns=("second-correction",),
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    observations = tuple(
+        RequirementObservation(
+            observation_id=f"obs_{identity}",
+            correction_identity=identity,
+            requirement_id="#10/REQ-001",
+            scope=f"{identity} scope",
+            scope_anchor=f"{identity} scope",
+            outcome="VIOLATED",
+            evidence=f"{identity} remains reproducible",
+            assessment_head_sha="current-head",
+        )
+        for identity in ("first-correction", "second-correction")
+    )
+
+    bundle = build_repair_handoff_bundle(
+        snapshot,
+        "owner/repo",
+        10,
+        "feature",
+        "main",
+        "current-head",
+        "",
+        target_blocker_ids=(first.blocker_id, second.blocker_id),
+        requirement_observations=observations,
+    )
+
+    assert [item.blocker_id for item in bundle.blockers] == [first.blocker_id, second.blocker_id]
+    assert [item.outstanding_concerns[0].concern_id for item in bundle.blockers] == [
+        "obs_first-correction",
+        "obs_second-correction",
+    ]
+
+
 def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledger: CanonicalPRBlockerLedger):
     blocker = _admit_test_blocker(
         tmp_ledger,
-        concerns=("recovery-a", "recovery-b"),
+        concerns=("compound-recovery",),
         required_outcome="Correct recovery A and recovery B",
         head_sha="current-head",
     )
@@ -307,6 +359,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     observations = tuple(
         RequirementObservation(
             observation_id=_observation_identity("#10/REQ-001", f"recovery-{name.lower()}"),
+            correction_identity="compound-recovery",
             requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{name} recovery",
@@ -331,6 +384,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
             validation_snapshot="snapshot",
             manifest_identity="",
             provenance="ordinary-review",
+            correction_owners={"compound-recovery": {"#10/REQ-001"}},
         )
         is None
     )
@@ -405,7 +459,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     assert len(delegated) == 2
     assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delegated)
     assert all("DO NOT REQUEST AGAIN" in payload for payload in delegated)
-    assert all("recovery-a" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1] for payload in delegated)
+    assert all("Correct only A recovery" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0] for payload in delegated)
     for payload in delegated:
         requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]

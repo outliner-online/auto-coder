@@ -541,6 +541,7 @@ def _bind_requirement_observations(
     validation_snapshot: str,
     manifest_identity: str,
     provenance: str,
+    correction_owners: Optional[dict[str, set[str]]] = None,
 ) -> Optional[str]:
     """Bind model evidence to controller inputs or return its admission error."""
     manifest = {entry.requirement_id: entry.text for entry in requirements}
@@ -548,12 +549,15 @@ def _bind_requirement_observations(
     for entry in retained_observations:
         retained_by_identity.setdefault((entry.requirement_id, entry.observation_id), []).append(entry)
     admitted_identities: set[tuple[str, str]] = set()
+    accepted_owners = correction_owners or {}
     for observation in observations:
         authoritative_text = manifest.get(observation.requirement_id)
         if authoritative_text is None:
             return f"unknown observation requirement {observation.requirement_id}"
         if observation.requirement_text != authoritative_text:
             return f"observation {observation.observation_id} does not quote its authoritative requirement text exactly"
+        if observation.correction_identity and observation.requirement_id not in accepted_owners.get(observation.correction_identity, set()):
+            return f"observation {observation.observation_id} correction identity " f"{observation.correction_identity!r} does not own {observation.requirement_id}"
         scope_anchor = observation.scope_anchor or observation.scope
         observation.scope_anchor = scope_anchor
         derived_identity = _observation_identity(observation.requirement_id, scope_anchor)
@@ -604,6 +608,8 @@ def _bind_requirement_observations(
             return f"observation {observation.observation_id} resolves to a duplicate canonical boundary"
         admitted_identities.add(admitted_identity)
         if retained is not None:
+            if observation.correction_identity != retained.correction_identity:
+                return f"observation {observation.observation_id} does not preserve its retained correction owner"
             retained_anchor = retained.scope_anchor or retained.scope
             if scope_anchor != retained_anchor:
                 return f"observation {observation.observation_id} does not preserve its retained scope anchor"
@@ -2285,6 +2291,7 @@ def parse_adversarial_validation_response(
                             "requirement coverage entries must be objects",
                         )
                     requirement_id = str(item.get("requirement_id", "")).strip()
+                    correction_identity = str(item.get("correction_identity", "")).strip()
                     status = str(item.get("status", "")).strip().upper()
                     evidence = str(item.get("evidence", "")).strip()
                     if not requirement_id or status not in valid_coverage_statuses or not evidence:
@@ -2353,6 +2360,7 @@ def parse_adversarial_validation_response(
                     requirement_observations.append(
                         RequirementObservation(
                             observation_id=observation_id,
+                            correction_identity=correction_identity,
                             requirement_id=requirement_id,
                             requirement_text=requirement_text,
                             scope=scope,
@@ -5584,6 +5592,21 @@ def run_adversarial_validation(
         validation_evidence.observe_coverage_check_end(terminal_check, result.result, result.diagnostic_category, result.diagnostic_reason)
     elif not result.is_exhausted:
         result = _apply_coverage_and_verdict_precedence(result, context)
+    observation_correction_owners: dict[str, set[str]] = {}
+    for finding in result.findings:
+        if not finding.correction_identity:
+            continue
+        observation_correction_owners.setdefault(finding.correction_identity, set()).update(finding.all_requirement_ids)
+    for gap in result.open_test_oracle_gaps:
+        if not gap.correction_identity:
+            continue
+        observation_correction_owners.setdefault(gap.correction_identity, set()).add(gap.requirement_id)
+    if result.correction_reference_context is not None:
+        for reference in result.correction_reference_context.references:
+            observation_correction_owners.setdefault(reference.correction_identity, set()).update(reference.requirement_ids)
+    for item in retained_observations:
+        if item.correction_identity:
+            observation_correction_owners.setdefault(item.correction_identity, set()).add(item.requirement_id)
     observation_admission_error = _bind_requirement_observations(
         result.requirement_observations,
         context.issue_requirements,
@@ -5593,6 +5616,7 @@ def run_adversarial_validation(
         validation_snapshot=context.validation_snapshot,
         manifest_identity=context.requirement_manifest_identity,
         provenance=reviewer_provenance,
+        correction_owners=observation_correction_owners,
     )
     if observation_admission_error is not None:
         result.result = "ERROR"

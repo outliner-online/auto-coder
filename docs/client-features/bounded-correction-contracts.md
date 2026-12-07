@@ -70,10 +70,10 @@ When a corrective generation fails to resolve an open blocker:
 ## Observation-Level Partial Progress
 
 For an admitted ordinary review on the current target, a bounded handoff preserves the
-observation's own identity and associates it only when its controller-bound scope anchor names an
-exact concern with one selected blocker owner and that blocker uniquely owns the qualified
-requirement. Sharing a requirement without that exact concern binding is retained as uncertainty,
-not progress. The original finding concern remains immutable
+observation's own identity and associates it only when its admitted correction identity names an
+exact concern with one selected blocker owner (or its canonical blocker reference). Distinct scope
+anchors remain available for subconcerns of one compound correction. Sharing a requirement without
+that exact correction-owner binding is retained as uncertainty, not progress. The original finding concern remains immutable
 provenance rather than being treated as an observation ID. Demonstrated violations are rendered
 as the current requested corrections using that observation's scoped expected outcome. The
 blocker's original compound scope and outcome remain explicitly non-instructional provenance and
