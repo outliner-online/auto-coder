@@ -200,6 +200,9 @@ class RetainedDecision:
     # Input selection only: these identities never retain an ADDRESSED verdict
     # or permit closure. They survive external resolution and target changes.
     discussion_revalidation_thread_ids: list[str] = field(default_factory=list)
+    # True only when publication withholding retained these inputs without
+    # revoking the still-current producing ordinary binding.
+    discussion_revalidation_preserves_authority: bool = False
     ordinary_correction: Optional[OrdinaryCorrectionEvidence] = None
     prior_discussion_bindings: list[OrdinaryCorrectionEvidence] = field(default_factory=list)
     attempt_id: str = ""
@@ -286,6 +289,8 @@ class EffectiveDecisionStore:
         discussion = values.get("discussion_revalidation_thread_ids", [])
         if not isinstance(discussion, list) or any(not isinstance(item, str) or not item for item in discussion) or len(set(discussion)) != len(discussion):
             raise DecisionRetentionError("Retained discussion identities are invalid")
+        if not isinstance(values.get("discussion_revalidation_preserves_authority", False), bool):
+            raise DecisionRetentionError("Retained discussion authority mode is invalid")
         ordinary = values.get("ordinary_correction")
         if ordinary is not None:
             if not isinstance(ordinary, dict):
@@ -374,6 +379,7 @@ class EffectiveDecisionStore:
             prior_discussion_bindings=bindings,
             reconciliation_attempts=attempts,
             discussion_revalidation_thread_ids=sorted(set(record.discussion_revalidation_thread_ids + (previous.discussion_revalidation_thread_ids if previous is not None else []))),
+            discussion_revalidation_preserves_authority=record.discussion_revalidation_preserves_authority or (previous.discussion_revalidation_preserves_authority if previous is not None else False),
         )
         if previous is not None and (previous.head_sha, previous.base_sha) == (record.head_sha, record.base_sha):
             same_producer = previous.publication_producer == record.publication_producer

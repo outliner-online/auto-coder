@@ -29,7 +29,9 @@ def _completed_review_without_binding(flow_env, monkeypatch):
     operations = [item for item in json.loads(effects.storage_path.read_text())["operations"].values() if item["pr_number"] == flow.pr and item["purpose"] == "finding-thread-resolution"]
     assert len(operations) == 1 and operations[0]["status"] == "UNCERTAIN", first
     assert json.loads(operations[0]["exact_payload"])["discussion_evidence"] == []
-    assert flow.retained().discussion_revalidation_thread_ids == [flow.thread_id], (first, flow.retained())
+    retained_after_withholding = flow.retained()
+    assert retained_after_withholding.discussion_revalidation_thread_ids == [flow.thread_id], (first, retained_after_withholding)
+    assert retained_after_withholding.discussion_revalidation_preserves_authority is True
 
     flow.model_responses = [ordinary_response(flow.thread_id, status="ADDRESSED", evidence="tests/test_state.py independently evaluates the complete current root")]
     with patch("auto_coder.pr_processor._consume_pending_two_tier_publication", return_value=(False, "retained effect awaits reconciliation")):

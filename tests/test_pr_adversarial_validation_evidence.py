@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from auto_coder.effective_decision_application import EffectiveDecisionStore
 from auto_coder.execution_trace import get_trace_collector
 from auto_coder.github_app_reviewer import ReviewPublicationResult
 from auto_coder.pr_processor import _handle_pr_merge
@@ -646,6 +647,10 @@ def test_recorder_health_never_changes_validation_behavior(tmp_path, monkeypatch
     heads = set()
     for mode in ("healthy", "write_failure", "unavailable", "size_limited"):
         with pytest.MonkeyPatch.context() as mp:
+            # Each mode is an independent recorder-health experiment. A
+            # pending semantic decision from the preceding mode would turn
+            # the next run into a durable resumption test instead.
+            EffectiveDecisionStore(REPO_NAME).storage_path.unlink(missing_ok=True)
             store = ReviewAuditStore(audit_root=tmp_path / mode / "audit")
             mp.setattr("auto_coder.review_capture.recorder._global_audit_store", store)
             if mode == "write_failure":

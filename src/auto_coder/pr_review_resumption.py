@@ -413,7 +413,12 @@ def assess_saved_review_state(ports, repo_name: str, pr_data: Dict[str, Any], he
         # A failed recovery must retain its spent allowance even when ERROR is
         # otherwise eligible for an ordinary retry. New discussion still gets
         # its own evidence-bound assessment below.
-        if pending is None or not pending.discussion_revalidation_thread_ids or (pending.ordinary_correction is None and not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts)):
+        if (
+            pending is None
+            or not pending.discussion_revalidation_thread_ids
+            or (pending.ordinary_correction is None and not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts))
+            or (pending.ordinary_correction is not None and not pending.discussion_revalidation_preserves_authority)
+        ):
             return SavedReviewAssessment()
     try:
         bridge, target = ports._accepted_state_inputs(repo_name, pr_data, head_sha)

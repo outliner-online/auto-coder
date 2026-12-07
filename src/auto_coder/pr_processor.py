@@ -1392,6 +1392,16 @@ def _resume_closure_before_admission(
     config: AutomationConfig,
 ) -> Tuple[Optional[RetainedClosureResumption], bool]:
     pr_number = int(pr_data["number"])
+    try:
+        retained = EffectiveDecisionStore(repo_name).load(pr_number)
+    except Exception as exc:
+        reason = f"retained ordinary discussion is unavailable: {exc}"
+        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
+        return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
+    # Fresh validation has no retained effect to resume. Avoid introducing
+    # resumption-only authority reads into its admission and recorder paths.
+    if retained is None:
+        return None, False
     guard = _pr_automation_decision(github_client, repo_name, pr_number)
     if not guard.allowed:
         actions.append(guard.reason)
@@ -1400,8 +1410,7 @@ def _resume_closure_before_admission(
             processing_status.target_reason = guard.reason
         return None, True
     try:
-        retained = EffectiveDecisionStore(repo_name).load(pr_number)
-        ordinary = retained.ordinary_correction if retained is not None else None
+        ordinary = retained.ordinary_correction
         if retained is not None and ordinary is not None and retained.requires_handoff:
             selected = _saved_correction_discussion_changes(github_client, repo_name, pr_number, retained, head_sha, str((pr_data.get("base") or {}).get("sha") or ""))
             if selected:
@@ -1422,7 +1431,7 @@ def _resume_closure_before_admission(
         reason = f"retained ordinary discussion is unavailable: {exc}"
         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
         return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
-    if retained is not None and retained.discussion_revalidation_thread_ids:
+    if retained is not None and retained.discussion_revalidation_thread_ids and (retained.ordinary_correction is None or retained.discussion_revalidation_preserves_authority):
         return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason="an unfinished discussion reassessment remains"), False
     # A semantic PASS is retained before its native thread effects.  Until all
     # required thread effects are authoritatively confirmed it is deliberately
@@ -1597,18 +1606,20 @@ def _invalidate_retained_discussion_authority(repo_name: str, pr_number: int, th
         pending_closure_source_identities=[],
         pending_reconciliation_source_identities=[],
         discussion_revalidation_thread_ids=sorted(pending),
+        discussion_revalidation_preserves_authority=False,
         next_action=EffectiveNextAction.NONE.value,
     )
 
 
-def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str]) -> None:
+def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str]) -> bool:
     """Record bounded follow-up inputs without revoking their producing binding."""
     store = EffectiveDecisionStore(repo_name)
     retained = store.load(pr_number)
     if retained is None:
-        raise DecisionRetentionError("The producing ordinary decision is unavailable")
+        return False
     pending = sorted(set(retained.discussion_revalidation_thread_ids).union(thread_ids))
-    store.update(pr_number, discussion_revalidation_thread_ids=pending)
+    store.update(pr_number, discussion_revalidation_thread_ids=pending, discussion_revalidation_preserves_authority=True)
+    return True
 
 
 def _repair_strong_findings_before_validation(
@@ -8108,9 +8119,11 @@ def _coordinate_pr_review(
                             if resolved_thread_ids:
                                 retained_discussion = EffectiveDecisionStore(repo_name).load(pr_number)
                                 if retained_discussion is not None and set(retained_discussion.discussion_revalidation_thread_ids).intersection(resolved_thread_ids):
+                                    remaining_revalidation_ids = sorted(set(retained_discussion.discussion_revalidation_thread_ids).difference(resolved_thread_ids))
                                     EffectiveDecisionStore(repo_name).update(
                                         pr_number,
-                                        discussion_revalidation_thread_ids=sorted(set(retained_discussion.discussion_revalidation_thread_ids).difference(resolved_thread_ids)),
+                                        discussion_revalidation_thread_ids=remaining_revalidation_ids,
+                                        discussion_revalidation_preserves_authority=bool(remaining_revalidation_ids) and retained_discussion.discussion_revalidation_preserves_authority,
                                     )
                                 actions.append(f"Resolved {len(resolved_thread_ids)} claimed review thread(s) for PR #{pr_number} after independent validation")
                             if unfinished_closure_outcomes:
