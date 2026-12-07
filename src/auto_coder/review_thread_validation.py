@@ -212,8 +212,29 @@ class StaleReviewThreadRegistry:
             )
             self._save(data)
 
+    def record_resolution_refusal(self, repository: str, pr_number: int, thread_id: str, root_id: int, closure_key: str, sender: str) -> None:
+        """Retain a definitive ordinary resolve refusal for one closure identity."""
+        with self._lock:
+            data = self._load()
+            data[self._key(repository, thread_id)] = asdict(
+                StaleReviewThreadBlocker(
+                    repository=repository,
+                    pr_number=pr_number,
+                    thread_id=thread_id,
+                    state="resolution_authorization_refused",
+                    root_comment_database_id=root_id,
+                    receipt_operation_key=closure_key,
+                    refused_sender=sender,
+                )
+            )
+            self._save(data)
+
     def refusals_for_pr(self, repository: str, pr_number: int) -> dict[str, StaleReviewThreadBlocker]:
         return {row.thread_id: row for row in self._records_for_pr(repository, pr_number) if row.state == "authorization_refused"}
+
+    def resolution_refusals_for_pr(self, repository: str, pr_number: int) -> dict[str, StaleReviewThreadBlocker]:
+        """Return definitive ordinary resolve refusals, keyed by exact thread."""
+        return {row.thread_id: row for row in self._records_for_pr(repository, pr_number) if row.state == "resolution_authorization_refused"}
 
     def clear(self, repository: str, thread_id: str) -> None:
         """Remove a blocker once GitHub confirms the thread is unresolved."""
@@ -250,7 +271,7 @@ class StaleReviewThreadRegistry:
                 raise StaleReviewThreadRegistryError("Invalid refused sender evidence")
             if not isinstance(receipt_operation_key, str):
                 raise StaleReviewThreadRegistryError(f"Stale-review-thread registry at {self.path} contains invalid receipt-operation data for key {key!r}")
-            if not isinstance(state, str) or state not in {"rollback_required", "rollback_transition", "marker_cleanup_required", "authorization_refused"}:
+            if not isinstance(state, str) or state not in {"rollback_required", "rollback_transition", "marker_cleanup_required", "authorization_refused", "resolution_authorization_refused"}:
                 raise StaleReviewThreadRegistryError(f"Stale-review-thread registry at {self.path} contains an invalid state for key {key!r}")
             if root_comment_database_id is not None and (not isinstance(root_comment_database_id, int) or isinstance(root_comment_database_id, bool)):
                 raise StaleReviewThreadRegistryError(f"Stale-review-thread registry at {self.path} contains invalid root-comment data for key {key!r}")

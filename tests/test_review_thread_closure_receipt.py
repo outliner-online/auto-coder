@@ -1730,6 +1730,70 @@ def test_unrelated_graphql_refusal_preserves_value_error_interface(receipt_scena
     assert scenario.transport.unresolve_attempts == 0
 
 
+def test_ordinary_resolve_refusal_is_retained_and_settles_from_readback(receipt_scenario, monkeypatch):
+    """REQ-001..004: exact refusal survives reconstruction without a resend."""
+    scenario = receipt_scenario
+    attempts = []
+    previous_request = scenario.transport.caching_request
+
+    def request(client, method, url, **kwargs):
+        if "resolveReviewThread" in kwargs["json"]["query"] and "unresolveReviewThread" not in kwargs["json"]["query"]:
+            attempts.append(kwargs["json"]["variables"]["threadId"])
+            return scenario.transport._response(
+                url,
+                {
+                    "data": {"resolveReviewThread": None},
+                    "errors": [{"type": "FORBIDDEN", "path": ["resolveReviewThread"], "message": "Controlled denial"}],
+                },
+            )
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    first = scenario.close()
+    second = scenario.close(registry=StaleReviewThreadRegistry(path=scenario.path / "rollback.json"))
+
+    assert attempts == [THREAD_ID]
+    assert first.resolved_thread_ids == second.resolved_thread_ids == ()
+    assert first.unresolved_thread_ids == second.unresolved_thread_ids == (THREAD_ID,)
+    assert any("authorization refusal remains active" in error for error in second.errors)
+    assert scenario.transport.resolved is False
+
+    # Native exact-thread readback, not the old failed response, settles the
+    # existing pending receipt without another outbound resolve mutation.
+    claimed = scenario.claimed()
+    scenario.transport.resolved = True
+    settled = scenario.close(claimed=claimed, registry=StaleReviewThreadRegistry(path=scenario.path / "rollback.json"))
+    assert settled.resolved_thread_ids == (THREAD_ID,)
+    assert attempts == [THREAD_ID]
+    assert StaleReviewThreadRegistry(path=scenario.path / "rollback.json").resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"data": {"resolveReviewThread": None}, "errors": [{"message": "Resource not accessible by integration"}]},
+        {"data": {"resolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}, {"type": "INTERNAL", "path": ["resolveReviewThread"]}]},
+    ],
+)
+def test_ordinary_resolve_uncertain_response_is_not_retained(receipt_scenario, monkeypatch, response):
+    """REQ-001/REQ-004: flattened or mixed errors remain ordinary failures."""
+    scenario = receipt_scenario
+    attempts = []
+    previous_request = scenario.transport.caching_request
+
+    def request(client, method, url, **kwargs):
+        if "resolveReviewThread" in kwargs["json"]["query"] and "unresolveReviewThread" not in kwargs["json"]["query"]:
+            attempts.append(kwargs["json"]["variables"]["threadId"])
+            return scenario.transport._response(url, response)
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    scenario.close()
+    scenario.close(registry=StaleReviewThreadRegistry(path=scenario.path / "rollback.json"))
+    assert attempts == [THREAD_ID, THREAD_ID]
+    assert StaleReviewThreadRegistry(path=scenario.path / "rollback.json").resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+
+
 def test_pr_refusal_cannot_settle_a_different_rollback_identity(refusal_recovery):
     scenario, _mode, _pr, _stages, next_checks, invoke = refusal_recovery
     invoke()
