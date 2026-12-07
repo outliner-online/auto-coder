@@ -342,6 +342,133 @@ def test_real_thread_closure_reuses_reply_after_pr_publication_failure(receipt_s
     assert any(f"Successfully merged PR #{PR_NUMBER}" in action for action in second_actions), second_actions
 
 
+@pytest.mark.parametrize("response_kind", ["definitive", "uncertain"])
+def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_scenario, monkeypatch, tmp_path, response_kind):
+    """REQ-004: exercise refusal persistence through the ordinary PR processor."""
+    from auto_coder.adversarial_validator import ReviewThreadDisposition
+    from auto_coder.review_thread_validation import StaleReviewThreadRegistry
+    from auto_coder.util import gh_cache
+    from tests.test_review_thread_closure_receipt import REVIEWER_ID
+
+    scenario = receipt_scenario
+    registry_path = tmp_path / "ordinary-resolve-refusals.json"
+
+    def reopened_registry():
+        return StaleReviewThreadRegistry(path=registry_path)
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("auto_coder.review_thread_validation.StaleReviewThreadRegistry", reopened_registry)
+    monkeypatch.setattr("auto_coder.pr_blocker_closure.StaleReviewThreadRegistry", reopened_registry)
+    monkeypatch.setattr("auto_coder.pr_processor.StaleReviewThreadRegistry", reopened_registry)
+    client = scenario.client()
+    install_pr_history(client, HEAD)
+    issue = {
+        "number": 42,
+        "title": "Retry counter",
+        "body": "## Requirements\nREQ-001: Reset the retry counter before each retry.",
+    }
+    pr_data = {
+        "number": PR_NUMBER,
+        "state": "open",
+        "user": {"login": "owner"},
+        "body": "Fixes #42",
+        "labels": [],
+        "head": {"ref": "feature-retry", "sha": HEAD},
+        "base": {"ref": "main", "sha": BASE},
+    }
+    validation = AdversarialValidationResult(
+        result="PASS",
+        summary="The retry counter correction is independently verified",
+        thread_dispositions=[
+            ReviewThreadDisposition(
+                thread_id=THREAD_ID,
+                status="ADDRESSED",
+                rationale="src/retry.py now resets the counter before each retry",
+                evidence="src/retry.py: retry counter reset verified by tests/test_retry.py",
+            )
+        ],
+    )
+    config = AutomationConfig()
+    config.AUTO_MERGE = True
+
+    validation.thread_dispositions[0].discussion_evidence_digest = scenario.claimed()[0].discussion_evidence_digest
+
+    resolves = []
+    merges = []
+    fail_refusal_clear = {"armed": False}
+    original_clear = StaleReviewThreadRegistry.clear
+    base_request = scenario.transport.caching_request
+
+    def clear(registry, repository, thread_id):
+        if fail_refusal_clear["armed"]:
+            fail_refusal_clear["armed"] = False
+            raise OSError("controlled interruption after resolved receipt")
+        return original_clear(registry, repository, thread_id)
+
+    def request(transport, method, url, **kwargs):
+        query = kwargs["json"]["query"]
+        if "resolveReviewThread" in query and "unresolveReviewThread" not in query:
+            resolves.append(kwargs["json"]["variables"]["threadId"])
+            errors = [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}] if response_kind == "definitive" else [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}, {"type": "INTERNAL", "path": ["resolveReviewThread"]}]
+            return scenario.transport._response(url, {"data": {"resolveReviewThread": None}, "errors": errors})
+        return base_request(transport, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    monkeypatch.setattr(StaleReviewThreadRegistry, "clear", clear)
+
+    with (
+        patch.object(GitHubClient, "get_issue", return_value=issue),
+        patch.object(GitHubClient, "get_issue_strict", return_value=issue),
+        patch.object(GitHubClient, "get_issue_comments_strict", return_value=[]),
+        patch.object(GitHubClient, "get_pull_request", return_value=pr_data),
+        patch.object(GitHubClient, "get_pull_request_metadata_strict", return_value=pr_data),
+        patch.object(GitHubClient, "get_pr_comments", return_value=[]),
+        patch.object(GitHubClient, "get_pr_comments_strict", return_value=[]),
+        patch.object(GitHubClient, "get_pr_reviews_strict", return_value=[]),
+        patch("auto_coder.pr_processor.CanonicalPRBlockerLedger", side_effect=scenario.ledger),
+        patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True),
+        patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
+        patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=True, ids=[1])),
+        patch("auto_coder.pr_processor._resolve_eligible_review_thread_ids", return_value={REVIEWER_ID}),
+        patch("auto_coder.pr_processor._get_published_adversarial_validation_status", return_value=(None, None)),
+        patch("auto_coder.pr_processor._get_published_adversarial_validation_comment", return_value=(None, None)),
+        patch("auto_coder.pr_processor.run_adversarial_validation", return_value=validation),
+        patch("auto_coder.pr_processor.publish_adversarial_review", return_value=ReviewPublicationResult(True, "APPROVE", "")),
+        patch("auto_coder.pr_processor.isolated_pr_head_worktree"),
+        patch("auto_coder.pr_processor._merge_pr", side_effect=lambda *_args, **_kwargs: merges.append(PR_NUMBER) or True),
+    ):
+        first_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
+        assert resolves == [THREAD_ID]
+        assert scenario.transport.resolved is False
+        assert merges == []
+        assert any("Review-thread closure incomplete" in action for action in first_actions)
+
+        second_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
+        if response_kind == "uncertain":
+            assert resolves == [THREAD_ID, THREAD_ID]
+            assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+            assert merges == []
+            assert any("Review-thread closure incomplete" in action for action in second_actions)
+            return
+
+        assert resolves == [THREAD_ID]
+        assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].state == "resolution_authorization_refused"
+        assert merges == []
+        scenario.transport.resolved = True
+        fail_refusal_clear["armed"] = True
+        interrupted_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
+        assert resolves == [THREAD_ID]
+        assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].state == "resolution_authorization_refused"
+        assert merges == []
+        assert any("controlled interruption after resolved receipt" in action for action in interrupted_actions)
+
+        settled_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
+        assert resolves == [THREAD_ID]
+        assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+        assert merges == [PR_NUMBER]
+        assert any(f"Successfully merged PR #{PR_NUMBER}" in action for action in settled_actions)
+
+
 class TestCodexReviewState:
     def test_completed_summary_is_authoritative_without_reaction(self):
         client = controller_github_mock()

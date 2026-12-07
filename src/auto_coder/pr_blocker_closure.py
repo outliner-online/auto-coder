@@ -567,6 +567,28 @@ def _closure_operation_key(evaluations: Sequence[ClosureEvaluationResult]) -> st
     return hashlib.sha256(json.dumps(encoded, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _closure_refusal_key(evaluations: Sequence[ClosureEvaluationResult]) -> str:
+    """Identify an ordinary closure obligation independently of head/attempt."""
+    identities = sorted(
+        json.dumps(
+            {
+                "repository": evaluation.candidate.repository.casefold(),
+                "pr_number": evaluation.candidate.pr_number,
+                "thread_id": evaluation.candidate.thread_id,
+                "root_id": evaluation.candidate.root_comment_database_id,
+                "blocker_id": evaluation.evaluated_blocker_id,
+                "finding": evaluation.candidate.original_finding,
+                "scope": evaluation.candidate.accepted_scope_description,
+                "concerns": sorted(evaluation.candidate.owned_concern_ids),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        for evaluation in evaluations
+    )
+    return hashlib.sha256(json.dumps(identities, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _execute_durable_thread_closures(
     github_client: Any,
     repo_name: str,
@@ -881,6 +903,46 @@ def _execute_durable_thread_closures(
             continue
 
         receipt = observation.receipt
+        closure_refusal_key = _closure_refusal_key(owned_evaluations)
+        try:
+            retained_refusal = rollback_registry.resolution_refusals_for_pr(repo_name, pr_number).get(thread_id)
+        except Exception as exc:
+            errors.append(f"{thread_id}|resolve-confirmation|Could not inspect retained authorization refusal: {exc}")
+            continue
+        if retained_refusal is not None:
+            same_refusal = retained_refusal.receipt_operation_key == closure_refusal_key and retained_refusal.refused_sender == _rollback_sender(author_set)
+            if same_refusal and not observation.thread.is_resolved:
+                errors.append(f"{thread_id}|resolve-confirmation|GitHub authorization refusal remains active for this closure")
+                continue
+            if same_refusal and observation.thread.is_resolved:
+                if not _head_is_still_current():
+                    errors.append(f"{thread_id}|head-verification|PR head changed while settling the confirmed resolution")
+                    continue
+                try:
+                    if receipt is None or receipt.phase not in {"PENDING", "RESOLVED"}:
+                        errors.append(f"{thread_id}|receipt-reconciliation|The refused resolve has no pending receipt to settle")
+                        continue
+                    if _discussion_digest(observation, author_set) != validated_discussion_digests.get(thread_id):
+                        errors.append(f"{thread_id}|discussion-freshness|Discussion changed while settling the confirmed resolution")
+                        continue
+                    # Settle the exact refused operation.  Rebinding its
+                    # PENDING receipt to a later head would violate receipt
+                    # ordering and can incorrectly manufacture a new effect.
+                    # A RESOLVED receipt means settlement succeeded before an
+                    # interrupted refusal-record clear; that durable receipt
+                    # is idempotent completion evidence, not a reason to strand
+                    # the refusal forever.
+                    if receipt.phase == "PENDING":
+                        put_receipt(github_client, observation, replace(receipt, phase="RESOLVED"))
+                    rollback_registry.clear(repo_name, thread_id)
+                except Exception as exc:
+                    errors.append(f"{thread_id}|resolve-confirmation|Could not settle confirmed resolution: {exc}")
+                    continue
+                resolved_thread_ids.append(thread_id)
+                continue
+            # A changed, independently verified sender (or a different closure
+            # identity) reopens normal eligibility after all checks above.
+            rollback_registry.clear(repo_name, thread_id)
         if receipt is not None and receipt.phase == "ROLLBACK_REQUIRED":
             errors.append(f"{thread_id}|receipt-reconciliation|Publication-failure rollback must complete before another closure")
             continue
@@ -1016,10 +1078,27 @@ def _execute_durable_thread_closures(
         # Resolve mutation
         try:
             assert_controller_authority(github_client, repo_name, author_set)
+            # Controller clients are already repository-bound.  Keep the
+            # long-standing one-argument adapter contract so lightweight
+            # clients and production test doubles traverse the same effect
+            # boundary; ``resolve_review_thread`` supplies its bound repository
+            # to the structured GraphQL classifier internally.
             github_client.resolve_review_thread(thread_id)
             assert_controller_authority(github_client, repo_name, author_set)
         except Exception as exc:
             logger.error(f"Failed to resolve review thread {thread_id}: {exc}")
+            if isinstance(exc, ReviewThreadAuthorizationRefusal) and exc.thread_id == thread_id and exc.mutation_field == "resolveReviewThread":
+                try:
+                    rollback_registry.record_resolution_refusal(
+                        repo_name,
+                        pr_number,
+                        thread_id,
+                        claimed_thread.root_comment_database_id,
+                        closure_refusal_key,
+                        _rollback_sender(author_set),
+                    )
+                except Exception as registry_exc:
+                    errors.append(f"{thread_id}|resolve-confirmation|Could not retain authorization refusal: {registry_exc}")
             errors.append(f"{thread_id}|resolve-confirmation|Resolve delivery or confirmation failed: {exc}")
             continue
 

@@ -1730,6 +1730,129 @@ def test_unrelated_graphql_refusal_preserves_value_error_interface(receipt_scena
     assert scenario.transport.unresolve_attempts == 0
 
 
+def test_ordinary_resolve_refusal_is_retained_and_settles_from_readback(receipt_scenario, monkeypatch):
+    """REQ-001..004: exact refusal survives reconstruction without a resend."""
+    scenario = receipt_scenario
+    attempts = []
+    previous_request = scenario.transport.caching_request
+
+    def request(client, method, url, **kwargs):
+        if "resolveReviewThread" in kwargs["json"]["query"] and "unresolveReviewThread" not in kwargs["json"]["query"]:
+            attempts.append(kwargs["json"]["variables"]["threadId"])
+            return scenario.transport._response(
+                url,
+                {
+                    "data": {"resolveReviewThread": None},
+                    "errors": [{"type": "FORBIDDEN", "path": ["resolveReviewThread"], "message": "Controlled denial"}],
+                },
+            )
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    first = scenario.close()
+    second = scenario.close(registry=StaleReviewThreadRegistry(path=scenario.path / "rollback.json"))
+
+    assert attempts == [THREAD_ID]
+    assert first.resolved_thread_ids == second.resolved_thread_ids == ()
+    assert first.unresolved_thread_ids == second.unresolved_thread_ids == (THREAD_ID,)
+    assert any("authorization refusal remains active" in error for error in second.errors)
+    assert scenario.transport.resolved is False
+
+    # Native exact-thread readback, not the old failed response, settles the
+    # existing pending receipt without another outbound resolve mutation.
+    claimed = scenario.claimed()
+    scenario.transport.resolved = True
+    settled = scenario.close(claimed=claimed, registry=StaleReviewThreadRegistry(path=scenario.path / "rollback.json"))
+    assert settled.resolved_thread_ids == (THREAD_ID,)
+    assert attempts == [THREAD_ID]
+    assert StaleReviewThreadRegistry(path=scenario.path / "rollback.json").resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+
+
+def test_pr_processing_preserves_resolve_refusal_across_head_and_native_settlement(receipt_scenario, monkeypatch):
+    """REQ-002..004: startup recovery cannot consume an ordinary refusal."""
+    scenario = receipt_scenario
+    registry_path = scenario.path / ".auto-coder" / "stale_review_threads.json"
+    resolves, unresolves, merges = [], [], []
+    previous_request = scenario.transport.caching_request
+    deny = True
+
+    def request(client, method, url, **kwargs):
+        query = kwargs["json"]["query"]
+        if "unresolveReviewThread" in query:
+            unresolves.append(kwargs["json"]["variables"]["threadId"])
+        if "resolveReviewThread" in query and "unresolveReviewThread" not in query:
+            resolves.append(kwargs["json"]["variables"]["threadId"])
+            if deny:
+                return scenario.transport._response(
+                    url,
+                    {"data": {"resolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}]},
+                )
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    monkeypatch.setenv("HOME", str(scenario.path))
+    assert scenario.close(registry=StaleReviewThreadRegistry(registry_path)).unresolved_thread_ids == (THREAD_ID,)
+    assert resolves == [THREAD_ID]
+
+    pr = {"number": PR_NUMBER, "state": "open", "head": {"sha": NEXT_HEAD, "ref": "feature"}, "base": {"sha": BASE, "ref": "main"}}
+    scenario.transport.head = NEXT_HEAD
+    claimed = scenario.claimed()
+    scenario.transport.resolved = True
+    monkeypatch.setenv("AUTO_CODER_PR_REVIEW_THREAD_GATE", "true")
+    monkeypatch.setattr(processor, "_reject_unsafe_codex_cloud_pr", lambda *_: processor.UnsafeCodexCloudPRResult(authoritative_pr_data=pr))
+    monkeypatch.setattr(processor, "_record_pr_stage", lambda *_: None)
+    monkeypatch.setattr(processor, "_apply_review_adjudication_effects", lambda *_: (processor.PRActionList(), False))
+    monkeypatch.setattr(processor, "_merge_pr", lambda *_args, **_kwargs: merges.append(PR_NUMBER))
+    monkeypatch.setattr(
+        processor,
+        "check_github_actions_and_exit_if_in_progress",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("controlled stop after startup recovery")),
+    )
+
+    actions = processor._handle_pr_merge(scenario.client(), REPOSITORY, pr, AutomationConfig(), {})
+    assert actions == [f"Error handling PR merge for PR #{PR_NUMBER}: controlled stop after startup recovery"]
+    reopened = StaleReviewThreadRegistry(registry_path)
+    assert reopened.resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].state == "resolution_authorization_refused"
+    assert unresolves == []
+    assert resolves == [THREAD_ID]
+    assert merges == []
+
+    # The subsequent accepted ordinary closure uses exact native readback and
+    # current-head/discussion checks to settle, without either mutation.
+    settled = scenario.close(claimed=claimed, registry=StaleReviewThreadRegistry(registry_path))
+    assert settled.resolved_thread_ids == (THREAD_ID,)
+    assert resolves == [THREAD_ID]
+    assert unresolves == []
+    assert merges == []
+    assert reopened.resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"data": {"resolveReviewThread": None}, "errors": [{"message": "Resource not accessible by integration"}]},
+        {"data": {"resolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}, {"type": "INTERNAL", "path": ["resolveReviewThread"]}]},
+    ],
+)
+def test_ordinary_resolve_uncertain_response_is_not_retained(receipt_scenario, monkeypatch, response):
+    """REQ-001/REQ-004: flattened or mixed errors remain ordinary failures."""
+    scenario = receipt_scenario
+    attempts = []
+    previous_request = scenario.transport.caching_request
+
+    def request(client, method, url, **kwargs):
+        if "resolveReviewThread" in kwargs["json"]["query"] and "unresolveReviewThread" not in kwargs["json"]["query"]:
+            attempts.append(kwargs["json"]["variables"]["threadId"])
+            return scenario.transport._response(url, response)
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    scenario.close()
+    scenario.close(registry=StaleReviewThreadRegistry(path=scenario.path / "rollback.json"))
+    assert attempts == [THREAD_ID, THREAD_ID]
+    assert StaleReviewThreadRegistry(path=scenario.path / "rollback.json").resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+
+
 def test_pr_refusal_cannot_settle_a_different_rollback_identity(refusal_recovery):
     scenario, _mode, _pr, _stages, next_checks, invoke = refusal_recovery
     invoke()
