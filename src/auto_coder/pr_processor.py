@@ -8154,11 +8154,29 @@ def _coordinate_pr_review(
                     _enforce_unresolved_provenance_gate(val_result, claimed_review_threads, resolved_thread_ids)
 
                     settlement_only = bool(unfinished_closure_outcomes) and all(outcome.acceptance_state == "CONFIRMED" for outcome in unfinished_closure_outcomes)
-                    if unfinished_closure_outcomes and not settlement_only and (published_status is not None or val_result.diagnostic_category == "change_provenance_clarification"):
-                        if processing_status is not None:
-                            processing_status.error = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
-                            processing_status.outcome = PRProcessingOutcome.FAILED
-                        return actions
+                    if unfinished_closure_outcomes and not settlement_only and val_result.is_pass:
+                        # STILL_VALID is a completed semantic determination that
+                        # the correction remains required.  Publish that
+                        # correction-required result as a COMMENT so its durable
+                        # discussion binding can be revalidated when the thread
+                        # changes.  Missing, mismatched, or otherwise rejected
+                        # dispositions are not completed assessments and must not
+                        # publish any result from the PR-level PASS.
+                        correction_remains = all(outcome.decision == "STILL_VALID" and not outcome.reason.startswith("Partial correction:") for outcome in unfinished_closure_outcomes)
+                        if correction_remains:
+                            # Keep the retained semantic assessment immutable;
+                            # this derived result controls only the publication
+                            # event and the current run's merge disposition.
+                            val_result = replace(val_result)
+                            val_result.result = "NEEDS_FIX"
+                            val_result.summary = f"{val_result.summary.rstrip()} Review-thread correction remains required after independent reassessment.".strip()
+                            val_result.diagnostic_category = "review_thread_correction_still_valid"
+                            val_result.diagnostic_reason = f"Correction remains required for thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                        else:
+                            if processing_status is not None:
+                                processing_status.error = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                                processing_status.outcome = PRProcessingOutcome.FAILED
+                            return actions
                     if settlement_only and val_result.is_pass:
                         reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
                         actions.record_disposition(ReviewDisposition.THREAD_RESOLUTION_PENDING)
