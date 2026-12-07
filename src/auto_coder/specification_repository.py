@@ -205,6 +205,21 @@ class SpecificationPairStore:
                 implementation_repository_id,
             )
 
+    def list_for_implementation(self, implementation_repository: str) -> tuple[ResolvedSpecificationPair, ...]:
+        """Return the distinct durable pairs retained for one controller.
+
+        This is intentionally not a configuration lookup.  Reconciliation must
+        continue to observe work published through an older recorded pair after
+        an operator changes the current configuration.
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM specification_repository_bindings " "WHERE implementation_repository=? COLLATE NOCASE",
+                (implementation_repository,),
+            ).fetchall()
+        pairs = {self._from_row(row) for row in rows}
+        return tuple(sorted(pairs, key=lambda pair: pair.specification.canonical_name.casefold()))
+
     @classmethod
     def _read_connection(
         cls,

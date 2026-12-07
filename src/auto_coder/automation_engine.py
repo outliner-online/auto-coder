@@ -136,6 +136,7 @@ from .merge_operation_state import MergeOperation
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
+from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver, PlanningPrRoleConsumer, PlanningPrRoleHandoffStore
 from .pr_automation_guard import PRAutomationRefused
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
 from .pr_processor import _create_pr_analysis_prompt as _engine_pr_prompt
@@ -172,6 +173,7 @@ from .sibling_dependencies import (
     parse_blocked_by_declaration,
 )
 from .specification_analyzer import IndividualRelationshipContext
+from .specification_repository import SpecificationPairStore
 from .specification_validation_lifecycle import (
     DIAGNOSTIC_EFFECT,
     READINESS_WITHDRAWAL_EFFECT,
@@ -192,6 +194,7 @@ from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, Gi
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
+from .workflow_pr_binding import WorkflowPrBindingRepository
 
 logger = get_logger(__name__)
 
@@ -1130,6 +1133,8 @@ class AutomationEngine:
         # Claiming advances the deadline before store access so a broken store
         # cannot turn the producer into a cleanup retry hot loop.
         self._next_local_job_workspace_reclamation = time.monotonic() + LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS
+        self.planning_pr_observation_consumer: Optional[Callable[[PlanningPrObservation], bool]] = None
+        self._planning_pr_role_consumers: Dict[str, PlanningPrRoleConsumer] = {}
 
         # Note: Report directories are created per repository,
         # so we do not create one here (created in _save_report)
@@ -3507,6 +3512,7 @@ class AutomationEngine:
         # observation before retiring anything.
         await asyncio.to_thread(recover_obligations_at_startup, slots)
         await self._reconcile_open_github_entities(repo_name)
+        await self._reconcile_registered_planning_prs(repo_name)
         # Explicit rerun acceptance precedes its wake.  If the prior process
         # stopped in that gap, the authority journal remains the durable
         # source from which Review-only routing is reconstructed here.
@@ -3789,6 +3795,76 @@ class AutomationEngine:
                 self.startup_reconciled = True
         logger.info(f"Startup GitHub reconciliation completed for {repo_name}: " f"{len(entities.issues)} Issues and {len(entities.pull_requests)} PRs invalidated")
 
+    def _registered_planning_bindings(self, repo_name: str):
+        """Read retained pairs and exact confirmed roles, never repository listings."""
+        for pair in SpecificationPairStore().list_for_implementation(repo_name):
+            binding_store = WorkflowPrBindingRepository(pair.specification.canonical_name)
+            yield from binding_store.active_registered_planning_prs(repo_name)
+
+    def _planning_pr_role_consumer(self, repo_name: str, role_handoffs: Optional[PlanningPrRoleHandoffStore] = None) -> PlanningPrRoleConsumer:
+        consumer = self._planning_pr_role_consumers.get(repo_name.casefold())
+        if consumer is None:
+            consumer = PlanningPrRoleConsumer(role_handoffs or PlanningPrRoleHandoffStore(repo_name))
+            self._planning_pr_role_consumers[repo_name.casefold()] = consumer
+        return consumer
+
+    def current_planning_pr_observations(self, repo_name: str, role: str) -> tuple[PlanningPrObservation, ...]:
+        """Expose work already accepted by the production registered-role consumer."""
+        return self._planning_pr_role_consumer(repo_name).current(role)
+
+    async def next_planning_pr_observation(self, role: str, repo_name: Optional[str] = None) -> PlanningPrObservation:
+        """Receive the current durable observation for a registered role."""
+        selected = repo_name or self.config.repo_name
+        consumer = self._planning_pr_role_consumers.get(selected.casefold()) if selected else None
+        if consumer is None and repo_name is None and len(self._planning_pr_role_consumers) == 1:
+            consumer = next(iter(self._planning_pr_role_consumers.values()))
+        if consumer is None:
+            if not selected:
+                raise RuntimeError("planning PR consumer repository is unavailable")
+            consumer = self._planning_pr_role_consumer(selected)
+        return await consumer.receive(role)
+
+    def acknowledge_planning_pr_observation(self, observation: PlanningPrObservation) -> bool:
+        """Acknowledge only the exact revision accepted by its role consumer."""
+        return self._planning_pr_role_consumer(observation.implementation_repository).acknowledge(observation)
+
+    async def _reconcile_registered_planning_prs(self, repo_name: str) -> None:
+        """Refresh registered planning PRs without admitting planning candidates."""
+        role_handoffs = PlanningPrRoleHandoffStore(repo_name)
+        role_consumer = self._planning_pr_role_consumer(repo_name, role_handoffs)
+        observer = PlanningPrObserver(
+            self.github,
+            PlanningPrObservationStore(repo_name),
+            self.planning_pr_observation_consumer or role_handoffs.accept,
+        )
+        try:
+            bindings = await asyncio.to_thread(lambda: tuple(self._registered_planning_bindings(repo_name)))
+        except Exception as exc:
+            # Enumeration is part of the authoritative refresh.  Keep the
+            # durable handoff pending, but do not continue offering a snapshot
+            # from an earlier pass as current while the registered set is
+            # unavailable.
+            if self.planning_pr_observation_consumer is None:
+                role_consumer.refresh(())
+            logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
+            return
+        authoritative: list[PlanningPrObservation] = []
+        for binding in bindings:
+            try:
+                authoritative.append(await asyncio.to_thread(observer.observe, binding))
+            except Exception as exc:
+                # The last durable snapshot remains pending.  An unavailable
+                # read is never translated into a close/pass observation.
+                logger.opt(exception=True).warning(
+                    "Could not observe registered planning PR {}#{} ({}): {}",
+                    binding.repository,
+                    binding.pr_number,
+                    binding.binding_id,
+                    exc,
+                )
+        if self.planning_pr_observation_consumer is None:
+            role_consumer.refresh(tuple(authoritative))
+
     async def _producer_loop(self, repo_name: str) -> None:
         """Run time-based maintenance without polling GitHub for candidate work."""
         logger.info("Producer started")
@@ -3823,6 +3899,7 @@ class AutomationEngine:
                         return
 
                 heartbeat("producer:check-updates", f"iteration {iteration}")
+                await self._reconcile_registered_planning_prs(repo_name)
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
                 if self.is_draining:

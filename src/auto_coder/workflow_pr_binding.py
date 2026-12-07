@@ -432,6 +432,30 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding lookup failed: {type(exc).__name__}")
 
+    def active_registered_planning_prs(self, implementation_repository: str) -> tuple[WorkflowPrBinding, ...]:
+        """Enumerate only confirmed planning/cleanup PRs owned by a controller."""
+        raw_bindings = self._read()["bindings"]
+        if not isinstance(raw_bindings, dict):
+            raise ValueError("invalid workflow PR bindings")
+        bindings = (self._binding(raw) for raw in raw_bindings.values())
+        return tuple(
+            sorted(
+                (
+                    binding
+                    for binding in bindings
+                    if binding.state == "confirmed"
+                    and binding.pr_number is not None
+                    and binding.implementation_repository.casefold() == implementation_repository.casefold()
+                    and binding.purpose
+                    in {
+                        WorkflowPrPurpose.SPECIFICATION.value,
+                        WorkflowPrPurpose.CANCELLATION_CLEANUP.value,
+                    }
+                ),
+                key=lambda binding: (binding.repository.casefold(), binding.pr_number or 0, binding.binding_id),
+            )
+        )
+
     def get_active(
         self,
         issue_number: int,
