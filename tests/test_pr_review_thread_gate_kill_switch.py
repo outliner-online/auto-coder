@@ -19,6 +19,7 @@ Covers:
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -26,7 +27,7 @@ import pytest
 from auto_coder.adversarial_validator import adversarial_validation_comment_marker
 from auto_coder.automation_config import AutomationConfig, EmptyPRResult, PRProcessingOutcome, StaleJulesPRResult
 from auto_coder.automation_engine import AutomationEngine
-from auto_coder.github_controller_auth import ControllerIdentity
+from auto_coder.github_controller_auth import ControllerCredential, ControllerIdentity
 from auto_coder.llm_backend_config import (
     get_feature_switch_from_config,
     get_pr_review_thread_gate_from_config,
@@ -246,26 +247,81 @@ class TestAS001UnresolvedHumanThreadBypassed:
         del mock_empty_close, mock_mergeable
         head_sha = "a" * 40
         pr_data = _pr_data(100, head_sha, linked_issue=42)
-        client = MagicMock(spec=GitHubClient)
+
+        class AppProvider:
+            def __init__(self):
+                self.requests = []
+
+            def credential_for(self, repo_name, required_permissions):
+                self.requests.append((repo_name, dict(required_permissions)))
+                return ControllerCredential(
+                    "installation-token",
+                    "app",
+                    repository=repo_name,
+                    permissions=tuple(sorted(required_permissions.items())),
+                    app_id=7,
+                    installation_id=11,
+                    snapshot_id=str(len(self.requests)),
+                )
+
+            def identity_for(self, repo_name):
+                return ControllerIdentity("controller[bot]", account_id=701, app_id=7)
+
+            def invalidate(self, credential):
+                return None
+
+        class WaitingRunActions:
+            def __init__(self):
+                self.approval_writes = 0
+
+            def get_workflow_run(self, owner, repo, run_id):
+                return {"id": run_id, "run_attempt": 2, "head_sha": head_sha, "status": "waiting"}
+
+            def get_pending_deployments_for_run(self, owner, repo, run_id):
+                return [{"environment": {"id": 3}}]
+
+            def review_pending_deployments_for_run(self, owner, repo, run_id, **kwargs):
+                self.approval_writes += 1
+
+        provider = AppProvider()
+        client = GitHubClient(auth_provider=provider, repository="owner/repo")
         install_pr_history(client, head_sha)
-        client.get_pull_request.return_value = {"head": {"sha": head_sha}}
-        client.get_issue.return_value = {"number": 42, "title": "Issue", "body": "Spec"}
-        client.get_pr_comments.return_value = []
+        client.get_pull_request = MagicMock(return_value={"head": {"sha": head_sha}})
+        client.get_issue = MagicMock(return_value={"number": 42, "title": "Issue", "body": "Spec"})
+        client.get_pr_comments = MagicMock(return_value=[])
         mock_checks.side_effect = authoritative_ci_status(success=False, in_progress=True, ids=[1])
 
         config = AutomationConfig(pr_review_thread_gate=False)
-        checkpoint_status = authoritative_ci_status(success=False, in_progress=True, ids=[1])("owner/repo", pr_data, config, client)
+        checkpoint_status = authoritative_ci_status(success=False, in_progress=True, ids=[1], waiting_runs=[(987, 2, head_sha)])("owner/repo", pr_data, config, client)
+        waiting_actions = WaitingRunActions()
+        approval_api = SimpleNamespace(actions=waiting_actions)
+        label_context = MagicMock()
+        label_context.__enter__.return_value = True
+        label_context.__exit__.return_value = False
 
         with (
+            patch("auto_coder.pr_processor._resolve_pr_safety_metadata", return_value=(pr_data, None)),
+            patch("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None),
+            patch("auto_coder.pr_processor._link_supported_provider_pr_to_issue", return_value=None),
+            patch("auto_coder.pr_processor.LabelManager", return_value=label_context),
             patch("auto_coder.util.github_action._check_github_actions_status", return_value=checkpoint_status) as checkpoint_read,
             patch("auto_coder.util.github_action.GitHubClient.get_instance", side_effect=AssertionError("legacy singleton consulted")) as singleton,
-            patch("auto_coder.github_ci_observer.approve_waiting_deployment") as approve,
+            patch.object(client, "api_for", return_value=approval_api) as api_for,
+            patch("auto_coder.util.github_action.assess_pr_automation", return_value=SimpleNamespace(allowed=False)) as approval_gate,
         ):
             result = process_pull_request(client, config, "owner/repo", pr_data)
 
         checkpoint_read.assert_called_once_with("owner/repo", pr_data, config, client)
         singleton.assert_not_called()
-        approve.assert_not_called()
+        api_for.assert_called_once_with(
+            "owner/repo",
+            required_permissions={"actions": "write", "deployments": "write"},
+            extra_headers={"Cache-Control": "no-cache"},
+            subsystem="github-ci-observer",
+        )
+        approval_gate.assert_called_once_with(client, "owner/repo", 100)
+        assert waiting_actions.approval_writes == 0
+        assert provider.requests == [("owner/repo", {"actions": "write", "deployments": "write"})]
         assert result.outcome == PRProcessingOutcome.DEFERRED
         assert any("still in progress" in action for action in result.actions_taken)
 
