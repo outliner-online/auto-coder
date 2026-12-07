@@ -73,6 +73,7 @@ from auto_coder.pr_repair import (
 from auto_coder.pr_review_resumption import replay_saved_nonpass_review
 from auto_coder.prompt_loader import get_prompt_template, render_prompt
 from auto_coder.reviewer_session_registry import RequirementObservation
+from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 
 
 @pytest.fixture
@@ -418,33 +419,41 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     )
     ledger = MagicMock()
     ledger.get_snapshot.return_value = snapshot
-    delegated: List[str] = []
-
-    def delegate(*_args: Any, **kwargs: Any) -> CloudReviewRepairResult:
-        delegated.extend(kwargs["validated_feedback"])
-        return CloudReviewRepairResult(["delivered"])
-
     github = MagicMock()
     github.get_pr_review_threads_strict.return_value = [
-        SimpleNamespace(
+        ReviewThread(
+            id="compound-thread",
             is_resolved=False,
-            comments=[SimpleNamespace(database_id=123, body="root feedback")],
+            comments=[ReviewThreadComment(database_id=123, body="root feedback")],
         )
     ]
     pr_data = {
         "number": 10,
         "head": {"ref": "feature", "sha": "current-head", "repo": {"full_name": "owner/repo"}},
         "base": {"ref": "main"},
+        "body": "Closes #10",
     }
+    evidence = PullRequestRoutingMetadata(
+        "https://api.github.com",
+        "owner/repo",
+        10,
+        "open",
+        "Closes #10",
+        "owner/repo",
+        "feature",
+        "current-head",
+    )
+    route = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "local", evidence)
 
     with (
         patch("auto_coder.pr_processor.CanonicalPRBlockerLedger", return_value=ledger),
-        patch(
-            "auto_coder.pr_processor._select_review_repair_route",
-            return_value=ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "local"),
-        ),
-        patch("auto_coder.pr_processor._delegate_cloud_review_thread_repair", side_effect=delegate),
+        patch("auto_coder.pr_processor._select_review_repair_route", return_value=route),
+        patch("auto_coder.pr_processor._revalidate_local_review_repair_route", return_value=route),
         patch("auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None),
+        patch("auto_coder.pr_processor.get_linked_issues_context", return_value="#10/REQ-001"),
+        patch("auto_coder.local_review_repair.admit_local_repair_allowance", return_value=(object(), "")),
+        patch("auto_coder.local_review_repair.select_local_review_repair_candidates", return_value=("codex",)),
+        patch("auto_coder.pr_correction_job.offer_pr_correction_job", return_value=MagicMock(job_id="job-10")) as offer,
     ):
         first = _send_adversarial_validation_feedback_to_cloud_task(
             "owner/repo",
@@ -453,6 +462,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
             "report",
             github,
             ("root feedback",),
+            config=AutomationConfig(),
             canonical_blocker_ids=(blocker.blocker_id,),
             requirement_observations=observations,
         )
@@ -482,13 +492,16 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
             AutomationConfig(),
         )
 
-    assert first == ["delivered"]
-    assert resumed == ["delivered"] and not revalidate
-    assert len(delegated) == 2
-    assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delegated)
-    assert all("DO NOT REQUEST AGAIN" in payload for payload in delegated)
-    assert all("Correct only A recovery" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0] for payload in delegated)
-    for payload in delegated:
+    assert first.local_phase == "pending", list(first)
+    assert resumed.local_phase == "pending" and not revalidate
+    assert offer.call_count == 2
+    delivered_prompts = [call.args[0].prompt for call in offer.call_args_list]
+    assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delivered_prompts)
+    assert all("DO NOT REQUEST AGAIN" in payload for payload in delivered_prompts)
+    assert all("Correct only A recovery" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0] for payload in delivered_prompts)
+    assert all("Correct only B recovery" in payload for payload in delivered_prompts)
+    assert all("root feedback" not in payload for payload in delivered_prompts)
+    for payload in delivered_prompts:
         requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
         assert "Correct only B recovery" in requested

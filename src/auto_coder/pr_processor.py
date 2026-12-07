@@ -11260,6 +11260,7 @@ def _delegate_cloud_review_thread_repair(
     validated_feedback: Sequence[str] = (),
     validated_head_sha: str = "",
     canonical_blocker_ids: Sequence[str] = (),
+    canonical_owner_roots: Optional[Mapping[str, Set[int]]] = None,
     allow_current_head_reassessment: bool = False,
     allow_no_commit_checkpoint: bool = True,
 ) -> CloudReviewRepairResult:
@@ -11300,7 +11301,13 @@ def _delegate_cloud_review_thread_repair(
                     if not thread.is_resolved and thread.comments:
                         root_body = thread.comments[0].body
                         gap_id = extract_test_oracle_gap_id(root_body)
-                        current_feedback = next((body for body in validated_feedback if _adversarial_feedback_matches_request(root_body, {body}) or (gap_id and extract_test_oracle_gap_id(body) == gap_id)), None)
+                        root_id = thread.comments[0].database_id
+                        canonical_owners = {blocker_id for blocker_id, root_ids in (canonical_owner_roots or {}).items() if root_id in root_ids}
+                        canonical_payloads = [body for body in validated_feedback if canonical_owners and (len(validated_feedback) == 1 or any(f"`{blocker_id}`" in body for blocker_id in canonical_owners))]
+                        current_feedback = next(
+                            (body for body in validated_feedback if _adversarial_feedback_matches_request(root_body, {body}) or (gap_id and extract_test_oracle_gap_id(body) == gap_id)),
+                            canonical_payloads[0] if len(canonical_payloads) == 1 else None,
+                        )
                         if current_feedback is None:
                             continue
                         # Independent validation overrides an implementer's addressed
@@ -12705,6 +12712,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
             validated_feedback=requested_feedback,
             validated_head_sha=head_sha,
             canonical_blocker_ids=canonical_blocker_ids,
+            canonical_owner_roots=canonical_owner_roots,
         )
     feedback_marker = adversarial_validation_codex_feedback_marker(head_sha)
     source_validation_report = validation_report
