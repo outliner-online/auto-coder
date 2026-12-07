@@ -139,6 +139,52 @@ def ordinary_response(thread_id: str, status: str = "STILL_VALID", *, result: st
     )
 
 
+def observation_progress_response(thread_id: str, owner_concern_id: str) -> str:
+    """Ordinary-review output with one completed and one outstanding owned concern."""
+    from tests.test_adversarial_validator import _demonstrated_finding_with_anchor
+
+    payload = json.loads(ordinary_response(thread_id))
+    current_finding = _demonstrated_finding_with_anchor(40)
+    current_finding.update(
+        requirement_id="#2401/REQ-001",
+        finding_identity=owner_concern_id,
+        correction_identity=owner_concern_id,
+        violated_requirement="Preserve accepted findings.",
+    )
+    payload["result"] = "NEEDS_FIX"
+    payload["findings"] = [current_finding]
+    payload["requirement_observations"] = [
+        {
+            "owner_concern_id": owner_concern_id,
+            "requirement_id": "#2401/REQ-001",
+            "requirement_text": "Preserve accepted findings.",
+            "scope": f"recovery {name}",
+            "scope_anchor": f"recovery-{name.lower()}",
+            "scope_description": f"Current recovery {name} boundary",
+            "expected_correction_outcome": outcome,
+            "outcome": status,
+            "evidence": evidence,
+            "evidence_source": "ordinary production review",
+            "remaining_question": "",
+        }
+        for name, status, evidence, outcome in (
+            (
+                "A",
+                "ESTABLISHED",
+                "Recovery A now passes through the published repair path.",
+                "Recovery A remains passing through the published repair path.",
+            ),
+            (
+                "B",
+                "VIOLATED",
+                "Recovery B still loses the persisted state.",
+                "Recovery B preserves the persisted state after restart.",
+            ),
+        )
+    ]
+    return json.dumps(payload)
+
+
 @dataclass
 class Flow:
     """One PR whose accepted Strong finding is published and unresolved."""
@@ -1774,6 +1820,61 @@ def test_interruption_after_confirmed_review_before_corrective_handoff_keeps_the
     assert flow.handoffs == 1
     final = flow.retained()
     assert final is not None and final.handoff == HANDOFF_DISPATCHED and final.blocker_ids == interrupted.blocker_ids
+
+
+def test_observation_progress_reaches_initial_and_saved_review_repair_payloads(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """REQ-005: production review ingress survives routing and saved-review replay."""
+
+    def assert_focused_payload(payload: str) -> None:
+        requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
+        addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
+        assert "Recovery B preserves the persisted state after restart." in requested
+        assert "Recovery A remains passing through the published repair path." not in requested
+        assert "Recovery A now passes through the published repair path." in addressed
+        assert "Recovery B still loses the persisted state." in requested
+
+    initial = make_flow(flow_env, monkeypatch, 8120, "local", saved_status=None, auto_status=True)
+    initial.accept_finding()
+    initial_snapshot = flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr)
+    initial_owner = initial_snapshot.get_open_blockers()[0].concern_ids[0]
+    initial.model_responses = [observation_progress_response(initial.thread_id, initial_owner)]
+
+    initial_actions = initial.run()
+
+    assert initial.model_calls == 1
+    assert len(initial.local_executions) == 1, "\n".join(initial_actions)
+    assert_focused_payload(initial.local_executions[0].prompt)
+    initial_retained = initial.retained()
+    assert initial_retained is not None and initial_retained.handoff == HANDOFF_DISPATCHED
+
+    resumed = make_flow(flow_env, monkeypatch, 8121, "local", saved_status=None, auto_status=True)
+    resumed.accept_finding()
+    resumed_snapshot = flow_env.ledger.get_snapshot("https://api.github.com", REPO, resumed.pr)
+    resumed_owner = resumed_snapshot.get_open_blockers()[0].concern_ids[0]
+    resumed.model_responses = [observation_progress_response(resumed.thread_id, resumed_owner)]
+    import auto_coder.pr_processor as processor
+
+    real_dispatch = processor._dispatch_effective_correction
+    interrupted: list[bool] = []
+
+    def crash_once(*args: Any, **kwargs: Any):
+        if not interrupted:
+            interrupted.append(True)
+            raise SimulatedCrash
+        return real_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "_dispatch_effective_correction", crash_once)
+    with pytest.raises(SimulatedCrash):
+        resumed.run()
+    assert resumed.model_calls == 1 and resumed.local_executions == []
+
+    resumed.run()
+
+    assert resumed.model_calls == 1
+    assert len(resumed.local_executions) == 1
+    assert_focused_payload(resumed.local_executions[0].prompt)
+    resumed_retained = resumed.retained()
+    assert resumed_retained is not None and resumed_retained.handoff == HANDOFF_DISPATCHED
 
 
 def test_provider_request_with_lost_response_is_reconciled_by_its_retained_identity(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
