@@ -11261,6 +11261,7 @@ def _delegate_cloud_review_thread_repair(
     validated_head_sha: str = "",
     canonical_blocker_ids: Sequence[str] = (),
     canonical_owner_roots: Optional[Mapping[str, Set[int]]] = None,
+    validated_feedback_carries_canonical_scope: bool = False,
     allow_current_head_reassessment: bool = False,
     allow_no_commit_checkpoint: bool = True,
 ) -> CloudReviewRepairResult:
@@ -11345,7 +11346,10 @@ def _delegate_cloud_review_thread_repair(
             except Exception as exc:
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback identity is unavailable: {exc}"], route_disposition="LOCAL_REQUIRED")
             feedback = "\n\n".join(f"Thread `{thread_id}`:\n{body}" for thread_id, body, _identity in feedback_entries)
-            bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, tuple(canonical_blocker_ids) + tuple(sorted(external_ids)), target)
+            scope_blocker_ids = tuple(sorted(external_ids))
+            if not validated_feedback_carries_canonical_scope:
+                scope_blocker_ids = tuple(canonical_blocker_ids) + scope_blocker_ids
+            bounded_scope = _render_canonical_correction_scope(repo_name, pr_number, scope_blocker_ids, target)
             if external_ids and not bounded_scope:
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback scope is unavailable"], route_disposition="LOCAL_REQUIRED")
             if bounded_scope:
@@ -12713,6 +12717,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
             validated_head_sha=head_sha,
             canonical_blocker_ids=canonical_blocker_ids,
             canonical_owner_roots=canonical_owner_roots,
+            validated_feedback_carries_canonical_scope=bool(canonical_blocker_ids and requirement_observations),
         )
     feedback_marker = adversarial_validation_codex_feedback_marker(head_sha)
     source_validation_report = validation_report

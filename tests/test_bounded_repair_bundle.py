@@ -502,6 +502,8 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     assert all("Correct only B recovery" in payload for payload in delivered_prompts)
     assert all("root feedback" not in payload for payload in delivered_prompts)
     for payload in delivered_prompts:
+        assert payload.count("BOUNDED REPAIR HANDOFF BUNDLE:") == 1
+        assert "**Required Corrective Outcome:** Correct recovery A and recovery B" not in payload
         requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
         assert "Correct only B recovery" in requested
@@ -509,6 +511,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         assert "Correct only A recovery" in addressed
         assert "Non-instructional provenance (do not implement as whole scope)" in payload
         assert "Correct recovery A and recovery B" not in requested
+    assert blocker.disposition is BlockerDisposition.OPEN
 
 
 # ---------------------------------------------------------------------------
