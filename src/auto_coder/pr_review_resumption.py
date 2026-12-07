@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Seque
 
 from .accepted_finding_bridge import AcceptedFindingProjection, AcceptedFindingRecord
 from .automation_config import AutomationConfig, ProcessedPRResult, PRProcessingOutcome
-from .effective_decision_application import RetainedDecision
+from .effective_decision_application import OrdinaryCorrectionEvidence, RetainedDecision
 from .ordinary_closure_evidence import ClosureEvidenceRecord
 
 
@@ -34,7 +34,11 @@ class RetainedClosureResumption:
     """Outcome of reconciling retained closure evidence without a model call."""
 
     ordinary_pass_retained: bool = False
-    retained_record: Optional[ClosureEvidenceRecord] = None
+    # A retained Strong-closure record and a retained ordinary assessment both
+    # expose the same attempt/result fields consumed by the coordinator.  Keep
+    # the carrier generic so native-thread settlement can resume before final
+    # review publication without manufacturing Strong closure evidence.
+    retained_record: Optional[ClosureEvidenceRecord | OrdinaryCorrectionEvidence] = None
     revalidate: bool = False
     discussion_changed: bool = False
     discussion_unavailable: bool = False
