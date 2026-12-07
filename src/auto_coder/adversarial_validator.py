@@ -610,11 +610,18 @@ def _bind_requirement_observations(
                 return f"observation {observation.observation_id} does not preserve its retained scope anchor"
             if observation.scope != retained.scope:
                 return f"observation {observation.observation_id} does not preserve its retained canonical scope"
-            if not observation.targeted_verification_status:
+            same_assessment_target = (
+                retained.assessment_head_sha,
+                retained.assessment_base_sha,
+                retained.assessment_validation_snapshot,
+                retained.assessment_requirement_manifest_identity,
+            ) == (head_sha, base_sha, validation_snapshot, manifest_identity)
+            if same_assessment_target and not observation.targeted_verification_status:
                 observation.targeted_verification_status = retained.targeted_verification_status
                 observation.targeted_verification_detail = retained.targeted_verification_detail
                 observation.targeted_verification_next_step = retained.targeted_verification_next_step
-            observation.targeted_verification_dispatched = observation.targeted_verification_dispatched or retained.targeted_verification_dispatched
+            if same_assessment_target:
+                observation.targeted_verification_dispatched = observation.targeted_verification_dispatched or retained.targeted_verification_dispatched
             reuses_evidence = observation.reuses_prior_evidence
             current_assessment_open = observation.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"}
             if reuses_evidence:
@@ -5742,7 +5749,7 @@ def run_adversarial_validation(
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
         observation_session_id = getattr(backend_manager, "_last_session_id", None)
         observation_retained_local = False
-        deferred_continuations = {(entry.requirement_id, entry.observation_id) for entry in retained_observations if entry.targeted_verification_status == "DEFERRED" and not entry.targeted_verification_dispatched}
+        deferred_continuations = {(entry.requirement_id, entry.observation_id) for entry in retained_observations if entry.targeted_verification_status == "DEFERRED" and not entry.targeted_verification_dispatched and entry.provenance == reviewer_provenance}
         if selected_observations and result.result != "PASS" and not any((entry.requirement_id, entry.observation_id) in deferred_continuations for entry in selected_observations):
             for entry in selected_observations:
                 entry.targeted_verification_status = "DEFERRED"
@@ -5924,6 +5931,7 @@ def run_adversarial_validation(
             observation.requirement_id
             for observation in result.requirement_observations
             if observation.outcome == "VIOLATED"
+            and observation.targeted_verification_dispatched
             and (
                 observation.assessment_head_sha,
                 observation.assessment_base_sha,
