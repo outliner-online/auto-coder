@@ -75,12 +75,20 @@ from auto_coder.pr_review_resumption import replay_saved_nonpass_review
 from auto_coder.prompt_loader import get_prompt_template, render_prompt
 from auto_coder.reviewer_session_registry import RequirementObservation
 from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
+from tests.test_accepted_finding_bridge import REPO, Env, env  # noqa: F401
+from tests.test_effective_decision_pr_flow import SimulatedCrash, make_flow, observation_progress_response
 
 
 @pytest.fixture
 def tmp_ledger(tmp_path: Path) -> CanonicalPRBlockerLedger:
     db_file = tmp_path / "blockers.db"
     return CanonicalPRBlockerLedger(db_path=db_file)
+
+
+@pytest.fixture
+def production_flow_env(env: Env) -> Env:  # noqa: F811
+    """Use the production-default ledger shared by all PR flow participants."""
+    return replace(env, ledger=CanonicalPRBlockerLedger())
 
 
 def _admit_test_blocker(
@@ -578,6 +586,78 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         assert "Non-instructional provenance (do not implement as whole scope)" in payload
         assert "Correct recovery A and recovery B" not in requested
     assert blocker.disposition is BlockerDisposition.OPEN
+
+
+def test_production_review_routes_and_resumes_observation_progress(production_flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """REQ-005: traverse production review ingress, routing, and saved-review replay."""
+
+    def assert_focused_payload(payload: str) -> None:
+        requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
+        addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
+        assert "Recovery B preserves the persisted state after restart." in requested
+        assert "Recovery A remains passing through the published repair path." not in requested
+        assert "Recovery A now passes through the published repair path." in addressed
+        assert "Recovery B still loses the persisted state." in requested
+
+    initial = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8120,
+        "local",
+        saved_status=None,
+        auto_status=True,
+    )
+    initial.accept_finding()
+    initial_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr)
+    initial_owner = initial_snapshot.get_open_blockers()[0].concern_ids[0]
+    initial.model_responses = [observation_progress_response(initial.thread_id, initial_owner)]
+
+    initial_actions = initial.run()
+
+    assert initial.model_calls == 1
+    assert len(initial.local_executions) == 1, "\n".join(initial_actions)
+    assert_focused_payload(initial.local_executions[0].prompt)
+    initial_retained = initial.retained()
+    assert initial_retained is not None
+    assert initial_retained.handoff == "DISPATCHED"
+
+    resumed = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8121,
+        "local",
+        saved_status=None,
+        auto_status=True,
+    )
+    resumed.accept_finding()
+    resumed_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, resumed.pr)
+    resumed_owner = resumed_snapshot.get_open_blockers()[0].concern_ids[0]
+    resumed.model_responses = [observation_progress_response(resumed.thread_id, resumed_owner)]
+    import auto_coder.pr_processor as processor
+
+    real_dispatch = processor._dispatch_effective_correction
+    interrupted: list[bool] = []
+
+    def crash_once(*args: Any, **kwargs: Any):
+        if not interrupted:
+            interrupted.append(True)
+            raise SimulatedCrash
+        return real_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "_dispatch_effective_correction", crash_once)
+    with pytest.raises(SimulatedCrash):
+        resumed.run()
+    assert resumed.model_calls == 1
+    assert resumed.local_executions == []
+
+    resumed.run()
+
+    assert resumed.model_calls == 1
+    assert len(resumed.local_executions) == 1
+    assert_focused_payload(resumed.local_executions[0].prompt)
+    resumed_retained = resumed.retained()
+    assert resumed_retained is not None
+    assert resumed_retained.handoff == "DISPATCHED"
 
 
 # ---------------------------------------------------------------------------
