@@ -130,25 +130,27 @@ def test_failed_current_refresh_keeps_durable_handoff_pending_without_offering_s
     retained = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
     assert [item.head_sha for item in retained] == ["a" * 40]
 
-    # GitHub now has B, but the authoritative read is unavailable. A remains
-    # durable for retry and must no longer be represented as current role work.
+    # After restart GitHub now has B, but the authoritative read is unavailable.
+    # A remains durable for retry and must not be represented as current work.
+    restarted = AutomationEngine(github)
+    monkeypatch.setattr(restarted, "_registered_planning_bindings", lambda repository: iter((binding(),)))
     github.head = "b" * 40
     github.fail = True
-    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
-    assert engine.current_planning_pr_observations("owner/app", "specification") == ()
+    asyncio.run(restarted._reconcile_registered_planning_prs("owner/app"))
+    assert restarted.current_planning_pr_observations("owner/app", "specification") == ()
     assert [item.head_sha for item in PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")] == ["a" * 40]
 
     async def stale_delivery_is_not_available():
         with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(engine.next_planning_pr_observation("specification"), 0.05)
+            await asyncio.wait_for(restarted.next_planning_pr_observation("specification"), 0.05)
 
     asyncio.run(stale_delivery_is_not_available())
 
     github.fail = False
 
     async def refresh_and_receive_current():
-        await engine._reconcile_registered_planning_prs("owner/app")
-        return await engine.next_planning_pr_observation("specification")
+        await restarted._reconcile_registered_planning_prs("owner/app")
+        return await restarted.next_planning_pr_observation("specification")
 
     current = asyncio.run(refresh_and_receive_current())
     assert current.head_sha == "b" * 40
