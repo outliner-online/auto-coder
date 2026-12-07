@@ -249,7 +249,12 @@ def test_withdrawn_consumed_offer_is_requeued_after_role_inbox_recovers(tmp_path
     observation_path(monkeypatch, tmp_path)
     role_handoff_path(monkeypatch, tmp_path)
 
-    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    async def reconcile_and_receive_initial():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    initial = asyncio.run(reconcile_and_receive_initial())
+    assert initial.head_sha == "a" * 40
     unavailable = False
     original_read = PlanningPrRoleHandoffStore._read
 
