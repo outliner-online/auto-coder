@@ -6,6 +6,7 @@ kernel locks, independent host holder and EX contenders are real. This is not
 Docker, installed READY or host mount-namespace conformance evidence.
 """
 
+import errno
 import json
 import os
 import signal
@@ -50,9 +51,62 @@ def alive(record):
         raw = Path(f"/proc/{record['pid']}/stat").read_text()
     except FileNotFoundError:
         return False
+    except ProcessLookupError as error:
+        # An exiting child can disappear after procfs opens its stat file.
+        if error.errno == errno.ESRCH:
+            return False
+        raise
     fields = raw[raw.rfind(")") + 2 :].split()
     assert fields[19] == record["started"], "disposable process identity changed"
     return fields[0] != "Z"
+
+
+@pytest.mark.parametrize(
+    "error,absent",
+    [
+        (FileNotFoundError(errno.ENOENT, "gone"), True),
+        (ProcessLookupError(errno.ESRCH, "exited during stat read"), True),
+        (PermissionError(errno.EACCES, "denied"), False),
+        (OSError(errno.EIO, "I/O error"), False),
+        (ProcessLookupError(errno.EACCES, "unexpected errno"), False),
+        (ProcessLookupError("unknown errno"), False),
+    ],
+)
+def test_alive_proc_read_errors(monkeypatch, error, absent):
+    """Unit control at the stat-read boundary, not a kernel race reproduction."""
+    record = {"pid": 12345, "started": "67890"}
+
+    def fail_read(path):
+        assert path == Path("/proc/12345/stat")
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", fail_read)
+        if absent:
+            assert alive(record) is False
+        else:
+            with pytest.raises(type(error)) as raised:
+                alive(record)
+            assert raised.value is error
+
+
+@pytest.mark.parametrize("state", ["S", "Z"])
+@pytest.mark.parametrize("started", ["67890", "67891"])
+def test_alive_requires_same_identity_even_for_zombies(monkeypatch, state, started):
+    raw = "12345 (disposable child) " + " ".join([state, *(["0"] * 18), "67890"])
+
+    def read_stat(path):
+        assert path == Path("/proc/12345/stat")
+        return raw
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", read_stat)
+        record = {"pid": 12345, "started": started}
+        if started != "67890":
+            with pytest.raises(AssertionError, match=r"^disposable process identity changed(?:\n|$)"):
+                alive(record)
+        else:
+            assert alive(record) is (state != "Z")
 
 
 @pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep")
