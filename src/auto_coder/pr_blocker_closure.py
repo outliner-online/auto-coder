@@ -1067,7 +1067,12 @@ def _execute_durable_thread_closures(
         # Resolve mutation
         try:
             assert_controller_authority(github_client, repo_name, author_set)
-            github_client.resolve_review_thread(thread_id, repo_name=repo_name)
+            # Controller clients are already repository-bound.  Keep the
+            # long-standing one-argument adapter contract so lightweight
+            # clients and production test doubles traverse the same effect
+            # boundary; ``resolve_review_thread`` supplies its bound repository
+            # to the structured GraphQL classifier internally.
+            github_client.resolve_review_thread(thread_id)
             assert_controller_authority(github_client, repo_name, author_set)
         except Exception as exc:
             logger.error(f"Failed to resolve review thread {thread_id}: {exc}")
