@@ -29,6 +29,11 @@ provided invocation-owned runtime roots. Every supervised backend receives a pri
 HOME and TMPDIR for CLI startup/cache state, including OpenCode no-edit reviews;
 source and Git metadata remain read-only. Shared provider configuration is copied
 into the private home rather than granting writes to the controller's home.
+Editable local Codex calls (including designated PR reviewers) additionally receive
+the controller-selected uv package cache as a writable root. No-edit calls and
+other backends retain their existing writable roots. The cache is not invocation
+state and is not removed during invocation cleanup. See
+[uv package cache reuse](local-codex-uv-cache-reuse.md).
 OpenCode's XDG configuration, data, cache, and state paths are rebound to that
 same private home for preflight and provider execution. Effective shared
 configuration and authentication inputs are copied from absolute XDG paths
