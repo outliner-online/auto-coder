@@ -29,6 +29,7 @@ from auto_coder.adversarial_validator import (
     _bind_requirement_observations,
     _observation_identity,
     assemble_adversarial_repair_prompt,
+    parse_adversarial_validation_response,
 )
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.bounded_repair_bundle import (
@@ -147,6 +148,7 @@ def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger
             requirement_text="Exercise every recovery boundary.",
             scope=f"{concern_id} recovery",
             scope_anchor=concern_id,
+            expected_correction_outcome=f"The {concern_id} recovery regression passes at the production boundary.",
             outcome=outcome,
             evidence=evidence,
             remaining_question=f"The {concern_id} regression is still missing.",
@@ -207,6 +209,35 @@ def test_uncertain_observation_does_not_become_a_repair_instruction(tmp_ledger: 
             "",
             target_blocker_ids=(blocker.blocker_id,),
             requirement_observations=(uncertain,),
+        )
+
+
+def test_boundary_description_cannot_substitute_for_expected_correction_outcome(tmp_ledger: CanonicalPRBlockerLedger):
+    blocker = _admit_test_blocker(tmp_ledger, concerns=("owned-recovery",), head_sha="current-head")
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    boundary_only = RequirementObservation(
+        observation_id="obs_boundary_only",
+        owner_concern_id="owned-recovery",
+        requirement_id="#10/REQ-001",
+        scope="post-publication recovery",
+        scope_description="recovery B",
+        expected_correction_outcome="recovery B",
+        outcome="VIOLATED",
+        evidence="Recovery B still fails.",
+        assessment_head_sha="current-head",
+    )
+
+    with pytest.raises(BundleDataAbsentError, match="No currently demonstrated actionable concerns"):
+        build_repair_handoff_bundle(
+            snapshot,
+            "owner/repo",
+            10,
+            "feature",
+            "main",
+            "current-head",
+            "",
+            target_blocker_ids=(blocker.blocker_id,),
+            requirement_observations=(boundary_only,),
         )
 
 
@@ -274,6 +305,7 @@ def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: Cano
         requirement_id="#10/REQ-CURRENT",
         scope="current concern",
         scope_anchor="other-owned-finding",
+        expected_correction_outcome="The current concern no longer reproduces at its production boundary.",
         outcome="VIOLATED",
         evidence="Current failure remains reproducible.",
         assessment_head_sha="current-head",
@@ -320,6 +352,7 @@ def test_exact_concern_owners_proceed_when_selected_blockers_share_requirement(
             requirement_id="#10/REQ-001",
             scope=f"{identity} scope",
             scope_anchor=f"{identity} scope",
+            expected_correction_outcome=f"The {identity} correction passes its production-boundary regression.",
             outcome="VIOLATED",
             evidence=f"{identity} remains reproducible",
             assessment_head_sha="current-head",
@@ -385,25 +418,43 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         reconciled.snapshot,
         blockers=(rooted,),
     )
-    observations = tuple(
-        RequirementObservation(
-            observation_id=_observation_identity("#10/REQ-001", f"recovery-{name.lower()}"),
-            owner_concern_id="compound-recovery-finding",
-            requirement_id="#10/REQ-001",
-            requirement_text="Exercise every recovery boundary.",
-            scope=f"{name} recovery",
-            scope_anchor=f"recovery-{name.lower()}",
-            scope_description=f"Correct only {name} recovery",
-            outcome=outcome,
-            evidence=evidence,
-            remaining_question=f"{name} is still missing" if outcome == "VIOLATED" else "",
-            assessment_head_sha="current-head",
-        )
-        for name, outcome, evidence in (
-            ("A", "ESTABLISHED", "recovery A passes"),
-            ("B", "VIOLATED", "recovery B regression absent"),
+    parsed = parse_adversarial_validation_response(
+        json.dumps(
+            {
+                "result": "PASS",
+                "summary": "Recovery observations completed.",
+                "requirement_coverage": [{"requirement_id": "#10/REQ-001", "status": "VERIFIED", "evidence": "ordinary review"}],
+                "requirement_observations": [
+                    {
+                        "owner_concern_id": "compound-recovery-finding",
+                        "requirement_id": "#10/REQ-001",
+                        "requirement_text": "Exercise every recovery boundary.",
+                        "scope": f"{name} recovery",
+                        "scope_anchor": f"recovery-{name.lower()}",
+                        "scope_description": f"Current {name} recovery boundary",
+                        "expected_correction_outcome": f"The {name} recovery regression passes through the ordinary repair boundary.",
+                        "outcome": outcome,
+                        "evidence": evidence,
+                        "evidence_source": "ordinary production review",
+                        "remaining_question": f"{name} is still missing" if outcome == "VIOLATED" else "",
+                    }
+                    for name, outcome, evidence in (
+                        ("A", "ESTABLISHED", "recovery A passes"),
+                        ("B", "VIOLATED", "recovery B regression absent"),
+                    )
+                ],
+                "findings": [],
+                "test_oracle_gaps": [],
+                "evidence_recovery": [],
+                "decision_critical_evidence_gaps": [],
+                "specification_gaps": [],
+                "unexplained_changes": [],
+                "thread_dispositions": [],
+            }
         )
     )
+    assert parsed.result == "PASS"
+    observations = tuple(parsed.requirement_observations)
     assert (
         _bind_requirement_observations(
             observations,
@@ -498,17 +549,17 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     delivered_prompts = [call.args[0].prompt for call in offer.call_args_list]
     assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delivered_prompts)
     assert all("DO NOT REQUEST AGAIN" in payload for payload in delivered_prompts)
-    assert all("Correct only A recovery" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0] for payload in delivered_prompts)
-    assert all("Correct only B recovery" in payload for payload in delivered_prompts)
+    assert all("The A recovery regression passes through the ordinary repair boundary." not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0] for payload in delivered_prompts)
+    assert all("The B recovery regression passes through the ordinary repair boundary." in payload for payload in delivered_prompts)
     assert all("root feedback" not in payload for payload in delivered_prompts)
     for payload in delivered_prompts:
         assert payload.count("BOUNDED REPAIR HANDOFF BUNDLE:") == 1
         assert "**Required Corrective Outcome:** Correct recovery A and recovery B" not in payload
         requested = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
         addressed = payload.split("**INDEPENDENTLY ADDRESSED", 1)[1]
-        assert "Correct only B recovery" in requested
-        assert "Correct only A recovery" not in requested
-        assert "Correct only A recovery" in addressed
+        assert "The B recovery regression passes through the ordinary repair boundary." in requested
+        assert "The A recovery regression passes through the ordinary repair boundary." not in requested
+        assert "Current A recovery boundary" in addressed
         assert "Non-instructional provenance (do not implement as whole scope)" in payload
         assert "Correct recovery A and recovery B" not in requested
     assert blocker.disposition is BlockerDisposition.OPEN

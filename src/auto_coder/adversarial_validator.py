@@ -2331,6 +2331,7 @@ def parse_adversarial_validation_response(
                     scope = str(item.get("scope", "")).strip()
                     scope_anchor = str(item.get("scope_anchor", "")).strip() or scope
                     scope_description = str(item.get("scope_description", "")).strip()
+                    expected_correction_outcome = str(item.get("expected_correction_outcome", "")).strip()
                     outcome = str(item.get("outcome", "")).strip().upper()
                     evidence = str(item.get("evidence", "")).strip()
                     evidence_source = str(item.get("evidence_source", "")).strip()
@@ -2366,6 +2367,7 @@ def parse_adversarial_validation_response(
                             scope=scope,
                             scope_anchor=scope_anchor,
                             scope_description=scope_description,
+                            expected_correction_outcome=expected_correction_outcome,
                             outcome=outcome,
                             evidence=evidence,
                             evidence_source=evidence_source,

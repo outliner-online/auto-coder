@@ -322,9 +322,12 @@ def build_repair_handoff_bundle(
                 # The blocker's immutable outcome can cover several concerns.  It
                 # is provenance, not a safe substitute for the correction that
                 # this particular observation establishes.  The accepted
-                # observation's scoped description is the narrowest controller-
-                # owned statement of that outcome.
-                expected_outcome = latest.scope_description or latest.scope
+                # observation must state the observable correction result
+                # independently of its boundary name or current paraphrase.
+                expected_outcome = latest.expected_correction_outcome.strip()
+                boundary_labels = {latest.scope.strip(), latest.scope_description.strip()} - {""}
+                if expected_outcome in boundary_labels:
+                    expected_outcome = ""
                 if expected_outcome:
                     outstanding.append(
                         ConcernHandoff(

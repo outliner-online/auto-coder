@@ -21,6 +21,7 @@ class RequirementObservation:
     scope: str = ""
     scope_anchor: str = ""
     scope_description: str = ""
+    expected_correction_outcome: str = ""
     outcome: str = "UNINSPECTED"
     evidence: str = ""
     evidence_source: str = ""

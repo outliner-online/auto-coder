@@ -1086,6 +1086,7 @@ pr:
           "scope": "<canonical distinguishable behavior boundary; for a retained observation copy its exact retained scope>",
           "scope_anchor": "<for a new observation, a stable exact clause/boundary anchor; for a retained observation, copy its exact scope_anchor>",
           "scope_description": "<optional current paraphrase of the canonical scope; this description never changes identity or boundary ownership>",
+          "expected_correction_outcome": "<for a VIOLATED owned concern, the concrete observable result its correction must achieve; do not repeat only the boundary name>",
           "outcome": "ESTABLISHED" | "PARTIAL" | "UNINSPECTED" | "UNDECIDED" | "VIOLATED",
           "evidence": "<specific scoped evidence; required except for UNINSPECTED>",
           "evidence_source": "<code, test, execution, or other provenance; required except for UNINSPECTED>",
