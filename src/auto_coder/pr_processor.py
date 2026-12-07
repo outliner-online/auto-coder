@@ -8153,7 +8153,13 @@ def _coordinate_pr_review(
 
                     _enforce_unresolved_provenance_gate(val_result, claimed_review_threads, resolved_thread_ids)
 
-                    if unfinished_closure_outcomes and val_result.is_pass:
+                    settlement_only = bool(unfinished_closure_outcomes) and all(outcome.acceptance_state == "CONFIRMED" for outcome in unfinished_closure_outcomes)
+                    if unfinished_closure_outcomes and not settlement_only and (published_status is not None or val_result.diagnostic_category == "change_provenance_clarification"):
+                        if processing_status is not None:
+                            processing_status.error = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                            processing_status.outcome = PRProcessingOutcome.FAILED
+                        return actions
+                    if settlement_only and val_result.is_pass:
                         reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
                         actions.record_disposition(ReviewDisposition.THREAD_RESOLUTION_PENDING)
                         actions.append(f"VALIDATED — THREAD RESOLUTION PENDING for PR #{pr_number}: {reason}")
