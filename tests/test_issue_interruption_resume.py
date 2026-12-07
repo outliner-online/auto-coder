@@ -22,6 +22,12 @@ from auto_coder.issue_local_job import IssueJobAuthorizationPorts, IssueLocalJob
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner, writer_group_settled
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 
 from .test_issue_job_workspace import git
 from .test_muse_msp import _host, _repository
@@ -91,6 +97,12 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
     identity = IssueAttemptIdentity("owner", "repo", 41, "0")
     guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("muse", "local")).admitted
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+        "owner/specifications",
+    )
+    SpecificationPairStore().bind(41, "0", pair)
     accepted = store.offer_issue(
         LocalJobOffer(
             LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -102,6 +114,7 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
             execution_id,
             "owner/specifications",
             "main",
+            specification_pair_identity=specification_pair_identity(pair),
         ),
         identity,
         guard,

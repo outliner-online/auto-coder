@@ -191,6 +191,7 @@ class TestNonDifficultCloudIssueRouting:
     """Test handling and routing of non-difficult issues to backend_cloud."""
 
     @pytest.mark.parametrize("backend_type", ["claude-routine"])
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_remote_acceptance_survives_binding_failure_and_ordinary_replay(self, backend_type, tmp_path, monkeypatch):
         """An incomplete remote receipt suppresses replacement work after restart."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -246,6 +247,7 @@ class TestNonDifficultCloudIssueRouting:
         assert retained.tracking_complete is replay.result.tracking_complete is False
 
     @pytest.mark.parametrize("mapped_label", [False, True])
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_local_candidate_is_durably_accepted_without_entering_backend(self, tmp_path, monkeypatch, mapped_label):
         """A production handoff returns immediately and leaves the exact job pending."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -308,6 +310,7 @@ class TestNonDifficultCloudIssueRouting:
             models={"local-team": "test"},
         )
 
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_not_started_local_preparation_advances_ranked_pool(self, tmp_path, monkeypatch):
         """Durable mode preserves confirmed-not-started fallback before acceptance."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -348,6 +351,7 @@ class TestNonDifficultCloudIssueRouting:
         assert len(jobs) == 1
         assert jobs[0].backend_name == "healthy-local"
 
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_two_durable_issue_jobs_enter_backends_concurrently(self, tmp_path, monkeypatch):
         """The production dispatch/runner path never serializes private roots on cwd."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -423,6 +427,7 @@ class TestNonDifficultCloudIssueRouting:
         assert {job.job_id for job in unsettled} == set(completed)
         assert {job.state for job in unsettled} == {LocalJobState.DOWNSTREAM_EFFECTS_PENDING}
 
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_closed_issue_is_refused_at_real_local_provider_entry(self, tmp_path, monkeypatch):
         """A withdrawal after durable acceptance cannot enter the editing backend."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -502,6 +507,7 @@ class TestNonDifficultCloudIssueRouting:
         slots.active_execution_ids.assert_called_once_with(ImplementationOwner("issue", 2082))
 
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_production_ranked_boundary_reaches_aliased_remote_transport(self, mock_client_type, tmp_path, monkeypatch):
         """The shared production boundary retains alias, branch, prompt, and task identity."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -561,6 +567,7 @@ class TestNonDifficultCloudIssueRouting:
         assert client.submit_task.call_args.kwargs["base_branch"] == "release"
 
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_codex_post_submit_notification_failure_replays_accepted_receipt(self, mock_client_type, tmp_path, monkeypatch):
         """A notification failure cannot downgrade already persisted Codex acceptance."""
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -623,6 +630,7 @@ class TestNonDifficultCloudIssueRouting:
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
     @patch("auto_coder.quota_selector.evaluate_backend_quota")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_toml_priority_groups_rank_within_group_during_issue_dispatch(
         self,
         mock_evaluate,
@@ -672,6 +680,7 @@ backend_type = "codex-cloud"
             github_client,
             backend_name="backend-b",
             label_context=None,
+            specification_pair=ANY,
         )
 
     @patch("auto_coder.issue_processor.CloudManager")
@@ -782,6 +791,7 @@ backend_type = "codex-cloud"
         assert persisted.task_id == "task_e_123"
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_cloud_backend_delegates_to_codex_cloud(self, mock_codex_cloud_mode):
         """Test _process_issue_cloud_backend delegates to codex-cloud when configured in backend_cloud."""
         mock_codex_cloud_mode.return_value = ["Codex cloud task started"]
@@ -819,9 +829,11 @@ backend_type = "codex-cloud"
             mock_github,
             backend_name="codex-cloud-luna",
             label_context=None,
+            specification_pair=ANY,
         )
 
     @patch("auto_coder.issue_processor._process_issue_claude_routine_mode")
+    @pytest.mark.usefixtures("admitted_specification_repository_pair")
     def test_process_issue_cloud_backend_delegates_to_claude_routine(self, mock_claude_routine_mode):
         """Test _process_issue_cloud_backend delegates to claude-routine when configured."""
         mock_claude_routine_mode.return_value = ["Claude routine session started"]
@@ -859,6 +871,7 @@ backend_type = "codex-cloud"
             backend_name="claude-opus-routine",
             label_context=None,
             acceptance_observer=ANY,
+            specification_pair=ANY,
         )
 
     @patch("auto_coder.automation_engine.LabelManager")

@@ -3360,7 +3360,7 @@ class AutomationEngine:
                 repo_name,
                 issue,
                 record.work_branch,
-                self.config.MAIN_BRANCH,
+                record.implementation_target_branch,
                 summary,
                 self.github,
                 self.config,

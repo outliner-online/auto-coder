@@ -29,6 +29,12 @@ from auto_coder.local_job_workspace_cleanup import (
 from auto_coder.muse_background_observation import MuseBackgroundObservation, MuseContinuationReadiness, MuseObservationBinding, persist_muse_observation
 from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition
 from auto_coder.runtime_locks import ensure_lock_directory, file_lock
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 from auto_coder.workspace_ownership import MARKER, verify_ownership
 
 from .test_issue_job_finalizer import _completed_job, claim, git, repository
@@ -62,6 +68,12 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
     source_root.mkdir()
     source, _ = repository(source_root)
     attempt = f"attempt-{number}"
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity(repository_name, 1, "main"),
+        ResolvedRepositoryIdentity(f"{owner}/specifications", 2, "main"),
+        f"{owner}/specifications",
+    )
+    SpecificationPairStore().bind(number, attempt, pair)
     offer = LocalJobOffer(
         LocalJobKind.ISSUE_IMPLEMENTATION,
         repository_name,
@@ -71,6 +83,7 @@ def _published_for_repository(store: LocalJobStore, tmp_path: Path, repository_n
         f"prompt-{number}",
         specification_repository=f"{owner}/specifications",
         specification_branch="main",
+        specification_pair_identity=specification_pair_identity(pair),
     )
     identity = IssueAttemptIdentity(owner, name, number, attempt)
     guard = IssueDispatchGuard(tmp_path / f"dispatch-{owner}-{name}.sqlite3")

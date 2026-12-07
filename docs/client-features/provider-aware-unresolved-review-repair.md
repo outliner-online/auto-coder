@@ -20,6 +20,75 @@ This preserves repair routing when the latest report rewords the original
 finding rather than reproducing its paragraphs. Other explicit dispositions
 do not authorize corrective delivery.
 
+An exact newly confirmed ordinary correction can also use its authenticated
+resolved historical root as a repair-only transport identity for the same OPEN
+canonical owner. This requires the retained current ordinary attempt, exact live
+App REQUEST_CHANGES publication and independent STILL_VALID evidence described
+in [Corrective handoff and waits](effective-review-decision-application.md#corrective-handoff-and-waits).
+It never reopens the thread or renews accepted/uncertain delivery history. Missing,
+ambiguous or stale evidence still waits; local execution is not authorized by
+this exception.
+
+When the same ordinary review also attaches new findings, native binding uses its
+unique completed publisher receipt in the canonical ledger: exact submitted body,
+accepted review ID, attempt/head/destination and complete confirmed root owners.
+It preserves the publisher's attachment counts and effective summary decoration.
+The authenticated live current review must still match exactly, including at the
+final sender callback. A new root outside the independently selected ordinary
+owners never enters this repair bundle. The established zero-inline exact-body
+check is unchanged; historical payload shapes lacking trusted exact receipts
+remain blocked rather than being reconstructed from native prose.
+
+An already delivered finding may receive a new resolved-root correction only
+when the producing attempt's persisted `validation_snapshots` entry contains a
+nonempty completed repair-turn token from the existing finding-correlated Codex
+owner observer. Capture is persisted immediately after registering the fresh
+attempt, before ordinary validation computation or any result deferral, keyed by
+the same exact sequence/attempt-ID marker used in the eventual report. The
+repository-scoped snapshot therefore survives every deferred path without being
+copied to another attempt or head. Failure to persist stops the backend and
+dependent effects. A delivery-time
+`validation_generations` association alone is not pre-validation provenance;
+missing historical capture cannot be backfilled with a replay-time observation.
+Deferred or reused ordinary results also cannot capture a new historical snapshot
+during resumption. They consume the original immutable entry even when the owner
+observer later changes. If a legacy producing invocation never persisted its capture,
+resolved-root renewal waits; first unresolved-root transport is unchanged.
+A new head, new review, generic task completion or unrelated owner action cannot
+authorize this renewal. The exact generation and current validation must both
+be undelivered. Earlier unknown reservations still suppress transport, including
+when they appear after intake and before the final sender callback. An accepted
+exact generation is never resent.
+
+For this authorized resolved-root route, a retained `DISPATCHED` checkpoint is
+read back through the normal exact-generation receipt reconciliation. This
+recovers earlier false duplicate checkpoints without clearing handoff state,
+receipts or pending reservations. It requires the same current ordinary/native
+authority; missing completion evidence or uncertain prior transport grants no
+recovery send.
+
+Coverage is evaluated for every selected root before either duplicate success or
+new transport. Current validation/exact generation receipts, unchanged settled
+unresolved-root duplicates, eligible new requests and ineligible roots remain
+distinct. An unresolved reservation for any selected finding takes precedence
+over terminal delivery claims, including when another selected root already has
+a receipt. Existing receipt reconciliation may settle a definitively confirmed
+prior request; it does not promote an old baseline receipt into new resolved-root
+validation authority. A batch with an unknown or ineligible member waits without
+sending an eligible subset. Processing actions report `selected`,
+`current_receipts`, `settled_duplicates`, `eligible`, `ineligible` and `unknown`
+counts; unknown counts may overlap the other categories. Exact accepted receipts
+remain intact even if their historical snapshot is unavailable, and no accepted
+generation is ever sent again.
+
+Resolved-root authority also travels through the providers' final native
+`final_authority_check`, rather than stopping at outer admission. It is checked
+inside the Codex tracked-owner fence and after Claude's quota observation just
+before assignment. Changed native verdicts, full PR repository/ref/SHA/open
+identity, original resolved roots or existing owner prevent transport. A proven
+pre-send refusal clears only the current reservation; uncertain or accepted
+history is never renewed by this check.
+
 External review comments also receive controller-owned canonical blocker IDs at
 repair preparation. Their original scope joins managed findings in the repair
 bundle, including mixed reviews; native comment delivery receipts continue to
@@ -107,6 +176,17 @@ liveness, completed repair, safe replay, or permission to merge. Private retaine
 review/publication evidence remains the separate scope of #2753.
 
 ## Ordinary feedback while Codex CI is failing
+
+An independently actionable current reviewer App finding can also reach this
+normal canonical nonpass handoff while a stale-resolution rollback blocks merge.
+The separate repair-only intake requires the exact current native nonpassing
+review, retained ordinary source/canonical authority and complete eligible CI
+evidence. It excludes pending stale identities and native resolved threads,
+and disables checkpoints and reassessment. It does not use generic ordinary
+thread-comment delivery identities or paragraph matching. It always returns
+at the stale gate before any review effects. See
+[Stale Thread Rollback Authorization Refusal](stale-thread-rollback-authorization-refusal.md#independent-current-repair-while-rollback-remains-blocked)
+for the narrower admission contract and regressions.
 
 The failed-CI Codex route checks existing ordinary blocking unresolved threads
 before broad CI continuation. With the review-thread gate enabled, new feedback

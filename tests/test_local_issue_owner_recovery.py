@@ -13,6 +13,12 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 
 from .test_dashboard_observability import _assert_required_stage_visible, _mounted_detail
 from .test_issue_job_workspace import git, repository
@@ -49,6 +55,12 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     identity = IssueAttemptIdentity("owner", "repo", 61, "attempt-61")
     guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
+        "owner/specifications",
+    )
+    SpecificationPairStore().bind(61, "attempt-61", pair)
     offered = store.offer_issue(
         LocalJobOffer(
             LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -60,6 +72,7 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
             execution,
             "owner/specifications",
             "main",
+            specification_pair_identity=specification_pair_identity(pair),
         ),
         identity,
         guard,

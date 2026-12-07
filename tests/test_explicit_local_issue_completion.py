@@ -19,6 +19,12 @@ from auto_coder.issue_job_finalizer import PrCreationEvidence
 from auto_coder.issue_local_job import IssueLocalJobAdapter, issue_job_authorization_ports
 from auto_coder.local_job_handoff import ContinuationState, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+    specification_pair_identity,
+)
 from auto_coder.utils import CommandExecutor
 from tests.objective_submission_fakes import record_owner_submission
 
@@ -98,6 +104,12 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     assert execution
     identity = IssueAttemptIdentity("owner", "repo", 41, attempt)
     reserved = guard.reserve(identity, CandidateHandoff("codex", "local"))
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+        ResolvedRepositoryIdentity("owner/spec", 2, "planning"),
+        "owner/spec",
+    )
+    SpecificationPairStore().bind(41, attempt, pair)
     offer = LocalJobOffer(
         LocalJobKind.ISSUE_IMPLEMENTATION,
         "owner/repo",
@@ -108,6 +120,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
         execution,
         "owner/spec",
         "planning",
+        specification_pair_identity=specification_pair_identity(pair),
     )
     accepted = store.offer_issue(offer, identity, guard)
     assert accepted

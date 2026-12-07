@@ -45,6 +45,7 @@ from .progress_footer import ProgressStage, newline_progress, set_progress_item
 from .prompt_loader import render_prompt
 from .retry_dispatch import RetryDispatchCreationBlocked, RetryDispatchRepository
 from .shutdown_context import new_work_allowed
+from .specification_repository import PairResolution, SpecificationRepositoryAdmission, format_specification_repository_binding
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor
@@ -53,6 +54,7 @@ from .worktree_utils import LocalPreparationNotStartedError
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobStore
+    from .specification_repository import ResolvedSpecificationPair
 
 logger = get_logger(__name__)
 cmd = CommandExecutor()
@@ -198,6 +200,7 @@ def _take_issue_actions(
     retry_authority: Optional[ImplementationRetryRequest] = None,
     implementation_attempt: Optional[str] = None,
     raise_on_failure: bool = False,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Take actions on an issue using direct LLM CLI analysis and implementation.
 
@@ -207,6 +210,7 @@ def _take_issue_actions(
     """
     actions = []
     issue_number = issue_data["number"]
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
 
     retry_dispatch: Optional[RetryDispatchRepository] = None
     if retry_authority is not None:
@@ -225,7 +229,7 @@ def _take_issue_actions(
                 retry_authority,
                 "local",
                 backend_identity,
-                {"base_branch": config.MAIN_BRANCH},
+                {"base_branch": implementation_branch},
             )
         except Exception as exc:
             return [f"Deferred local implementation for issue #{issue_number}: retry dispatch authority is unavailable: {exc}"]
@@ -268,15 +272,17 @@ def _take_issue_actions(
             implementation_attempt=notification_attempt,
             github_client=github_client,
         ):
-            if implementation_slots is None:
-                if raise_on_failure:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_attempt=implementation_attempt, raise_on_failure=True)
-                else:
-                    action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_attempt=implementation_attempt)
-            elif raise_on_failure:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, implementation_attempt=implementation_attempt, raise_on_failure=True)
-            else:
-                action_results = _apply_issue_actions_directly(repo_name, issue_data, config, github_client, backend_manager=backend_manager, implementation_slots=implementation_slots, implementation_attempt=implementation_attempt)
+            action_results = _apply_issue_actions_directly(
+                repo_name,
+                issue_data,
+                config,
+                github_client,
+                backend_manager=backend_manager,
+                implementation_slots=implementation_slots,
+                implementation_attempt=implementation_attempt,
+                raise_on_failure=raise_on_failure,
+                specification_pair=specification_pair,
+            )
         actions.extend(action_results)
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(
@@ -312,6 +318,7 @@ def _process_issue_claude_routine_mode(
     manual_retry: bool = False,
     retry_authority: Optional[ImplementationRetryRequest] = None,
     acceptance_observer: Optional[Callable[["AdapterOutcome"], None]] = None,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Process an issue using Claude Routine for cloud-based AI routine execution.
 
@@ -330,6 +337,7 @@ def _process_issue_claude_routine_mode(
     issue_number = issue_data["number"]
     issue_title = issue_data.get("title", "Unknown")
     issue_body = issue_data.get("body", "")
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
     retry_dispatch: Optional[RetryDispatchRepository] = None
     if manual_retry and retry_authority is None:
         return [f"Deferred Claude Routine session for issue #{issue_number}: durable retry authority is required"]
@@ -352,7 +360,8 @@ def _process_issue_claude_routine_mode(
             issue_labels=", ".join(issue_labels_list),
             issue_state=issue_data.get("state", "open"),
             issue_author=issue_data.get("user", {}).get("login", "unknown"),
-            commit_log=get_commit_log(base_branch=config.MAIN_BRANCH) or "(No commit history)",
+            commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
+            specification_repository_binding=format_specification_repository_binding(specification_pair),
         )
 
         if not new_work_allowed():
@@ -368,7 +377,7 @@ def _process_issue_claude_routine_mode(
                 retry_authority,
                 "claude-routine",
                 effective_backend,
-                {"base_branch": config.MAIN_BRANCH},
+                {"base_branch": implementation_branch},
                 predecessor=(predecessor_binding.provider, predecessor_binding.task_id, predecessor_binding.backend_name) if predecessor_binding is not None else None,
             )
             if not may_create:
@@ -401,7 +410,7 @@ def _process_issue_claude_routine_mode(
 
         logger.info(f"Starting Claude Routine session for issue #{issue_number}")
 
-        base_branch = config.MAIN_BRANCH
+        base_branch = implementation_branch
 
         session_title = f"{issue_title} (#{issue_number})"
         try:
@@ -530,6 +539,7 @@ def _process_issue_codex_cloud_mode(
     manual_retry: bool = False,
     retry_authority: Optional[ImplementationRetryRequest] = None,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Submit an issue to Codex Cloud and persist its task identifier.
 
@@ -546,8 +556,9 @@ def _process_issue_codex_cloud_mode(
 
     issue_number = issue_data["number"]
     issue_title = issue_data.get("title", "Unknown")
-    specification_repository = str(issue_data.get("specification_repository", ""))
-    specification_branch = str(issue_data.get("specification_branch", ""))
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
+    specification_repository = specification_pair.specification.canonical_name if specification_pair is not None else str(issue_data.get("specification_repository", ""))
+    specification_branch = specification_pair.specification.target_branch if specification_pair is not None else str(issue_data.get("specification_branch", ""))
     pair_error = ""
     if not specification_repository or not specification_branch:
         pair_error = "resolved specification repository pair is required before submission"
@@ -571,7 +582,7 @@ def _process_issue_codex_cloud_mode(
                 retry_authority,
                 "codex-cloud",
                 backend_name,
-                {"base_branch": config.MAIN_BRANCH},
+                {"base_branch": implementation_branch},
                 predecessor=predecessor,
                 allow_create=not pair_error,
             )
@@ -586,7 +597,7 @@ def _process_issue_codex_cloud_mode(
                 retry_handoff = retry_dispatch.bind_route_config(
                     retry_authority.request_id,
                     {
-                        "base_branch": config.MAIN_BRANCH,
+                        "base_branch": implementation_branch,
                         "publication_head_repository": repo_name,
                         "publication_head_ref": f"issue-{issue_number}-attempt-{attempt}-codex-cloud",
                         "specification_repository": specification_repository,
@@ -722,16 +733,17 @@ def _process_issue_codex_cloud_mode(
         issue_author=issue_data.get("user", {}).get("login", "unknown"),
         issue_attempt=attempt,
         backend_name=backend_name,
-        base_branch=config.MAIN_BRANCH,
+        base_branch=implementation_branch,
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
         specification_repository=specification_repository,
         specification_branch=specification_branch,
-        commit_log=get_commit_log(base_branch=config.MAIN_BRANCH) or "(No commit history)",
+        commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
         parent_issue_number=issue_data.get("parent_issue_number"),
         parent_issue_title=issue_data.get("parent_issue_title", ""),
         parent_issue_body=issue_data.get("parent_issue_body", ""),
         linked_issues_context=issue_data.get("linked_issues_context", ""),
+        specification_repository_binding=format_specification_repository_binding(specification_pair),
     )
 
     if not new_work_allowed():
@@ -745,7 +757,7 @@ def _process_issue_codex_cloud_mode(
         provider="codex-cloud",
         backend_name=backend_name,
         environment_id=client.environment_id if isinstance(client.environment_id, str) else "",
-        base_branch=config.MAIN_BRANCH,
+        base_branch=implementation_branch,
         submission_outcome="indeterminate",
         launch_identity=launch_identity,
         publication_head_repository=repo_name,
@@ -784,7 +796,7 @@ def _process_issue_codex_cloud_mode(
         retained, acquired = cloud_run_repo.acquire_submission_claim(claim)
         if not acquired:
             raise RuntimeError("a suppressing submission claim already exists")
-        submission = client.submit_task(prompt, repo_name=repo_name, base_branch=config.MAIN_BRANCH, title=f"{issue_title} (#{issue_number})")
+        submission = client.submit_task(prompt, repo_name=repo_name, base_branch=implementation_branch, title=f"{issue_title} (#{issue_number})")
         return retained, submission
 
     try:
@@ -986,6 +998,31 @@ def _process_issue_high_score_cloud(
     issue_number = int(issue_data["number"])
     attempt_id = retry_authority.attempt_id if retry_authority is not None else str(get_current_attempt(repo_name, issue_number))
     retained = IssueDispatchGuard().inspect(IssueAttemptIdentity(owner, repository, issue_number, attempt_id))
+    admission = _admit_issue_specification_pair(
+        repo_name,
+        issue_number,
+        attempt_id,
+        config,
+        github_client,
+        require_recorded_pair=retry_authority is not None or retained is not None,
+    )
+    if admission.pair is None:
+        diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"
+        if dispatch_observer is not None:
+            from .issue_dispatch import DispatchOutcome, DispatchResult
+
+            dispatch_observer(
+                IssueDispatchExecution(
+                    DispatchResult(
+                        IssueAttemptIdentity(owner, repository, issue_number, attempt_id),
+                        DispatchOutcome.DEFERRED,
+                        diagnostic=diagnostic,
+                        tracking_complete=True,
+                    ),
+                    [diagnostic],
+                )
+            )
+        return [diagnostic]
     if retained is not None:
         dispatch = IssueDispatchExecution(retained, [retained.diagnostic])
         if dispatch_observer is not None:
@@ -1005,6 +1042,7 @@ def _process_issue_high_score_cloud(
         github_client,
         backend_manager=backend_manager,
         implementation_slots=implementation_slots,
+        specification_pair=admission.pair,
         **({"retry_authority": retry_authority} if retry_authority is not None else {}),  # type: ignore[arg-type]
     )
 
@@ -1022,6 +1060,29 @@ def _ordinary_issue_candidates(repo_name: str, cloud_mode: bool = False) -> List
     return rank_high_score_backends_by_quota(llm_config.get_ordinary_priority_groups(), llm_config)
 
 
+def _admit_issue_specification_pair(
+    repo_name: str,
+    issue_number: int,
+    attempt_id: str,
+    config: AutomationConfig,
+    github_client: GitHubClient,
+    *,
+    require_recorded_pair: bool,
+) -> PairResolution:
+    """Resolve or recover the pair before any Issue implementation boundary."""
+    return SpecificationRepositoryAdmission(github_client).admit(
+        implementation_repository=repo_name,
+        implementation_branch=config.MAIN_BRANCH,
+        issue_number=issue_number,
+        attempt_id=attempt_id,
+        specification_repository=config.SPECIFICATION_REPOSITORY,
+        specification_branch=config.SPECIFICATION_TARGET_BRANCH,
+        configuration_conflict=config.SPECIFICATION_REPOSITORY_CONFLICT,
+        configured_ownership=config.SPECIFICATION_REPOSITORY_ASSIGNMENTS,
+        require_recorded_pair=require_recorded_pair,
+    )
+
+
 def _dispatch_issue_candidates(
     repo_name: str,
     issue_data: Dict[str, Any],
@@ -1036,7 +1097,7 @@ def _dispatch_issue_candidates(
     implementation_execution_id: str = "",
 ) -> IssueDispatchExecution:
     """Dispatch one ranked ordinary sequence through the adapter composition."""
-    from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
+    from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
 
     owner, repository = repo_name.split("/", 1)
     issue_number = int(issue_data["number"])
@@ -1061,7 +1122,35 @@ def _dispatch_issue_candidates(
     else:
         identity = IssueAttemptIdentity(owner, repository, issue_number, str(attempt))
 
-    return OrdinaryIssueAdapterComposition().dispatch(
+    # Pair admission precedes candidate reservation, so it must independently
+    # recognize an already-owned identity. Otherwise a reevaluation whose pair
+    # was lost could bind current configuration before duplicate dispatch is
+    # suppressed by the later provider guard.
+    dispatch_guard = IssueDispatchGuard()
+    active_dispatch = dispatch_guard.inspect(identity)
+
+    # This is the managed new-work admission boundary. Every ordinary Issue
+    # implementation must have a durable repository pair before any provider
+    # can consume its contract; an Issue-body shape is not a compatibility
+    # switch for bypassing that requirement. Independently admitted PRs do not
+    # enter this Issue-only path.
+    admission = _admit_issue_specification_pair(
+        repo_name,
+        issue_number,
+        identity.implementation_attempt_id,
+        config,
+        github_client,
+        require_recorded_pair=retry_authority is not None or active_dispatch is not None,
+    )
+    if admission.pair is None:
+        diagnostic = f"Deferred issue #{issue_number}: {admission.diagnostic}"
+        return IssueDispatchExecution(
+            DispatchResult(identity, DispatchOutcome.DEFERRED, diagnostic=diagnostic, tracking_complete=True),
+            [diagnostic],
+        )
+    specification_pair = admission.pair
+
+    return OrdinaryIssueAdapterComposition(dispatch_guard).dispatch(
         OrdinaryIssueAdapterInput(
             repo_name=repo_name,
             issue_data=issue_data,
@@ -1082,6 +1171,7 @@ def _dispatch_issue_candidates(
             retry_authority=retry_authority,
             local_job_store=local_job_store,
             implementation_execution_id=implementation_execution_id,
+            specification_pair=specification_pair,
         )
     )
 
@@ -1382,6 +1472,7 @@ def _apply_issue_actions_directly(
     implementation_slots: Optional[ImplementationSlotRepository] = None,
     implementation_attempt: Optional[str] = None,
     raise_on_failure: bool = False,
+    specification_pair: Optional["ResolvedSpecificationPair"] = None,
 ) -> List[str]:
     """Ask LLM CLI to analyze an issue and take appropriate actions directly.
 
@@ -1391,6 +1482,7 @@ def _apply_issue_actions_directly(
     """
     issue_number = issue_data.get("number", "unknown")
     actions: List[str] = []
+    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
 
     try:
         # Set progress item at the start
@@ -1398,7 +1490,7 @@ def _apply_issue_actions_directly(
 
         # Branch switching: Switch to PR-specified branch if available, otherwise create work branch
         target_branch: str
-        pr_base_branch = config.MAIN_BRANCH  # PR merge target branch (parent issue branch if parent issue exists)
+        pr_base_branch = implementation_branch  # PR merge target branch (parent issue branch if parent issue exists)
         create_new_work_branch = False
 
         # Store current branch to ensure we can track where we started
@@ -1454,7 +1546,7 @@ def _apply_issue_actions_directly(
                 if parent_issue_body:
                     logger.info(f"Injecting parent issue #{parent_issue_details['number']} context into prompt for sub-issue #{issue_number}")
 
-            base_branch = config.MAIN_BRANCH
+            base_branch = implementation_branch
 
             # Check if work branch already exists
             check_work_branch = cmd.run_command(["git", "rev-parse", "--verify", work_branch])
@@ -1517,7 +1609,7 @@ def _apply_issue_actions_directly(
             ):
                 # Get commit log since branch creation
                 with ProgressStage("Getting commit log"):
-                    commit_log = get_commit_log(base_branch=config.MAIN_BRANCH)
+                    commit_log = get_commit_log(base_branch=implementation_branch)
 
                 # Create a comprehensive prompt for LLM CLI
                 # Extract issue labels for label-based prompt selection, excluding
@@ -1540,7 +1632,8 @@ def _apply_issue_actions_directly(
                     parent_issue_body=parent_issue_body or "",
                     has_sub_issues=has_sub_issues,
                     sub_issues_summary=sub_issues_summary,
-                    main_branch=config.MAIN_BRANCH,
+                    main_branch=implementation_branch,
+                    specification_repository_binding=format_specification_repository_binding(specification_pair),
                 )
                 logger.debug(
                     "Prepared issue-action prompt for #%s (preview: %s)",

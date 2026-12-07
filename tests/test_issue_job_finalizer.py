@@ -16,6 +16,11 @@ from auto_coder.issue_job_finalizer import IssueJobFinalizer, PrCreationDefinite
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.issue_processor import _create_pr_for_issue
 from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.specification_repository import (
+    ResolvedRepositoryIdentity,
+    ResolvedSpecificationPair,
+    SpecificationPairStore,
+)
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrPurpose
 
@@ -64,6 +69,16 @@ def _completed_job(
         specification_repository="owner/spec" if specification_pair else "",
         specification_branch="planning" if specification_pair else "",
     )
+    if specification_pair:
+        SpecificationPairStore().bind(
+            number,
+            f"attempt-{number}",
+            ResolvedSpecificationPair(
+                ResolvedRepositoryIdentity("owner/repo", 1, "main"),
+                ResolvedRepositoryIdentity("owner/spec", 2, "planning"),
+                "owner/spec",
+            ),
+        )
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
     assert slots.reserve_new(ImplementationOwner("issue", number))
 
@@ -201,9 +216,9 @@ def test_missing_specification_pair_blocks_before_pr_publication(tmp_path: Path,
     result = IssueJobFinalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "pending"
-    assert "specification repository pair is required" in result.diagnostic
+    assert "recorded specification repository pair is missing" in result.diagnostic
     assert lookups == creates == 0
-    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_binding").state == "indeterminate"  # type: ignore[union-attr]
+    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_binding") is None
     owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 54))
     assert owner.implementation_prs == ()
 
@@ -876,7 +891,7 @@ def test_retargeted_pr_does_not_confirm_binding_or_ownership(tmp_path: Path, _us
     result = _finalizer(store, slots, lambda *_: observed, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "pending"
-    assert "contradicts" in result.diagnostic
+    assert "conflicts with recorded implementation target" in result.diagnostic
     owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 51))  # type: ignore[union-attr]
     assert owner.implementation_prs == ()
     binding = _finalizer(store, slots, lambda *_: observed, lambda *_: None)._binding_store("owner/repo").get_by_pr(151)

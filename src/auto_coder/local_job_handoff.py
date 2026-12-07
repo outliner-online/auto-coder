@@ -130,6 +130,8 @@ class LocalJobOffer:
     implementation_execution_id: str = ""
     specification_repository: str = ""
     specification_branch: str = ""
+    implementation_target_branch: str = "main"
+    specification_pair_identity: str = ""
 
     @property
     def input_identity(self) -> str:
@@ -147,6 +149,7 @@ class LocalJobOffer:
                 self.input_identity,
                 self.specification_repository,
                 self.specification_branch,
+                self.specification_pair_identity,
             ],
             separators=(",", ":"),
         )
@@ -222,6 +225,8 @@ class LocalJobRecord:
     implementation_execution_id: str = ""
     specification_repository: str = ""
     specification_branch: str = ""
+    implementation_target_branch: str = ""
+    specification_pair_identity: str = ""
     workspace_device: int = 0
     workspace_inode: int = 0
 
@@ -328,6 +333,8 @@ class LocalJobStore:
                 implementation_execution_id TEXT NOT NULL DEFAULT '',
                 specification_repository TEXT NOT NULL DEFAULT '',
                 specification_branch TEXT NOT NULL DEFAULT '',
+                implementation_target_branch TEXT NOT NULL DEFAULT '',
+                specification_pair_identity TEXT NOT NULL DEFAULT '', 
                 workspace_device INTEGER NOT NULL DEFAULT 0,
                 workspace_inode INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(kind, repository, target_number, upstream_attempt))""")
@@ -346,6 +353,10 @@ class LocalJobStore:
             for name in ("specification_repository", "specification_branch"):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE local_jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")  # nosec B608: fixed names
+            if "implementation_target_branch" not in columns:
+                connection.execute("ALTER TABLE local_jobs ADD COLUMN implementation_target_branch TEXT NOT NULL DEFAULT ''")
+            if "specification_pair_identity" not in columns:
+                connection.execute("ALTER TABLE local_jobs ADD COLUMN specification_pair_identity TEXT NOT NULL DEFAULT ''")
             if "workspace_device" not in columns:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN workspace_device INTEGER NOT NULL DEFAULT 0")
             if "workspace_inode" not in columns:
@@ -538,6 +549,8 @@ class LocalJobStore:
             implementation_execution_id=str(row["implementation_execution_id"]),
             specification_repository=str(row["specification_repository"]),
             specification_branch=str(row["specification_branch"]),
+            implementation_target_branch=str(row["implementation_target_branch"]),
+            specification_pair_identity=str(row["specification_pair_identity"]),
             workspace_device=int(row["workspace_device"]),
             workspace_inode=int(row["workspace_inode"]),
         )
@@ -567,8 +580,8 @@ class LocalJobStore:
             "(job_id, kind, repository, target_number, upstream_attempt, upstream_incarnation, "
             "backend_name, input_identity, invocation_input, state, execution_incarnation, "
             "invocation_outcome, result_reference, diagnostic, implementation_execution_id, "
-            "specification_repository, specification_branch, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?)",
+            "specification_repository, specification_branch, implementation_target_branch, specification_pair_identity, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?)",
             (
                 offer.job_id,
                 offer.kind.value,
@@ -583,6 +596,8 @@ class LocalJobStore:
                 offer.implementation_execution_id,
                 offer.specification_repository,
                 offer.specification_branch,
+                offer.implementation_target_branch,
+                offer.specification_pair_identity,
                 now,
                 now,
             ),

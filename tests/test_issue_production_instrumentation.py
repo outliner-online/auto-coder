@@ -15,6 +15,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
+
 from auto_coder.automation_config import AutomationConfig, Candidate, ExplicitTargetOutcome
 from auto_coder.automation_engine import (
     ISSUE_PROCESSING_STAGE,

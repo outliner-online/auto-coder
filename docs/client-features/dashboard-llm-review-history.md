@@ -344,3 +344,48 @@ that invocation only; it does not confirm publication, complete a correction or
 authorize merge. An earlier uncertain publication remains pending even if a
 later invocation fails before sending. Decision Log facts preserve the same
 certainty in the existing failed `pr.adversarial-validation` publication stage.
+
+Mixed ordinary reviews with newly attached roots use the publisher's completed
+exact body/review-ID receipt for native binding. Success and refusal continue
+through the existing repair-delegation handoff/wait facts; receipt reuse is not
+review publication, thread reopening or lifecycle completion. The synthetic
+production-flow and final-callback controls in
+`tests/test_resolved_ordinary_native_publication_binding.py` verify this route.
+
+Resolved historical roots admitted by exact current ordinary evidence remain
+repair-only. The existing `pr.repair-delegation` event records
+`resolved_ordinary_root_count` alongside `blocker_ids`, `handoff` and `wait_reason`.
+The count identifies selected transport roots, not completed corrections. Saved
+delivery uses `effect=adversarial-feedback-replay` with
+`additional_model_execution=false`; unavailable authority remains a wait. Decision
+Log facts expose these values through the existing generic detail view without
+claiming thread reopening, lifecycle closure, approval or merge completion.
+Last-mile native authority refusal remains a repair-delegation association wait;
+processing actions identify it as definitely not sent. It is not provider completion. Accepted or uncertain
+wire outcomes keep their existing receipt semantics even if later bookkeeping
+fails.
+
+Exact completed-remediation generations over resolved ordinary roots use these
+same facts and outcomes. Readback of a historical false `DISPATCHED` checkpoint
+re-enters ordinary repair delegation without another model execution. Confirmed
+new transport reports `DISPATCHED`; unknown prior transport remains a wait, and
+last-mile reservation/authority refusal reports definitely not sent. No new
+processing origin or event schema is introduced. The synthetic production-flow
+regressions in `test_resolved_ordinary_repair_delivery.py` also verify these facts
+through the existing Decision Log renderer.
+
+Missing historical pre-validation capture and incomplete selected-root generation
+coverage remain `WAITING_FOR_ASSOCIATION_EVIDENCE` waits. Unknown transport on any
+selected root takes precedence as `INDETERMINATE_DELIVERY`, even when another root
+has a confirmed receipt. Processing actions distinguish current receipts, old
+settled duplicates, eligible requests, ineligible roots and unknown reservations;
+an eligible subset alone cannot yield a dispatched handoff. These use the existing
+`handoff` and `wait_reason` facts, with no new event schema or renderer contract.
+
+Fresh ordinary attempts persist their remediation snapshot before backend
+computation, so an acceptance-head outage retains both the completed result and
+its original evidence. Resumed delivery uses that same attempt's snapshot and
+reports the ordinary repair-delegation handoff; later owner activity cannot replace
+it. A failed initial snapshot write emits the existing failed
+`pr.adversarial-validation` stage with `phase=remediation-snapshot` and invokes no
+backend or dependent effect. This adds no event fields or processing origin.

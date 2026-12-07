@@ -12,6 +12,7 @@ from .util.gh_cache import GitHubClient
 
 if TYPE_CHECKING:
     from .local_job_handoff import LocalJobStore
+    from .specification_repository import ResolvedSpecificationPair
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class OrdinaryIssueAdapterInput:
     retry_authority: Optional[ImplementationRetryRequest] = None
     local_job_store: Optional["LocalJobStore"] = None
     implementation_execution_id: str = ""
+    specification_pair: Optional["ResolvedSpecificationPair"] = None
 
 
 class OrdinaryIssueAdapterComposition:
@@ -71,9 +73,17 @@ class OrdinaryIssueAdapterComposition:
         from .llm_backend_config import get_llm_config
         from .prompt_loader import render_prompt
         from .retry_dispatch import RetryDispatchRepository
+        from .specification_repository import format_specification_repository_binding
         from .worktree_utils import LocalPreparationNotStartedError
 
         issue_number = request.identity.issue_number
+        pair = request.specification_pair
+        implementation_branch = pair.implementation.target_branch if pair is not None else request.config.MAIN_BRANCH
+        if pair is not None and pair.implementation.canonical_name.casefold() != request.repo_name.casefold():
+            return IssueDispatchExecution(
+                DispatchResult(request.identity, DispatchOutcome.DEFERRED, diagnostic="recorded specification pair does not match the implementation repository"),
+                ["Deferred issue dispatch: recorded specification pair does not match the implementation repository"],
+            )
         llm_config = get_llm_config(repo_name=request.repo_name)
         candidates: List[CandidateHandoff] = []
         for name in request.candidate_names:
@@ -119,7 +129,21 @@ class OrdinaryIssueAdapterComposition:
                 "issue.dispatch.selection",
                 f"issue#{issue_number} dispatch candidate selected",
                 Outcome.UNKNOWN,
-                {"candidate_pool": "cloud" if backend_type in self._REMOTE_TYPES else "local", "backend_type": backend_type, "backend_name": candidate.backend_name},
+                {
+                    "candidate_pool": "cloud" if backend_type in self._REMOTE_TYPES else "local",
+                    "backend_type": backend_type,
+                    "backend_name": candidate.backend_name,
+                    **(
+                        {
+                            "implementation_repository": pair.implementation.canonical_name,
+                            "implementation_branch": pair.implementation.target_branch,
+                            "specification_repository": pair.specification.canonical_name,
+                            "specification_branch": pair.specification.target_branch,
+                        }
+                        if pair is not None
+                        else {}
+                    ),
+                },
                 kind=EventKind.STAGE_STARTED,
             )
             try:
@@ -131,6 +155,7 @@ class OrdinaryIssueAdapterComposition:
                         request.github_client,
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
+                        **({"specification_pair": pair} if pair is not None else {}),
                         **({"implementation_slots": request.implementation_slots} if request.implementation_slots is not None else {}),  # type: ignore[arg-type]
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
@@ -143,6 +168,7 @@ class OrdinaryIssueAdapterComposition:
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
                         acceptance_observer=observed_acceptance.append,
+                        **({"specification_pair": pair} if pair is not None else {}),
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
                 elif backend_type in self._LOCAL_TYPES:
@@ -154,6 +180,7 @@ class OrdinaryIssueAdapterComposition:
                     )
                     if request.local_job_store is not None:
                         from .local_job_handoff import LocalJobKind, LocalJobOffer
+                        from .specification_repository import specification_pair_identity
 
                         issue_labels = filter_legacy_auto_coder_label(request.issue_data.get("labels", []))
                         prompt = render_prompt(
@@ -165,9 +192,10 @@ class OrdinaryIssueAdapterComposition:
                             issue_labels=", ".join(issue_labels),
                             issue_state=request.issue_data.get("state", "open"),
                             issue_author=(request.issue_data.get("user") or {}).get("login", request.issue_data.get("author", "unknown")),
-                            commit_log=get_commit_log(base_branch=request.config.MAIN_BRANCH) or "(No commit history)",
+                            commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
                             parent_issue_body=request.issue_data.get("parent_issue_body", ""),
-                            main_branch=request.config.MAIN_BRANCH,
+                            main_branch=implementation_branch,
+                            specification_repository_binding=format_specification_repository_binding(pair),
                         )
                         accepted = request.local_job_store.offer_issue(
                             LocalJobOffer(
@@ -178,8 +206,10 @@ class OrdinaryIssueAdapterComposition:
                                 candidate.backend_name,
                                 prompt,
                                 request.implementation_execution_id,
-                                str(request.issue_data.get("specification_repository", "")),
-                                str(request.issue_data.get("specification_branch", "")),
+                                pair.specification.canonical_name if pair is not None else str(request.issue_data.get("specification_repository", "")),
+                                pair.specification.target_branch if pair is not None else str(request.issue_data.get("specification_branch", "")),
+                                implementation_branch,
+                                specification_pair_identity(pair),
                             ),
                             request.identity,
                             self._dispatch_guard,
@@ -206,6 +236,7 @@ class OrdinaryIssueAdapterComposition:
                         implementation_slots=request.implementation_slots,
                         implementation_attempt=request.identity.implementation_attempt_id,
                         raise_on_failure=True,
+                        **({"specification_pair": pair} if pair is not None else {}),
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),
                     )
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)

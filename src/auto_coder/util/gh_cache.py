@@ -228,6 +228,27 @@ class PartialPRChangedFilesError(RuntimeError):
         self.original_error = original_error
 
 
+_UNRESOLVE_REVIEW_THREAD_MUTATION = """
+    mutation($threadId: ID!) {
+      unresolveReviewThread(input: {threadId: $threadId}) {
+        thread { id isResolved }
+      }
+    }
+"""
+
+
+class ReviewThreadMutationUncertain(RuntimeError):
+    """An unresolve transport outcome requires native readback before retry."""
+
+
+class ReviewThreadAuthorizationRefusal(ValueError):
+    """Positive structured refusal of one exact unresolve effect."""
+
+    def __init__(self, thread_id: str) -> None:
+        self.thread_id = thread_id
+        super().__init__("GitHub refused unresolveReviewThread (FORBIDDEN); retry requires a verified sender change")
+
+
 @dataclass
 class ReviewThreadComment:
     """One comment within a PR review thread, in chronological order."""
@@ -1070,6 +1091,7 @@ class GitHubClient:
         *,
         repo_name: str | None = None,
         required_permissions: Mapping[str, str] | None = None,
+        stale_rollback: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes a GraphQL query against the GitHub API using a caching client.
@@ -1078,6 +1100,8 @@ class GitHubClient:
             query: The GraphQL query string.
             variables: A dictionary of variables for the query.
             extra_headers: Optional extra headers to include in the request.
+            stale_rollback: Preserve exact stale unresolve refusal/uncertainty for
+                the durable recovery owner instead of retrying transport here.
 
         Returns:
             The JSON response from the API as a dictionary.
@@ -1113,6 +1137,22 @@ class GitHubClient:
             data = response.json()
 
             if "errors" in data:
+                # Preserve only positive, exact mutation refusal evidence. HTTP
+                # failures, mixed errors and message text are not authorization.
+                errors = data["errors"]
+                if (
+                    stale_rollback
+                    and "".join(query.split()) == "".join(_UNRESOLVE_REVIEW_THREAD_MUTATION.split())
+                    and variables
+                    and isinstance(variables.get("threadId"), str)
+                    and response.status_code == 200
+                    and not getattr(response, "from_cache", False)
+                    and isinstance(errors, list)
+                    and errors
+                    and all(isinstance(error, dict) and error.get("type") == "FORBIDDEN" and error.get("path") == ["unresolveReviewThread"] for error in errors)
+                    and (data.get("data") is None or data.get("data") == {"unresolveReviewThread": None})
+                ):
+                    raise ReviewThreadAuthorizationRefusal(variables["threadId"])
                 error_messages = [err.get("message", "Unknown error") for err in data["errors"]]
                 logger.error(f"GraphQL query failed with errors: {', '.join(error_messages)}")
                 # For cache debugging, log if the response was from cache
@@ -1122,6 +1162,11 @@ class GitHubClient:
 
             return data
 
+        except (httpx.RequestError, httpx.StreamError) as exc:
+            if stale_rollback and "".join(query.split()) == "".join(_UNRESOLVE_REVIEW_THREAD_MUTATION.split()):
+                raise ReviewThreadMutationUncertain("Unresolve transport outcome is unknown; reconcile the exact native thread before retry") from exc
+            logger.error(f"An unexpected error occurred during GraphQL query: {exc}")
+            raise
         except httpx.HTTPStatusError as e:
             logger.error(f"GraphQL query failed with HTTP status {e.response.status_code}: {e.response.text}")
             raise
@@ -1152,6 +1197,15 @@ class GitHubClient:
             return api.repos.get(owner, repo)
         except Exception as e:
             logger.error(f"Failed to get repository {repo_name}: {e}")
+            raise
+
+    def get_repository_branch(self, repo_name: str, branch_name: str) -> Any:
+        """Read branch metadata from the named repository without guessing."""
+        try:
+            owner, repo = repo_name.split("/", 1)
+            return get_ghapi_client(self.token).repos.get_branch(owner, repo, branch_name)
+        except Exception as e:
+            logger.error(f"Failed to get branch {repo_name}:{branch_name}: {e}")
             raise
 
     @retry_with_backoff()
@@ -2795,29 +2849,25 @@ class GitHubClient:
         if thread.get("id") != thread_id or thread.get("isResolved") is not True:
             raise RuntimeError(f"GitHub did not confirm review thread {thread_id} as resolved")
 
-    def unresolve_review_thread(self, thread_id: str, *, repo_name: str | None = None) -> None:
+    def unresolve_review_thread(self, thread_id: str, *, repo_name: str | None = None, stale_rollback: bool = False) -> None:
         """Revert a GitHub PR review thread to unresolved via ``unresolveReviewThread``.
 
         Used to undo a resolution performed against a PR head that turned out
         to be stale by the time the mutation completed. Raises on any failure,
         including a response that does not confirm the thread is no longer
         resolved, so a caller cannot mistake a failed revert for success.
+
+        Only stale rollback owners opt in to typed refusal/uncertainty handling;
+        they must durably retain the outcome and reconcile before retrying.
+        Ordinary reopen callers retain the existing GraphQL retry/error contract.
         """
-        mutation = """
-            mutation($threadId: ID!) {
-              unresolveReviewThread(input: {threadId: $threadId}) {
-                thread {
-                  id
-                  isResolved
-                }
-              }
-            }
-        """
+        mutation = _UNRESOLVE_REVIEW_THREAD_MUTATION
         response = self.graphql_query(
             mutation,
             {"threadId": thread_id},
             repo_name=repo_name or self._auth_repository,
             required_permissions={"pull_requests": "write"},
+            **({"stale_rollback": True} if stale_rollback else {}),
         )
         thread = (((response or {}).get("data") or {}).get("unresolveReviewThread") or {}).get("thread") or {}
         # Fail closed on an ambiguous confirmation: a missing/empty payload or
@@ -3498,24 +3548,38 @@ class GitHubClient:
             logger.error(f"Failed to get reviews for PR #{pr_number}: {e}")
             return []
 
-    def get_pr_reviews_strict(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def get_pr_reviews_strict(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         """Get PR reviews while preserving REST lookup failures.
 
         Used for merge-critical persisted state lookups (e.g. adversarial
         validation) that must fail closed instead of treating an API error
-        as "no reviews".
+        as "no reviews". ``require_complete`` also rejects a listing that
+        reaches the pagination bound without an observed terminal page.
         """
-        return self._get_pr_reviews(repo_name, pr_number)
+        return self._get_pr_reviews(repo_name, pr_number, require_complete=require_complete)
 
-    def _get_pr_reviews(self, repo_name: str, pr_number: int) -> List[Dict[str, Any]]:
+    def _get_pr_reviews(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         owner, repo = repo_name.split("/")
-        api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
+        if require_complete:
+            credential = self._credential_for(repo_name, {"pull_requests": "read"})
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            if credential.token:
+                headers["Authorization"] = f"Bearer {credential.token}"
+        else:
+            api = self.api_for(repo_name, required_permissions={"pull_requests": "read"}) if getattr(self, "_auth_provider", None) is not None else get_ghapi_client(self.token)
 
         per_page = 100
         result: List[Dict[str, Any]] = []
         page = 1
         while page <= COMMENTS_MAX_PAGES:
-            reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
+            if require_complete:
+                response = _strict_request("GET", f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/reviews?per_page={per_page}&page={page}", headers=headers, follow_redirects=False, timeout=30)
+                response.raise_for_status()
+                reviews = response.json()
+                if not isinstance(reviews, list) or any(not isinstance(review, dict) for review in reviews):
+                    raise RuntimeError("GitHub returned malformed native review state")
+            else:
+                reviews = api.pulls.list_reviews(owner, repo, pr_number, per_page=per_page, page=page)
             if not reviews:
                 break
 
@@ -3528,6 +3592,7 @@ class GitHubClient:
                 result.append(
                     {
                         "id": r.get("id"),
+                        "commit_id": r.get("commit_id"),
                         "state": r.get("state"),
                         "body": r.get("body"),
                         "submitted_at": submitted_at,
@@ -3539,7 +3604,10 @@ class GitHubClient:
                 break
             page += 1
         else:
-            logger.warning(f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages")
+            message = f"Stopped fetching reviews for PR #{pr_number} after {COMMENTS_MAX_PAGES} pages"
+            if require_complete:
+                raise RuntimeError(message)
+            logger.warning(message)
 
         return result
 

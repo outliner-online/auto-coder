@@ -1,11 +1,10 @@
-"""Production-path coverage for the initial Codex Cloud publication contract."""
+"""Production-path coverage for managed Codex Cloud intake authority."""
 
 from unittest.mock import MagicMock, patch
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.issue_processor import _process_issue_codex_cloud_mode
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
-from auto_coder.review_feedback_marker import REVIEW_ADDRESSED_MARKER
 
 
 def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_path, monkeypatch):
@@ -77,28 +76,29 @@ def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_pa
     assert "Actual base branch: release/次" in prompt
     assert "Required publication head repository: owner/repo" in prompt
     assert "Required publication head ref: issue-1865-attempt-4-codex-cloud" in prompt
-    assert "push the exact remote head ref `issue-1865-attempt-4-codex-cloud`" in prompt
+    assert "do not create or update a pull request" in prompt
+    assert "publish a GitHub pull request" not in prompt
+    assert "Issue body, including its `Requirements`, as a fallback implementation contract" in prompt
     assert "Parent capability is context, not child scope." in prompt
     assert "Linked #1864 is supplied context only." in prompt
     assert "complete and untruncated" in prompt
     assert "Issue Description:" not in prompt
     assert "@auto-coder" not in prompt
     assert "$issue_" not in prompt
-    assert REVIEW_ADDRESSED_MARKER in prompt
     assert not sentinel.exists()
     assert actions == ["Started Codex Cloud task 'task_e_6a26c19ac8a88326af83ebfb44b89fe2' for issue #1865"]
 
 
-def test_initial_contract_is_not_added_to_existing_pr_repair_prompt():
-    """Initial publication and existing-PR repair retain opposite ownership."""
+def test_managed_intake_does_not_grant_publication_authority():
+    """Repository binding and existing-PR repair retain distinct authority."""
     from auto_coder.prompt_loader import get_prompt_template
 
     initial = get_prompt_template("codex_cloud.initial_issue_implementation")
     repair = get_prompt_template("pr.existing_pr_repair")
 
-    assert "publish a GitHub pull request" in initial
-    assert "shared/transient remote branch named `work`" in initial
-    assert "real, verified GitHub PR URL" in initial
+    assert "publish a GitHub pull request" not in initial
+    assert "NO PUBLICATION AUTHORITY" in initial
+    assert "do not create or update a pull request" in initial
     assert "Do not create a new branch." in repair
     assert "Do not create a new pull request." in repair
     assert "real, verified GitHub PR URL" not in repair

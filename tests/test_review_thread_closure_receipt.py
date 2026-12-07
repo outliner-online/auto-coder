@@ -1373,3 +1373,374 @@ def test_unavailable_identity_before_publication_rollback_retains_obligation(rec
     assert observed.receipt == replace(before, phase="ROLLED_BACK")
     assert scenario.transport.effects.count("unresolve") == 1
     assert len(scenario.transport.posts) == 1
+
+
+@pytest.fixture
+def refusal_recovery(receipt_scenario, monkeypatch):
+    """Drive the real PR stale gate, native adapter and reopened JSON registry."""
+    scenario = receipt_scenario
+    assert scenario.close().resolved_thread_ids == (THREAD_ID,)
+    scenario.transport.head = NEXT_HEAD
+    scenario.transport.append_comment(f"{STALE_BLOCKER_MARKER}\n<!-- resolved-against-head: {HEAD} -->")
+    stages, next_checks = [], []
+    pr = {"number": PR_NUMBER, "state": "open", "head": {"sha": NEXT_HEAD, "ref": "feature"}, "base": {"sha": BASE, "ref": "main"}}
+    monkeypatch.setenv("AUTO_CODER_PR_REVIEW_THREAD_GATE", "true")
+    monkeypatch.setattr(processor, "_reject_unsafe_codex_cloud_pr", lambda *_: processor.UnsafeCodexCloudPRResult(authoritative_pr_data=pr))
+    monkeypatch.setattr(processor, "_record_pr_stage", lambda *args: stages.append(args))
+    monkeypatch.setattr(processor, "_apply_review_adjudication_effects", lambda *_: (processor.PRActionList(), False))
+    monkeypatch.setattr(processor, "_merge_pr", lambda *_args, **_kwargs: pytest.fail("Stale rollback cannot authorize merge"))
+
+    def next_check(**_kwargs):
+        next_checks.append("ordinary-ci-check")
+        raise RuntimeError("Controlled stop after stale gate")
+
+    monkeypatch.setattr(processor, "check_github_actions_and_exit_if_in_progress", next_check)
+    mode = {"errors": [{"type": "FORBIDDEN", "path": ["unresolveReviewThread"], "message": "Resource not accessible by integration"}]}
+    base_request = scenario.transport.caching_request
+
+    def request(client, method, url, **kwargs):
+        if "unresolveReviewThread" in kwargs["json"]["query"] and mode["errors"] is not None:
+            scenario.transport.unresolve_attempts += 1
+            return scenario.transport._response(url, {"data": {"unresolveReviewThread": None}, "errors": mode["errors"]})
+        return base_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+
+    def invoke():
+        # Both the controller client and the actual durable store reopen on
+        # every invocation; no in-memory suppression can satisfy this oracle.
+        return processor._handle_pr_merge(scenario.client(), REPOSITORY, pr, AutomationConfig(), {})
+
+    return scenario, mode, pr, stages, next_checks, invoke
+
+
+def _reopened_refusals(scenario):
+    return StaleReviewThreadRegistry(scenario.path / ".auto-coder" / "stale_review_threads.json").refusals_for_pr(REPOSITORY, PR_NUMBER)
+
+
+def test_pr_refusal_survives_restart_and_new_head_then_native_settlement(refusal_recovery):
+    scenario, _mode, pr, stages, next_checks, invoke = refusal_recovery
+    for head in [NEXT_HEAD, NEXT_HEAD, "4" * 40]:
+        pr["head"]["sha"] = scenario.transport.head = head
+        actions = invoke()
+        assert any("authorization refused" in action for action in actions)
+        assert next_checks == []
+        assert stages[-1][3].value == "blocked"
+        assert stages[-1][4]["authorization_refused_thread_ids"] == [THREAD_ID]
+        refusal = _reopened_refusals(scenario)[THREAD_ID]
+        assert refusal.state == "authorization_refused"
+        assert refusal.root_comment_database_id == ROOT_ID
+        assert refusal.receipt_operation_key
+        assert refusal.refused_sender
+        assert scenario.transport.unresolve_attempts == 1
+        assert scenario.transport.resolved is True
+
+    scenario.transport.resolved = False
+    scenario.transport.reject_patches = True
+    invoke()
+    assert next_checks == []
+    registry = StaleReviewThreadRegistry(scenario.path / ".auto-coder" / "stale_review_threads.json")
+    assert registry.marker_cleanup_pending_for_pr(REPOSITORY, PR_NUMBER) == {THREAD_ID: ROOT_ID}
+    scenario.transport.reject_patches = False
+    invoke()
+    assert next_checks == ["ordinary-ci-check"]
+    assert scenario.transport.unresolve_attempts == 1
+    assert registry._records_for_pr(REPOSITORY, PR_NUMBER) == []
+    receipt = observe_closure_receipt(scenario.client(), REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+    assert receipt is not None and receipt.phase == "ROLLED_BACK"
+    assert scenario.transport.posts.count(STALE_BLOCKER_CLEARED_MARKER) == 1
+
+
+@pytest.mark.parametrize("failure", ["unreadable", "incomplete", "missing", "unverified-sender"])
+def test_pr_refusal_unknown_readback_stays_blocked(refusal_recovery, failure):
+    scenario, _mode, _pr, stages, next_checks, invoke = refusal_recovery
+    invoke()
+    if failure == "unreadable":
+        scenario.transport.fail_thread_reads = True
+    elif failure == "incomplete":
+        scenario.transport.page_size = 1
+        scenario.transport.missing_page_cursor = True
+    elif failure == "missing":
+        scenario.transport.missing_thread = True
+    else:
+        scenario.transport.controller_account_id = 0
+    invoke()
+    assert next_checks == []
+    assert scenario.transport.unresolve_attempts == 1
+    assert _reopened_refusals(scenario)[THREAD_ID].state == "authorization_refused"
+    assert stages[-1][3].value in {"failed", "blocked"}
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_pr_verified_sender_change_permits_one_new_attempt(refusal_recovery, allowed):
+    scenario, mode, _pr, _stages, next_checks, invoke = refusal_recovery
+    invoke()
+    _migrate_controller(scenario)
+    if allowed:
+        mode["errors"] = None
+    invoke()
+    invoke()
+    assert scenario.transport.unresolve_attempts == 2
+    if allowed:
+        assert next_checks == ["ordinary-ci-check", "ordinary-ci-check"]
+        assert _reopened_refusals(scenario) == {}
+        receipt = observe_closure_receipt(scenario.client(), REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+        assert receipt is not None and receipt.phase == "ROLLED_BACK"
+    else:
+        assert next_checks == []
+        assert _reopened_refusals(scenario)[THREAD_ID].state == "authorization_refused"
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        [{"message": "Resource not accessible by integration"}],
+        [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}],
+        [{"type": "RATE_LIMITED", "path": ["unresolveReviewThread"]}],
+        [{"type": "FORBIDDEN", "path": ["unresolveReviewThread"]}, {"type": "INTERNAL", "path": ["unresolveReviewThread"]}],
+    ],
+)
+def test_pr_nondefinitive_errors_remain_retryable(refusal_recovery, errors):
+    scenario, mode, _pr, _stages, next_checks, invoke = refusal_recovery
+    mode["errors"] = errors
+    invoke()
+    invoke()
+    assert scenario.transport.unresolve_attempts == 2
+    assert _reopened_refusals(scenario) == {}
+    assert next_checks == []
+    mode["errors"] = None
+    invoke()
+    assert scenario.transport.unresolve_attempts == 3
+    assert next_checks == ["ordinary-ci-check"]
+
+
+def test_pr_denial_does_not_suppress_another_threads_allowed_rollback(refusal_recovery, monkeypatch):
+    scenario, _mode, _pr, _stages, next_checks, invoke = refusal_recovery
+    other_id, other_root = "PRRT_independent", 911
+    other_comments = [RemoteComment(other_root, "Independent review", "auto-coder-reviewer[bot]", REVIEWER_ID, None), RemoteComment(other_root + 1, STALE_BLOCKER_MARKER, reply_to=other_root)]
+    resolved, attempts = True, 0
+    previous_request = gh_cache._caching_request
+    previous_reply = scenario.transport.create_reply_for_review_comment
+
+    def request(client, method, url, **kwargs):
+        nonlocal resolved, attempts
+        payload = kwargs["json"]
+        if "unresolveReviewThread" in payload["query"] and payload["variables"]["threadId"] == other_id:
+            attempts += 1
+            resolved = False
+            return scenario.transport._response(url, {"data": {"unresolveReviewThread": {"thread": {"id": other_id, "isResolved": False}}}})
+        response = previous_request(client, method, url, **kwargs)
+        data = response.json()
+        if "repository" in (data.get("data") or {}):
+            data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"].append({"id": other_id, "isResolved": resolved, "isOutdated": False, "comments": {"nodes": [item.graphql_node() for item in other_comments], "pageInfo": {"hasNextPage": False, "endCursor": None}}})
+            return scenario.transport._response(url, data)
+        return response
+
+    def reply(owner, repo, number, root, *, body):
+        if root != other_root:
+            return previous_reply(owner, repo, number, root, body=body)
+        assert (owner, repo, number, body) == ("owner", "repo", PR_NUMBER, STALE_BLOCKER_CLEARED_MARKER)
+        comment = RemoteComment(other_root + len(other_comments), body, reply_to=other_root)
+        other_comments.append(comment)
+        return {"id": comment.database_id, "body": body}
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    monkeypatch.setattr(scenario.transport, "create_reply_for_review_comment", reply)
+    invoke()
+    invoke()
+    assert scenario.transport.unresolve_attempts == 1
+    assert attempts == 1
+    assert resolved is False
+    assert other_comments[-1].body == STALE_BLOCKER_CLEARED_MARKER
+    assert next_checks == []
+    registry = StaleReviewThreadRegistry(scenario.path / ".auto-coder" / "stale_review_threads.json")
+    assert registry.pending_for_pr(REPOSITORY, PR_NUMBER) == [THREAD_ID]
+    assert registry.marker_cleanup_pending_for_pr(REPOSITORY, PR_NUMBER) == {}
+
+
+@pytest.mark.parametrize("outcome", ["refused", "uncertain", "uncertain-applied"])
+def test_initial_stale_resolve_refusal_sends_only_once(receipt_scenario, monkeypatch, outcome):
+    scenario = receipt_scenario
+    scenario.transport.move_head_after_resolve = True
+    previous_request = scenario.transport.caching_request
+    reads_at_last_send = -1
+
+    def request(client, method, url, **kwargs):
+        nonlocal reads_at_last_send
+        if "unresolveReviewThread" in kwargs["json"]["query"]:
+            assert len(scenario.transport.page_reads) > reads_at_last_send
+            reads_at_last_send = len(scenario.transport.page_reads)
+            scenario.transport.unresolve_attempts += 1
+            if outcome == "uncertain-applied":
+                scenario.transport.resolved = False
+            if outcome.startswith("uncertain"):
+                raise httpx.ReadTimeout("Controlled ambiguous initial rollback")
+            return scenario.transport._response(url, {"data": {"unresolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "path": ["unresolveReviewThread"]}]})
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    with pytest.raises(StaleReviewThreadResolutionError):
+        scenario.close()
+    assert scenario.transport.unresolve_attempts == 1
+    if outcome == "refused":
+        assert scenario.registry().refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].receipt_operation_key
+    else:
+        assert scenario.registry().rollback_transitions_for_pr(REPOSITORY, PR_NUMBER) == {THREAD_ID: ROOT_ID}
+    pending = retry_pending_stale_review_thread_rollbacks(scenario.client(), REPOSITORY, PR_NUMBER, registry=scenario.registry())
+    assert pending == ([] if outcome == "uncertain-applied" else [THREAD_ID])
+    assert scenario.transport.unresolve_attempts == (2 if outcome == "uncertain" else 1)
+    if outcome == "uncertain-applied":
+        assert scenario.registry()._records_for_pr(REPOSITORY, PR_NUMBER) == []
+        receipt = observe_closure_receipt(scenario.client(), REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+        assert receipt is not None and receipt.phase == "ROLLED_BACK"
+
+
+@pytest.mark.parametrize("response_kind", ["http-forbidden", "cached-forbidden", "transport", "unconfirmed"])
+def test_pr_ambiguous_or_unverified_refusal_needs_readback_before_retry(refusal_recovery, monkeypatch, response_kind):
+    scenario, mode, _pr, _stages, next_checks, invoke = refusal_recovery
+    previous_request = gh_cache._caching_request
+
+    def request(client, method, url, **kwargs):
+        if "unresolveReviewThread" not in kwargs["json"]["query"]:
+            return previous_request(client, method, url, **kwargs)
+        scenario.transport.unresolve_attempts += 1
+        if response_kind == "transport":
+            raise httpx.ReadTimeout("Controlled ambiguous send")
+        response = scenario.transport._response(url, {"data": {"unresolveReviewThread": None}, "errors": mode["errors"]})
+        if response_kind == "http-forbidden":
+            return httpx.Response(403, json=response.json(), request=response.request)
+        if response_kind == "cached-forbidden":
+            response.from_cache = True
+            return response
+        return scenario.transport._response(url, {"data": {}})
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    invoke()
+    assert scenario.transport.unresolve_attempts == 1
+    assert _reopened_refusals(scenario) == {}
+    scenario.transport.fail_thread_reads = True
+    invoke()
+    assert scenario.transport.unresolve_attempts == 1
+    assert next_checks == []
+    scenario.transport.fail_thread_reads = False
+    invoke()
+    assert scenario.transport.unresolve_attempts == 2
+    assert _reopened_refusals(scenario) == {}
+    assert next_checks == []
+
+
+def test_unrelated_graphql_refusal_preserves_value_error_interface(receipt_scenario, monkeypatch):
+    scenario = receipt_scenario
+
+    def request(_client, _method, url, **_kwargs):
+        return scenario.transport._response(url, {"data": None, "errors": [{"type": "FORBIDDEN", "path": ["updateIssue"], "message": "Controlled denial"}]})
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    with pytest.raises(ValueError, match="GraphQL query failed: Controlled denial") as caught:
+        scenario.client().graphql_query("mutation { updateIssue { id } }")
+    assert type(caught.value) is ValueError
+    assert scenario.transport.unresolve_attempts == 0
+
+
+def test_pr_refusal_cannot_settle_a_different_rollback_identity(refusal_recovery):
+    scenario, _mode, _pr, _stages, next_checks, invoke = refusal_recovery
+    invoke()
+    original = observe_closure_receipt(scenario.client(), REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+    assert original is not None
+    remote = next(item for item in scenario.transport.comments if item.database_id == original.comment_id)
+    # Only the synthetic native response changes; the durable refusal store
+    # remains owned by the production consumer throughout this regression.
+    remote.body = format_receipt(replace(original, operation_key="different-operation"))
+    scenario.transport.resolved = False
+    invoke()
+    assert next_checks == []
+    assert scenario.transport.unresolve_attempts == 1
+    assert _reopened_refusals(scenario)[THREAD_ID].receipt_operation_key == original.operation_key
+    assert remote.body == format_receipt(replace(original, operation_key="different-operation"))
+    remote.body = format_receipt(original)
+    invoke()
+    assert next_checks == ["ordinary-ci-check"]
+    assert scenario.transport.unresolve_attempts == 1
+    assert _reopened_refusals(scenario) == {}
+
+
+def test_unrelated_graphql_keeps_transport_retry_policy(receipt_scenario, monkeypatch):
+    attempts = []
+
+    def request(_client, _method, url, **_kwargs):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("Controlled unrelated transport failure")
+        return receipt_scenario.transport._response(url, {"data": {"viewer": {"login": "controlled"}}})
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    assert receipt_scenario.client().graphql_query("query { viewer { login } }") == {"data": {"viewer": {"login": "controlled"}}}
+    assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("failure_count", [1, 4])
+def test_non_stale_unresolve_keeps_production_adapter_transport_retries(receipt_scenario, monkeypatch, failure_count):
+    scenario = receipt_scenario
+    scenario.transport.resolved = True
+    requests = []
+    previous_request = scenario.transport.caching_request
+
+    def request(client, method, url, **kwargs):
+        if "unresolveReviewThread" in kwargs["json"]["query"]:
+            requests.append(kwargs["json"]["variables"]["threadId"])
+            if len(requests) <= failure_count:
+                raise httpx.ReadTimeout("Controlled ordinary reopen transport failure")
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    if failure_count == 4:
+        with pytest.raises(httpx.ReadTimeout, match="Controlled ordinary reopen transport failure"):
+            scenario.client().unresolve_review_thread(THREAD_ID)
+        assert requests == [THREAD_ID] * 4
+        assert scenario.transport.resolved is True
+    else:
+        scenario.client().unresolve_review_thread(THREAD_ID)
+        assert requests == [THREAD_ID] * 2
+        assert scenario.transport.resolved is False
+    assert scenario.registry()._records_for_pr(REPOSITORY, PR_NUMBER) == []
+
+
+def test_non_stale_unresolve_keeps_production_adapter_graphql_error(receipt_scenario, monkeypatch):
+    scenario = receipt_scenario
+    requests = []
+
+    def request(_client, _method, url, **kwargs):
+        requests.append(kwargs["json"]["variables"]["threadId"])
+        return scenario.transport._response(url, {"data": {"unresolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "path": ["unresolveReviewThread"], "message": "Controlled ordinary reopen denial"}]})
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    with pytest.raises(ValueError, match="GraphQL query failed: Controlled ordinary reopen denial") as caught:
+        scenario.client().unresolve_review_thread(THREAD_ID)
+    assert type(caught.value) is ValueError
+    assert requests == [THREAD_ID]
+    assert scenario.registry()._records_for_pr(REPOSITORY, PR_NUMBER) == []
+
+
+def test_publication_rollback_keeps_prior_errors_then_hands_off_to_stale_recovery(receipt_scenario, monkeypatch):
+    scenario = receipt_scenario
+    claimed = scenario.claimed()
+    assert scenario.close(claimed=claimed).resolved_thread_ids == (THREAD_ID,)
+    previous_request = scenario.transport.caching_request
+
+    def request(client, method, url, **kwargs):
+        if "unresolveReviewThread" in kwargs["json"]["query"]:
+            scenario.transport.unresolve_attempts += 1
+            return scenario.transport._response(url, {"data": {"unresolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "path": ["unresolveReviewThread"], "message": "Controlled publication rollback denial"}]})
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    assert reopen_review_threads_after_publication_failure(scenario.client(), REPOSITORY, PR_NUMBER, claimed, [THREAD_ID], registry=scenario.registry()) == []
+    # This caller does not opt in: retain its original three-attempt contract
+    # and existing pending handoff, rather than losing an opted-in refusal.
+    assert scenario.transport.unresolve_attempts == 3
+    assert scenario.registry().refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+    assert scenario.registry().pending_for_pr(REPOSITORY, PR_NUMBER) == [THREAD_ID]
+    for _ in range(2):
+        assert retry_pending_stale_review_thread_rollbacks(scenario.client(), REPOSITORY, PR_NUMBER, registry=scenario.registry()) == [THREAD_ID]
+        assert scenario.transport.unresolve_attempts == 4
+        assert scenario.registry().refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].receipt_operation_key

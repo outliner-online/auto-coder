@@ -32,6 +32,8 @@ from tests.objective_submission_fakes import record_owner_submission
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_pr_lifecycle_contract import _simulated_pr_review_worktree
 
+pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
+
 
 @pytest.fixture(autouse=True)
 def reset_collector():

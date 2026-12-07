@@ -25,6 +25,7 @@ from .local_job_handoff import (
     LocalJobStore,
     default_local_job_db_path,
 )
+from .specification_repository import SpecificationPairStore, specification_pair_identity
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
@@ -166,6 +167,33 @@ class IssueJobFinalizer:
                 return IssuePublicationResult(job_id, "pending", diagnostic="could not settle unsuccessful result")
             self._finish_execution(refreshed)
             return IssuePublicationResult(job_id, record.invocation_outcome.value)
+
+        try:
+            specification_pair = SpecificationPairStore().read(
+                record.repository,
+                record.target_number,
+                record.upstream_attempt,
+            )
+        except ValueError as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=f"recorded specification repository pair conflicts with active work: {exc}")
+        if specification_pair is None:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic=f"recorded specification repository pair is missing for {record.repository}#{record.target_number}; publication is deferred",
+            )
+        if not record.specification_pair_identity or specification_pair_identity(specification_pair) != record.specification_pair_identity:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic="recorded specification repository pair conflicts with the exact pair admitted for the durable job; publication is deferred",
+            )
+        if specification_pair.implementation.canonical_name.casefold() != record.repository.casefold() or specification_pair.implementation.target_branch != record.implementation_target_branch:
+            return IssuePublicationResult(
+                job_id,
+                "pending",
+                diagnostic="recorded specification repository pair conflicts with the durable implementation target; publication is deferred",
+            )
 
         owner = ImplementationOwner("issue", record.target_number)
         if not record.owner_incarnation or self._slots.owner_incarnation(owner) != record.owner_incarnation or self._slots.implementation_generation(owner) != record.owner_generation:
@@ -322,6 +350,9 @@ class IssueJobFinalizer:
             existing = self._lookup_pr(record.repository, record.work_branch)
         except Exception as exc:
             return self._pending(claim, "pr_lookup", f"PR lookup unavailable: {exc}", "indeterminate")
+        base_diagnostic = self._base_diagnostic(existing, record)
+        if base_diagnostic:
+            return self._pending(claim, "pr", base_diagnostic, "indeterminate")
         pr_number = self._attributable_pr(existing, record)
         if existing is not None and pr_number is None:
             return self._pending(claim, "pr", "branch is associated with an unrelated or contradictory PR", "indeterminate")
@@ -413,6 +444,9 @@ class IssueJobFinalizer:
                 existing = self._lookup_pr(record.repository, record.work_branch)
             except Exception as exc:
                 return self._pending(claim, "pr", f"PR create result is unknown and reconciliation failed: {exc}", "indeterminate")
+            base_diagnostic = self._base_diagnostic(existing, record)
+            if base_diagnostic:
+                return self._pending(claim, "pr", base_diagnostic, "indeterminate")
             pr_number = self._attributable_pr(existing, record)
             if pr_number is None:
                 return self._pending(claim, "pr", "PR creation is not authoritatively confirmed", "indeterminate")
@@ -475,9 +509,11 @@ class IssueJobFinalizer:
         number = pr.get("number")
         head = pr.get("head")
         head_ref = head.get("ref") if isinstance(head, Mapping) else pr.get("head_ref")
+        base = pr.get("base")
+        base_ref = base.get("ref") if isinstance(base, Mapping) else pr.get("base_ref")
         body = str(pr.get("body") or "")
         closes_target = re.search(rf"(?:^|\W)Closes\s+#{record.target_number}(?!\d)", body) is not None
-        if isinstance(number, int) and head_ref == record.work_branch and closes_target:
+        if isinstance(number, int) and head_ref == record.work_branch and base_ref == record.implementation_target_branch and closes_target:
             return number
         return None
 
@@ -498,3 +534,15 @@ class IssueJobFinalizer:
     def _target_branch(source_ref: str) -> str:
         prefix = "refs/remotes/origin/"
         return source_ref[len(prefix) :] if source_ref.startswith(prefix) else source_ref
+
+    @staticmethod
+    def _base_diagnostic(pr: Optional[Mapping[str, object]], record: LocalJobRecord) -> str:
+        if pr is None:
+            return ""
+        base = pr.get("base")
+        base_ref = base.get("ref") if isinstance(base, Mapping) else pr.get("base_ref")
+        if not isinstance(base_ref, str) or not base_ref:
+            return "PR base branch is unavailable; recorded implementation target cannot be verified"
+        if base_ref != record.implementation_target_branch:
+            return f"PR base branch {base_ref!r} conflicts with recorded implementation target {record.implementation_target_branch!r}"
+        return ""

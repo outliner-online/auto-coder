@@ -1,5 +1,117 @@
 # Dashboard observability verification
 
+Mixed ordinary reviews can bind their resolved-root repair to a completed exact
+publisher receipt without changing publication or rendering. The existing
+`pr.repair-delegation` stage still exposes `handoff`, `wait_reason`, canonical
+`blocker_ids` and `resolved_ordinary_root_count`; no event schema, processing
+origin, renderer or merge/closure meaning changes. Run
+`bash scripts/test.sh --ci-tests-only tests/test_resolved_ordinary_native_publication_binding.py tests/test_resolved_ordinary_repair_delivery.py`.
+The new production-path fixture publishes a decorated summary with one new root
+and one retained resolved finding, verifies dispatched facts, then restarts and
+replays without duplicate transport or publication. Native review edits, wrong
+IDs/authors/commits/states, missing or superseding reviews, unusable/ambiguous
+publication receipts and final-callback revocation remain waits. Unrelated new
+roots stay outside the correction. The existing resolved-root file retains the
+zero-inline and current authority/generation/unknown-transport controls.
+
+Fresh-attempt snapshot persistence precedes computation and every completed-result
+deferral. In `tests/test_deferred_pr_validation.py`,
+`test_prevalidation_completed_repair_survives_deferred_resolved_correction` uses a
+real deferred ordinary result and restart, changes the later observer, and verifies
+the original completed-turn token produces exactly one admitted resolved-root
+request with the existing `pr.repair-delegation` dispatched fact.
+`test_snapshot_persistence_failure_stops_fresh_review_before_backend` verifies the
+existing `pr.adversarial-validation` failed stage and `phase=remediation-snapshot`
+with no backend/publication/transport effect, followed by a normal fresh retry.
+`test_deferred_remediation_snapshot_cannot_leak_to_replacement_attempt` checks
+that a changed head gets its own capture and a newer admitted owner retains its
+existing wait without copying the superseded attempt's snapshot.
+Run the bounded deferred file with the resolved-root file below. The existing
+negative late-evidence test still preserves an empty original snapshot, and replay
+cannot populate it. No additional event fields, renderer, origin or merge/closure
+authority is introduced.
+
+Pre-validation provenance and complete delivery coverage use the same ordinary
+repair-delegation stage and renderer. Missing provenance returns
+`WAITING_FOR_ASSOCIATION_EVIDENCE`; any unknown selected-root transport returns
+`INDETERMINATE_DELIVERY` before duplicate-success claims or partial sends. Existing
+processing actions report selected/current-receipt/settled-duplicate/eligible/
+ineligible/unknown counts, without adding structured event fields. In
+`tests/test_resolved_ordinary_repair_delivery.py`, run
+`test_missing_prevalidation_snapshot_cannot_use_completion_observed_on_replay`,
+`test_completion_during_validation_is_not_prevalidation_evidence`,
+`test_unresolved_selected_unknown_is_checked_before_duplicate_or_partial_delivery`,
+`test_ineligible_resolved_root_prevents_partial_success_and_transport`,
+`test_exact_baseline_receipt_alone_never_authorizes_resolved_resend` and
+`test_confirmed_current_receipts_survive_missing_snapshot_without_resend` with the
+bounded file command below. These distinguish late capture, known current and
+historical receipts, mixed selections, exact-generation deduplication, and wait
+classification. The restart recovery test uses a real persisted snapshot and the
+existing `EffectiveDecisionStore.update` API to synthesize historical
+`DISPATCHED` state; it never disables a provider to create the state.
+`tests/test_deferred_pr_validation.py::test_deferred_ordinary_result_cannot_capture_later_remediation_as_prevalidation`
+also verifies the actual deferred-result resume path cannot retrofit historical
+capture; the first unresolved-root handoff remains available.
+
+Resolved ordinary corrections with an exact finding-correlated completed repair
+generation retain the same `pr.repair-delegation` emission and generic Decision
+Log renderer. `test_completed_exact_resolved_correction_delivers_new_request_once`
+checks the actual correction entry point, normal new transport and readback of
+an earlier false `DISPATCHED` checkpoint, including persisted exact receipts,
+restart deduplication and rendered `handoff`/`resolved_ordinary_root_count` facts.
+`test_completed_generation_never_overrides_unknown_prior_transport` checks
+unknown prior transport at intake and a reservation inserted at the final sender
+callback; both prevent transport and preserve the older reservation.
+`test_branch_progress_without_correlated_repair_never_renews_delivery` and
+`test_advanced_generation_still_requires_final_current_authority` keep unrelated
+head/owner activity and changed current authority non-authorizing. Run these
+with the bounded resolved-root file command below. No new event fields,
+processing origins, merge/closure outcomes or renderer code are needed.
+
+The integrated stale-gate and ordinary resolved-root routes retain separate
+admission and final-sender authority. The existing stale-rollback blocked stage
+remains blocked even when ordinary resolved-root evidence is current. The
+integration regressions in `tests/test_resolved_ordinary_repair_delivery.py`
+exercise that evidence with and without an unrelated native open sibling, then
+verify ordinary delivery only after the stale gate clears. Mixed sender inputs
+are refused before observations or effect admission. Run that file together with
+`tests/test_stale_blocked_canonical_repair.py` and
+`tests/test_gh_cache_pr_reviews.py`; the latter two retain bounded identity/read
+counts and the one shared REST normalizer. Native unknown resolved state stays
+non-authorizing. No additional event schema, merge/closure condition, renderer
+or processing origin is introduced by the integration.
+
+Exact current ordinary repair may retain a resolved historical root solely as
+its existing cloud transport identity. Production keeps `pr.repair-delegation`
+and adds `resolved_ordinary_root_count` to its existing handoff facts; the generic
+Decision Log detail renderer displays it with the canonical blocker IDs and
+handoff/wait outcome. This does not render closure or merge completion. Saved
+first delivery still emits `effect=adversarial-feedback-replay` and
+`additional_model_execution=false`. No processing origin or renderer change is
+required. `tests/test_resolved_ordinary_repair_delivery.py` enters the public PR
+coordinator with real persisted ordinary attempts, canonical ownership, App
+publication, REST review normalization and synthetic Codex Cloud/Claude Routine
+provider transport. It checks first delivery, replay
+facts through `TraceCollector` and `dashboard_detail.evidence_rows`, unrelated-root
+exclusion, accepted/uncertain deduplication and authority refusals without thread
+mutation or merge. Run
+`bash scripts/test.sh tests/test_resolved_ordinary_repair_delivery.py`.
+
+`test_resolved_repair_checks_actual_native_sender_callback` additionally drives
+the real Codex Cloud sender/owner fence and Claude Routine quota/CLI assignment
+boundary with synthetic transports. Mutation occurs inside the actual final
+callback, after the outer pending reservation: head/base refs, SHAs and
+repositories, open status, native supersession, root set and owner must all
+remain current. Native REST normalization is real and supersession remains
+visible despite a deliberately stale caching-adapter control. Refusal emits the
+existing repair-delegation wait with association evidence unavailable;
+processing actions explain that it was definitely not sent. Only this
+invocation's reservation is removed.
+Successful and uncertain native controls verify receipt retention and no resend
+after restart. No stage/schema, renderer, merge or closure gate changes are
+introduced. Include `tests/test_claude_followup_admission.py` in the bounded run
+to check the unchanged ordinary Claude quota path.
+
 Adversarial native tests and temporary programs retain one metadata-only
 `verification_execution` receipt. Existing `pr.adversarial-validation` stage
 events now include explicit started/completed facts, actual exit status,
@@ -2794,6 +2906,31 @@ Witness retention is internal accounting evidence and adds no dashboard event or
 new provider authority. Indeterminate ownership and cancellation-only evidence
 cannot start work.
 
+A new CI request following one proven bundled non-CI send uses the existing
+`pr.ci-repair-request` production emission and mounted dashboard projection.
+This admission requires complete native history and one accepted durable send
+whose exact membership, payload, baseline, owner and repair scope verify all
+logical receipts; receipt count alone is not physical send count. Final authority
+rechecks the group and the distinct CI request. A verified historical review may
+remain bound to head A while the freshly authorized CI request targets head B on
+the same repository, PR, owner incarnation and branches. The event's `head_sha`
+identifies B; the historical receipt and provenance retain A unchanged.
+`test_new_ci_after_review_head_advance_preserves_historical_scope` exercises both
+single-member and bundled real sender receipts and asserts this trace binding;
+`test_review_head_advance_retains_scope_and_final_authority_guards` blocks foreign
+scope, invalid historical SHAs and a head change at the final fence.
+No event fields or renderer change
+is needed: `ci_request_identity` and `native_request_identity` identify the new CI
+request, `recovery_of` and `failed_turn_id` are empty, and `new_request_sent` is
+true for its acceptance and false for receipt reuse. `attempt_started=null` and
+`ci_success=false` still prevent a delivery receipt from claiming execution or
+green CI. Refused ambiguous groups emit no accepted delivery event.
+`tests/test_codex_ci_failed_execution_recovery.py::test_new_ci_after_verified_bundled_review_sends_once`
+drives the production sender, trace and mounted detail for acceptance and reentry;
+`test_bundled_review_predecessor_fails_closed` asserts zero accepted trace events
+and zero additional outbound calls for damaged provenance and stale final
+authority. Both run with the focused command above using controlled local facts.
+
 Normal and startup reclamation now consume that same reconstructed accounting,
 fresh Codex/PR observations, and guarded settlement certificates before removing
 active capacity. This is observability-neutral: it introduces no processing
@@ -4790,3 +4927,69 @@ wakes prevent notification from waiting for the entire residual drain. Repeated 
 between claim and transmission retain durable obligations. This proves local
 promotion/notification independence; it does not bypass origin-wide pacing for
 the worker's subsequent authoritative GitHub reads.
+
+Issue #3056 retains `pr.review-thread-gate` / `BLOCKED` with
+`phase: stale-rollback-pending` for refused stale-thread rollbacks. The producer
+in `_handle_pr_merge` now includes `reason` (authorization refusal and verified
+sender-change retry condition) and `authorization_refused_thread_ids`, alongside
+the existing blocked thread list. Processing actions expose the same condition.
+The existing stage detail projection displays these fields without a renderer
+or schema migration. Fresh exact unresolved readback still requires receipt and
+marker settlement before processing crosses this gate; failed cleanup remains
+blocked. The runnable production-emission and recovery oracles are
+`bash scripts/test.sh --ci-tests-only tests/test_review_thread_closure_receipt.py
+-k 'pr_refusal or pr_verified_sender_change or pr_nondefinitive or
+pr_ambiguous_or_unverified or pr_denial'`. These use real reopened local stores
+and synthetic native GraphQL/readback, with exact mutation counts and blocked
+stage assertions. See `docs/client-features/stale-thread-rollback-authorization-refusal.md`
+for classification and retry boundaries.
+
+The adapter’s refusal and uncertainty handling explicitly opts in at the normal stale rollback and head-advanced
+closure compensation call sites. It changes no event fields or dashboard
+projection: opted-in refusal still flows through the same durable blocked gate;
+ordinary reopen/publication compensation retains its original recovery contract.
+The adapter negative controls and publication handoff test in
+`tests/test_review_thread_closure_receipt.py` verify this boundary alongside the
+existing production emission tests above.
+
+Independent current review repair under a stale blocker retains
+`pr.review-thread-gate` / `BLOCKED`. Its separate `pr.repair-delegation` event
+uses the normal `effect=adversarial-feedback-replay`,
+`phase=stale-blocked-review-intake`, evaluated `head_sha` and existing handoff
+facts (`review_disposition`, `handoff`, `wait_reason`, `blocker_ids`). A fresh
+confirmed handoff is `ACCEPTED_HANDOFF`; a retained confirmed handoff or evidence
+wait is `DEFERRED`. These delivery events never clear the preceding gate or the
+blocked processing outcome. Existing public fact projection and stage detail
+rendering already support these facts; no schema or UI migration is needed.
+
+Native review normalization retains REST `commit_id`, and repair-only verdict
+reads require an observed complete listing. Wrong/null commits and pagination
+truncation retain the same blocked gate and emit no accepted handoff or confirmed
+receipt, including when truncation appears at the actual sender callback. The
+normalizer/pagination tests in `tests/test_gh_cache_pr_reviews.py` and the raw-JSON
+canonical entry tests in `tests/test_stale_blocked_canonical_repair.py` exercise
+these production boundaries. The existing event schema and detail renderer are
+unchanged; default ordinary review listing policy is preserved.
+
+The restricted target fence also rejects a changed head branch, base branch,
+base SHA, repository identity or closed/unreadable PR at admission and the
+provider's actual sender callback. These cases retain the existing blocked gate
+and correction-wait facts; they emit no accepted handoff or confirmed receipt.
+`test_repair_only_target_is_fenced_through_actual_sender` in
+`tests/test_stale_blocked_canonical_repair.py` verifies both boundaries and an
+unchanged-target control. Identity reuse and earlier retained-read readiness
+change request counts only, without new stage fields or delivery authority;
+the large-native-fixture request-count and readiness regressions in the same
+file verify those bounds. Existing detail projection needs no renderer change.
+
+The runnable producer/deduplication oracles are
+`tests/test_stale_blocked_canonical_repair.py`. They combine real normal ordinary
+publication and retained source/canonical authority with reopened refusal state
+and synthetic GitHub/provider transport. They check one current canonical
+handoff, normal accepted/uncertain generation suppression and no extra handoff
+when the stale gate later settles. Shared-prose/ambiguous native roots and
+missing normal authority produce no send. The stage assertions distinguish a
+new handoff from retained delivery and preserve the unconditional blocked gate.
+Existing `test_app_provider_no_blockers_crosses_real_pr_recovery_gate` verifies
+unaffected normal entry. These are controlled local regressions, not live-target
+or deployment evidence.
