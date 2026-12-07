@@ -375,3 +375,98 @@ async def test_changed_check_cannot_discard_an_unanswered_choice_on_identical_sp
     assert await env.service.choose(env.engine, pending.ticket, pending.options[1], "owner-comment:current-checks")
     ready = await env.service.assess(env.engine, await env.current())
     assert ready.status == "ready" and env.prompts[-1]["owner_selection"] == pending.options[1]
+
+
+class InterruptedRepair(BaseException):
+    """Crash the worker between durable state and the caller's next instruction."""
+
+
+def _expect_correcting_review(env):
+    bad = env.edit_spec("changes/17.md", DOCUMENT.replace("REQ-001: Cancel", "REQ-009: Cancel"))
+    corrected_text = DOCUMENT + "\nExercise retry with an input that changes after its first dispatch.\n"
+    env.expect("review", "ready")
+    env.expect("repair", "written", documents={"17": corrected_text})
+    return bad, corrected_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_applied", [False, True], ids=["after-payload-before-send", "native-push-reply-lost"])
+async def test_restart_resumes_exact_repair_without_regenerating_its_documents(scenario, monkeypatch, remote_applied):
+    env = scenario
+    binding = env.author().binding
+    bad, corrected_text = _expect_correcting_review(env)
+    native_mutation = env.planning.graphql_query
+
+    def interrupt(mutation, variables, **kwargs):
+        assert variables["input"]["expectedHeadOid"] == bad
+        if remote_applied:
+            native_mutation(mutation, variables, **kwargs)
+        raise InterruptedRepair
+
+    with monkeypatch.context() as crash:
+        crash.setattr(env.planning, "graphql_query", interrupt)
+        with pytest.raises(InterruptedRepair):
+            await env.service.assess(env.engine, await env.current())
+
+    after_interrupt = git(env.spec_root, "rev-parse", env.spec_ref)
+    assert (after_interrupt != bad) == remote_applied
+    assert env.planning.cas_writes == int(remote_applied)
+    assert [p["operation"] for p in env.prompts] == ["draft", "review", "repair"]
+    assert [(r.ticket.identity.head_sha, r.status) for r in env.service.state.history(binding.binding_id)] == [(bad, "repair")]
+
+    env.restart()
+    if not remote_applied:
+        # No model responses are queued. Re-evaluation or regeneration on the
+        # old head would fail here even if it could produce the same bytes.
+        resumed = await env.service.assess(env.engine, await env.current())
+        assert resumed.status == "repaired" and resumed.binding.binding_id == binding.binding_id
+    corrected = git(env.spec_root, "rev-parse", env.spec_ref)
+    assert git(env.spec_root, "rev-parse", corrected + "^") == bad
+    assert git(env.spec_root, "show", corrected + ":changes/17.md") == corrected_text.strip()
+    assert env.planning.cas_writes == 1 and env.planning.creations == 1
+    if remote_applied:
+        assert corrected == after_interrupt
+    assert not any(record.status == "ready" for record in env.service.state.history(binding.binding_id))
+
+    env.expect("review", "ready")
+    latest = await env.current()
+    assert latest.head_sha == corrected
+    reviewed = await env.service.assess(env.engine, latest)
+    assert reviewed.status == "ready" and reviewed.ticket.identity.head_sha == corrected
+    assert await env.service.ready_for_adoption(env.engine, reviewed.ticket)
+    assert [(p["operation"], p["candidate_head"]) for p in env.prompts] == [("draft", None), ("review", bad), ("repair", bad), ("review", corrected)]
+    assert [(repo, number, head) for repo, number, head, _ in env.planning.reviewer.history] == [(SPEC, 61, bad), (SPEC, 61, corrected)]
+    assert git(env.spec_root, "rev-parse", env.spec_ref) == corrected and env.planning.cas_writes == 1
+    assert git(env.product_root, "rev-parse", "main") == env.source and git(env.spec_root, "rev-parse", "planned") == env.base
+
+
+@pytest.mark.asyncio
+async def test_saved_repair_cannot_overwrite_an_independently_replaced_planning_head(scenario, monkeypatch):
+    env = scenario
+    env.author()
+    bad, corrected_text = _expect_correcting_review(env)
+
+    def stop_before_send(*_args, **_kwargs):
+        raise InterruptedRepair
+
+    with monkeypatch.context() as crash:
+        crash.setattr(env.planning, "graphql_query", stop_before_send)
+        with pytest.raises(InterruptedRepair):
+            await env.service.assess(env.engine, await env.current())
+    prior = await env.current()
+    assert prior.head_sha == bad and env.planning.cas_writes == 0
+    unrelated_edit = DOCUMENT + "\nFollow the operator's updated implementation guidance.\n"
+    moved = env.edit_spec("changes/17.md", unrelated_edit)
+    assert moved != bad and unrelated_edit != corrected_text
+    env.restart()
+    latest = await env.current()
+    assert latest.head_sha == moved
+    stale = await env.service.assess(env.engine, prior)
+    assert stale.status in {"deferred", "decision_required", "blocked"}
+    assert not env.responses and len(env.prompts) == 3 and env.planning.cas_writes == 0
+    env.expect("review", "ready")
+    current = await env.service.assess(env.engine, latest)
+    assert current.status == "ready" and current.ticket.identity.head_sha == moved
+    assert await env.service.ready_for_adoption(env.engine, current.ticket)
+    assert env.prompts[-1]["documents"]["17"] == unrelated_edit
+    assert env.planning.cas_writes == 0 and git(env.spec_root, "rev-parse", env.spec_ref) == moved

@@ -81,6 +81,9 @@ class CandidateStore:
                     status TEXT, findings TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '[]',
                     selected TEXT, source TEXT UNIQUE, predecessor INTEGER
                 );
+                CREATE TABLE IF NOT EXISTS candidate_repairs (
+                    generation INTEGER PRIMARY KEY REFERENCES occurrences(generation), documents TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS draft_choices (
                     generation INTEGER PRIMARY KEY, pair TEXT NOT NULL, attempt TEXT NOT NULL, context TEXT NOT NULL,
                     request TEXT UNIQUE, findings TEXT, options TEXT, selected TEXT, source TEXT UNIQUE
@@ -148,7 +151,7 @@ class CandidateStore:
                 db.execute("INSERT INTO occurrences(binding) VALUES (?)", (binding_id,))
 
     def record(self, ticket: CandidateTicket, status: str, findings: str, *, options: tuple[str, ...] = ()) -> bool:
-        if status not in {"ready", "repair", "choice", "blocked"}:
+        if status not in {"ready", "choice", "blocked"}:
             raise ValueError("Unsupported specification review outcome")
         if not isinstance(findings, str) or (status != "ready" and not findings.strip()):
             raise ValueError("A blocking assessment must identify its findings")
@@ -167,6 +170,40 @@ class CandidateStore:
                 return (row["status"], row["findings"], row["options"]) == (status, findings, encoded)
             db.execute("UPDATE occurrences SET status = ?, findings = ?, options = ? WHERE generation = ?", (status, findings, encoded, ticket.generation))
             return True
+
+    def record_repair(self, ticket: CandidateTicket, findings: str, docs: dict[int, str]) -> bool:
+        """Commit the repair verdict with the exact bytes to be sent for every member."""
+        expected = {number for number, _, _ in ticket.identity.members}
+        if not findings.strip() or set(docs) != expected or not all(type(number) is int and isinstance(document, str) and document.strip() for number, document in docs.items()):
+            raise ValueError("A repair requires findings and the complete bound member documents")
+        encoded = json.dumps(docs, sort_keys=True, separators=(",", ":"))
+        with self._transaction(write=True) as db:
+            row = self._current(db, ticket.identity.binding_id)
+            if not self._matches(row, ticket):
+                return False
+            assert row is not None
+            if row["status"] == "repair":
+                payload = db.execute("SELECT documents FROM candidate_repairs WHERE generation = ?", (ticket.generation,)).fetchone()
+                return bool(payload and payload["documents"] == encoded and row["findings"] == findings)
+            if row["status"] not in (None, "chosen"):
+                return False
+            db.execute("UPDATE occurrences SET status = 'repair', findings = ? WHERE generation = ?", (findings, ticket.generation))
+            db.execute("INSERT INTO candidate_repairs(generation, documents) VALUES (?, ?)", (ticket.generation, encoded))
+            return True
+
+    def pending_repair(self, ticket: CandidateTicket) -> Optional[tuple[str, dict[int, str]]]:
+        """Recover the original repair only while its exact reviewed occurrence is current."""
+        with self._transaction() as db:
+            row = db.execute(
+                """SELECT current.*, payload.documents
+                   FROM (SELECT * FROM occurrences WHERE binding = ? ORDER BY generation DESC LIMIT 1) AS current
+                   JOIN candidate_repairs AS payload ON payload.generation = current.generation
+                   WHERE current.status = 'repair'""",
+                (ticket.identity.binding_id,),
+            ).fetchone()
+            if row is None or not self._matches(row, ticket):
+                return None
+            return row["findings"], {int(number): document for number, document in json.loads(row["documents"]).items()}
 
     @staticmethod
     def _used_source(db: sqlite3.Connection, source: str) -> bool:

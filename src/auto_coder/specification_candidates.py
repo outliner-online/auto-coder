@@ -276,6 +276,25 @@ class SpecificationCandidateService:
             prompt_runner=self.prompt_runner,
         )
 
+    async def _publish_repair(self, engine: AutomationEngine, review: _Review) -> CandidateResult:
+        current = await self._refresh(engine, review.binding.binding_id)
+        if current.ticket != review.ticket:
+            return CandidateResult("deferred", "The repair's reviewed inputs are no longer current")
+        pending = self.state.pending_repair(current.ticket)
+        if pending is None:
+            return CandidateResult("deferred", "The repair publication payload is unavailable")
+        detail, documents = pending
+        bound = await asyncio.to_thread(
+            self.publisher.publish,
+            current.work.pair,
+            current.work.members,
+            current.binding.publication_attempt,
+            current.ticket.identity.product_sha,
+            documents,
+            current.observation.head_sha,
+        )
+        return CandidateResult("repaired", detail, bound)
+
     async def assess(self, engine: AutomationEngine, observation: PlanningPrObservation) -> CandidateResult:
         """Assess one registered handoff; adoption and native merge are later stages."""
         try:
@@ -294,6 +313,8 @@ class SpecificationCandidateService:
                 return CandidateResult("ready", binding=review.binding, ticket=ticket)
             return CandidateResult("deferred", "Candidate is no longer current")
         stored = self.state.status(ticket)
+        if stored == "repair":
+            return await self._publish_repair(engine, review)
         if stored in {"choice", "blocked"}:
             prior = self.state.history(review.binding.binding_id)[-1]
             if prior.ticket == ticket:
@@ -347,14 +368,15 @@ class SpecificationCandidateService:
             if not self.state.record(current, "choice", detail, options=options):
                 return CandidateResult("deferred", "The decision request was superseded")
             return CandidateResult("decision_required", detail, review.binding, current, options)
+        if status == "repair":
+            if repair is None or repair.status != "written" or repair.documents == review.documents:
+                return CandidateResult("deferred", "Repair must produce a changed candidate for review")
+            if not self.state.record_repair(current, detail, repair.documents):
+                return CandidateResult("deferred", "A different assessment already settled this occurrence")
+            return await self._publish_repair(engine, fresh)
         if not self.state.record(current, status, detail):
             return CandidateResult("deferred", "A different assessment already settled this occurrence")
-        if status != "repair":
-            return CandidateResult(status, detail, review.binding, current)
-        if repair is None or repair.status != "written" or repair.documents == review.documents:
-            return CandidateResult("deferred", "Repair must produce a changed candidate for review")
-        bound = await asyncio.to_thread(self.publisher.publish, work.pair, work.members, review.binding.publication_attempt, ticket.identity.product_sha, repair.documents, observation.head_sha)
-        return CandidateResult("repaired", detail, bound)
+        return CandidateResult(status, detail, review.binding, current)
 
     async def assess_next(self, engine: AutomationEngine) -> CandidateResult:
         observation = await engine.next_planning_pr_observation("specification", self.repository)
