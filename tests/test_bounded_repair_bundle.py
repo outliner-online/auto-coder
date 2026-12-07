@@ -852,6 +852,76 @@ def test_production_review_with_only_verified_observation_dispatches_no_repair(
     assert [blocker.blocker_id for blocker in open_blockers] == [snapshot.get_open_blockers()[0].blocker_id]
 
 
+@pytest.mark.parametrize("origin", ["local", "cloud"])
+def test_production_review_with_outstanding_verification_only_dispatches_no_repair(
+    production_flow_env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+) -> None:
+    """REQ-005: unresolved verification is retained, not delivered as a repair."""
+    flow = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8141 if origin == "local" else 8142,
+        origin,
+        saved_status=None,
+        auto_status=True,
+    )
+    flow.accept_finding()
+    snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    blocker = snapshot.get_open_blockers()[0]
+    owner = blocker.concern_ids[0]
+    observation_id = _observation_identity("#2401/REQ-001", "recovery-d")
+    flow.model_responses = [
+        observation_progress_response(
+            flow.thread_id,
+            owner,
+            (
+                (
+                    "D",
+                    "UNDECIDED",
+                    "The review has not established whether recovery D preserves state.",
+                    "Recovery D preserves state after restart.",
+                ),
+            ),
+        )
+    ]
+
+    def assert_verification_only_state() -> None:
+        assert flow.local_executions == []
+        assert flow.provider.followups == []
+        retained = flow.retained()
+        assert retained is not None
+        assert retained.status != "PASS"
+        assert retained.handoff != "DISPATCHED"
+        sessions = production_flow_env.registry.sessions_for_pr(REPO, flow.pr)
+        observations = [observation for session in sessions for observation in session.requirement_observations if observation.observed_head_sha == flow.head]
+        assert [observation.observation_id for observation in observations] == [observation_id]
+        observation = observations[0]
+        assert observation.owner_concern_id == owner
+        assert observation.requirement_id == "#2401/REQ-001"
+        assert observation.outcome == "UNDECIDED"
+        assert observation.remaining_question == "What current evidence establishes recovery D?"
+        open_blockers = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr).get_open_blockers()
+        assert [entry.blocker_id for entry in open_blockers] == [blocker.blocker_id]
+        assert not flow.thread_resolved
+        flow.merge.assert_not_called()
+
+    actions = flow.run()
+
+    assert flow.model_calls == 1
+    assert any("No currently demonstrated actionable concerns are available for repair" in action for action in actions)
+    assert_verification_only_state()
+
+    # Resume the retained non-passing decision without allowing a new review to
+    # manufacture another correction or discard the unanswered observation.
+    flow.model_responses = []
+    replay_actions = flow.run()
+    assert flow.model_calls == 1
+    assert any("No currently demonstrated actionable concerns are available for repair" in action for action in replay_actions), replay_actions
+    assert_verification_only_state()
+
+
 # ---------------------------------------------------------------------------
 # AS-001: Keep the correction while the wording changes
 # ---------------------------------------------------------------------------
