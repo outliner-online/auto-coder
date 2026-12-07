@@ -5750,7 +5750,8 @@ def run_adversarial_validation(
         observation_session_id = getattr(backend_manager, "_last_session_id", None)
         observation_retained_local = False
         deferred_continuations = {(entry.requirement_id, entry.observation_id) for entry in retained_observations if entry.targeted_verification_status == "DEFERRED" and not entry.targeted_verification_dispatched and entry.provenance == reviewer_provenance}
-        if selected_observations and result.result != "PASS" and not any((entry.requirement_id, entry.observation_id) in deferred_continuations for entry in selected_observations):
+        actionable_result = result.result in {"NEEDS_FIX", "NEEDS_TESTS"}
+        if selected_observations and (actionable_result or (result.result != "PASS" and not any((entry.requirement_id, entry.observation_id) in deferred_continuations for entry in selected_observations))):
             for entry in selected_observations:
                 entry.targeted_verification_status = "DEFERRED"
                 entry.targeted_verification_detail = "The ordinary review already has a non-passing decision; focused work did not delay its existing disposition."

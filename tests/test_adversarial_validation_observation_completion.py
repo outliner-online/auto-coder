@@ -231,6 +231,48 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
 
     registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
     registry.save(result.reviewer_session_checkpoint)
+    actionable_payload = json.loads(initial_response)
+    actionable_payload["result"] = "NEEDS_FIX"
+    actionable_payload["summary"] = "A demonstrated violation is ready for correction while observation work remains open."
+    actionable_payload["findings"] = [
+        {
+            "requirement_ids": [open_requirement.requirement_id],
+            "finding_identity": "state-loss-on-update",
+            "correction_identity": "preserve-state-on-update",
+            "violated_requirement": open_requirement.text,
+            "evidence_classification": "DEMONSTRATED",
+            "reachability": "The public update entry point reaches the destructive branch.",
+            "required_behavior": "Preserve accepted state.",
+            "actual_behavior": "The update discards accepted state.",
+            "evidence": "src/state.py executes the destructive branch.",
+            "counterexample": "Given accepted state, the update discards it.",
+            "anchor_path": "src/state.py",
+        }
+    ]
+    actionable_manager = MagicMock()
+    actionable_manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
+    actionable_manager._last_session_id = "session-actionable"
+    actionable_manager.has_retained_local_session.return_value = True
+    actionable_manager.continue_session.return_value = json.dumps(actionable_payload)
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(actionable_payload)),
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
+    ):
+        actionable = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3040, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=actionable_manager,
+            session_registry=registry,
+        )
+
+    assert actionable.result == "NEEDS_FIX"
+    assert [finding.finding_identity for finding in actionable.findings] == ["state-loss-on-update"]
+    # The one continuation is the ordinary incremental review. A second call
+    # here would delay its actionable finding on unrelated focused work.
+    actionable_manager.continue_session.assert_called_once()
+
     focused_observations = []
     for entry in result.requirement_observations:
         focused_observations.append(
