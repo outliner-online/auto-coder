@@ -962,6 +962,29 @@ pr:
 
     $review_policy
 
+    ACCEPTED OBSERVATION PROGRESS FROM EARLIER ORDINARY REVIEWS:
+    $prior_requirement_observations
+
+    Treat these controller-retained records as scoped evidence and history, not
+    as whole-requirement verdicts. Reassess each observation independently.
+    Evidence from another head, base, validation snapshot, or Requirement text
+    is not current merely because filenames are unchanged. To establish it on
+    this review, inspect the current behavior and every relevant implementation,
+    test, runtime/configuration, shared ordering/state, and evidence dependency;
+    return the current observation with a concrete carry_forward_basis explaining
+    why those dependencies are unaffected, set reuses_prior_evidence to true,
+    and copy the exact retained evidence_origin_id for the execution being reused.
+    When current applicability remains PARTIAL, UNINSPECTED, or UNDECIDED, put
+    any evidence from the current inspection in evidence and evidence_source;
+    the controller retains it separately from the selected historical execution.
+    A fresh execution sets it to false even when it has the same test path or
+    source label. For a retained identity, copy scope and scope_anchor exactly;
+    put harmless current wording in scope_description. Otherwise leave that scope PARTIAL,
+    UNINSPECTED, or UNDECIDED with the precise remaining question. Preserve
+    contrary facts and distinct subconditions; never let an observation create
+    or close a finding, thread, repair owner, aggregate coverage entry, or PR
+    verdict. Legacy requirement-wide prose supplies no observation completion.
+
     COUNTEREXAMPLE STANDARD:
     Every blocking finding MUST include a concrete behavioral counterexample in this form:
     Given state S,
@@ -1052,6 +1075,24 @@ pr:
           "requirement_id": "<exact stable ID from the requirement manifest>",
           "status": "VERIFIED" | "VIOLATED" | "IRRELEVANT" | "UNVERIFIED",
           "evidence": "<specific patch, manifest, or oracle evidence; IRRELEVANT requires a scope reason>"
+        }
+      ],
+      "requirement_observations": [
+        {
+          "observation_id": "<omit for a new scope; otherwise copy the exact retained obs_ identity>",
+          "requirement_id": "<exact stable ID from the requirement manifest>",
+          "requirement_text": "<exact complete authoritative Requirement text>",
+          "scope": "<canonical distinguishable behavior boundary; for a retained observation copy its exact retained scope>",
+          "scope_anchor": "<for a new observation, a stable exact clause/boundary anchor; for a retained observation, copy its exact scope_anchor>",
+          "scope_description": "<optional current paraphrase of the canonical scope; this description never changes identity or boundary ownership>",
+          "outcome": "ESTABLISHED" | "PARTIAL" | "UNINSPECTED" | "UNDECIDED" | "VIOLATED",
+          "evidence": "<specific scoped evidence; required except for UNINSPECTED>",
+          "evidence_source": "<code, test, execution, or other provenance; required except for UNINSPECTED>",
+          "evidence_origin_id": "<when reusing prior evidence, copy the exact retained evidence_ identity; otherwise omit>",
+          "remaining_question": "<precise missing observation; required for PARTIAL and UNDECIDED>",
+          "limiting_condition": "<attempt or condition that prevented a decision, if any>",
+          "reuses_prior_evidence": false,
+          "carry_forward_basis": "<for evidence originating on another input: current inspection proving all relevant dependencies unaffected>"
         }
       ],
       "evidence_recovery": [
@@ -1155,6 +1196,7 @@ pr:
           "evidence": "The supplied patch and tests directly establish this requirement"
         }
       ],
+      "requirement_observations": [],
       "evidence_recovery": [],
       "decision_critical_evidence_gaps": [],
       "findings": [],
