@@ -1,0 +1,267 @@
+"""Read-only semantic authoring and review for revision-bound specification candidates."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
+
+from markdown_it import MarkdownIt
+
+from .git_info import parse_github_repo_from_url
+from .objective_evidence import extract_objective
+from .prompt_loader import render_prompt
+from .requirement_contract import build_normative_issue_manifest
+from .specification_artifact import _artifact_contract_body, canonical_specification_path
+from .utils import bind_command_execution_cwd, reset_command_execution_cwd
+
+
+@dataclass(frozen=True)
+class CandidateIntent:
+    issue_number: int
+    objective: str
+    source_identity: str
+
+
+@dataclass(frozen=True)
+class CandidateChoice:
+    label: str
+    consequence: str
+
+
+@dataclass(frozen=True)
+class CandidateAssessment:
+    status: Literal["written", "ready", "repair", "decision"]
+    documents: dict[int, str] = field(default_factory=dict)
+    findings: tuple[str, ...] = ()
+    choices: tuple[CandidateChoice, ...] = ()
+
+
+def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("Candidate response has duplicate fields")
+    return value
+
+
+def _git(directory: Path, *args: str) -> bytes:
+    result = subprocess.run(["git", "--no-replace-objects", *args], cwd=directory, capture_output=True, timeout=120)
+    if result.returncode:
+        raise ValueError(f"Product source operation failed ({args[0]})")
+    return result.stdout
+
+
+def _sections(document: str) -> dict[str, str]:
+    """Extract real section bodies, excluding fenced examples and nested headings as boundaries."""
+    lines = document.splitlines()
+    tokens = MarkdownIt("commonmark").parse(document)
+    headings = [(token.map[0], token.map[1], tokens[index + 1].content.casefold()) for index, token in enumerate(tokens) if token.type == "heading_open" and token.tag == "h2" and token.level == 0 and token.map]
+    result: dict[str, str] = {}
+    for index, (_, start, name) in enumerate(headings):
+        if name in result:
+            raise ValueError(f"Duplicate candidate section: {name}")
+        end = headings[index + 1][0] if index + 1 < len(headings) else len(lines)
+        result[name] = "\n".join(lines[start:end]).strip()
+    return result
+
+
+def _document_findings(intent: CandidateIntent, document: str, previous: str | None) -> list[str]:
+    issues = []
+    try:
+        sections = _sections(document)
+    except ValueError as exc:
+        return [str(exc)]
+    objective = extract_objective(document)
+    if objective.status != "PRESENT" or objective.text not in (intent.objective, intent.source_identity):
+        # A document can refer directly to the immutable source of its Objective.
+        reference = re.fullmatch(r"\[[^\[\]\n]+\]\(([^()\n]+)\)", objective.text or "")
+        if not reference or reference[1] != intent.source_identity:
+            issues.append("Restore the confirmed Objective verbatim or explicitly reference its immutable source.")
+    manifest = build_normative_issue_manifest(intent.issue_number, "", _artifact_contract_body(document) or "")
+    if not manifest.explicit_contract_valid:
+        issues.append(manifest.error or "An explicit, valid Requirements section is required.")
+    requirements = {item.requirement_id for item in manifest.requirements}
+    acceptance = sections.get("acceptance scenarios", "")
+    acceptance_ids = set(re.findall(r"\bREQ-\d{3}\b", acceptance))
+    if not acceptance or acceptance_ids != requirements:
+        issues.append("Acceptance scenarios must reference the declared REQ IDs and cover every Requirement.")
+    if not any(sections.get(key) for key in ("non-goals", "scope exclusions", "out of scope")):
+        issues.append("State the scope exclusions.")
+    if not any(sections.get(key) for key in ("initial implementation prompt", "implementation guidance", "implementation plan", "initial implementation plan", "implementation notes")):
+        issues.append("Include non-normative implementation guidance with an initial plan.")
+    if previous:
+        old = build_normative_issue_manifest(intent.issue_number, "", previous)
+        by_text = {item.text: item.requirement_id for item in old.requirements}
+        for item in manifest.requirements:
+            if item.text in by_text and item.requirement_id != by_text[item.text]:
+                issues.append(f"Retain {by_text[item.text]} for its continuing Requirement.")
+    return issues
+
+
+def _source_preview(checkout: Path, revision: str) -> dict[str, str]:
+    """Embed a small complete tree when practical. Larger trees are inspected in the checkout."""
+    entries = _git(checkout, "ls-tree", "-rlz", revision).rstrip(b"\0").split(b"\0")
+    if len(entries) > 8 or entries == [b""]:
+        return {}
+    files = {}
+    for entry in entries:
+        header, path = entry.split(b"\t", 1)
+        mode, kind, oid, size = header.split()
+        if mode not in {b"100644", b"100755"} or kind != b"blob" or int(size) > 2048:
+            return {}
+        try:
+            content = _git(checkout, "cat-file", "blob", oid.decode("ascii")).decode("utf-8")
+            if "\0" in content:
+                return {}
+            files[path.decode("utf-8")] = content
+        except UnicodeDecodeError:
+            return {}
+    return files
+
+
+def _source_citations(raw: object, checkout: Path, source_revision: str) -> None:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("Candidate response requires checked product source evidence")
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) != {"path", "excerpt"} or not isinstance(entry["path"], str) or not isinstance(entry["excerpt"], str):
+            raise ValueError("Invalid product source citation")
+        path, excerpt = entry["path"], entry["excerpt"]
+        if not path and excerpt == "EMPTY TREE" and not _git(checkout, "ls-tree", source_revision):
+            continue
+        tree = _git(checkout, "ls-tree", "-z", "--full-tree", source_revision, "--", f":(literal){path}")
+        if not tree:
+            raise ValueError("Cited source path is absent at the recorded product revision")
+        metadata, filename = tree.rstrip(b"\0").split(b"\t", 1)
+        mode, kind, oid = metadata.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755") or filename != path.encode():
+            raise ValueError("Cited product source is not a regular tracked file")
+        # Permit tree evidence for empty and binary files, too.
+        if excerpt == "git-blob:" + oid.decode("ascii"):
+            continue
+        if not excerpt.strip() or excerpt.encode() not in _git(checkout, "cat-file", "blob", oid.decode("ascii")):
+            raise ValueError("Cited excerpt is absent at the recorded product revision")
+
+
+def _parse_assessment(response: str, operation: str, intents: tuple[CandidateIntent, ...], documents: Mapping[int, str], previous: Mapping[int, str], checkout: Path, source_revision: str) -> CandidateAssessment:
+    raw = json.loads(response, object_pairs_hook=_object)
+    if not isinstance(raw, dict) or set(raw) != {"status", "documents", "findings", "choices", "source_evidence"}:
+        raise ValueError("Invalid candidate response fields")
+    _source_citations(raw["source_evidence"], checkout, source_revision)
+    findings = raw["findings"]
+    choices = raw["choices"]
+    updates = raw["documents"]
+    if not isinstance(findings, list) or not all(isinstance(x, str) and x.strip() for x in findings) or not isinstance(choices, list) or not isinstance(updates, dict):
+        raise ValueError("Invalid candidate response content")
+    status = raw["status"]
+    if not isinstance(status, str):
+        raise ValueError("Invalid candidate status")
+    if status == "decision" and not updates and findings and len(choices) >= 2:
+        options = []
+        for choice in choices:
+            if not isinstance(choice, dict) or set(choice) != {"label", "consequence"} or not all(isinstance(v, str) and v.strip() for v in choice.values()):
+                raise ValueError("Each candidate choice needs a label and concrete consequence")
+            options.append(CandidateChoice(choice["label"].strip(), choice["consequence"].strip()))
+        if len({c.label.casefold() for c in options}) != len(options) or len({c.consequence.casefold() for c in options}) != len(options):
+            raise ValueError("The proposed decision alternatives must be distinct")
+        return CandidateAssessment("decision", findings=tuple(findings), choices=tuple(options))
+    if choices:
+        raise ValueError("Only a pending decision may offer choices")
+    if operation == "review":
+        if updates or status not in {"ready", "repair"} or (status == "ready") == bool(findings):
+            raise ValueError("Review requires an unambiguous current-revision verdict")
+        structural = [f"#{item.issue_number}: {message}" for item in intents for message in _document_findings(item, documents[item.issue_number], previous.get(item.issue_number))]
+        combined = tuple(dict.fromkeys([*findings, *structural]))
+        return CandidateAssessment("repair", findings=combined) if combined else CandidateAssessment("ready")
+    if status != "written" or findings or set(updates) != {str(item.issue_number) for item in intents} or not all(isinstance(text, str) and text.strip() for text in updates.values()):
+        raise ValueError("Authoring must return exactly the declared members' complete documents")
+    written = {int(key): text for key, text in updates.items()}
+    for intent in intents:
+        errors = _document_findings(intent, written[intent.issue_number], documents.get(intent.issue_number) or previous.get(intent.issue_number))
+        if errors:
+            raise ValueError(f"Invalid candidate document for #{intent.issue_number}: {' '.join(errors)}")
+    if operation == "repair" and written == documents:
+        raise ValueError("A repair must change the affected specification")
+    return CandidateAssessment("written", documents=written)
+
+
+def _model_response(prompt: str) -> str:
+    from .backend_manager import run_llm_prompt
+    from .cli_helpers import create_adversarial_validation_backend_manager
+
+    manager = create_adversarial_validation_backend_manager(validation_kind="issue")
+    if manager is None:
+        raise RuntimeError("No read-only specification backend is available")
+    return run_llm_prompt(prompt, backend_manager=manager, is_noedit=True)
+
+
+def evaluate_candidate(
+    *,
+    operation: Literal["draft", "review", "repair"],
+    source_checkout: Path,
+    implementation_repository: str,
+    source_revision: str,
+    specification_repository: str,
+    candidate_head: str | None,
+    intents: tuple[CandidateIntent, ...],
+    documents: Mapping[int, str],
+    findings: tuple[str, ...] = (),
+    selection: str | None = None,
+    previous_documents: Mapping[int, str] | None = None,
+    prompt_runner: Callable[[str], str] | None = None,
+) -> CandidateAssessment:
+    """Inspect an immutable product tree; return candidate data without writing either repository."""
+    members = {item.issue_number for item in intents}
+    if not members or len(members) != len(intents) or any(not item.objective.strip() or not item.source_identity.strip() for item in intents):
+        raise ValueError("Every distinct candidate member needs confirmed intent")
+    for number in members:
+        canonical_specification_path(number)
+    full_sha = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+    if operation not in {"draft", "review", "repair"} or not re.fullmatch(full_sha, source_revision):
+        raise ValueError("Invalid operation or immutable product revision")
+    if candidate_head is not None and not re.fullmatch(full_sha, candidate_head):
+        raise ValueError("Invalid candidate specification HEAD")
+    if (operation != "draft" and (not candidate_head or set(documents) != members)) or not set(documents) <= members or not set(previous_documents or {}) <= members:
+        raise ValueError("Candidate HEAD and member documents must match the declared set")
+    remote = _git(source_checkout, "remote", "get-url", "origin").decode().strip()
+    origin = parse_github_repo_from_url(remote)
+    if not origin or origin.casefold() != implementation_repository.casefold() or not specification_repository or implementation_repository.casefold() == specification_repository.casefold():
+        raise ValueError("Candidate preflight requires the recorded distinct product and specification repositories")
+
+    data: dict[str, object] = {
+        "operation": operation,
+        "implementation_repository": implementation_repository,
+        "source_revision": source_revision,
+        "specification_repository": specification_repository,
+        "candidate_head": candidate_head,
+        "members": [asdict(item) for item in intents],
+        "documents": dict(documents),
+        "previous_documents": dict(previous_documents or {}),
+        "findings": findings,
+        "owner_selection": selection,
+    }
+    with TemporaryDirectory(prefix="auto-coder-spec-preflight-") as directory:
+        checkout = Path(directory) / "product"
+        _git(Path(directory), "clone", "--shared", "--no-checkout", "--", str(source_checkout.resolve()), str(checkout))
+        try:
+            commit = _git(checkout, "rev-parse", "--verify", source_revision + "^{commit}")
+        except ValueError:
+            # A running controller's product checkout can lag the recorded GitHub branch.
+            # Fetch the one named object only into the disposable checkout.
+            _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, source_revision)
+            commit = _git(checkout, "rev-parse", "--verify", source_revision + "^{commit}")
+        if commit.decode().strip() != source_revision:
+            raise ValueError("Identified product revision is not a commit")
+        _git(checkout, "checkout", "--detach", source_revision)
+        data["product_files"] = _source_preview(checkout, source_revision)
+        prompt = render_prompt("specification_candidate.assess", evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))
+        token = bind_command_execution_cwd(str(checkout))
+        try:
+            response = (prompt_runner or _model_response)(prompt)
+        finally:
+            reset_command_execution_cwd(token)
+        return _parse_assessment(response, operation, intents, documents, previous_documents or {}, checkout, source_revision)

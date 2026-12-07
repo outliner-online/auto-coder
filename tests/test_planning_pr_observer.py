@@ -61,6 +61,9 @@ class Github:
             self.change_head_during_reviews = False
         return [{"id": 7, "state": "APPROVED", "commit_id": self.head}]
 
+    def get_pr_comments_strict(self, repository, number):
+        return []
+
     def get_check_runs_for_ref_strict(self, repository, head_sha):
         return [{"id": 91, "head_sha": head_sha, "status": "completed", "conclusion": "success"}]
 
