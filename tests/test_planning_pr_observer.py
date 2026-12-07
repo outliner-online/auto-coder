@@ -3,7 +3,7 @@ import asyncio
 from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
-from auto_coder.planning_pr_observer import PlanningPrObservationStore
+from auto_coder.planning_pr_observer import PlanningPrObservationStore, PlanningPrRoleHandoffStore
 from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore
 from auto_coder.workflow_pr_binding import WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrPurpose
 
@@ -69,6 +69,15 @@ def observation_path(monkeypatch, tmp_path):
     return path
 
 
+def role_handoff_path(monkeypatch, tmp_path):
+    path = tmp_path / "role-handoffs.json"
+    monkeypatch.setattr(
+        "auto_coder.automation_engine.PlanningPrRoleHandoffStore",
+        lambda repository: PlanningPrRoleHandoffStore(repository, path),
+    )
+    return path
+
+
 def test_registered_planning_pr_is_refreshed_and_delivered_by_full_identity(tmp_path, monkeypatch):
     github = Github()
     engine = AutomationEngine(github)
@@ -86,6 +95,7 @@ def test_registered_planning_pr_is_refreshed_and_delivered_by_full_identity(tmp_
 def test_unavailable_refresh_keeps_prior_snapshot_and_restart_observes_current_head(tmp_path, monkeypatch):
     github = Github()
     engine = AutomationEngine(github)
+    engine.planning_pr_observation_consumer = lambda snapshot: False
     monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
     path = observation_path(monkeypatch, tmp_path)
     asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
@@ -98,6 +108,7 @@ def test_unavailable_refresh_keeps_prior_snapshot_and_restart_observes_current_h
     github.state = "closed"
     github.merged = True
     restarted = AutomationEngine(github)
+    restarted.planning_pr_observation_consumer = lambda snapshot: False
     monkeypatch.setattr(restarted, "_registered_planning_bindings", lambda repository: iter((binding(),)))
     asyncio.run(restarted._reconcile_registered_planning_prs("owner/app"))
     current = PlanningPrObservationStore("owner/app", path).pending()[0]
@@ -259,6 +270,7 @@ def test_planning_reconciliation_does_not_enter_candidate_or_implementation_slot
     engine = AutomationEngine(github)
     monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
     observation_path(monkeypatch, tmp_path)
+    role_handoff_path(monkeypatch, tmp_path)
     slots = ImplementationSlotRepository("owner/app", 1, tmp_path / "slots.json")
     engine.implementation_slots = slots
 
@@ -280,3 +292,34 @@ def test_planning_reconciliation_does_not_enter_candidate_or_implementation_slot
     unrelated_owner = ImplementationOwner("issue", 91)
     assert slots.reserve_new(unrelated_owner) is True
     assert slots.active_owners() == (unrelated_owner,)
+
+
+def test_normal_controller_durably_delivers_head_review_and_close_without_webhook_or_injected_consumer(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    staging_path = observation_path(monkeypatch, tmp_path)
+    handoff_path = role_handoff_path(monkeypatch, tmp_path)
+
+    # No planning webhook and no test callback are installed. The ordinary
+    # reconciliation path must use its production role-specific handoff.
+    assert engine.planning_pr_observation_consumer is None
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    handoffs = PlanningPrRoleHandoffStore("owner/app", handoff_path)
+    first = handoffs.pending_for_role("specification")
+    assert len(first) == 1
+    assert (first[0].repository, first[0].pr_number, first[0].head_sha, first[0].state) == ("owner/spec", 17, "a" * 40, "open")
+    assert PlanningPrObservationStore("owner/app", staging_path).pending() == ()
+
+    github.head = "b" * 40
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    changed = handoffs.pending_for_role("specification")
+    assert len(changed) == 1
+    assert changed[0].head_sha == "b" * 40
+    assert changed[0].reviews[0]["commit_id"] == "b" * 40
+
+    github.state = "closed"
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    closed = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
+    assert len(closed) == 1
+    assert (closed[0].head_sha, closed[0].state) == ("b" * 40, "closed")

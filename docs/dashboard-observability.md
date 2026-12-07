@@ -5016,7 +5016,8 @@ Registered planning-PR reconciliation (issue #3048) adds no implementation
 candidate, worker origin, slot, or dashboard outcome. The production controller
 reads only durable confirmed specification/cleanup role bindings at startup and
 its existing maintenance cadence, then persists a repository-qualified snapshot
-for a role consumer. `tests/test_planning_pr_observer.py` exercises exact
+to a durable role-specific handoff inbox for a role consumer. This producer-to-inbox
+delivery adds no dashboard event or outcome. `tests/test_planning_pr_observer.py` exercises exact
 repository routing, current head/review/check/terminal observations, unavailable
 transport retention, restart refresh, and revision-fenced acknowledgement. The
 existing dashboard event schema and renderer are therefore unchanged.

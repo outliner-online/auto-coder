@@ -95,6 +95,27 @@ class PlanningPrObservationStore:
             return True
 
 
+class PlanningPrRoleHandoffStore(PlanningPrObservationStore):
+    """Durable role-consumer inbox, separate from producer retry staging."""
+
+    def __init__(self, repository: str, path: Optional[Path] = None) -> None:
+        digest = hashlib.sha256(repository.casefold().encode()).hexdigest()
+        super().__init__(
+            repository,
+            path or Path.home() / ".auto-coder" / "repositories" / digest / "planning_pr_role_handoffs.json",
+        )
+
+    def accept(self, observation: PlanningPrObservation) -> bool:
+        """Confirm durable role delivery, including idempotent redelivery."""
+        if observation.role not in {"specification", "cancellation_cleanup"}:
+            raise ValueError("unsupported planning PR role")
+        self.put(observation)
+        return True
+
+    def pending_for_role(self, role: str) -> tuple[PlanningPrObservation, ...]:
+        return tuple(observation for observation in self.pending() if observation.role == role)
+
+
 class PlanningPrObserver:
     """Read exact registered PR identities and hand snapshots to role consumers."""
 

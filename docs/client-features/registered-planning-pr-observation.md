@@ -12,8 +12,10 @@ controller fetches current PR identity/state and complete native reviews. Check
 observations returned with the authoritative PR snapshot are forwarded when
 available. The snapshot includes the recorded role and implementation owner,
 actual head, base repository/branch, open/closed and native merge state, and a
-content revision. It is durably retained until a role consumer acknowledges
-that exact revision. A failed refresh leaves the prior snapshot pending and
+content revision. The controller durably accepts it into a repository-qualified,
+role-specific specification/cleanup handoff inbox; producer staging is
+acknowledged only after that acceptance, and the inbox retains the revision
+until the role consumer acknowledges it. A failed refresh leaves the prior snapshot pending and
 does not imply pass, closure, merge, or publication; a restart refreshes the
 registered identity from GitHub before delivery.
 

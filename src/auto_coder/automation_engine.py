@@ -136,7 +136,7 @@ from .merge_operation_state import MergeOperation
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
-from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver
+from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver, PlanningPrRoleHandoffStore
 from .pr_automation_guard import PRAutomationRefused
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
 from .pr_processor import _create_pr_analysis_prompt as _engine_pr_prompt
@@ -3802,10 +3802,11 @@ class AutomationEngine:
 
     async def _reconcile_registered_planning_prs(self, repo_name: str) -> None:
         """Refresh registered planning PRs without admitting planning candidates."""
+        role_handoffs = PlanningPrRoleHandoffStore(repo_name)
         observer = PlanningPrObserver(
             self.github,
             PlanningPrObservationStore(repo_name),
-            self.planning_pr_observation_consumer,
+            self.planning_pr_observation_consumer or role_handoffs.accept,
         )
         try:
             bindings = await asyncio.to_thread(lambda: tuple(self._registered_planning_bindings(repo_name)))
