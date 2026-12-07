@@ -180,6 +180,9 @@ def test_ordinary_review_cannot_promote_partial_retained_execution_during_carry_
             session_registry=ReviewerSessionRegistry(path),
         )
     retained = first.requirement_observations[0]
+    assert retained.targeted_verification_status == "DEFERRED"
+    assert "did not finish" in retained.targeted_verification_detail
+    assert "exact remaining question" in retained.targeted_verification_next_step
 
     promoted = {
         **partial,
@@ -750,7 +753,7 @@ def test_ordinary_review_separates_sibling_reusing_retained_identity_after_resta
             backend_manager=ambiguous_manager,
             session_registry=ReviewerSessionRegistry(path),
         )
-    assert ambiguous.result == "PASS"
+    assert ambiguous.result == "INCONCLUSIVE"
     assert ambiguous.requirement_observations[0].observation_id == retained_id
     assert ambiguous.requirement_observations[0].outcome == "UNDECIDED"
     assert "recovery after reservation before offer" in ambiguous.requirement_observations[0].remaining_question
@@ -1098,9 +1101,8 @@ def test_deferred_ordinary_reviews_preserve_both_accepted_results(tmp_path) -> N
         registry.save(second.reviewer_session_checkpoint)
         registry.save(first.reviewer_session_checkpoint)
         run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=ReviewerSessionRegistry(path))
-    prompt = manager.continue_session.call_args.args[1]
-    assert "evidence for first" in prompt
-    assert "evidence for second" in prompt
+    prompts = [call.args[1] for call in manager.continue_session.call_args_list]
+    assert any("evidence for first" in prompt and "evidence for second" in prompt for prompt in prompts)
 
 
 def test_duplicate_and_conflicting_delivery_preserve_truth() -> None:
@@ -1231,7 +1233,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
             backend_manager=first_manager,
             session_registry=ReviewerSessionRegistry(state_path),
         )
-    assert first.result == "PASS"
+    assert first.result == "INCONCLUSIVE"
 
     second_observations = [
         {
@@ -1290,7 +1292,7 @@ def test_ordinary_review_persists_and_projects_observations_after_restart(tmp_pa
             backend_manager=late_manager,
             session_registry=ReviewerSessionRegistry(state_path),
         )
-    assert late.result == "PASS"
+    assert late.result == "INCONCLUSIVE"
 
     # A legacy result with no observation array content still receives all
     # retained provenance and uncertainty through a new provider transport.

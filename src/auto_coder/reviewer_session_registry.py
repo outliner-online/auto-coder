@@ -40,6 +40,10 @@ class RequirementObservation:
     assessment_requirement_manifest_identity: str = ""
     assessment_evidence: str = ""
     assessment_evidence_source: str = ""
+    targeted_verification_status: str = ""
+    targeted_verification_detail: str = ""
+    targeted_verification_next_step: str = ""
+    targeted_verification_dispatched: bool = False
 
 
 @dataclass
