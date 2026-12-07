@@ -770,6 +770,10 @@ def _unfinished_observation_targets(
                 entry.evidence_source,
                 entry.assessment_evidence_source or entry.evidence,
                 entry.targeted_verification_next_step,
+                entry.assessment_head_sha,
+                entry.assessment_base_sha,
+                entry.assessment_validation_snapshot,
+                entry.assessment_requirement_manifest_identity,
             )
         )
 
@@ -784,6 +788,10 @@ def _unfinished_observation_targets(
             entry.evidence_source,
             entry.assessment_evidence_source or entry.evidence,
             entry.targeted_verification_next_step,
+            entry.assessment_head_sha,
+            entry.assessment_base_sha,
+            entry.assessment_validation_snapshot,
+            entry.assessment_requirement_manifest_identity,
         )
         if entry.outcome in terminal or identity in seen or method_identity in attempted:
             continue

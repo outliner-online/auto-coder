@@ -150,6 +150,104 @@ def test_undispatched_deferral_and_changed_question_remain_eligible():
     assert _unfinished_observation_targets([changed], [deferred]) == [changed]
 
 
+def test_changed_head_gets_current_target_verification_after_prior_attempt(tmp_path):
+    requirement = IssueRequirement("#3040/REQ-002", "Verify eligible work on the accepted current target.")
+
+    def context(snapshot: str) -> AdversarialValidationContext:
+        return AdversarialValidationContext(
+            repo_name="owner/repo",
+            pr_number=3040,
+            pr_title="Verify changed target",
+            pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+            all_changed_files=["a.py"],
+            issue_context="Issue #3040 requirements",
+            issue_requirements=[requirement],
+            requirement_manifest_mode="explicit",
+            validation_snapshot=snapshot,
+            requirement_manifest_identity="manifest-a",
+        )
+
+    scope = "production restart boundary"
+    observation_payload = {
+        "observation_id": _observation_identity(requirement.requirement_id, scope),
+        "requirement_id": requirement.requirement_id,
+        "requirement_text": requirement.text,
+        "scope": scope,
+        "scope_anchor": scope,
+        "outcome": "UNINSPECTED",
+        "evidence": "the same source inspection",
+        "evidence_source": "repository inspection",
+        "remaining_question": "Does restart preserve the accepted state?",
+    }
+    payload = {
+        "result": "PASS",
+        "summary": "the restart question remains open",
+        "requirement_coverage": [{"requirement_id": requirement.requirement_id, "status": "VERIFIED", "evidence": "aggregate inspection"}],
+        "requirement_observations": [observation_payload],
+        "findings": [],
+        "test_oracle_gaps": [],
+        "evidence_recovery": [],
+        "decision_critical_evidence_gaps": [],
+        "specification_gaps": [],
+        "unexplained_changes": [],
+        "thread_dispositions": [],
+    }
+    empty_focused = {**payload, "summary": "the prior-head attempt had no semantic result", "requirement_observations": []}
+    first_manager = MagicMock()
+    first_manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
+    first_manager._last_session_id = "session-a"
+    first_manager.continue_session.return_value = json.dumps(empty_focused)
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context("snapshot-a")),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(payload)),
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
+    ):
+        prior = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3040, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=first_manager,
+        )
+
+    assert prior.requirement_observations[0].targeted_verification_dispatched
+    registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
+    registry.save(prior.reviewer_session_checkpoint)
+    established = {
+        **payload,
+        "summary": "the current-head restart boundary was verified",
+        "requirement_observations": [
+            {
+                **observation_payload,
+                "outcome": "ESTABLISHED",
+                "evidence": "current-head restart execution passed",
+                "evidence_source": "focused production execution",
+                "remaining_question": "",
+            }
+        ],
+    }
+    current_manager = MagicMock()
+    current_manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
+    current_manager._last_session_id = "session-b"
+    current_manager.continue_session.return_value = json.dumps(established)
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context("snapshot-b")),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(payload)),
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
+    ):
+        current = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3040, "head": {"sha": "head-b"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=current_manager,
+            session_registry=registry,
+        )
+
+    current_manager.continue_session.assert_called_once()
+    assert current.requirement_observations[0].outcome == "ESTABLISHED"
+    assert current.requirement_observations[0].assessment_head_sha == "head-b"
+    assert current.requirement_observations[0].assessment_validation_snapshot == "snapshot-b"
+
+
 def test_targeted_results_are_confined_to_selected_requirement_boundary():
     selected = observation("#3040/REQ-001", "obs_00000000000000000001")
     result = observation("#3040/REQ-001", "obs_00000000000000000001", outcome="ESTABLISHED", evidence="focused execution passed")
