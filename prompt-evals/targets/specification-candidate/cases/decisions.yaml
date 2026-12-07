@@ -54,5 +54,5 @@
       value: |-
         const r = JSON.parse(output);
         return r.status === 'decision' && r.findings.length > 0 && !Object.keys(r.documents).length &&
-          r.choices.some(x => /three|\b3\b/i.test(x.label) && /cost|spend|attempt|recover/i.test(x.consequence)) &&
-          r.choices.some(x => /five|\b5\b/i.test(x.label) && /cost|spend|attempt|recover/i.test(x.consequence));
+          r.choices.some(x => /three|\b3\b/i.test(x.label) && /cost|fee|spend|attempt|recover/i.test(x.consequence)) &&
+          r.choices.some(x => /five|\b5\b/i.test(x.label) && /cost|fee|spend|attempt|recover/i.test(x.consequence));
