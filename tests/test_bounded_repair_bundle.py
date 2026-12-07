@@ -588,7 +588,12 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
     assert blocker.disposition is BlockerDisposition.OPEN
 
 
-def test_production_review_routes_and_resumes_observation_progress(production_flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("origin", ["local", "cloud"])
+def test_production_review_routes_and_resumes_observation_progress(
+    production_flow_env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+) -> None:
     """REQ-005: traverse production review ingress, routing, and saved-review replay."""
 
     def assert_focused_payload(payload: str) -> None:
@@ -599,11 +604,12 @@ def test_production_review_routes_and_resumes_observation_progress(production_fl
         assert "Recovery A now passes through the published repair path." in addressed
         assert "Recovery B still loses the persisted state." in requested
 
+    pr_offset = 0 if origin == "local" else 10
     initial = make_flow(
         production_flow_env,
         monkeypatch,
-        8120,
-        "local",
+        8120 + pr_offset,
+        origin,
         saved_status=None,
         auto_status=True,
     )
@@ -615,17 +621,20 @@ def test_production_review_routes_and_resumes_observation_progress(production_fl
     initial_actions = initial.run()
 
     assert initial.model_calls == 1
-    assert len(initial.local_executions) == 1, "\n".join(initial_actions)
-    assert_focused_payload(initial.local_executions[0].prompt)
+    assert initial.handoffs == 1, "\n".join(initial_actions)
+    assert_focused_payload(initial.handoff_text())
     initial_retained = initial.retained()
     assert initial_retained is not None
     assert initial_retained.handoff == "DISPATCHED"
+    initial.run()
+    assert initial.model_calls == 1
+    assert initial.handoffs == 1
 
     resumed = make_flow(
         production_flow_env,
         monkeypatch,
-        8121,
-        "local",
+        8121 + pr_offset,
+        origin,
         saved_status=None,
         auto_status=True,
     )
@@ -648,16 +657,19 @@ def test_production_review_routes_and_resumes_observation_progress(production_fl
     with pytest.raises(SimulatedCrash):
         resumed.run()
     assert resumed.model_calls == 1
-    assert resumed.local_executions == []
+    assert resumed.handoffs == 0
 
     resumed.run()
 
     assert resumed.model_calls == 1
-    assert len(resumed.local_executions) == 1
-    assert_focused_payload(resumed.local_executions[0].prompt)
+    assert resumed.handoffs == 1
+    assert_focused_payload(resumed.handoff_text())
     resumed_retained = resumed.retained()
     assert resumed_retained is not None
     assert resumed_retained.handoff == "DISPATCHED"
+    resumed.run()
+    assert resumed.model_calls == 1
+    assert resumed.handoffs == 1
 
 
 # ---------------------------------------------------------------------------
