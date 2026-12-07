@@ -1,7 +1,8 @@
 import asyncio
 
-from auto_coder.automation_config import AutomationConfig
+from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
+from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.planning_pr_observer import PlanningPrObservationStore
 from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore
 from auto_coder.workflow_pr_binding import WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -251,3 +252,31 @@ def test_reconciliation_uses_retained_pair_after_operator_configuration_change(t
 
     assert github.reads == [("owner/spec", 17), ("owner/spec", 17)]
     assert [(item.repository, item.pr_number) for item in deliveries] == [("owner/spec", 17)]
+
+
+def test_planning_reconciliation_does_not_enter_candidate_or_implementation_slot_boundaries(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    observation_path(monkeypatch, tmp_path)
+    slots = ImplementationSlotRepository("owner/app", 1, tmp_path / "slots.json")
+    engine.implementation_slots = slots
+
+    unrelated = Candidate("issue", {"number": 91, "title": "Unrelated implementation"}, priority=1, issue_number=91)
+    engine.queue.put_nowait(unrelated)
+    assert engine.queue.qsize() == 1
+    assert slots.active_owners() == ()
+    assert slots.available_normal_slots() == 1
+
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+
+    # Observation never enters either ordinary implementation boundary, while
+    # the pre-existing candidate and the only implementation slot remain
+    # available to unrelated implementation work.
+    assert engine.queue.qsize() == 1
+    assert engine.queue.get_nowait() is unrelated
+    assert slots.active_owners() == ()
+    assert slots.available_normal_slots() == 1
+    unrelated_owner = ImplementationOwner("issue", 91)
+    assert slots.reserve_new(unrelated_owner) is True
+    assert slots.active_owners() == (unrelated_owner,)
