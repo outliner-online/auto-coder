@@ -1422,7 +1422,7 @@ def _resume_closure_before_admission(
         reason = f"retained ordinary discussion is unavailable: {exc}"
         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
         return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
-    if retained is not None and retained.discussion_revalidation_thread_ids and retained.ordinary_correction is None:
+    if retained is not None and retained.discussion_revalidation_thread_ids:
         return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason="an unfinished discussion reassessment remains"), False
     # A semantic PASS is retained before its native thread effects.  Until all
     # required thread effects are authoritatively confirmed it is deliberately
@@ -1599,6 +1599,16 @@ def _invalidate_retained_discussion_authority(repo_name: str, pr_number: int, th
         discussion_revalidation_thread_ids=sorted(pending),
         next_action=EffectiveNextAction.NONE.value,
     )
+
+
+def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str]) -> None:
+    """Record bounded follow-up inputs without revoking their producing binding."""
+    store = EffectiveDecisionStore(repo_name)
+    retained = store.load(pr_number)
+    if retained is None:
+        raise DecisionRetentionError("The producing ordinary decision is unavailable")
+    pending = sorted(set(retained.discussion_revalidation_thread_ids).union(thread_ids))
+    store.update(pr_number, discussion_revalidation_thread_ids=pending)
 
 
 def _repair_strong_findings_before_validation(
@@ -8224,24 +8234,25 @@ def _coordinate_pr_review(
                         # after a later authoritative read confirms settlement.
                         return actions
 
-                    if retained_reuse is None and unfinished_closure_outcomes and val_result.is_pass:
+                    if retained_reuse is None and not reuse_assessment.recovery_key and unfinished_closure_outcomes and val_result.is_pass:
                         # A fresh PR-level PASS cannot be published when any
                         # required per-thread disposition is missing, rejected,
                         # or otherwise cannot be matched to the current PR.
                         # Publication is irreversible; the merge-only guard
                         # below is therefore too late for this case.  Retained
                         # legacy closure records deliberately continue through
-                        # their established binding-recovery lifecycle.
+                        # their established one-shot binding-recovery lifecycle;
+                        # withholding publication must not discard or bypass
+                        # that already-admitted recovery input.
                         reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
                         reported_thread_ids = {item.thread_id for item in val_result.thread_dispositions}
                         missing_thread_ids = tuple(outcome.thread_id for outcome in unfinished_closure_outcomes if outcome.thread_id and outcome.thread_id not in reported_thread_ids)
                         if missing_thread_ids:
-                            _invalidate_retained_discussion_authority(
-                                repo_name,
-                                pr_number,
-                                missing_thread_ids,
-                                github_client=github_client,
-                            )
+                            # An omission withholds this publication, but does
+                            # not prove that the producing discussion binding is
+                            # stale.  Preserve it while retaining the inputs for
+                            # the existing one-shot reconciliation admission.
+                            _retain_pending_discussion_revalidation(repo_name, pr_number, missing_thread_ids)
                         if processing_status is not None:
                             processing_status.error = reason
                             processing_status.outcome = PRProcessingOutcome.FAILED
