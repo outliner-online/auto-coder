@@ -58,13 +58,25 @@ class PlanningPrObservationStore:
             assert isinstance(observations, dict)
             assert isinstance(acknowledgements, dict)
             if acknowledgements.get(observation.binding_id) == observation.revision:
+                # The authoritative PR can return to an already-consumed
+                # revision (for example after a force-push).  That revision
+                # still supersedes any different snapshot which was pending
+                # in the meantime.  Suppress duplicate role work for the
+                # acknowledged revision, but never leave the stale snapshot
+                # visible to a consumer or a restarted controller.
+                if observation.binding_id in observations:
+                    del observations[observation.binding_id]
+                    self._write(value)
                 return False
             observations[observation.binding_id] = asdict(observation)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
-            temporary.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
-            os.replace(temporary, self.path)
+            self._write(value)
             return True
+
+    def _write(self, value: dict[str, object]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, self.path)
 
     def pending(self) -> tuple[PlanningPrObservation, ...]:
         observations = self._read()["observations"]
@@ -83,9 +95,7 @@ class PlanningPrObservationStore:
                 return False
             del observations[binding_id]
             acknowledgements[binding_id] = revision
-            temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
-            temporary.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
-            os.replace(temporary, self.path)
+            self._write(value)
             return True
 
 

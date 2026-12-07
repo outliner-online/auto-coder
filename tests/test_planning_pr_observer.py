@@ -113,3 +113,31 @@ def test_acknowledgement_is_revision_fenced(tmp_path):
     delivered = []
     PlanningPrObserver(github, store, lambda observation: delivered.append(observation) or True).observe(binding())
     assert delivered == []
+
+
+def test_reconciliation_return_to_acknowledged_revision_discards_newer_stale_pending(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    path = observation_path(monkeypatch, tmp_path)
+    deliveries = []
+
+    # Revision A is consumed through the production reconciliation handoff.
+    engine.planning_pr_observation_consumer = lambda snapshot: deliveries.append(snapshot.head_sha) or True
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert deliveries == ["a" * 40]
+
+    # Revision B is observed but remains pending for its role consumer.
+    github.head = "b" * 40
+    engine.planning_pr_observation_consumer = lambda snapshot: deliveries.append(snapshot.head_sha) or False
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    store = PlanningPrObservationStore("owner/app", path)
+    assert [snapshot.head_sha for snapshot in store.pending()] == ["b" * 40]
+
+    # GitHub authoritatively returns to A. A must not authorize duplicate role
+    # work, while the now-obsolete pending B must not survive or reappear after
+    # the durable store is reopened as it would be on controller restart.
+    github.head = "a" * 40
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert deliveries == ["a" * 40, "b" * 40]
+    assert PlanningPrObservationStore("owner/app", path).pending() == ()
