@@ -794,6 +794,22 @@ def _unfinished_observation_targets(
     return selected
 
 
+def _record_bounded_observation_deferrals(
+    observations: Sequence[RequirementObservation],
+    retained_observations: Sequence[RequirementObservation],
+    selected: Sequence[RequirementObservation],
+) -> None:
+    """Classify eligible work omitted from the current bounded batch."""
+    selected_ids = {(entry.requirement_id, entry.observation_id) for entry in selected}
+    eligible = _unfinished_observation_targets(observations, retained_observations, limit=len(observations))
+    for entry in eligible:
+        if (entry.requirement_id, entry.observation_id) in selected_ids:
+            continue
+        entry.targeted_verification_status = "DEFERRED"
+        entry.targeted_verification_detail = "The current bounded verification batch reached its observation limit before this question was dispatched."
+        entry.targeted_verification_next_step = "Include this exact remaining question in the next eligible targeted verification batch."
+
+
 def _add_absent_requirement_observations(
     result: AdversarialValidationResult,
     requirements: Sequence[IssueRequirement],
@@ -5747,6 +5763,7 @@ def run_adversarial_validation(
     if observation_admission_error is None:
         observations_prebound = True
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
+        _record_bounded_observation_deferrals(result.requirement_observations, retained_observations, selected_observations)
         observation_session_id = getattr(backend_manager, "_last_session_id", None)
         observation_retained_local = False
         deferred_continuations = {(entry.requirement_id, entry.observation_id) for entry in retained_observations if entry.targeted_verification_status == "DEFERRED" and not entry.targeted_verification_dispatched and entry.provenance == reviewer_provenance}

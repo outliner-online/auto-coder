@@ -57,6 +57,83 @@ def test_retained_but_undispatched_ninth_observation_remains_eligible():
     assert selected == [retained[-1]]
 
 
+def test_ordinary_review_classifies_work_beyond_bounded_batch():
+    requirement = IssueRequirement("#3040/REQ-003", "Classify verification work that cannot finish.")
+    context = AdversarialValidationContext(
+        repo_name="owner/repo",
+        pr_number=3040,
+        pr_title="Classify bounded observation work",
+        pr_diff="diff --git a/a.py b/a.py\n+changed = True",
+        all_changed_files=["a.py"],
+        issue_context="Issue #3040 requirements",
+        issue_requirements=[requirement],
+        requirement_manifest_mode="explicit",
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="manifest-a",
+    )
+    observations = []
+    for index in range(1, 10):
+        scope = f"production boundary {index}"
+        observations.append(
+            {
+                "observation_id": _observation_identity(requirement.requirement_id, scope),
+                "requirement_id": requirement.requirement_id,
+                "requirement_text": requirement.text,
+                "scope": scope,
+                "scope_anchor": scope,
+                "outcome": "UNINSPECTED",
+                "remaining_question": f"Does boundary {index} preserve the required behavior?",
+            }
+        )
+    payload = {
+        "result": "PASS",
+        "summary": "aggregate coverage is complete but observation questions remain",
+        "requirement_coverage": [{"requirement_id": requirement.requirement_id, "status": "VERIFIED", "evidence": "aggregate inspection"}],
+        "requirement_observations": observations,
+        "findings": [],
+        "test_oracle_gaps": [],
+        "evidence_recovery": [],
+        "decision_critical_evidence_gaps": [],
+        "specification_gaps": [],
+        "unexplained_changes": [],
+        "thread_dispositions": [],
+    }
+    focused_observations = [
+        {
+            **entry,
+            "outcome": "ESTABLISHED",
+            "evidence": f"focused evidence for {entry['scope']}",
+            "evidence_source": "focused production execution",
+            "remaining_question": "",
+        }
+        for entry in observations[:8]
+    ]
+    focused = {**payload, "summary": "the bounded batch completed", "requirement_observations": focused_observations}
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
+    manager._last_session_id = "session-a"
+    manager.continue_session.return_value = json.dumps(focused)
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(payload)),
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
+    ):
+        result = run_adversarial_validation(
+            "owner/repo",
+            {"number": 3040, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}},
+            AutomationConfig(),
+            backend_manager=manager,
+        )
+
+    manager.continue_session.assert_called_once()
+    remaining = next(entry for entry in result.requirement_observations if entry.scope == "production boundary 9")
+    assert remaining.outcome == "UNINSPECTED"
+    assert remaining.targeted_verification_status == "DEFERRED"
+    assert "batch reached its observation limit" in remaining.targeted_verification_detail
+    assert remaining.targeted_verification_next_step == "Include this exact remaining question in the next eligible targeted verification batch."
+    assert not remaining.targeted_verification_dispatched
+
+
 def test_undispatched_deferral_and_changed_question_remain_eligible():
     deferred = observation("#3040/REQ-001", "obs_00000000000000000001", evidence="same source evidence")
     deferred.targeted_verification_status = "DEFERRED"
