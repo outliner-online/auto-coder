@@ -32,6 +32,20 @@ snapshots; it never substitutes a superset credential. Expiry and snapshot inval
 apply independently to each scope. Creating another provider still creates a separate
 memory cache; no process-global credential sharing or broader-credential fallback is added.
 
+Ordinary exact-head PR merges request only `contents:write` from the
+repository-bound Controller provider for the REST merge mutation. PR observation
+and delivery reconciliation retain `pull_requests:read`; required approval uses
+the distinct Reviewer App's `pull_requests:write` credential. An unavailable
+Contents write grant prevents the merge send and cannot settle the PR or linked
+Issues. This uses an existing installation grant, without changing installation
+permissions, branch protections, or historical authorization/refusal records.
+The repository-owned merge scheduler resumes normal PR processing through the
+same `_merge_pr` entry and adapter; it has no separate mutation credential path.
+Run `bash scripts/test.sh tests/test_controller_merge_permissions.py` for local
+synthetic issuer and HTTP coverage of exact repository/permission selection,
+actual adapter sends, correlated receipts, missing grants, retained forbidden
+blocks, separate approval, and read-only uncertain-delivery reconciliation.
+
 Authentication clients resolve the current process-wide request boundary at each wire
 attempt, including clients selected before the engine installs its governor. The admitting
 boundary also receives that attempt's response or failure even if configuration changes
@@ -64,8 +78,8 @@ receipts remain available for recovery with the original reply after proof succe
 adapter. Injected Issue and PR management callers use `GitHubClient.api_for`, which resolves a
 credential at every wire send (including later pages on a retained GhApi object) rather than
 copying an installation token into the process environment. The legacy singleton remains the
-startup default until the remaining CI and terminal merge senders adopt repository-scoped
-clients; Git, native reviewer-App publication, provider APIs and human-operator actions remain separate credential roles.
+startup default for consumers without an injected repository-scoped client; Git, native
+reviewer-App publication, provider APIs and human-operator actions remain separate credential roles.
 
 Controller-App PRs keep the local implementation marker and ordinary review/repair route. A
 `[bot]` suffix does not turn such a PR into a dependency update. Deployments with restrictive
