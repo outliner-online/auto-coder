@@ -2994,7 +2994,13 @@ def _get_claimed_review_thread_state(
         pending = retained.discussion_revalidation_thread_ids if retained is not None else []
         if not isinstance(pending, list) or any(not isinstance(item, str) or not item for item in pending):
             raise DecisionRetentionError("Retained discussion identities are malformed")
-        revalidate_resolved_thread_ids = tuple(sorted(set(revalidate_resolved_thread_ids).union(pending)))
+        # A definitive ordinary resolve refusal is also retained closure work.
+        # If the exact native thread later becomes resolved, keep it in the
+        # claimed closure path so the pending receipt can be settled rather
+        # than silently bypassed by the ordinary "no unresolved threads" fast
+        # path.  The closure executor still owns every identity/freshness check.
+        refused = StaleReviewThreadRegistry().resolution_refusals_for_pr(repo_name, pr_number)
+        revalidate_resolved_thread_ids = tuple(sorted(set(revalidate_resolved_thread_ids).union(pending, refused)))
     except Exception as exc:
         return ClaimedReviewThreadGateState(lookup_error=f"Retained discussion identities are unavailable: {exc}")
     gate = _get_review_thread_gate_state(github_client, repo_name, pr_number, config=config)
