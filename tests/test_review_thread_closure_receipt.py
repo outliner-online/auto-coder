@@ -1768,6 +1768,65 @@ def test_ordinary_resolve_refusal_is_retained_and_settles_from_readback(receipt_
     assert StaleReviewThreadRegistry(path=scenario.path / "rollback.json").resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
 
 
+def test_pr_processing_preserves_resolve_refusal_across_head_and_native_settlement(receipt_scenario, monkeypatch):
+    """REQ-002..004: startup recovery cannot consume an ordinary refusal."""
+    scenario = receipt_scenario
+    registry_path = scenario.path / ".auto-coder" / "stale_review_threads.json"
+    resolves, unresolves, merges = [], [], []
+    previous_request = scenario.transport.caching_request
+    deny = True
+
+    def request(client, method, url, **kwargs):
+        query = kwargs["json"]["query"]
+        if "unresolveReviewThread" in query:
+            unresolves.append(kwargs["json"]["variables"]["threadId"])
+        if "resolveReviewThread" in query and "unresolveReviewThread" not in query:
+            resolves.append(kwargs["json"]["variables"]["threadId"])
+            if deny:
+                return scenario.transport._response(
+                    url,
+                    {"data": {"resolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}]},
+                )
+        return previous_request(client, method, url, **kwargs)
+
+    monkeypatch.setattr(gh_cache, "_caching_request", request)
+    monkeypatch.setenv("HOME", str(scenario.path))
+    assert scenario.close(registry=StaleReviewThreadRegistry(registry_path)).unresolved_thread_ids == (THREAD_ID,)
+    assert resolves == [THREAD_ID]
+
+    pr = {"number": PR_NUMBER, "state": "open", "head": {"sha": NEXT_HEAD, "ref": "feature"}, "base": {"sha": BASE, "ref": "main"}}
+    scenario.transport.head = NEXT_HEAD
+    claimed = scenario.claimed()
+    scenario.transport.resolved = True
+    monkeypatch.setenv("AUTO_CODER_PR_REVIEW_THREAD_GATE", "true")
+    monkeypatch.setattr(processor, "_reject_unsafe_codex_cloud_pr", lambda *_: processor.UnsafeCodexCloudPRResult(authoritative_pr_data=pr))
+    monkeypatch.setattr(processor, "_record_pr_stage", lambda *_: None)
+    monkeypatch.setattr(processor, "_apply_review_adjudication_effects", lambda *_: (processor.PRActionList(), False))
+    monkeypatch.setattr(processor, "_merge_pr", lambda *_args, **_kwargs: merges.append(PR_NUMBER))
+    monkeypatch.setattr(
+        processor,
+        "check_github_actions_and_exit_if_in_progress",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("controlled stop after startup recovery")),
+    )
+
+    actions = processor._handle_pr_merge(scenario.client(), REPOSITORY, pr, AutomationConfig(), {})
+    assert actions == [f"Error handling PR merge for PR #{PR_NUMBER}: controlled stop after startup recovery"]
+    reopened = StaleReviewThreadRegistry(registry_path)
+    assert reopened.resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID].state == "resolution_authorization_refused"
+    assert unresolves == []
+    assert resolves == [THREAD_ID]
+    assert merges == []
+
+    # The subsequent accepted ordinary closure uses exact native readback and
+    # current-head/discussion checks to settle, without either mutation.
+    settled = scenario.close(claimed=claimed, registry=StaleReviewThreadRegistry(registry_path))
+    assert settled.resolved_thread_ids == (THREAD_ID,)
+    assert resolves == [THREAD_ID]
+    assert unresolves == []
+    assert merges == []
+    assert reopened.resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+
+
 @pytest.mark.parametrize(
     "response",
     [

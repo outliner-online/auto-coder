@@ -919,10 +919,16 @@ def _execute_durable_thread_closures(
                     errors.append(f"{thread_id}|head-verification|PR head changed while settling the confirmed resolution")
                     continue
                 try:
+                    if receipt is None or receipt.phase != "PENDING":
+                        errors.append(f"{thread_id}|receipt-reconciliation|The refused resolve has no pending receipt to settle")
+                        continue
                     if _discussion_digest(observation, author_set) != validated_discussion_digests.get(thread_id):
                         errors.append(f"{thread_id}|discussion-freshness|Discussion changed while settling the confirmed resolution")
                         continue
-                    put_receipt(github_client, observation, replace(pending_receipt, phase="RESOLVED"))
+                    # Settle the exact refused operation.  Rebinding its
+                    # PENDING receipt to a later head would violate receipt
+                    # ordering and can incorrectly manufacture a new effect.
+                    put_receipt(github_client, observation, replace(receipt, phase="RESOLVED"))
                     rollback_registry.clear(repo_name, thread_id)
                 except Exception as exc:
                     errors.append(f"{thread_id}|resolve-confirmation|Could not settle confirmed resolution: {exc}")

@@ -547,6 +547,7 @@ def _retry_pending_stale_review_thread_rollbacks(
     """
     registry = registry or StaleReviewThreadRegistry()
     refusals = registry.refusals_for_pr(repo_name, pr_number)
+    resolution_refusals = registry.resolution_refusals_for_pr(repo_name, pr_number)
     sender = _rollback_sender(author_set)
     local_pending = registry.pending_for_pr(repo_name, pr_number)
     marker_cleanup_pending = registry.marker_cleanup_pending_for_pr(repo_name, pr_number)
@@ -572,6 +573,16 @@ def _retry_pending_stale_review_thread_rollbacks(
 
     all_pending: dict[str, Optional[int]] = dict.fromkeys(local_pending, None)
     all_pending.update(github_pending)
+    protected_resolution_refusals: set[str] = set()
+    for thread_id, refusal in resolution_refusals.items():
+        # A PENDING receipt associated with an ordinary resolve refusal is not
+        # stale-rollback authority.  A head change alone must not let this
+        # earlier startup phase unresolve the external effect or overwrite the
+        # refusal before ordinary closure can perform native settlement.
+        changed_sender = bool(sender and refusal.refused_sender and sender != refusal.refused_sender)
+        if not changed_sender:
+            all_pending.pop(thread_id, None)
+            protected_resolution_refusals.add(thread_id)
     for thread_id, root_id in tuple(all_pending.items()):
         matches = [thread for thread in github_threads if thread.id == thread_id]
         if root_id is None and len(matches) == 1 and matches[0].comments:
@@ -713,7 +724,7 @@ def _retry_pending_stale_review_thread_rollbacks(
     # A resolved pending receipt can also mean that resolve succeeded but its
     # response or terminal update was lost. Recover that effect at the exact
     # current head without supplying a new independent disposition or resolve.
-    handled_thread_ids = set(all_pending) | set(marker_cleanup_pending) | set(rollback_transitions) | set(still_blocked)
+    handled_thread_ids = set(all_pending) | set(marker_cleanup_pending) | set(rollback_transitions) | set(still_blocked) | protected_resolution_refusals
     for thread in github_threads:
         if thread.id in handled_thread_ids or not thread.is_resolved or not any((comment.body or "").lstrip().startswith(CLOSURE_RECEIPT_PREFIX) for comment in thread.comments):
             continue
