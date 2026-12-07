@@ -22,6 +22,7 @@ from .canonical_pr_blocker_ledger import (
     QualifiedRequirement,
 )
 from .logger_config import get_logger
+from .ordinary_correction_references import requirement_identities
 from .reviewer_session_registry import RequirementObservation
 from .util.github_request_outcome import normalize_api_origin
 
@@ -257,6 +258,15 @@ def build_repair_handoff_bundle(
     handoff_blockers: List[BoundedBlockerHandoff] = []
     has_failed_correction = False
 
+    requirement_owners: Dict[str, set[str]] = {}
+    blocker_requirement_aliases: Dict[str, set[str]] = {}
+    for blocker in available_blockers:
+        aliases = set(requirement_identities(blocker.qualified_requirements))
+        aliases.update(item.requirement_id for item in blocker.qualified_requirements)
+        blocker_requirement_aliases[blocker.blocker_id] = aliases
+        for identity in aliases:
+            requirement_owners.setdefault(identity, set()).add(blocker.blocker_id)
+
     for b in available_blockers:
         # Resolve qualified requirement texts
         texts: List[str] = []
@@ -285,14 +295,18 @@ def build_repair_handoff_bundle(
 
         non_auth = tuple(contexts.get(b.blocker_id, ()))
 
-        # Observation progress is useful only through the exact concern identity
-        # already owned by this blocker.  A shared requirement ID or similar
-        # prose is deliberately insufficient to narrow correction authority.
-        qualified_ids = {item.requirement_id for item in b.qualified_requirements}
+        # Ordinary observations intentionally have their own stable obs_* IDs;
+        # canonical blockers retain the finding identity that admitted them.
+        # Associate the two only when the current handoff has one canonical
+        # owner for the observation's qualified requirement.  This preserves
+        # the blocker as authority without pretending the two identities are
+        # interchangeable or joining on prose.
+        requirement_aliases = blocker_requirement_aliases[b.blocker_id]
+        relevant_observations = [observation for observation in requirement_observations if observation.requirement_id in requirement_aliases]
         current_observations = [
             observation
-            for observation in requirement_observations
-            if observation.observation_id in b.concern_ids and observation.requirement_id in qualified_ids and observation.assessment_head_sha == reviewed_head_sha and (not requirement_manifest_revision or observation.assessment_requirement_manifest_identity == requirement_manifest_revision)
+            for observation in relevant_observations
+            if requirement_owners.get(observation.requirement_id) == {b.blocker_id} and observation.assessment_head_sha == reviewed_head_sha and (not requirement_manifest_revision or observation.assessment_requirement_manifest_identity == requirement_manifest_revision)
         ]
         by_concern: Dict[str, List[RequirementObservation]] = {}
         for observation in current_observations:
@@ -300,8 +314,7 @@ def build_repair_handoff_bundle(
         outstanding: List[ConcernHandoff] = []
         addressed: List[ConcernHandoff] = []
         uncertain: List[str] = []
-        for concern_id in b.concern_ids:
-            observations = by_concern.get(concern_id, [])
+        for concern_id, observations in by_concern.items():
             outcomes = {item.outcome for item in observations}
             if outcomes == {"VIOLATED"}:
                 latest = observations[-1]
@@ -312,14 +325,15 @@ def build_repair_handoff_bundle(
             elif observations:
                 uncertain.append(concern_id)
 
-        # No matching observation-level records is the backward-compatible
-        # whole-blocker case.  Once current scoped progress exists, only its
-        # independently demonstrated violations become instructions; uncertain
-        # siblings remain open with their owner but are not guessed into work.
-        has_scoped_progress = bool(current_observations)
-        if has_scoped_progress:
-            uncertain.extend(concern_id for concern_id in b.concern_ids if concern_id not in by_concern)
-        if has_scoped_progress and not outstanding:
+        # With no observation progress for this requirement, retain the legacy
+        # whole-blocker instruction.  Once progress is supplied, a stale,
+        # ambiguous, or otherwise unmatched record makes this blocker's current
+        # subset uncertain: it must not silently fall back to the whole scope.
+        # Independently and uniquely associated blockers continue normally.
+        has_supplied_progress = bool(relevant_observations)
+        if has_supplied_progress and not current_observations:
+            uncertain.extend(item.observation_id for item in relevant_observations)
+        if has_supplied_progress and not outstanding:
             continue
         if is_unmet and outstanding:
             unmet_concerns = tuple(item.concern_id for item in outstanding)

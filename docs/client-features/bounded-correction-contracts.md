@@ -69,9 +69,11 @@ When a corrective generation fails to resolve an open blocker:
 
 ## Observation-Level Partial Progress
 
-For an admitted ordinary review on the current target, a bounded handoff joins retained
-observation evidence to a blocker only by the blocker's owned concern identity and qualified
-requirement. Demonstrated violations are rendered as the current requested corrections, while
+For an admitted ordinary review on the current target, a bounded handoff preserves the
+observation's own identity and associates it only when the selected canonical scope has one
+blocker owner for its qualified requirement. The original finding concern remains immutable
+provenance rather than being treated as an observation ID. Demonstrated violations are rendered
+as the current requested corrections, while
 independently established concerns are retained as completed context and are explicitly not
 requested again. Contradictory, stale, partial, or otherwise undecided observations do not
 silently remove an owner and do not become guessed correction instructions. If scoped evidence

@@ -11,7 +11,9 @@ Implements and validates GitHub Issue #2139 (Stage S5 of #2134):
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
@@ -24,8 +26,11 @@ from auto_coder.adversarial_validator import (
     RequirementCoverageEntry,
     SpecificationGap,
     TestOracleGap,
+    _bind_requirement_observations,
+    _observation_identity,
     assemble_adversarial_repair_prompt,
 )
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.bounded_repair_bundle import (
     BoundedBlockerHandoff,
     BundleDataAbsentError,
@@ -50,11 +55,18 @@ from auto_coder.canonical_pr_blocker_ledger import (
     EvidenceAvailability,
     QualifiedRequirement,
 )
+from auto_coder.pr_processor import (
+    CloudReviewRepairResult,
+    ReviewRepairRouteDecision,
+    ReviewRepairRouteDisposition,
+    _send_adversarial_validation_feedback_to_cloud_task,
+)
 from auto_coder.pr_repair import (
     ExistingPrRepairTarget,
     build_bounded_existing_pr_repair_prompt,
     build_existing_pr_repair_prompt,
 )
+from auto_coder.pr_review_resumption import replay_saved_nonpass_review
 from auto_coder.prompt_loader import get_prompt_template, render_prompt
 from auto_coder.reviewer_session_registry import RequirementObservation
 
@@ -124,8 +136,8 @@ def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger
 
     def observation(concern_id: str, outcome: str, evidence: str) -> RequirementObservation:
         return RequirementObservation(
-            observation_id=concern_id,
-            requirement_id="REQ-001",
+            observation_id=f"obs_{concern_id}",
+            requirement_id="#10/REQ-001",
             requirement_text="Exercise every recovery boundary.",
             scope=f"{concern_id} recovery",
             outcome=outcome,
@@ -151,8 +163,8 @@ def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger
     )
 
     handoff = bundle.blockers[0]
-    assert [item.concern_id for item in handoff.outstanding_concerns] == ["reservation", "restart"]
-    assert [item.concern_id for item in handoff.addressed_concerns] == ["publication"]
+    assert [item.concern_id for item in handoff.outstanding_concerns] == ["obs_reservation", "obs_restart"]
+    assert [item.concern_id for item in handoff.addressed_concerns] == ["obs_publication"]
     payload = render_bounded_repair_payload(bundle)
     actionable = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
     assert "reservation" in actionable and "restart" in actionable
@@ -169,8 +181,8 @@ def test_uncertain_observation_does_not_become_a_repair_instruction(tmp_ledger: 
     blocker = _admit_test_blocker(tmp_ledger, concerns=("only-verification",), head_sha="current-head")
     snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
     uncertain = RequirementObservation(
-        observation_id="only-verification",
-        requirement_id="REQ-001",
+        observation_id="obs_only_verification",
+        requirement_id="#10/REQ-001",
         scope="dashboard projection",
         outcome="UNDECIDED",
         remaining_question="Did the event reach the dashboard?",
@@ -189,6 +201,174 @@ def test_uncertain_observation_does_not_become_a_repair_instruction(tmp_ledger: 
             target_blocker_ids=(blocker.blocker_id,),
             requirement_observations=(uncertain,),
         )
+
+
+def test_stale_progress_does_not_restore_whole_blocker_fallback(tmp_ledger: CanonicalPRBlockerLedger):
+    stale_blocker = _admit_test_blocker(
+        tmp_ledger,
+        boundary="stale.py",
+        req_id="REQ-STALE",
+        concerns=("owned-finding-identity",),
+        head_sha="current-head",
+    )
+    current_blocker = _admit_test_blocker(
+        tmp_ledger,
+        boundary="current.py",
+        req_id="REQ-CURRENT",
+        concerns=("other-owned-finding",),
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    stale = RequirementObservation(
+        observation_id="obs_stale_normal_identity",
+        requirement_id="#10/REQ-STALE",
+        scope="stale concern",
+        outcome="VIOLATED",
+        evidence="Evidence belongs to an earlier reviewed head.",
+        assessment_head_sha="old-head",
+    )
+    current = RequirementObservation(
+        observation_id="obs_current_normal_identity",
+        requirement_id="#10/REQ-CURRENT",
+        scope="current concern",
+        outcome="VIOLATED",
+        evidence="Current failure remains reproducible.",
+        assessment_head_sha="current-head",
+    )
+
+    bundle = build_repair_handoff_bundle(
+        snapshot,
+        "owner/repo",
+        10,
+        "feature",
+        "main",
+        "current-head",
+        "",
+        target_blocker_ids=(stale_blocker.blocker_id, current_blocker.blocker_id),
+        requirement_observations=(stale, current),
+    )
+
+    assert [item.blocker_id for item in bundle.blockers] == [current_blocker.blocker_id]
+    payload = render_bounded_repair_payload(bundle)
+    assert "obs_current_normal_identity" in payload
+    assert "owned-finding-identity" not in payload
+
+
+def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledger: CanonicalPRBlockerLedger):
+    blocker = _admit_test_blocker(
+        tmp_ledger,
+        concerns=("admitted-finding-identity",),
+        head_sha="current-head",
+    )
+    rooted = replace(
+        blocker,
+        aliases=(BlockerAlias("github_root_comment", "123", blocker.blocker_id),),
+    )
+    snapshot = replace(
+        tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10),
+        blockers=(rooted,),
+    )
+    observations = tuple(
+        RequirementObservation(
+            observation_id=_observation_identity("#10/REQ-001", f"{name} recovery"),
+            requirement_id="#10/REQ-001",
+            requirement_text="Exercise every recovery boundary.",
+            scope=f"{name} recovery",
+            outcome=outcome,
+            evidence=evidence,
+            remaining_question=f"{name} is still missing" if outcome == "VIOLATED" else "",
+            assessment_head_sha="current-head",
+        )
+        for name, outcome, evidence in (
+            ("reservation", "VIOLATED", "reservation regression absent"),
+            ("restart", "VIOLATED", "restart regression absent"),
+            ("publication", "ESTABLISHED", "publication recovery passes"),
+        )
+    )
+    assert (
+        _bind_requirement_observations(
+            observations,
+            (IssueRequirement("#10/REQ-001", "Exercise every recovery boundary."),),
+            head_sha="current-head",
+            base_sha="base-head",
+            validation_snapshot="snapshot",
+            manifest_identity="",
+            provenance="ordinary-review",
+        )
+        is None
+    )
+    ledger = MagicMock()
+    ledger.get_snapshot.return_value = snapshot
+    delegated: List[str] = []
+
+    def delegate(*_args: Any, **kwargs: Any) -> CloudReviewRepairResult:
+        delegated.extend(kwargs["validated_feedback"])
+        return CloudReviewRepairResult(["delivered"])
+
+    github = MagicMock()
+    github.get_pr_review_threads_strict.return_value = [
+        SimpleNamespace(
+            is_resolved=False,
+            comments=[SimpleNamespace(database_id=123, body="root feedback")],
+        )
+    ]
+    pr_data = {
+        "number": 10,
+        "head": {"ref": "feature", "sha": "current-head", "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main"},
+    }
+
+    with (
+        patch("auto_coder.pr_processor.CanonicalPRBlockerLedger", return_value=ledger),
+        patch(
+            "auto_coder.pr_processor._select_review_repair_route",
+            return_value=ReviewRepairRouteDecision(ReviewRepairRouteDisposition.LOCAL_REQUIRED, "local"),
+        ),
+        patch("auto_coder.pr_processor._delegate_cloud_review_thread_repair", side_effect=delegate),
+        patch("auto_coder.pr_processor.check_pr_repair_exhaustion", return_value=None),
+    ):
+        first = _send_adversarial_validation_feedback_to_cloud_task(
+            "owner/repo",
+            pr_data,
+            "current-head",
+            "report",
+            github,
+            ("root feedback",),
+            canonical_blocker_ids=(blocker.blocker_id,),
+            requirement_observations=observations,
+        )
+
+        retained = SimpleNamespace(
+            head_sha="current-head",
+            pending_closure_source_identities=(),
+            pending_reconciliation_source_identities=(),
+            ordinary_correction=SimpleNamespace(restore=lambda: SimpleNamespace(requirement_observations=observations)),
+        )
+        ports = SimpleNamespace(
+            outstanding_records=lambda _projection: (),
+            EffectiveDecisionStore=lambda _repo: SimpleNamespace(load=lambda _pr: retained),
+            _compose_actionable_feedback=lambda *_args: (("root feedback",), (blocker.blocker_id,)),
+            _send_adversarial_validation_feedback_to_cloud_task=_send_adversarial_validation_feedback_to_cloud_task,
+            _record_handoff_state=lambda *_args: None,
+            logger=MagicMock(),
+        )
+        resumed, revalidate = replay_saved_nonpass_review(
+            ports,
+            github,
+            "owner/repo",
+            pr_data,
+            "current-head",
+            "report",
+            None,
+            AutomationConfig(),
+        )
+
+    assert first == ["delivered"]
+    assert resumed == ["delivered"] and not revalidate
+    assert len(delegated) == 2
+    assert all(observations[0].observation_id in payload and observations[1].observation_id in payload for payload in delegated)
+    assert all(observations[2].observation_id in payload and "DO NOT REQUEST AGAIN" in payload for payload in delegated)
+    assert all("admitted-finding-identity" not in payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1] for payload in delegated)
 
 
 # ---------------------------------------------------------------------------
