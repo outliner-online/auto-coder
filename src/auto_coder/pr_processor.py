@@ -1392,16 +1392,6 @@ def _resume_closure_before_admission(
     config: AutomationConfig,
 ) -> Tuple[Optional[RetainedClosureResumption], bool]:
     pr_number = int(pr_data["number"])
-    try:
-        retained = EffectiveDecisionStore(repo_name).load(pr_number)
-    except Exception as exc:
-        reason = f"retained ordinary discussion is unavailable: {exc}"
-        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
-        return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
-    # Fresh validation has no retained effect to resume. Avoid introducing
-    # resumption-only authority reads into its admission and recorder paths.
-    if retained is None:
-        return None, False
     guard = _pr_automation_decision(github_client, repo_name, pr_number)
     if not guard.allowed:
         actions.append(guard.reason)
@@ -1409,6 +1399,19 @@ def _resume_closure_before_admission(
             processing_status.outcome = PRProcessingOutcome.BLOCKED if guard.blocked else PRProcessingOutcome.DEFERRED
             processing_status.target_reason = guard.reason
         return None, True
+    try:
+        retained = EffectiveDecisionStore(repo_name).load(pr_number)
+    except Exception as exc:
+        reason = f"retained ordinary discussion is unavailable: {exc}"
+        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
+        return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
+    # Fresh validation has no retained settlement effect, but the established
+    # resumption service must still run: it owns accepted-Strong-finding repair,
+    # publication recovery, and the other pre-admission gates that are not
+    # represented by an effective-decision record.
+    if retained is None:
+        result = _saved_review_service().resume_before_admission(_saved_review_request(github_client, repo_name, pr_data, head_sha, force, actions, processing_status, config))
+        return result.retained_closure, result.stop_processing
     try:
         ordinary = retained.ordinary_correction
         if retained is not None and ordinary is not None and retained.requires_handoff:
