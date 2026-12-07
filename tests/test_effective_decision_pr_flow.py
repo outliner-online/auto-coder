@@ -1324,10 +1324,11 @@ def test_repaired_head_closes_the_finding_through_the_ordinary_producer_before_a
     assert blocker.disposition.value == "VERIFIED_CORRECTION"
 
     events = [review["event"] for review in flow.reviews]
-    assert events[-1] == "APPROVE" and "APPROVE" not in events[:-1], events  # PASS is published only after the closure was accepted
+    assert "APPROVE" not in events and events[-1] == "COMMENT", events
+    assert any("VALIDATED — THREAD RESOLUTION PENDING" in action for action in actions), actions
     assert flow.handoffs == 1  # no further corrective request was needed
     retained = flow.retained()
-    assert retained is not None and retained.status == "PASS" and retained.head_sha == h2 and retained.publication == "CONFIRMED"
+    assert retained is not None and retained.status == "PASS" and retained.head_sha == h2 and retained.publication == "PENDING"
     assert flow.merge.call_count == 0  # a verified review is not a merge: Strong completion is still a separate gate
 
 
@@ -1354,9 +1355,10 @@ def test_completed_no_change_at_the_same_head_converges_or_retains_the_same_bloc
     events = [review["event"] for review in flow.reviews]
     if outcome == "INVALID":
         assert flow_env.cycle.snapshot(flow.pr).open_findings == ()
-        assert events[-1] == "APPROVE" and "APPROVE" not in events[:-1], events
+        assert "APPROVE" not in events and events[-1] == "COMMENT", events
+        assert any("VALIDATED — THREAD RESOLUTION PENDING" in action for action in actions), actions
         retained = flow.retained()
-        assert retained is not None and retained.status == "PASS"
+        assert retained is not None and retained.status == "PASS" and retained.publication == "PENDING"
         assert flow.handoffs == 1
     else:
         assert [item.finding_id for item in flow_env.cycle.snapshot(flow.pr).open_findings] == ["finding-a"]

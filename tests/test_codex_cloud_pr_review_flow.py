@@ -317,7 +317,7 @@ def test_single_pr_merge_entry_validates_claimed_thread_without_redelegating(tmp
         worktree.return_value = _simulated_pr_review_worktree(tmp_path / "review-worktree", "head-1")
         result = _process_pr_for_merge("owner/repo", _pr_data(), config)
 
-    assert any("claimed-addressed review thread" in action for action in result.actions_taken)
+    assert any("claimed-addressed review thread" in action for action in result.actions_taken), result.actions_taken
     # A PR-level PASS without a disposition cannot complete the selected thread.
     assert result.outcome is PRProcessingOutcome.FAILED, result.actions_taken
     assert result.error == "Review-thread closure remains unfinished for 1 thread(s): PRRT_thread_1"

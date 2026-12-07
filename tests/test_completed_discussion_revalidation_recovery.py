@@ -29,6 +29,9 @@ def _completed_review_without_binding(flow_env, monkeypatch):
     operations = [item for item in json.loads(effects.storage_path.read_text())["operations"].values() if item["pr_number"] == flow.pr and item["purpose"] == "finding-thread-resolution"]
     assert len(operations) == 1 and operations[0]["status"] == "UNCERTAIN", first
     assert json.loads(operations[0]["exact_payload"])["discussion_evidence"] == []
+    retained_after_withholding = flow.retained()
+    assert retained_after_withholding.discussion_revalidation_thread_ids == [flow.thread_id], (first, retained_after_withholding)
+    assert retained_after_withholding.discussion_revalidation_preserves_authority is True
 
     flow.model_responses = [ordinary_response(flow.thread_id, status="ADDRESSED", evidence="tests/test_state.py independently evaluates the complete current root")]
     with patch("auto_coder.pr_processor._consume_pending_two_tier_publication", return_value=(False, "retained effect awaits reconciliation")):
@@ -59,6 +62,9 @@ def test_completed_discussion_review_recovers_binding_and_original_effect_once(f
     with patch("auto_coder.pr_processor._record_pr_stage") as stages:
         recovered = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True, on_review=assert_reserved_before_review)
     assert flow.model_calls == calls + 1, recovered
+    recovered_publications = flow.reviews[reviews:]
+    assert [review["event"] for review in recovered_publications].count("APPROVE") == 1
+    assert sum("Auto-Coder adversarial validation: PASS" in review["body"] for review in recovered_publications) == 1
     admissions = [call.args for call in stages.call_args_list if call.args[4].get("effect") == "saved-discussion-binding-recovery"]
     assert len(admissions) == 1
     admission = admissions[0]
@@ -134,6 +140,7 @@ def test_binding_recovery_requires_complete_current_discussion(flow_env, monkeyp
 def test_unsuccessful_binding_recovery_cannot_repeat_for_unchanged_input(flow_env, monkeypatch, result):
     flow, original_effect = _completed_review_without_binding(flow_env, monkeypatch)
     calls, handoffs = flow.model_calls, flow.handoffs
+    reviews_before = len(flow.reviews)
     raw = json.loads(ordinary_response(flow.thread_id, status="INCONCLUSIVE", evidence="The supplied execution does not establish the exact invariant"))
     if result == "omitted":
         raw["thread_dispositions"] = []
@@ -150,6 +157,9 @@ def test_unsuccessful_binding_recovery_cannot_repeat_for_unchanged_input(flow_en
     else:
         first = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
         assert flow.model_calls == calls + 1, first
+        publications = flow.reviews[reviews_before:]
+        assert [review["event"] for review in publications].count("APPROVE") == 0
+        assert not any("Auto-Coder adversarial validation: PASS" in review["body"] for review in publications)
     _reconstruct_flow_stores(flow)
     flow.model_responses = []
     reviews = len(flow.reviews)
@@ -159,6 +169,9 @@ def test_unsuccessful_binding_recovery_cannot_repeat_for_unchanged_input(flow_en
         assert len(flow.reviews) == reviews
     assert flow.handoffs == handoffs
     flow.merge.assert_not_called()
+    publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in publications].count("APPROVE") == 0
+    assert not any("Auto-Coder adversarial validation: PASS" in review["body"] for review in publications)
     assert ReviewEffectRepository(REPO).get(original_effect["operation_id"]).status == "UNCERTAIN"
 
 
