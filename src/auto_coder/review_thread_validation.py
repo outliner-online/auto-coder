@@ -574,12 +574,12 @@ def _retry_pending_stale_review_thread_rollbacks(
     all_pending: dict[str, Optional[int]] = dict.fromkeys(local_pending, None)
     all_pending.update(github_pending)
     protected_resolution_refusals: set[str] = set()
-    for thread_id, refusal in resolution_refusals.items():
+    for thread_id, resolution_refusal in resolution_refusals.items():
         # A PENDING receipt associated with an ordinary resolve refusal is not
         # stale-rollback authority.  A head change alone must not let this
         # earlier startup phase unresolve the external effect or overwrite the
         # refusal before ordinary closure can perform native settlement.
-        changed_sender = bool(sender and refusal.refused_sender and sender != refusal.refused_sender)
+        changed_sender = bool(sender and resolution_refusal.refused_sender and sender != resolution_refusal.refused_sender)
         if not changed_sender:
             all_pending.pop(thread_id, None)
             protected_resolution_refusals.add(thread_id)
