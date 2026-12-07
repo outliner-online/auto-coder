@@ -396,6 +396,7 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
         assert result.requirement_observations[0].targeted_verification_dispatched
         assert "publication recovery already passed" in result.requirement_observations[0].evidence
         assert "production pass boundary completed successfully" in result.requirement_observations[0].evidence
+        assert result.requirement_observations[0].evidence_source == "existing production execution; focused production execution"
     else:
         assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
         assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail
