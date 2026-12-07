@@ -139,7 +139,11 @@ def ordinary_response(thread_id: str, status: str = "STILL_VALID", *, result: st
     )
 
 
-def observation_progress_response(thread_id: str, owner_concern_id: str) -> str:
+def observation_progress_response(
+    thread_id: str,
+    owner_concern_id: str,
+    progress: tuple[tuple[str, str, str, str], ...] | None = None,
+) -> str:
     """Ordinary-review output with one completed and one outstanding owned concern."""
     from tests.test_adversarial_validator import _demonstrated_finding_with_anchor
 
@@ -168,18 +172,21 @@ def observation_progress_response(thread_id: str, owner_concern_id: str) -> str:
             "remaining_question": "",
         }
         for name, status, evidence, outcome in (
-            (
-                "A",
-                "ESTABLISHED",
-                "Recovery A now passes through the published repair path.",
-                "Recovery A remains passing through the published repair path.",
-            ),
-            (
-                "B",
-                "VIOLATED",
-                "Recovery B still loses the persisted state.",
-                "Recovery B preserves the persisted state after restart.",
-            ),
+            progress
+            or (
+                (
+                    "A",
+                    "ESTABLISHED",
+                    "Recovery A now passes through the published repair path.",
+                    "Recovery A remains passing through the published repair path.",
+                ),
+                (
+                    "B",
+                    "VIOLATED",
+                    "Recovery B still loses the persisted state.",
+                    "Recovery B preserves the persisted state after restart.",
+                ),
+            )
         )
     ]
     return json.dumps(payload)

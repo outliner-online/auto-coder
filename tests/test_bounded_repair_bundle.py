@@ -76,7 +76,12 @@ from auto_coder.prompt_loader import get_prompt_template, render_prompt
 from auto_coder.reviewer_session_registry import RequirementObservation
 from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 from tests.test_accepted_finding_bridge import REPO, Env, env  # noqa: F401
-from tests.test_effective_decision_pr_flow import SimulatedCrash, make_flow, observation_progress_response
+from tests.test_effective_decision_pr_flow import (
+    SimulatedCrash,
+    _repair_to,
+    make_flow,
+    observation_progress_response,
+)
 
 
 @pytest.fixture
@@ -604,7 +609,41 @@ def test_production_review_routes_and_resumes_observation_progress(
         assert "Recovery A now passes through the published repair path." in addressed
         assert "Recovery B still loses the persisted state." in requested
 
+    def delivery_count(flow: Any) -> int:
+        return len(flow.local_executions if origin == "local" else flow.provider.followups)
+
     pr_offset = 0 if origin == "local" else 10
+    all_outstanding = (
+        (
+            "A",
+            "VIOLATED",
+            "Recovery A still loses the published state.",
+            "Recovery A preserves the published state.",
+        ),
+        (
+            "B",
+            "VIOLATED",
+            "Recovery B still loses the persisted state.",
+            "Recovery B preserves the persisted state after restart.",
+        ),
+        (
+            "C",
+            "VIOLATED",
+            "Recovery C still loses the post-publication state.",
+            "Recovery C preserves state after publication.",
+        ),
+    )
+    current_progress = (
+        (
+            "A",
+            "ESTABLISHED",
+            "Recovery A now passes through the published repair path.",
+            "Recovery A remains passing through the published repair path.",
+        ),
+        all_outstanding[1],
+        all_outstanding[2],
+    )
+    first_progress = all_outstanding if origin == "local" else current_progress
     initial = make_flow(
         production_flow_env,
         monkeypatch,
@@ -616,19 +655,49 @@ def test_production_review_routes_and_resumes_observation_progress(
     initial.accept_finding()
     initial_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, initial.pr)
     initial_owner = initial_snapshot.get_open_blockers()[0].concern_ids[0]
-    initial.model_responses = [observation_progress_response(initial.thread_id, initial_owner)]
+    initial.model_responses = [
+        observation_progress_response(
+            initial.thread_id,
+            initial_owner,
+            first_progress,
+        )
+    ]
 
     initial_actions = initial.run()
 
     assert initial.model_calls == 1
-    assert initial.handoffs == 1, "\n".join(initial_actions)
-    assert_focused_payload(initial.handoff_text())
+    assert delivery_count(initial) == 1, "\n".join(initial_actions)
+    if origin == "local":
+        assert all(
+            outcome in initial.handoff_text()
+            for outcome in (
+                "Recovery A preserves the published state.",
+                "Recovery B preserves the persisted state after restart.",
+                "Recovery C preserves state after publication.",
+            )
+        )
+    else:
+        assert_focused_payload(initial.handoff_text())
     initial_retained = initial.retained()
     assert initial_retained is not None
     assert initial_retained.handoff == "DISPATCHED"
+    if origin == "local":
+        _repair_to(initial, f"{origin}-partial-observation-progress")
+        initial.model_responses = [
+            observation_progress_response(
+                initial.thread_id,
+                initial_owner,
+                current_progress,
+            )
+        ]
+        second_actions = initial.run()
+        assert initial.model_calls == 2
+        assert delivery_count(initial) == 2, "\n".join(second_actions)
+        assert_focused_payload(initial.handoff_text())
+        assert "Recovery C preserves state after publication." in initial.handoff_text()
     initial.run()
-    assert initial.model_calls == 1
-    assert initial.handoffs == 1
+    assert initial.model_calls == (2 if origin == "local" else 1)
+    assert delivery_count(initial) == (2 if origin == "local" else 1)
 
     resumed = make_flow(
         production_flow_env,
@@ -641,7 +710,13 @@ def test_production_review_routes_and_resumes_observation_progress(
     resumed.accept_finding()
     resumed_snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, resumed.pr)
     resumed_owner = resumed_snapshot.get_open_blockers()[0].concern_ids[0]
-    resumed.model_responses = [observation_progress_response(resumed.thread_id, resumed_owner)]
+    resumed.model_responses = [
+        observation_progress_response(
+            resumed.thread_id,
+            resumed_owner,
+            current_progress,
+        )
+    ]
     import auto_coder.pr_processor as processor
 
     real_dispatch = processor._dispatch_effective_correction
@@ -657,19 +732,60 @@ def test_production_review_routes_and_resumes_observation_progress(
     with pytest.raises(SimulatedCrash):
         resumed.run()
     assert resumed.model_calls == 1
-    assert resumed.handoffs == 0
+    assert delivery_count(resumed) == 0
 
     resumed.run()
 
     assert resumed.model_calls == 1
-    assert resumed.handoffs == 1
+    assert delivery_count(resumed) == 1
     assert_focused_payload(resumed.handoff_text())
     resumed_retained = resumed.retained()
     assert resumed_retained is not None
     assert resumed_retained.handoff == "DISPATCHED"
     resumed.run()
     assert resumed.model_calls == 1
-    assert resumed.handoffs == 1
+    assert delivery_count(resumed) == 1
+
+
+def test_production_review_with_only_verified_observation_dispatches_no_repair(
+    production_flow_env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-005: verification-only progress cannot manufacture a corrective task."""
+    flow = make_flow(
+        production_flow_env,
+        monkeypatch,
+        8140,
+        "local",
+        saved_status=None,
+        auto_status=True,
+    )
+    flow.accept_finding()
+    snapshot = production_flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    owner = snapshot.get_open_blockers()[0].concern_ids[0]
+    flow.model_responses = [
+        observation_progress_response(
+            flow.thread_id,
+            owner,
+            (
+                (
+                    "A",
+                    "ESTABLISHED",
+                    "Recovery A now passes through the published repair path.",
+                    "Recovery A remains passing through the published repair path.",
+                ),
+            ),
+        )
+    ]
+
+    actions = flow.run()
+
+    assert flow.model_calls == 1
+    assert flow.local_executions == []
+    assert any("No currently demonstrated actionable concerns are available for repair" in action for action in actions)
+    retained = flow.retained()
+    assert retained is not None
+    assert retained.status != "PASS"
 
 
 # ---------------------------------------------------------------------------
