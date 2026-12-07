@@ -11,7 +11,7 @@ from auto_coder.specification_repository import ResolvedRepositoryIdentity, Reso
 from auto_coder.workflow_pr_binding import WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
-def binding(binding_id: str = "spec-17", *, purpose: str = "specification") -> WorkflowPrBinding:
+def binding(binding_id: str = "spec-17", *, purpose: str = "specification", pr_number: int = 17) -> WorkflowPrBinding:
     return WorkflowPrBinding(
         binding_id=binding_id,
         repository="owner/spec",
@@ -22,7 +22,7 @@ def binding(binding_id: str = "spec-17", *, purpose: str = "specification") -> W
         members=(3048,),
         publication_attempt="attempt-0",
         state="confirmed",
-        pr_number=17,
+        pr_number=pr_number,
         successor_of=None,
         revision=2,
         implementation_repository="owner/app",
@@ -37,18 +37,20 @@ class Github:
         self.state = "open"
         self.merged = False
         self.fail = False
+        self.fail_numbers: set[int] = set()
+        self.head_refs = {17: "work-spec-17"}
         self.change_head_during_reviews = False
         self.reads: list[tuple[str, int]] = []
 
     def get_pull_request_metadata_strict(self, repository, number):
         self.reads.append((repository, number))
-        if self.fail:
+        if self.fail or number in self.fail_numbers:
             raise RuntimeError("transport unavailable")
         return {
             "number": number,
             "state": self.state,
             "merged": self.merged,
-            "head": {"sha": self.head, "ref": "work-spec-17", "repo": {"full_name": repository}},
+            "head": {"sha": self.head, "ref": self.head_refs.get(number, f"work-spec-{number}"), "repo": {"full_name": repository}},
             "base": {"ref": "planning", "repo": {"full_name": repository}},
         }
 
@@ -283,6 +285,57 @@ def test_withdrawn_consumed_offer_is_requeued_after_role_inbox_recovers(tmp_path
 
     recovered = asyncio.run(refresh_and_receive_outstanding())
     assert recovered.head_sha == "a" * 40
+
+
+def test_partial_refresh_requeues_consumed_binding_without_disturbing_other_role(tmp_path, monkeypatch):
+    github = Github()
+    github.head_refs[18] = "work-cleanup-18"
+    engine = AutomationEngine(github)
+    bindings = (
+        binding(),
+        binding("cleanup-18", purpose="cancellation_cleanup", pr_number=18),
+    )
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter(bindings))
+    observation_path(monkeypatch, tmp_path)
+    handoff_path = role_handoff_path(monkeypatch, tmp_path)
+
+    async def reconcile_and_receive_initial():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    initial = asyncio.run(reconcile_and_receive_initial())
+    assert initial.binding_id == "spec-17"
+
+    # Only the specification binding becomes unavailable. Its consumed but
+    # unacknowledged occurrence is withdrawn, while the cleanup lane remains
+    # current and queued from the same authoritative reconciliation passes.
+    github.fail_numbers = {17}
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert engine.current_planning_pr_observations("owner/app", "specification") == ()
+    assert [item.binding_id for item in engine.current_planning_pr_observations("owner/app", "cancellation_cleanup")] == ["cleanup-18"]
+
+    async def withdrawn_delivery_is_not_available():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.next_planning_pr_observation("specification"), 0.05)
+
+    asyncio.run(withdrawn_delivery_is_not_available())
+
+    github.fail_numbers.clear()
+
+    async def reconcile_and_receive_recovered():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    recovered = asyncio.run(reconcile_and_receive_recovered())
+    durable = PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")
+    assert recovered == initial == durable[0]
+    assert engine.acknowledge_planning_pr_observation(recovered) is True
+
+    async def receive_unaffected_cleanup():
+        return await engine.next_planning_pr_observation("cancellation_cleanup")
+
+    cleanup = asyncio.run(receive_unaffected_cleanup())
+    assert cleanup.binding_id == "cleanup-18"
 
 
 def test_acknowledgement_is_revision_fenced(tmp_path):

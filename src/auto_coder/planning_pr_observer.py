@@ -185,7 +185,7 @@ class PlanningPrRoleConsumer:
         current_identities = {(item.role, item.binding_id) for item in pending}
         for identity in tuple(self._current):
             if identity not in current_identities:
-                del self._current[identity]
+                self._withdraw_identity(identity)
         for observation in pending:
             identity = (observation.role, observation.binding_id)
             self._current[identity] = observation
@@ -193,6 +193,26 @@ class PlanningPrRoleConsumer:
             if offered not in self._offered:
                 self._offered.add(offered)
                 self._queues[observation.role].put_nowait(observation)
+
+    def _withdraw_identity(self, identity: tuple[str, str]) -> None:
+        """Withdraw one unavailable binding without disturbing other role work."""
+        role, binding_id = identity
+        self._current.pop(identity, None)
+        queue = self._queues[role]
+        retained: list[PlanningPrObservation] = []
+        while not queue.empty():
+            observation = queue.get_nowait()
+            if observation.binding_id == binding_id:
+                self._offered.discard((observation.binding_id, observation.delivery_id))
+            else:
+                retained.append(observation)
+        for observation in retained:
+            queue.put_nowait(observation)
+
+        # The role stage may already have consumed this occurrence without
+        # acknowledging it, leaving no queue entry to remove. Clear that offer
+        # too so the durable occurrence is queued again after a successful read.
+        self._offered = {offered for offered in self._offered if offered[0] != binding_id}
 
     def _withdraw_offers(self) -> None:
         self._current.clear()

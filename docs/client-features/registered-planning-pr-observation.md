@@ -30,6 +30,10 @@ merge, or publication. A successful later pass or restart refreshes the
 registered identity from GitHub before delivery. Queued offers are compared by
 both revision and delivery identity, so a superseded identical-content
 occurrence is never returned as current work.
+When one binding is unavailable during a partial refresh, only that binding's
+offer is withdrawn. Its durable occurrence is offered again after a successful
+refresh, including when the role stage consumed but did not acknowledge the
+earlier offer; other current role work remains queued.
 
 This observer is not a second controller. It never lists planning-repository
 work, creates candidates, dispatches implementation, or consumes an
