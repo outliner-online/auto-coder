@@ -550,6 +550,59 @@ def test_unresolved_thread_reuses_semantic_pass_until_authoritative_resolution(f
     assert [review["event"] for review in final_publications].count("APPROVE") == 1
     assert sum(f"auto-coder-adversarial-validation:v11:{flow.head}" in review["body"] for review in final_publications) == 1
     assert flow.merge.call_count == 1
+    assert flow.retained().publication == "CONFIRMED", flow.retained()
+
+    flow.auto_status = True
+    _reconstruct_flow_stores(flow)
+    repeated_final = flow.run(closure=ClosureScript(status="FIXED"))
+    assert flow.model_calls == calls_before + 1, repeated_final
+    repeated_publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in repeated_publications].count("APPROVE") == 1, repeated_final
+    assert sum(f"auto-coder-adversarial-validation:v11:{flow.head}" in review["body"] for review in repeated_publications) == 1
+
+
+def test_pending_semantic_pass_reassesses_changed_discussion_after_restart(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    flow = _repaired_flow(flow_env, monkeypatch, 7312, resolve_on_approve=False)
+    flow.production_thread_collection = True
+    reviews_before = len(flow.reviews)
+    flow.run(closure=ClosureScript(status="FIXED"))
+    pending_calls = flow.model_calls
+    _reconstruct_flow_stores(flow)
+
+    counterexample = "A new same-scope counterexample changes the pending settlement input."
+    flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 100, author_id=703, author_login="reviewer[bot]", body=counterexample, in_reply_to_id=flow.root_id))
+    flow.model_responses = [ordinary_response(flow.thread_id, status="STILL_VALID", evidence="The current discussion still demonstrates the original invariant violation")]
+
+    actions = flow.run(closure=ClosureScript(status="STILL_VALID"))
+
+    assert flow.model_calls == pending_calls + 1, actions
+    assert flow.merge.call_count == 0
+    publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in publications].count("APPROVE") == 0
+
+
+def test_pending_semantic_pass_does_not_settle_from_ambiguous_thread_readback(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    flow = _repaired_flow(flow_env, monkeypatch, 7313, resolve_on_approve=False)
+    reviews_before = len(flow.reviews)
+    flow.run(closure=ClosureScript(status="FIXED"))
+    pending_calls = flow.model_calls
+    _reconstruct_flow_stores(flow)
+    observed = tuple(replace(thread, comments_truncated=True) for thread in flow.threads())
+    monkeypatch.setattr(flow, "threads", lambda: observed)
+
+    actions = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+
+    snapshot = flow_env.cycle.snapshot(flow.pr)
+    assert snapshot.accepted_closure is not None and snapshot.accepted_closure.publication_status == "PENDING"
+    assert snapshot.completion is None
+    assert flow.model_calls == pending_calls, actions
+    assert flow.merge.call_count == 0
+    publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in publications].count("APPROVE") == 0
+    assert sum(f"auto-coder-adversarial-validation:v11:{flow.head}" in review["body"] for review in publications) == 0
+    assert not any("Adversarial validation passed" in action for action in actions)
 
 
 def test_authority_state_is_the_owning_cycle_not_a_helper_flag(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
