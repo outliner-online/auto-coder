@@ -8224,6 +8224,30 @@ def _coordinate_pr_review(
                         # after a later authoritative read confirms settlement.
                         return actions
 
+                    if retained_reuse is None and unfinished_closure_outcomes and val_result.is_pass:
+                        # A fresh PR-level PASS cannot be published when any
+                        # required per-thread disposition is missing, rejected,
+                        # or otherwise cannot be matched to the current PR.
+                        # Publication is irreversible; the merge-only guard
+                        # below is therefore too late for this case.  Retained
+                        # legacy closure records deliberately continue through
+                        # their established binding-recovery lifecycle.
+                        reason = f"Review-thread closure remains unfinished for {len(unfinished_closure_outcomes)} " f"thread(s): {', '.join(outcome.thread_id for outcome in unfinished_closure_outcomes)}"
+                        reported_thread_ids = {item.thread_id for item in val_result.thread_dispositions}
+                        missing_thread_ids = tuple(outcome.thread_id for outcome in unfinished_closure_outcomes if outcome.thread_id and outcome.thread_id not in reported_thread_ids)
+                        if missing_thread_ids:
+                            _invalidate_retained_discussion_authority(
+                                repo_name,
+                                pr_number,
+                                missing_thread_ids,
+                                github_client=github_client,
+                            )
+                        if processing_status is not None:
+                            processing_status.error = reason
+                            processing_status.outcome = PRProcessingOutcome.FAILED
+                        actions.append(f"Withholding final PASS publication for PR #{pr_number}: {reason}")
+                        return actions
+
                     publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
                     if publication.policy_refusal is True:
                         # Nothing was transmitted (not a transport failure and not an

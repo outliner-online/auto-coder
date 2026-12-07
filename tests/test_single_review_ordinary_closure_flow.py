@@ -396,16 +396,25 @@ def test_unbounded_scope_requires_a_renewed_strong_audit_and_never_authorizes_me
     assert flow.merge.call_count == 0
 
 
-def test_omitted_or_open_disposition_never_authorizes_closure(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("disposition", ["omitted", "rejected"])
+def test_omitted_or_open_disposition_never_authorizes_closure(flow_env: Env, monkeypatch: pytest.MonkeyPatch, disposition: str) -> None:
     flow = _repaired_flow(flow_env, monkeypatch, 7306)
     calls_before = flow.model_calls
-    script = ClosureScript(status="STILL_VALID")
+    reviews_before = len(flow.reviews)
+    response = json.loads(ordinary_response(flow.thread_id, status="INCONCLUSIVE"))
+    if disposition == "omitted":
+        response["thread_dispositions"] = []
+    flow.model_responses = [json.dumps(response)]
+    script = ClosureScript(status="FIXED")
 
     flow.run(closure=script)
 
     assert flow.model_calls == calls_before + 1 and script.closure_only_calls == []
     snapshot = flow_env.cycle.snapshot(7306)
-    assert snapshot.accepted_closure is None and [item.finding_id for item in snapshot.open_findings] == ["finding-a"]
+    assert snapshot.completion is None
+    publications = flow.reviews[reviews_before:]
+    assert [review["event"] for review in publications].count("APPROVE") == 0
+    assert not any("## Auto-Coder adversarial validation: PASS" in review["body"] for review in publications)
     assert flow.merge.call_count == 0
 
 
