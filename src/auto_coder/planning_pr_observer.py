@@ -10,7 +10,7 @@ import threading
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional, cast
 
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .workflow_pr_binding import WorkflowPrBinding
@@ -102,12 +102,22 @@ class PlanningPrObservationStore:
     @staticmethod
     def _observation(raw: dict[str, object]) -> PlanningPrObservation:
         return PlanningPrObservation(
-            **{
-                **raw,
-                "reviews": tuple(raw.get("reviews", ())),
-                "checks": tuple(raw.get("checks", ())),
-                "delivery_id": str(raw.get("delivery_id", "")),
-            }
+            binding_id=cast(str, raw["binding_id"]),
+            role=cast(str, raw["role"]),
+            implementation_repository=cast(str, raw["implementation_repository"]),
+            repository=cast(str, raw["repository"]),
+            pr_number=cast(int, raw["pr_number"]),
+            head_sha=cast(str, raw["head_sha"]),
+            head_repository=cast(str, raw["head_repository"]),
+            head_ref=cast(str, raw["head_ref"]),
+            base_repository=cast(str, raw["base_repository"]),
+            base_branch=cast(str, raw["base_branch"]),
+            state=cast(str, raw["state"]),
+            merged=cast(bool, raw["merged"]),
+            reviews=tuple(cast(Iterable[dict[str, object]], raw.get("reviews", ()))),
+            checks=tuple(cast(Iterable[dict[str, object]], raw.get("checks", ()))),
+            revision=cast(str, raw["revision"]),
+            delivery_id=cast(str, raw.get("delivery_id", "")),
         )
 
     def acknowledge(self, binding_id: str, revision: str, delivery_id: str) -> bool:
