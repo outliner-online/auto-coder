@@ -134,12 +134,16 @@ class PlanningPrRoleConsumer:
 
     def refresh(self, authoritative: tuple[PlanningPrObservation, ...]) -> None:
         """Offer only revisions authoritatively refreshed in the current pass."""
+        # Current offers are valid only for one successful authoritative pass.
+        # Withdraw them before touching the durable inbox so an unavailable
+        # inbox cannot leave an older revision exposed as current.  In
+        # particular, an empty pass needs no durable read merely to withdraw
+        # every offer.
+        self._current.clear()
+        if not authoritative:
+            return
         durable = {(item.binding_id, item.revision): item for item in self.store.pending()}
         pending = tuple(durable[(item.binding_id, item.revision)] for item in authoritative if (item.binding_id, item.revision) in durable)
-        current_identities = {(item.role, item.binding_id): item.revision for item in pending}
-        for identity in tuple(self._current):
-            if identity not in current_identities:
-                del self._current[identity]
         for observation in pending:
             identity = (observation.role, observation.binding_id)
             self._current[identity] = observation

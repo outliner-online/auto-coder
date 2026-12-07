@@ -197,6 +197,51 @@ def test_failed_binding_enumeration_withdraws_stale_role_offer_until_current_ref
     assert current.head_sha == "b" * 40
 
 
+def test_unavailable_role_inbox_withdraws_stale_offer_until_current_handoff(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    observation_path(monkeypatch, tmp_path)
+    handoff_path = role_handoff_path(monkeypatch, tmp_path)
+
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert [item.head_sha for item in engine.current_planning_pr_observations("owner/app", "specification")] == ["a" * 40]
+
+    unavailable = False
+    original_read = PlanningPrRoleHandoffStore._read
+
+    def read_or_fail(store):
+        if unavailable:
+            raise OSError("role inbox unavailable")
+        return original_read(store)
+
+    monkeypatch.setattr(PlanningPrRoleHandoffStore, "_read", read_or_fail)
+    github.head = "b" * 40
+    unavailable = True
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+
+    # The failed B handoff cannot make A current. Both production accessors
+    # withhold A even though it remains durable and unacknowledged.
+    assert engine.current_planning_pr_observations("owner/app", "specification") == ()
+
+    async def stale_delivery_is_not_available():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.next_planning_pr_observation("specification"), 0.05)
+
+    asyncio.run(stale_delivery_is_not_available())
+
+    unavailable = False
+    assert [item.head_sha for item in PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")] == ["a" * 40]
+
+    async def refresh_and_receive_current():
+        await engine._reconcile_registered_planning_prs("owner/app")
+        return await engine.next_planning_pr_observation("specification")
+
+    current = asyncio.run(refresh_and_receive_current())
+    assert current.head_sha == "b" * 40
+    assert [item.head_sha for item in PlanningPrRoleHandoffStore("owner/app", handoff_path).pending_for_role("specification")] == ["b" * 40]
+
+
 def test_acknowledgement_is_revision_fenced(tmp_path):
     from auto_coder.planning_pr_observer import PlanningPrObserver
 

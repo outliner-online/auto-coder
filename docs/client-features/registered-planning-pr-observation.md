@@ -21,7 +21,9 @@ work separately, and wakes the matching role lane for every new revision. A role
 stage acknowledges the exact revision it accepted; superseded offers are
 discarded against the consumer's durable current revision. A failed refresh
 or binding-ledger enumeration leaves the prior snapshot pending for retry but
-withdraws it from current role delivery; it does not imply pass, closure,
+withdraws it from current role delivery. An unavailable role inbox likewise
+withdraws current offers without requiring a read merely to do so; it does not
+acknowledge or delete durable work. Unavailability never implies pass, closure,
 merge, or publication. A successful later pass or restart refreshes the
 registered identity from GitHub before delivery.
 
