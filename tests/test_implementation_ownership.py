@@ -467,7 +467,7 @@ def test_explicit_issue_acquires_and_dispatches_real_local_job(tmp_path, monkeyp
 
     created_prs = []
 
-    def create_pr(_repo, _issue, _work_branch, base_branch, _summary, *_args):
+    def create_pr(_repo, _issue, _work_branch, base_branch, _summary, *_args, **_kwargs):
         created_prs.append(base_branch)
         return {"number": 101}
 

@@ -293,8 +293,8 @@ class TestNonDifficultCloudIssueRouting:
         assert accepted.upstream_attempt == "4"
         assert accepted.backend_name == "local-team"
         assert (accepted.specification_repository, accepted.specification_branch) == (
-            "owner/spec",
-            "planning",
+            "owner/specifications",
+            "main",
         )
         assert contract in accepted.invocation_input
         assert parent in accepted.invocation_input
