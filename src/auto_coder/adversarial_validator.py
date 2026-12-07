@@ -5671,20 +5671,22 @@ def run_adversarial_validation(
         observations_prebound = True
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
         observation_session_id = getattr(backend_manager, "_last_session_id", None)
-        observation_retained_local = bool(isinstance(observation_session_id, str) and observation_session_id and used_type.lower() not in CLOUD_BACKEND_TYPES and backend_manager.has_retained_local_session(observation_session_id))
-        observation_session_available = bool(isinstance(observation_session_id, str) and observation_session_id and (used_type.lower() in CLOUD_BACKEND_TYPES or observation_retained_local))
-        if selected_observations and not observation_session_available:
-            for entry in selected_observations:
-                entry.targeted_verification_status = "DEFERRED"
-                entry.targeted_verification_detail = "The admitted reviewer session is unavailable for bounded continuation."
-                entry.targeted_verification_next_step = "Continue the exact remaining question when the admitted reviewer session is available."
-            selected_observations = []
+        observation_retained_local = False
         if selected_observations and result.result != "PASS":
             for entry in selected_observations:
                 entry.targeted_verification_status = "DEFERRED"
                 entry.targeted_verification_detail = "The ordinary review already has a non-passing decision; focused work did not delay its existing disposition."
                 entry.targeted_verification_next_step = "Continue the exact remaining question during an eligible later verification continuation."
             selected_observations = []
+        if selected_observations:
+            observation_retained_local = bool(isinstance(observation_session_id, str) and observation_session_id and used_type.lower() not in CLOUD_BACKEND_TYPES and backend_manager.has_retained_local_session(observation_session_id))
+            observation_session_available = bool(isinstance(observation_session_id, str) and observation_session_id and (used_type.lower() in CLOUD_BACKEND_TYPES or observation_retained_local))
+            if not observation_session_available:
+                for entry in selected_observations:
+                    entry.targeted_verification_status = "DEFERRED"
+                    entry.targeted_verification_detail = "The admitted reviewer session is unavailable for bounded continuation."
+                    entry.targeted_verification_next_step = "Continue the exact remaining question when the admitted reviewer session is available."
+                selected_observations = []
         if selected_observations and not verification_terminal and not result.is_exhausted:
             observation_prompt = render_prompt(
                 "pr.adversarial_validation_observation_completion",
