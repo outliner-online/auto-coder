@@ -56,6 +56,7 @@ from auto_coder.pr_repair import (
     build_existing_pr_repair_prompt,
 )
 from auto_coder.prompt_loader import get_prompt_template, render_prompt
+from auto_coder.reviewer_session_registry import RequirementObservation
 
 
 @pytest.fixture
@@ -110,6 +111,84 @@ def _admit_test_blocker(
         if b.blocker_id == blocker_id:
             return b
     return snap.blockers[-1]
+
+
+def test_compound_handoff_requests_only_current_demonstrated_concerns(tmp_ledger: CanonicalPRBlockerLedger):
+    blocker = _admit_test_blocker(
+        tmp_ledger,
+        concerns=("reservation", "restart", "publication"),
+        required_outcome="Add the missing production-boundary regression",
+        head_sha="current-head",
+    )
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+
+    def observation(concern_id: str, outcome: str, evidence: str) -> RequirementObservation:
+        return RequirementObservation(
+            observation_id=concern_id,
+            requirement_id="REQ-001",
+            requirement_text="Exercise every recovery boundary.",
+            scope=f"{concern_id} recovery",
+            outcome=outcome,
+            evidence=evidence,
+            remaining_question=f"The {concern_id} regression is still missing.",
+            assessment_head_sha="current-head",
+        )
+
+    bundle = build_repair_handoff_bundle(
+        snapshot,
+        "owner/repo",
+        10,
+        "feature",
+        "main",
+        "current-head",
+        "",
+        target_blocker_ids=(blocker.blocker_id,),
+        requirement_observations=(
+            observation("reservation", "VIOLATED", "No reservation/offer test exists."),
+            observation("restart", "VIOLATED", "No restart recovery test exists."),
+            observation("publication", "ESTABLISHED", "The production publication recovery test passes."),
+        ),
+    )
+
+    handoff = bundle.blockers[0]
+    assert [item.concern_id for item in handoff.outstanding_concerns] == ["reservation", "restart"]
+    assert [item.concern_id for item in handoff.addressed_concerns] == ["publication"]
+    payload = render_bounded_repair_payload(bundle)
+    actionable = payload.split("**CURRENT OUTSTANDING CORRECTIONS:**", 1)[1].split("**INDEPENDENTLY ADDRESSED", 1)[0]
+    assert "reservation" in actionable and "restart" in actionable
+    assert "publication" not in actionable
+    assert "DO NOT REQUEST AGAIN" in payload
+
+    tmp_ledger.record_repair_bundle(bundle, payload)
+    restored = tmp_ledger.get_repair_bundle(bundle.bundle_id)
+    assert restored is not None
+    assert restored.blockers[0].outstanding_concerns == handoff.outstanding_concerns
+
+
+def test_uncertain_observation_does_not_become_a_repair_instruction(tmp_ledger: CanonicalPRBlockerLedger):
+    blocker = _admit_test_blocker(tmp_ledger, concerns=("only-verification",), head_sha="current-head")
+    snapshot = tmp_ledger.get_snapshot("https://api.github.com", "owner/repo", 10)
+    uncertain = RequirementObservation(
+        observation_id="only-verification",
+        requirement_id="REQ-001",
+        scope="dashboard projection",
+        outcome="UNDECIDED",
+        remaining_question="Did the event reach the dashboard?",
+        assessment_head_sha="current-head",
+    )
+
+    with pytest.raises(BundleDataAbsentError, match="No currently demonstrated actionable concerns"):
+        build_repair_handoff_bundle(
+            snapshot,
+            "owner/repo",
+            10,
+            "feature",
+            "main",
+            "current-head",
+            "",
+            target_blocker_ids=(blocker.blocker_id,),
+            requirement_observations=(uncertain,),
+        )
 
 
 # ---------------------------------------------------------------------------

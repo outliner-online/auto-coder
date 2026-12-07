@@ -546,7 +546,9 @@ def replay_saved_nonpass_review(ports, github_client: Any, repo_name: str, pr_da
                 bodies = attached
             else:
                 return ([f"Saved non-passing review for PR #{pr_number} has no actionable unresolved feedback to deliver; revalidating the current head"], True)
-    result = ports._send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, head_sha, report, github_client, bodies, config=config, canonical_blocker_ids=blocker_ids)
+    ordinary = retained.ordinary_correction.restore() if retained is not None and retained.ordinary_correction is not None else None
+    observations = ordinary.requirement_observations if ordinary is not None else ()
+    result = ports._send_adversarial_validation_feedback_to_cloud_task(repo_name, pr_data, head_sha, report, github_client, bodies, config=config, canonical_blocker_ids=blocker_ids, requirement_observations=observations)
     ports._record_handoff_state(repo_name, pr_data, github_client, result)
     if projection is not None and records and (getattr(result, "local_phase", "") == "completed_no_change") and ports._closure_review_due(repo_name, pr_number, head_sha, projection, "local:completed_no_change"):
         return ([*result, f"A supported no-change completion was reported for PR #{pr_number}; independently reassessing the accepted finding"], True)

@@ -6,6 +6,12 @@ does not add a dashboard event or change the existing
 ordinary review across provider-session changes; requirement coverage, findings,
 effective verdicts, and merge events remain the observable authorities. Focused
 codec/store coverage lives in `tests/test_requirement_observation_progress.py`.
+When that evidence narrows a bounded repair, the existing
+`pr.repair-delegation` outcome remains authoritative: only currently demonstrated
+owned concerns enter the payload, and verification-only or uncertain progress
+produces no confirmed dispatch. This changes neither the event schema nor the
+dashboard renderer; focused payload/store coverage lives in
+`tests/test_bounded_repair_bundle.py`.
 
 Mixed ordinary reviews can bind their resolved-root repair to a completed exact
 publisher receipt without changing publication or rendering. The existing

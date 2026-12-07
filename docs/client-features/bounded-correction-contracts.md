@@ -67,6 +67,17 @@ When a corrective generation fails to resolve an open blocker:
 - **Identity & Oracle Preservation:** Retains the exact same blocker identity, scope, and
   production-boundary oracle rather than inventing a new obligation or shifting goalposts.
 
+## Observation-Level Partial Progress
+
+For an admitted ordinary review on the current target, a bounded handoff joins retained
+observation evidence to a blocker only by the blocker's owned concern identity and qualified
+requirement. Demonstrated violations are rendered as the current requested corrections, while
+independently established concerns are retained as completed context and are explicitly not
+requested again. Contradictory, stale, partial, or otherwise undecided observations do not
+silently remove an owner and do not become guessed correction instructions. If scoped evidence
+leaves only verification work, the controller sends no new repair task; the existing blocker and
+merge gates remain unchanged.
+
 ## Incremental Rereview & Coverage Carry-Forward
 
 - **Initial Full Assessment:** Initial validation assesses every explicit requirement in the

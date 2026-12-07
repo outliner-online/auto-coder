@@ -22,6 +22,7 @@ from .canonical_pr_blocker_ledger import (
     QualifiedRequirement,
 )
 from .logger_config import get_logger
+from .reviewer_session_registry import RequirementObservation
 from .util.github_request_outcome import normalize_api_origin
 
 logger = get_logger(__name__)
@@ -88,6 +89,20 @@ class BoundedBlockerHandoff:
     unmet_reasons: tuple[str, ...] = ()
     unmet_concern_ids: tuple[str, ...] = ()
     non_authoritative_context: tuple[str, ...] = ()
+    outstanding_concerns: tuple["ConcernHandoff", ...] = ()
+    addressed_concerns: tuple["ConcernHandoff", ...] = ()
+    uncertain_concern_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConcernHandoff:
+    """Current accepted evidence for one concern owned by a blocker."""
+
+    concern_id: str = ""
+    requirement_id: str = ""
+    observable_state: str = ""
+    evidence: str = ""
+    expected_outcome: str = ""
 
 
 @dataclass(frozen=True)
@@ -155,6 +170,9 @@ def compute_bundle_id(
                 "requirement_manifest_revision": b.requirement_manifest_revision,
                 "is_unmet_prior_correction": b.is_unmet_prior_correction,
                 "unmet_concern_ids": list(b.unmet_concern_ids),
+                "outstanding_concerns": [asdict(concern) for concern in b.outstanding_concerns],
+                "addressed_concerns": [asdict(concern) for concern in b.addressed_concerns],
+                "uncertain_concern_ids": list(b.uncertain_concern_ids),
             }
         )
 
@@ -198,6 +216,7 @@ def build_repair_handoff_bundle(
     failed_corrections: Optional[Dict[str, Tuple[Sequence[str], Sequence[str]]]] = None,
     non_authoritative_contexts: Optional[Dict[str, Sequence[str]]] = None,
     supersedes_bundle_id: Optional[str] = None,
+    requirement_observations: Sequence[RequirementObservation] = (),
 ) -> RepairHandoffBundle:
     """Build an immutable repair handoff bundle from the canonical blocker snapshot.
 
@@ -266,6 +285,45 @@ def build_repair_handoff_bundle(
 
         non_auth = tuple(contexts.get(b.blocker_id, ()))
 
+        # Observation progress is useful only through the exact concern identity
+        # already owned by this blocker.  A shared requirement ID or similar
+        # prose is deliberately insufficient to narrow correction authority.
+        qualified_ids = {item.requirement_id for item in b.qualified_requirements}
+        current_observations = [
+            observation
+            for observation in requirement_observations
+            if observation.observation_id in b.concern_ids and observation.requirement_id in qualified_ids and observation.assessment_head_sha == reviewed_head_sha and (not requirement_manifest_revision or observation.assessment_requirement_manifest_identity == requirement_manifest_revision)
+        ]
+        by_concern: Dict[str, List[RequirementObservation]] = {}
+        for observation in current_observations:
+            by_concern.setdefault(observation.observation_id, []).append(observation)
+        outstanding: List[ConcernHandoff] = []
+        addressed: List[ConcernHandoff] = []
+        uncertain: List[str] = []
+        for concern_id in b.concern_ids:
+            observations = by_concern.get(concern_id, [])
+            outcomes = {item.outcome for item in observations}
+            if outcomes == {"VIOLATED"}:
+                latest = observations[-1]
+                outstanding.append(ConcernHandoff(concern_id, latest.requirement_id, latest.remaining_question or latest.scope, latest.evidence, b.required_correction_outcome))
+            elif outcomes == {"ESTABLISHED"}:
+                latest = observations[-1]
+                addressed.append(ConcernHandoff(concern_id, latest.requirement_id, latest.scope, latest.evidence, b.required_correction_outcome))
+            elif observations:
+                uncertain.append(concern_id)
+
+        # No matching observation-level records is the backward-compatible
+        # whole-blocker case.  Once current scoped progress exists, only its
+        # independently demonstrated violations become instructions; uncertain
+        # siblings remain open with their owner but are not guessed into work.
+        has_scoped_progress = bool(current_observations)
+        if has_scoped_progress:
+            uncertain.extend(concern_id for concern_id in b.concern_ids if concern_id not in by_concern)
+        if has_scoped_progress and not outstanding:
+            continue
+        if is_unmet and outstanding:
+            unmet_concerns = tuple(item.concern_id for item in outstanding)
+
         # Get latest transition evidence if available
         current_ev = ""
         ev_avail = "KNOWN"
@@ -292,8 +350,14 @@ def build_repair_handoff_bundle(
             unmet_reasons=unmet_reasons,
             unmet_concern_ids=unmet_concerns,
             non_authoritative_context=non_auth,
+            outstanding_concerns=tuple(outstanding),
+            addressed_concerns=tuple(addressed),
+            uncertain_concern_ids=tuple(uncertain),
         )
         handoff_blockers.append(handoff)
+
+    if not handoff_blockers:
+        raise BundleDataAbsentError("No currently demonstrated actionable concerns are available for repair")
 
     bundle_id = compute_bundle_id(
         api_origin=normalized_origin,
@@ -474,6 +538,19 @@ def render_bounded_repair_payload(bundle: RepairHandoffBundle) -> str:
         b_lines.append(f"- **Owned Concern IDs:** {', '.join(f'`{cid}`' for cid in b.owned_concern_ids)}")
         b_lines.append(f"- **Required Corrective Outcome:** {b.required_corrective_outcome}")
         b_lines.append(f"- **Production-Boundary Oracle Info:** {b.production_boundary_oracle}")
+
+        if b.outstanding_concerns:
+            b_lines.append("\n**CURRENT OUTSTANDING CORRECTIONS:**")
+            for concern in b.outstanding_concerns:
+                b_lines.append(f"- `{concern.concern_id}` / `{concern.requirement_id}`: {concern.observable_state}")
+                b_lines.append(f"  - Evidence / counterexample: {concern.evidence}")
+                b_lines.append(f"  - Expected correction outcome: {concern.expected_outcome}")
+        if b.addressed_concerns:
+            b_lines.append("\n**INDEPENDENTLY ADDRESSED (CONTEXT ONLY — DO NOT REQUEST AGAIN):**")
+            for concern in b.addressed_concerns:
+                b_lines.append(f"- `{concern.concern_id}`: {concern.observable_state} Evidence: {concern.evidence}")
+        if b.uncertain_concern_ids:
+            b_lines.append("\n**UNRESOLVED OBSERVATION (NOT A CORRECTION INSTRUCTION):** " + ", ".join(f"`{item}`" for item in b.uncertain_concern_ids))
 
         if b.is_unmet_prior_correction:
             b_lines.append("\n**UNMET PRIOR CORRECTION DETAILS (REQ-004):**")
