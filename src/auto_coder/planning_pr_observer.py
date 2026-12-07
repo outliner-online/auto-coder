@@ -58,16 +58,12 @@ class PlanningPrObservationStore:
             assert isinstance(observations, dict)
             assert isinstance(acknowledgements, dict)
             if acknowledgements.get(observation.binding_id) == observation.revision:
-                # The authoritative PR can return to an already-consumed
-                # revision (for example after a force-push).  That revision
-                # still supersedes any different snapshot which was pending
-                # in the meantime.  Suppress duplicate role work for the
-                # acknowledged revision, but never leave the stale snapshot
-                # visible to a consumer or a restarted controller.
-                if observation.binding_id in observations:
-                    del observations[observation.binding_id]
-                    self._write(value)
                 return False
+            # An acknowledgement fences only an uninterrupted occurrence of
+            # that revision. Once another authoritative revision is observed,
+            # a later return is a new state transition which must be offered
+            # for reevaluation rather than mistaken for duplicate delivery.
+            acknowledgements.pop(observation.binding_id, None)
             observations[observation.binding_id] = asdict(observation)
             self._write(value)
             return True

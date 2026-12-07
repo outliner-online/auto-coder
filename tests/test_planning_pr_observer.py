@@ -1,8 +1,10 @@
 import asyncio
 
+from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.planning_pr_observer import PlanningPrObservationStore
-from auto_coder.workflow_pr_binding import WorkflowPrBinding
+from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore
+from auto_coder.workflow_pr_binding import WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
 def binding(binding_id: str = "spec-17", *, purpose: str = "specification") -> WorkflowPrBinding:
@@ -137,13 +139,19 @@ def test_reconciliation_return_to_acknowledged_revision_discards_newer_stale_pen
     store = PlanningPrObservationStore("owner/app", path)
     assert [snapshot.head_sha for snapshot in store.pending()] == ["b" * 40]
 
-    # GitHub authoritatively returns to A. A must not authorize duplicate role
-    # work, while the now-obsolete pending B must not survive or reappear after
-    # the durable store is reopened as it would be on controller restart.
+    # GitHub authoritatively returns to A. The intervening B makes this a new
+    # transition requiring reevaluation, while obsolete B must not survive.
     github.head = "a" * 40
     asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
-    assert deliveries == ["a" * 40, "b" * 40]
-    assert PlanningPrObservationStore("owner/app", path).pending() == ()
+    assert deliveries == ["a" * 40, "b" * 40, "a" * 40]
+    reopened = PlanningPrObservationStore("owner/app", path)
+    assert [snapshot.head_sha for snapshot in reopened.pending()] == ["a" * 40]
+
+    # Repeating current A is at-least-once redelivery of the same pending
+    # handoff, not a second revision or an independently authorized role job.
+    current_revision = reopened.pending()[0].revision
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert reopened.pending()[0].revision == current_revision
 
 
 def test_reconciliation_rejects_mixed_head_observation_then_delivers_next_stable_head(tmp_path, monkeypatch):
@@ -169,3 +177,77 @@ def test_reconciliation_rejects_mixed_head_observation_then_delivers_next_stable
     assert deliveries[0].reviews[0]["commit_id"] == "b" * 40
     assert deliveries[0].checks[0]["head_sha"] == "b" * 40
     assert PlanningPrObservationStore("owner/app", path).pending() == (deliveries[0],)
+
+
+def test_reconciliation_uses_retained_pair_after_operator_configuration_change(tmp_path, monkeypatch):
+    monkeypatch.setattr("auto_coder.specification_repository.default_binding_db_path", lambda: tmp_path / "pairs.sqlite3")
+    monkeypatch.setattr("auto_coder.workflow_pr_binding.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("auto_coder.planning_pr_observer.Path.home", lambda: tmp_path)
+
+    pair = ResolvedSpecificationPair(
+        ResolvedRepositoryIdentity("owner/app", 1, "main"),
+        ResolvedRepositoryIdentity("owner/spec", 2, "planning"),
+        "owner/spec",
+    )
+    SpecificationPairStore().bind(3048, "attempt-0", pair)
+    original_store = WorkflowPrBindingRepository("owner/spec")
+    original = original_store.reserve(
+        target_branch="planning",
+        head_repository="owner/spec",
+        head_ref="work-spec-17",
+        purpose=WorkflowPrPurpose.SPECIFICATION,
+        members=(3048,),
+        publication_attempt="attempt-0",
+        implementation_repository="owner/app",
+        specification_repository="owner/spec",
+        specification_branch="planning",
+    )
+    assert original.binding is not None
+    original_store.confirm(
+        original.binding.binding_id,
+        17,
+        repository="owner/spec",
+        target_branch="planning",
+        head_repository="owner/spec",
+        head_ref="work-spec-17",
+    )
+
+    # An unrelated confirmed role exists in the newly configured repository,
+    # but it has no retained pair and therefore has no authority in this run.
+    unrelated_store = WorkflowPrBindingRepository("owner/new-spec")
+    unrelated = unrelated_store.reserve(
+        target_branch="next",
+        head_repository="owner/new-spec",
+        head_ref="unrelated-18",
+        purpose=WorkflowPrPurpose.SPECIFICATION,
+        members=(999,),
+        publication_attempt="unrelated-attempt",
+        implementation_repository="owner/app",
+        specification_repository="owner/new-spec",
+        specification_branch="next",
+    )
+    assert unrelated.binding is not None
+    unrelated_store.confirm(
+        unrelated.binding.binding_id,
+        18,
+        repository="owner/new-spec",
+        target_branch="next",
+        head_repository="owner/new-spec",
+        head_ref="unrelated-18",
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config_path = tmp_path / ".auto-coder" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text('[repository."owner/app".specification]\nrepository = "owner/new-spec"\ntarget_branch = "next"\n', encoding="utf-8")
+    config = AutomationConfig(repo_name="owner/app")
+    assert config.SPECIFICATION_REPOSITORY == "owner/new-spec"
+
+    github = Github()
+    engine = AutomationEngine(github, config)
+    deliveries = []
+    engine.planning_pr_observation_consumer = lambda snapshot: deliveries.append(snapshot) or False
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+
+    assert github.reads == [("owner/spec", 17), ("owner/spec", 17)]
+    assert [(item.repository, item.pr_number) for item in deliveries] == [("owner/spec", 17)]
