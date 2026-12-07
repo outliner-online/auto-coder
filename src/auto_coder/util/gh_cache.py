@@ -3565,6 +3565,33 @@ class GitHubClient:
         """
         return self._get_pr_reviews(repo_name, pr_number, require_complete=require_complete)
 
+    def get_check_runs_for_ref_strict(self, repo_name: str, head_sha: str) -> List[Dict[str, Any]]:
+        """Fetch every native check run for an exact head without cache fallback."""
+        owner, repo = repo_name.split("/")
+        credential = self._credential_for(repo_name, {"checks": "read"})
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if credential.token:
+            headers["Authorization"] = f"Bearer {credential.token}"
+        result: List[Dict[str, Any]] = []
+        page = 1
+        while True:
+            response = _strict_request(
+                "GET",
+                f"https://api.github.com/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100&page={page}",
+                headers=headers,
+                follow_redirects=False,
+                timeout=30,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            entries = payload.get("check_runs") if isinstance(payload, dict) else None
+            if not isinstance(entries, list) or any(not isinstance(item, dict) or item.get("head_sha") != head_sha for item in entries):
+                raise RuntimeError("GitHub returned malformed or mismatched native check state")
+            result.extend(entries)
+            if len(entries) < 100:
+                return result
+            page += 1
+
     def _get_pr_reviews(self, repo_name: str, pr_number: int, *, require_complete: bool = False) -> List[Dict[str, Any]]:
         owner, repo = repo_name.split("/")
         if require_complete:

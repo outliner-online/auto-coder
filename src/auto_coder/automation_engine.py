@@ -136,6 +136,7 @@ from .merge_operation_state import MergeOperation
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
+from .planning_pr_observer import PlanningPrObservation, PlanningPrObservationStore, PlanningPrObserver
 from .pr_automation_guard import PRAutomationRefused
 from .pr_processor import PR_PROCESSING_STAGE, DraftPRAdmissionEvidence, DraftPRRepairAuthority, LocalPRRepairContext
 from .pr_processor import _create_pr_analysis_prompt as _engine_pr_prompt
@@ -172,6 +173,7 @@ from .sibling_dependencies import (
     parse_blocked_by_declaration,
 )
 from .specification_analyzer import IndividualRelationshipContext
+from .specification_repository import SpecificationPairStore
 from .specification_validation_lifecycle import (
     DIAGNOSTIC_EFFECT,
     READINESS_WITHDRAWAL_EFFECT,
@@ -192,6 +194,7 @@ from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, Gi
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
+from .workflow_pr_binding import WorkflowPrBindingRepository
 
 logger = get_logger(__name__)
 
@@ -1130,6 +1133,7 @@ class AutomationEngine:
         # Claiming advances the deadline before store access so a broken store
         # cannot turn the producer into a cleanup retry hot loop.
         self._next_local_job_workspace_reclamation = time.monotonic() + LOCAL_JOB_WORKSPACE_RECLAMATION_INTERVAL_SECONDS
+        self.planning_pr_observation_consumer: Optional[Callable[[PlanningPrObservation], bool]] = None
 
         # Note: Report directories are created per repository,
         # so we do not create one here (created in _save_report)
@@ -3507,6 +3511,7 @@ class AutomationEngine:
         # observation before retiring anything.
         await asyncio.to_thread(recover_obligations_at_startup, slots)
         await self._reconcile_open_github_entities(repo_name)
+        await self._reconcile_registered_planning_prs(repo_name)
         # Explicit rerun acceptance precedes its wake.  If the prior process
         # stopped in that gap, the authority journal remains the durable
         # source from which Review-only routing is reconstructed here.
@@ -3789,6 +3794,38 @@ class AutomationEngine:
                 self.startup_reconciled = True
         logger.info(f"Startup GitHub reconciliation completed for {repo_name}: " f"{len(entities.issues)} Issues and {len(entities.pull_requests)} PRs invalidated")
 
+    def _registered_planning_bindings(self, repo_name: str):
+        """Read retained pairs and exact confirmed roles, never repository listings."""
+        for pair in SpecificationPairStore().list_for_implementation(repo_name):
+            binding_store = WorkflowPrBindingRepository(pair.specification.canonical_name)
+            yield from binding_store.active_registered_planning_prs(repo_name)
+
+    async def _reconcile_registered_planning_prs(self, repo_name: str) -> None:
+        """Refresh registered planning PRs without admitting planning candidates."""
+        observer = PlanningPrObserver(
+            self.github,
+            PlanningPrObservationStore(repo_name),
+            self.planning_pr_observation_consumer,
+        )
+        try:
+            bindings = await asyncio.to_thread(lambda: tuple(self._registered_planning_bindings(repo_name)))
+        except Exception as exc:
+            logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
+            return
+        for binding in bindings:
+            try:
+                await asyncio.to_thread(observer.observe, binding)
+            except Exception as exc:
+                # The last durable snapshot remains pending.  An unavailable
+                # read is never translated into a close/pass observation.
+                logger.opt(exception=True).warning(
+                    "Could not observe registered planning PR {}#{} ({}): {}",
+                    binding.repository,
+                    binding.pr_number,
+                    binding.binding_id,
+                    exc,
+                )
+
     async def _producer_loop(self, repo_name: str) -> None:
         """Run time-based maintenance without polling GitHub for candidate work."""
         logger.info("Producer started")
@@ -3823,6 +3860,7 @@ class AutomationEngine:
                         return
 
                 heartbeat("producer:check-updates", f"iteration {iteration}")
+                await self._reconcile_registered_planning_prs(repo_name)
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
                 if self.is_draining:

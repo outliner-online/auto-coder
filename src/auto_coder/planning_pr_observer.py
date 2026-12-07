@@ -1,0 +1,158 @@
+"""Bounded observation handoff for registered specification-repository PRs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from .workflow_pr_binding import WorkflowPrBinding
+
+
+@dataclass(frozen=True)
+class PlanningPrObservation:
+    binding_id: str
+    role: str
+    implementation_repository: str
+    repository: str
+    pr_number: int
+    head_sha: str
+    head_repository: str
+    head_ref: str
+    base_repository: str
+    base_branch: str
+    state: str
+    merged: bool
+    reviews: tuple[dict[str, object], ...]
+    checks: tuple[dict[str, object], ...]
+    revision: str
+
+
+class PlanningPrObservationStore:
+    """Durably retain current observations until their role consumer acknowledges."""
+
+    def __init__(self, repository: str, path: Optional[Path] = None) -> None:
+        digest = hashlib.sha256(repository.casefold().encode()).hexdigest()
+        self.path = path or Path.home() / ".auto-coder" / "repositories" / digest / "planning_pr_observations.json"
+        self._lock = threading.Lock()
+
+    def _read(self) -> dict[str, object]:
+        if not self.path.exists():
+            return {"observations": {}, "acknowledgements": {}}
+        value = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or not isinstance(value.get("observations"), dict) or not isinstance(value.get("acknowledgements", {}), dict):
+            raise ValueError("invalid planning PR observation store")
+        value.setdefault("acknowledgements", {})
+        return value
+
+    def put(self, observation: PlanningPrObservation) -> bool:
+        """Retain a new revision; return false when it was already acknowledged."""
+        with self._lock:
+            value = self._read()
+            observations = value["observations"]
+            acknowledgements = value["acknowledgements"]
+            assert isinstance(observations, dict)
+            assert isinstance(acknowledgements, dict)
+            if acknowledgements.get(observation.binding_id) == observation.revision:
+                return False
+            observations[observation.binding_id] = asdict(observation)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, self.path)
+            return True
+
+    def pending(self) -> tuple[PlanningPrObservation, ...]:
+        observations = self._read()["observations"]
+        assert isinstance(observations, dict)
+        return tuple(PlanningPrObservation(**{**raw, "reviews": tuple(raw.get("reviews", ())), "checks": tuple(raw.get("checks", ()))}) for raw in observations.values() if isinstance(raw, dict))
+
+    def acknowledge(self, binding_id: str, revision: str) -> bool:
+        with self._lock:
+            value = self._read()
+            observations = value["observations"]
+            acknowledgements = value["acknowledgements"]
+            assert isinstance(observations, dict)
+            assert isinstance(acknowledgements, dict)
+            current = observations.get(binding_id)
+            if not isinstance(current, dict) or current.get("revision") != revision:
+                return False
+            del observations[binding_id]
+            acknowledgements[binding_id] = revision
+            temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, self.path)
+            return True
+
+
+class PlanningPrObserver:
+    """Read exact registered PR identities and hand snapshots to role consumers."""
+
+    def __init__(
+        self,
+        github: Any,
+        store: PlanningPrObservationStore,
+        consumer: Optional[Callable[[PlanningPrObservation], bool]] = None,
+    ) -> None:
+        self.github = github
+        self.store = store
+        self.consumer = consumer
+
+    @staticmethod
+    def _snapshot(binding: WorkflowPrBinding, payload: dict[str, Any], reviews: list[dict[str, Any]], checks_raw: list[dict[str, Any]]) -> PlanningPrObservation:
+        head = payload.get("head")
+        base = payload.get("base")
+        if not isinstance(head, dict) or not isinstance(base, dict):
+            raise RuntimeError("GitHub returned incomplete planning PR identity")
+        head_repo, base_repo = head.get("repo"), base.get("repo")
+        values = (head.get("sha"), head.get("ref"), base.get("ref"), payload.get("state"))
+        if not all(isinstance(value, str) and value for value in values) or not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
+            raise RuntimeError("GitHub returned incomplete planning PR identity")
+        if head_repo.get("full_name") != binding.head_repository or head.get("ref") != binding.head_ref or base_repo.get("full_name") != binding.repository or base.get("ref") != binding.target_branch:
+            raise RuntimeError("registered planning PR identity contradicts GitHub")
+        checks = tuple(checks_raw)
+        revision_payload = {
+            "head": head.get("sha"),
+            "state": payload.get("state"),
+            "merged": payload.get("merged") is True,
+            "reviews": reviews,
+            "checks": checks,
+        }
+        revision = hashlib.sha256(json.dumps(revision_payload, sort_keys=True, default=str).encode()).hexdigest()
+        return PlanningPrObservation(
+            binding.binding_id,
+            binding.purpose,
+            binding.implementation_repository,
+            binding.repository,
+            int(binding.pr_number or 0),
+            str(head["sha"]),
+            str(head_repo["full_name"]),
+            str(head["ref"]),
+            str(base_repo["full_name"]),
+            str(base["ref"]),
+            str(payload["state"]),
+            payload.get("merged") is True,
+            tuple(reviews),
+            checks,
+            revision,
+        )
+
+    def observe(self, binding: WorkflowPrBinding) -> PlanningPrObservation:
+        if binding.pr_number is None:
+            raise ValueError("confirmed planning binding has no PR number")
+        payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
+        reviews = self.github.get_pr_reviews_strict(binding.repository, binding.pr_number, require_complete=True)
+        head = payload.get("head") if isinstance(payload, dict) else None
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(head_sha, str) or not head_sha:
+            raise RuntimeError("GitHub returned incomplete planning PR head")
+        checks = self.github.get_check_runs_for_ref_strict(binding.repository, head_sha)
+        observation = self._snapshot(binding, payload, reviews, checks)
+        pending = self.store.put(observation)
+        if pending and self.consumer is not None and self.consumer(observation):
+            self.store.acknowledge(observation.binding_id, observation.revision)
+        return observation

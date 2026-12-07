@@ -1,0 +1,23 @@
+# Registered planning pull-request observation
+
+The ordinary implementation controller periodically observes only confirmed
+specification and cancellation-cleanup pull-request role bindings. Each read is
+addressed by the binding's actual repository and PR number, so an equal PR
+number in the implementation repository is a different subject. Repository
+listing, webhook text, branch names, and Dependabot metadata cannot create a
+planning role or an implementation candidate.
+
+At startup and once per normal 60-second producer maintenance cycle, the
+controller fetches current PR identity/state and complete native reviews. Check
+observations returned with the authoritative PR snapshot are forwarded when
+available. The snapshot includes the recorded role and implementation owner,
+actual head, base repository/branch, open/closed and native merge state, and a
+content revision. It is durably retained until a role consumer acknowledges
+that exact revision. A failed refresh leaves the prior snapshot pending and
+does not imply pass, closure, merge, or publication; a restart refreshes the
+registered identity from GitHub before delivery.
+
+This observer is not a second controller. It never lists planning-repository
+work, creates candidates, dispatches implementation, or consumes an
+implementation slot. Retained repository-pair bindings, rather than current
+operator configuration, select the ledgers to observe.

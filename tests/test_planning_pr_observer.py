@@ -1,0 +1,115 @@
+import asyncio
+
+from auto_coder.automation_engine import AutomationEngine
+from auto_coder.planning_pr_observer import PlanningPrObservationStore
+from auto_coder.workflow_pr_binding import WorkflowPrBinding
+
+
+def binding(binding_id: str = "spec-17", *, purpose: str = "specification") -> WorkflowPrBinding:
+    return WorkflowPrBinding(
+        binding_id=binding_id,
+        repository="owner/spec",
+        target_branch="planning",
+        head_repository="owner/spec",
+        head_ref=f"work-{binding_id}",
+        purpose=purpose,
+        members=(3048,),
+        publication_attempt="attempt-0",
+        state="confirmed",
+        pr_number=17,
+        successor_of=None,
+        revision=2,
+        implementation_repository="owner/app",
+        specification_repository="owner/spec",
+        specification_branch="planning",
+    )
+
+
+class Github:
+    def __init__(self) -> None:
+        self.head = "a" * 40
+        self.state = "open"
+        self.merged = False
+        self.fail = False
+        self.reads: list[tuple[str, int]] = []
+
+    def get_pull_request_metadata_strict(self, repository, number):
+        self.reads.append((repository, number))
+        if self.fail:
+            raise RuntimeError("transport unavailable")
+        return {
+            "number": number,
+            "state": self.state,
+            "merged": self.merged,
+            "head": {"sha": self.head, "ref": "work-spec-17", "repo": {"full_name": repository}},
+            "base": {"ref": "planning", "repo": {"full_name": repository}},
+        }
+
+    def get_pr_reviews_strict(self, repository, number, *, require_complete=False):
+        assert require_complete is True
+        return [{"id": 7, "state": "APPROVED", "commit_id": self.head}]
+
+    def get_check_runs_for_ref_strict(self, repository, head_sha):
+        assert head_sha == self.head
+        return [{"id": 91, "head_sha": head_sha, "status": "completed", "conclusion": "success"}]
+
+
+def observation_path(monkeypatch, tmp_path):
+    path = tmp_path / "pending.json"
+    monkeypatch.setattr(
+        "auto_coder.automation_engine.PlanningPrObservationStore",
+        lambda repository: PlanningPrObservationStore(repository, path),
+    )
+    return path
+
+
+def test_registered_planning_pr_is_refreshed_and_delivered_by_full_identity(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    observed = []
+    engine.planning_pr_observation_consumer = lambda snapshot: observed.append(snapshot) or False
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    path = observation_path(monkeypatch, tmp_path)
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert github.reads == [("owner/spec", 17)]
+    assert [(item.repository, item.pr_number, item.implementation_repository, item.role) for item in observed] == [("owner/spec", 17, "owner/app", "specification")]
+    assert (observed[0].base_repository, observed[0].base_branch, observed[0].checks[0]["id"]) == ("owner/spec", "planning", 91)
+    assert len(PlanningPrObservationStore("owner/app", path).pending()) == 1
+
+
+def test_unavailable_refresh_keeps_prior_snapshot_and_restart_observes_current_head(tmp_path, monkeypatch):
+    github = Github()
+    engine = AutomationEngine(github)
+    monkeypatch.setattr(engine, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    path = observation_path(monkeypatch, tmp_path)
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    first = PlanningPrObservationStore("owner/app", path).pending()[0]
+    github.fail = True
+    asyncio.run(engine._reconcile_registered_planning_prs("owner/app"))
+    assert PlanningPrObservationStore("owner/app", path).pending() == (first,)
+    github.fail = False
+    github.head = "b" * 40
+    github.state = "closed"
+    github.merged = True
+    restarted = AutomationEngine(github)
+    monkeypatch.setattr(restarted, "_registered_planning_bindings", lambda repository: iter((binding(),)))
+    asyncio.run(restarted._reconcile_registered_planning_prs("owner/app"))
+    current = PlanningPrObservationStore("owner/app", path).pending()[0]
+    assert (current.head_sha, current.state, current.merged) == ("b" * 40, "closed", True)
+    assert current.revision != first.revision
+
+
+def test_acknowledgement_is_revision_fenced(tmp_path):
+    from auto_coder.planning_pr_observer import PlanningPrObserver
+
+    store = PlanningPrObservationStore("owner/app", tmp_path / "pending.json")
+    github = Github()
+    first = PlanningPrObserver(github, store).observe(binding())
+    github.head = "b" * 40
+    second = PlanningPrObserver(github, store).observe(binding())
+    assert store.acknowledge(first.binding_id, first.revision) is False
+    assert store.acknowledge(second.binding_id, second.revision) is True
+    assert store.pending() == ()
+    delivered = []
+    PlanningPrObserver(github, store, lambda observation: delivered.append(observation) or True).observe(binding())
+    assert delivered == []
