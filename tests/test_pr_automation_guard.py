@@ -381,7 +381,7 @@ def test_pr_safety_uses_operator_credentials_without_permission_fallback(monkeyp
 
 
 @pytest.mark.parametrize("operator_pause", [False, True])
-def test_stopped_open_pr_preserves_linked_issue_exclusion_and_unrelated_work(monkeypatch, mock_github_client, operator_pause) -> None:
+def test_stopped_open_pr_preserves_managed_issue_observation_and_unrelated_work(monkeypatch, mock_github_client, operator_pause) -> None:
     from contextlib import nullcontext
 
     from auto_coder.automation_config import EmptyPRResult, StaleJulesPRResult
@@ -411,7 +411,8 @@ def test_stopped_open_pr_preserves_linked_issue_exclusion_and_unrelated_work(mon
     config = AutomationConfig(pr_adversarial_validation=False)
     engine = AutomationEngine(client, config)
     candidates = engine._get_candidates("owner/repo")
-    assert {(candidate.type, candidate.data["number"]) for candidate in candidates} == {("pr", 43), ("issue", 11)}
+    # A reported link cannot exempt either Issue from independent native qualification.
+    assert {(candidate.type, candidate.data["number"]) for candidate in candidates} == {("pr", 43), ("issue", 10), ("issue", 11)}
     assert cleanup_calls == [43]
     assert PRGuardStore().status("owner/repo", 42).stopped is (not operator_pause)
     assert PRGuardStore().status("owner/repo", 43).allowed

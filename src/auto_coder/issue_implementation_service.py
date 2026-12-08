@@ -156,11 +156,14 @@ class IssueImplementationService:
             result.error = "Could not bind implementation ownership to validated Issue generation"
             return result
 
+        waiting_for_owner_lock = False
         try:
             if retry_authority is not None and ports.record_retry is not None:
                 ports.record_retry(retry_authority, request.manual_retry)
             serialization = nullcontext() if ports.owner_already_serialized else self._slots.serialize(owner)
+            waiting_for_owner_lock = True
             with serialization:
+                waiting_for_owner_lock = False
                 try:
                     adopted = ManagedImplementationContracts(ports.reconciliation_client or ports.github_client).admit_execution(request.repository, request.target_number, execution_id, generation, self._slots, inherited=inherited_execution)
                 except ManagedContractUnavailable as exc:
@@ -176,7 +179,14 @@ class IssueImplementationService:
         finally:
             local_transfer = result.dispatch_result is not None and result.dispatch_result.outcome is DispatchOutcome.LOCAL_ACCEPTED
             if not inherited_execution and not local_transfer:
-                self._slots.finish_execution(owner, execution_id)
+                if waiting_for_owner_lock and retry_authority is None and not owner_existed:
+                    reason = "Owner lock was unavailable before dispatch"
+                    self._routing.record_implementation_not_started(request.repository, owner.number, generation, reason)
+                    if ports.record_not_started is not None:
+                        ports.record_not_started(generation, reason)
+                    self._slots.finish_execution(owner, execution_id, release_unused_reservation=True)
+                else:
+                    self._slots.finish_execution(owner, execution_id)
                 if result.cloud_submission_not_started is True:
                     self._routing.record_implementation_not_started(request.repository, request.target_number, generation, result.error or "all dispatch candidates confirmed not started")
                     if ports.record_not_started is not None:

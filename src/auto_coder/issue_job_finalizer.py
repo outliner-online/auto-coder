@@ -97,9 +97,13 @@ class IssueJobFinalizer:
         store; coupling that job envelope to the process user's global ledger
         leaks PR identities between otherwise independent operational stores.
         """
-        if self._store.path == default_local_job_db_path():
+        return self.publication_ledger(repository, self._store)
+
+    @staticmethod
+    def publication_ledger(repository: str, store: LocalJobStore) -> WorkflowPrBindingRepository:
+        if store.path == default_local_job_db_path():
             return WorkflowPrBindingRepository(repository)
-        return WorkflowPrBindingRepository(repository, self._store.path.parent / "workflow-pr-bindings" / repository / "workflow_pr_bindings.json")
+        return WorkflowPrBindingRepository(repository, store.path.parent / "workflow-pr-bindings" / repository / "workflow_pr_bindings.json")
 
     def resume_all(self, repository: str) -> tuple[IssuePublicationResult, ...]:
         results = []

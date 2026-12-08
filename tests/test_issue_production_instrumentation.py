@@ -11,6 +11,7 @@ diagnostic evidence is read back from the real ``TraceCollector`` singleton.
 
 from __future__ import annotations
 
+from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -361,7 +362,7 @@ class TestNoFabricatedPrPublication:
             patch("auto_coder.issue_processor.validate_issue_references", side_effect=ValueError("bad reference")),
             get_trace_collector().start_execution("owner/repo", "issue", 1001, origin="worker"),
         ):
-            message = _create_pr_for_issue(
+            message = invoke_adopted(_create_pr_for_issue,
                 repo_name="owner/repo",
                 issue_data={"number": 1001, "title": "T", "body": "B"},
                 work_branch="issue-1001",

@@ -2871,6 +2871,7 @@ class AutomationEngine:
         from .issue_processor import _create_pr_for_issue
 
         def create_pr(record: Any, summary: str) -> object:
+            from .issue_job_finalizer import IssueJobFinalizer
             from .managed_implementation_handoff import current_job_contract
 
             contract = current_job_contract(self.github, record)
@@ -2888,6 +2889,7 @@ class AutomationEngine:
                 None,
                 return_publication_evidence=True,
                 publication_attempt=record.job_id,
+                publication_ledger=IssueJobFinalizer.publication_ledger(repo_name, store),
                 managed_contract=contract,
                 implementation_attempt=record.upstream_attempt,
                 implementation_incarnation=record.upstream_incarnation,
@@ -3729,11 +3731,11 @@ class AutomationEngine:
         issue_id = stable_id if isinstance(stable_id, int) and not isinstance(stable_id, bool) else number
         return ContractIdentity(repo_name, number, issue_id, str(snapshot.get("title") or ""), str(snapshot.get("body") or ""), role)
 
-    def _managed_dispatch_snapshot(self, repository: str, number: int, admission: FamilyAdmission) -> Optional[Dict[str, Any]]:
+    def _managed_dispatch_snapshot(self, repository: str, number: int, admission: FamilyAdmission, *, check_author: bool = True) -> Optional[Dict[str, Any]]:
         if not admission.eligible:
             return None
         snapshot = self.github.get_issue_dispatch_snapshot_strict(repository, number)
-        if not isinstance(snapshot, dict) or snapshot.get("number") != number or snapshot.get("id") != admission.native_id or "pull_request" in snapshot or not self._is_open_issue(snapshot) or not self._is_issue_author_allowed(snapshot):
+        if not isinstance(snapshot, dict) or snapshot.get("number") != number or snapshot.get("id") != admission.native_id or "pull_request" in snapshot or not self._is_open_issue(snapshot) or (check_author and not self._is_issue_author_allowed(snapshot)):
             return None
         return snapshot
 
@@ -6475,7 +6477,13 @@ class AutomationEngine:
                 )
                 result.actions = [result.target_reason]
                 return result
-            dispatch_snapshot = self._managed_dispatch_snapshot(repo_name, item_number, family_admission)
+            dispatch_snapshot = self._managed_dispatch_snapshot(repo_name, item_number, family_admission, check_author=False)
+            if dispatch_snapshot is not None and not self._is_issue_author_allowed(dispatch_snapshot):
+                result.target_reason = "Issue author is not in the allowlist"
+                result.actions = [result.target_reason]
+                result.target_outcome = ExplicitTargetOutcome.SKIPPED
+                _record_issue_stage_result(item_number, "issue.author-admission", f"issue#{item_number} author admission", Outcome.SKIPPED, {**facts, "reason": result.target_reason})
+                return result
             reason = family_admission.reason
             if dispatch_snapshot is None and family_admission.eligible:
                 reason = "Managed Issue is no longer open, identified, and author-allowed"
@@ -6483,7 +6491,11 @@ class AutomationEngine:
             _record_issue_stage_result(item_number, "issue.sibling-dependency-gate", f"issue#{item_number} sibling dependency gate", gate_outcome, {**facts, "reason": reason})
             if dispatch_snapshot is None:
                 if family_admission.failure is not None:
+                    retained_failure = self._defer_wrapped_reconciliation(repo_name, item_number, candidate.data, family_admission.failure, result)
+                    if retained_failure is not None:
+                        return retained_failure
                     result.failure = family_admission.failure
+                    result.error = family_admission.reason
                 if family_admission.retryable:
                     result.refill_retry_required = True
                     result.retry_not_before = time.time() + REFILL_RETRY_INTERVAL_SECONDS
@@ -6552,6 +6564,8 @@ class AutomationEngine:
                 return True
             if family_admission is not None:
                 fresh = managed_family_gate(self.github, repo_name, item_number)
+                if fresh is not None and fresh.retryable and fresh.failure is not None:
+                    raise ParentOperationalError(fresh.reason) from fresh.failure
                 if fresh != family_admission:
                     return False
                 latest = self._managed_dispatch_snapshot(repo_name, item_number, fresh)
@@ -6918,7 +6932,6 @@ class AutomationEngine:
         if candidate.type == "pr":
             _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.COMPLETED, {"owner": owner.key, "reused_owner": owner_existed_before_admission})
 
-        waiting_for_owner_lock = False
         try:
             # Issue force changes scheduling eligibility, not generation-level
             # serialization. PR forced recovery retains its separate execution.
@@ -6935,9 +6948,7 @@ class AutomationEngine:
                 else:
                     result = self._process_single_candidate_reserved(repo_name, candidate, config, jules_mode, force_adversarial_validation=True)
             else:
-                waiting_for_owner_lock = True
                 with slots.serialize(owner), draft_pr_repair_authority_scope(draft_evidence.authority or draft_authority):
-                    waiting_for_owner_lock = False
                     if retry_authority is not None:
                         _record_issue_stage_result(
                             item_number,
@@ -6994,10 +7005,7 @@ class AutomationEngine:
                         result.error = "Durable local PR repair handoff identity does not match its retained execution"
                     local_job_owns_execution = True
             if not inherited_execution and not local_job_owns_execution:
-                if waiting_for_owner_lock and not owner_existed_before_admission:
-                    slots.finish_execution(owner, execution_id, release_unused_reservation=True)
-                else:
-                    slots.finish_execution(owner, execution_id)
+                slots.finish_execution(owner, execution_id)
                 if result.cloud_submission_not_started is True:
                     if candidate.type == "issue" and implementation_key is not None:
                         self.issue_stage_routing.record_implementation_not_started(repo_name, item_number, implementation_key, result.error or "all dispatch candidates confirmed not started")

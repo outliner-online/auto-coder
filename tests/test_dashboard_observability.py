@@ -507,7 +507,7 @@ def _run_admission_to_view(mock_ui, item_type: str, item_number: int) -> None:
     result = AutomationEngine(github, config)._process_single_candidate_unified("owner/repo", candidate, config)
 
     if item_type == "issue":
-        expected, stage, label = ExplicitTargetOutcome.DEFERRED, "issue.specification-intake", "specification intake"
+        expected, stage, label = ExplicitTargetOutcome.BLOCKED, "issue.specification-intake", "specification intake"
     else:
         expected, stage, label = ExplicitTargetOutcome.SKIPPED, "pr.author-admission", "author admission"
     assert result.target_outcome is expected
@@ -548,7 +548,7 @@ def test_missing_producer_emission_is_rejected_by_joined_oracle(mock_ui, monkeyp
 
     result = AutomationEngine(MagicMock(), config)._process_single_candidate_unified("owner/repo", candidate, config)
 
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED
     snapshot = collector.get_snapshot(repository="owner/repo", item_type="issue", item_number=194805)
     assert not any(event.kind == EventKind.STAGE_RESULT.value and event.stage_id == "issue.specification-intake" for event in snapshot.events)
     diagram = _mounted_detail(mock_ui, "issue", 194805)
@@ -947,7 +947,7 @@ class TestAdditionalNegativeAndMutationControls:
         for t in threads:
             t.join(timeout=5)
 
-        assert results == {3301: ExplicitTargetOutcome.DEFERRED, 3302: ExplicitTargetOutcome.DEFERRED}
+        assert results == {3301: ExplicitTargetOutcome.BLOCKED, 3302: ExplicitTargetOutcome.BLOCKED}
         snap_a = get_trace_collector().get_snapshot(item_type="issue", item_number=3301)
         snap_b = get_trace_collector().get_snapshot(item_type="issue", item_number=3302)
         exec_a = {e.execution_id for e in snap_a.events}

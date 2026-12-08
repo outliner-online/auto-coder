@@ -80,6 +80,12 @@ def require_cloud_issue_receipt(run, github=None) -> None:
     if (baseline.adoption_id, baseline.pair.implementation.target_branch, baseline.pair.specification.canonical_name, baseline.pair.specification.target_branch) != (run.adoption_id, run.base_branch, run.specification_repository, run.specification_branch):
         raise ManagedContractUnavailable("The cloud task no longer owns its adopted specification and product target")
     resolver.work.pin_implementation_attempt(baseline, run.implementation_attempt, run.implementation_incarnation, require_existing=True)
+    from .issue_dispatch import IssueAttemptIdentity
+
+    owner, name = run.repo_name.split("/", 1)
+    identity = IssueAttemptIdentity(owner, name, run.issue_number, run.implementation_attempt)
+    if resolver.dispatch_guard.contract_admission(identity, run.implementation_incarnation) is None:
+        raise ManagedContractUnavailable("The accepted cloud execution incarnation is no longer owned")
     from .workflow_pr_binding import WorkflowPrPurpose
 
     result = resolver.ledger_for(run.repo_name).get_active(run.issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=run.repo_name)

@@ -10,6 +10,7 @@ PR label copying workflows, including:
 - Integration with resolve_pr_labels_with_priority
 """
 
+from tests.issue_execution_support import invoke_adopted
 from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
@@ -231,7 +232,7 @@ class TestPRLabelCopyingIntegration:
                     mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                     # Create PR
-                    result = _create_pr_for_issue(
+                    result = invoke_adopted(_create_pr_for_issue,
                         repo_name,
                         issue_data,
                         work_branch,
@@ -292,7 +293,7 @@ class TestPRLabelCopyingIntegration:
                 mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                 # Create PR
-                result = _create_pr_for_issue(
+                result = invoke_adopted(_create_pr_for_issue,
                     repo_name,
                     issue_data,
                     work_branch,
@@ -335,7 +336,7 @@ class TestPRLabelCopyingIntegration:
                 mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                 # Create PR
-                result = _create_pr_for_issue(
+                result = invoke_adopted(_create_pr_for_issue,
                     repo_name,
                     issue_data,
                     work_branch,
@@ -381,7 +382,7 @@ class TestPRLabelCopyingIntegration:
                 mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                 # Create PR - should not raise despite label error
-                result = _create_pr_for_issue(
+                result = invoke_adopted(_create_pr_for_issue,
                     repo_name,
                     issue_data,
                     work_branch,
@@ -497,7 +498,7 @@ class TestPRLabelCopyingIntegration:
                     mock_github_client_for_pr.find_pr_by_head_branch.return_value = None
 
                     # Create PR with comprehensive test
-                    result = _create_pr_for_issue(
+                    result = invoke_adopted(_create_pr_for_issue,
                         repo_name,
                         issue_data,
                         work_branch,
@@ -535,7 +536,7 @@ class TestPRLabelCopyingIntegration:
         }
         with patch("src.auto_coder.issue_processor.get_ghapi_client", return_value=mock_api):
             with patch("src.auto_coder.issue_processor.get_commit_log", return_value=""):
-                result = _create_pr_for_issue(
+                result = invoke_adopted(_create_pr_for_issue,
                     repo_name,
                     issue_data,
                     f"issue-{issue_number}",
@@ -579,7 +580,7 @@ class TestPRLabelCopyingIntegration:
         }
         with patch("src.auto_coder.issue_processor.get_ghapi_client", return_value=mock_api):
             with patch("src.auto_coder.issue_processor.get_commit_log", return_value=""):
-                result = _create_pr_for_issue(
+                result = invoke_adopted(_create_pr_for_issue,
                     repo_name,
                     issue_data,
                     f"issue-{issue_number}",

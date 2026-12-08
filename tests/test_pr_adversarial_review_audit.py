@@ -1362,7 +1362,7 @@ class TestStaleHeadPublicationAndRestart:
                 backend_name="reviewer",
                 backend_type="codex-cloud",
                 model_name="reviewer-model",
-                adopted_specification_id=_audit_specifications.resolve(client, REPO_NAME, pr_data).adopted_identity,
+                adopted_specification_id=_audit_specifications.resolve(client, REPO_NAME, pr_data).managed_contract.adoption.adoption_id,
                 session_id="stale-session",
                 last_head_sha=head_sha,
                 recovered_file_evidence=[

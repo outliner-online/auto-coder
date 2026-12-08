@@ -125,13 +125,18 @@ def invoke_adopted(function, *args, adopted_document=None, **kwargs):
         values["managed_contract"] = contract_module.ManagedImplementationContracts(admitted.github).current(repository, n)
         if "specification_pair" in inspect.signature(function).parameters:
             values["specification_pair"] = values["managed_contract"].adoption.pair
+    if name == "_create_pr_for_issue":
+        pair = admitted.pair
+        reserved = WorkflowPrBindingRepository(repository).reserve(target_branch=values["base_branch"], head_repository=repository, head_ref=values["work_branch"], purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(n,), publication_attempt=values.get("publication_attempt") or current_attempt, implementation_repository=repository, specification_repository=pair.specification.canonical_name, specification_branch=pair.specification.target_branch)
+        assert reserved.binding is not None
     with ExitStack() as patching:
         from auto_coder.util.gh_cache import GitHubClient
         if isinstance(original_github, GitHubClient) and type(original_github).__module__.startswith("auto_coder"):
             native = AdmittedIssueNative(admitted.pair, n, document=adopted_document)
+            patching.enter_context(patch("auto_coder.util.gh_cache.create_controller_client", side_effect=lambda repo, **_: native if repo == admitted.pair.specification.canonical_name else original_github))
             original_api = original_github.api_for
             patching.enter_context(patch.object(original_github, "api_for", side_effect=lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents":"read"} else original_api(repo, **kw)))
-            for method in ("get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
+            for method in ("invalidate_issue_reads_for_adjudication", "get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
                 patching.enter_context(patch.object(original_github, method, side_effect=getattr(native, method)))
             values["github_client"] = original_github
         if name in {"_apply_issue_actions_directly", "_take_issue_actions"}:
@@ -144,7 +149,7 @@ def invoke_adopted(function, *args, adopted_document=None, **kwargs):
         return function(*bound.args, **bound.kwargs)
 
 
-def admitted_cloud_publication(monkeypatch, github, data, run):
+def admitted_cloud_publication(monkeypatch, github, data, run, *, attempt=None, document=None):
     """Seed the accepted, role-bound Issue task consumed by a native PR repair test."""
     from dataclasses import replace
     from auto_coder.cloud_run import CloudRunRepository
@@ -156,7 +161,7 @@ def admitted_cloud_publication(monkeypatch, github, data, run):
     product["full_name"] = repo
     spec = repo.split("/")[0] + "/specifications"
     pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(repo, product["id"], branch), ResolvedRepositoryIdentity(spec, 92, "main"), spec)
-    admitted = adopt_issue(repo, run.issue_number, pair=pair)
+    admitted = adopt_issue(repo, run.issue_number, pair=pair, document=document)
     ticket = admitted.provider(attempt or str(run.attempt), run.backend_name, "codex-cloud")
     for method in ("api_for", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_issue_dispatch_snapshot_strict"):
         getattr(github, method).side_effect = getattr(admitted.github, method)

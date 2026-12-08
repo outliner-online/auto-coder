@@ -271,7 +271,9 @@ def no_source_publication(monkeypatch):
 @pytest.mark.parametrize("flow", ["defective"], indirect=True)
 def test_ordinary_reviewer_can_try_fix_and_report_original_failure(flow, no_source_publication):
     registry = ReviewerSessionRegistry()
-    retained = ReviewerSession(REPO_NAME, PR_NUMBER, "reviewer", "codex-cloud", "reviewer-model", "prior-review-session", flow.initial_head)
+    from tests import test_pr_adversarial_review_audit as audit
+    adoption = audit._audit_specifications.resolve(flow.client, REPO_NAME, {"number": PR_NUMBER}).managed_contract.adoption
+    retained = ReviewerSession(REPO_NAME, PR_NUMBER, "reviewer", "codex-cloud", "reviewer-model", "prior-review-session", flow.initial_head, adopted_specification_id=adoption.adoption_id)
     registry.save(retained)
     before = _caller_snapshot(flow.repository)
     flow.reviewer.mutation = _edit_source
@@ -297,8 +299,8 @@ def test_ordinary_reviewer_can_try_fix_and_report_original_failure(flow, no_sour
 def test_changed_requirement_invalidates_experimental_finding(flow, no_source_publication):
     def change_requirement(root):
         _edit_source(root)
-        issue = flow.client.get_issue.return_value
-        flow.client.get_issue.return_value = {**issue, "body": issue["body"].replace("string hello.", "string goodbye.")}
+        from tests import test_pr_adversarial_review_audit as audit
+        audit._audit_specifications.adopt(REPO_NAME, PR_NUMBER, audit.ISSUE_NUMBER, audit.VALID_ISSUE_BODY.replace("string hello.", "string goodbye."))
 
     flow.reviewer.mutation = change_requirement
     flow.run()
@@ -561,8 +563,8 @@ def test_renewed_strong_experiment_rejects_changed_target(flow, monkeypatch, cha
         elif changed_target == "base":
             flow.base = flow.initial_head
         elif changed_target == "contract":
-            issue = flow.client.get_issue.return_value
-            flow.client.get_issue.return_value = {**issue, "body": issue["body"].replace("string hello", "string hello world")}
+            from tests import test_pr_adversarial_review_audit as audit
+            audit._audit_specifications.adopt(REPO_NAME, PR_NUMBER, audit.ISSUE_NUMBER, audit.VALID_ISSUE_BODY.replace("string hello", "string hello world"))
         else:
             config.backend_strong_pr_adversarial_validation_order = ["reviewer", "new-policy-reviewer"]
 

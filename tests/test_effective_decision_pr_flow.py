@@ -239,12 +239,16 @@ class Flow:
         self.current_base = self.current_base or self.env.base
         self.router = RouterClient(self.head)
         install_pr_history(self.client, lambda _repo, _pr: self.live_head or self.head)
+        self.client.get_pull_request_metadata_strict.side_effect = lambda *_a, **_k: {**self.pr_data(), "head": {**self.pr_data()["head"], "sha": self.live_head or self.head}, "base": {**self.pr_data()["base"], "sha": self.current_base, "repo": {"full_name": REPO, "id": 31}}, "state": "open"}
         # Retain the same production publication proof used at public ingress.
         if self.origin == "cloud":
             if self.provider_name == "codex-cloud":
-                from auto_coder.cloud_run import CloudRun, CloudRunRepository
+                from auto_coder.cloud_run import CloudRun
+                from tests.issue_execution_support import admitted_cloud_publication
 
-                CloudRunRepository(REPO).save(CloudRun(REPO, 2401, 0, "codex-cloud", task_id=self.task_id, backend_name="codex-cloud", submission_outcome="accepted", launch_identity=f"flow-{self.pr}", publication_head_repository=REPO, publication_head_ref="feature-branch"))
+                run = CloudRun(REPO, 2401, 0, "codex-cloud", task_id=self.task_id, backend_name="codex-cloud", submission_outcome="accepted", launch_identity=f"flow-{self.pr}", publication_head_repository=REPO, publication_head_ref="feature-branch")
+                document = self.specifications.resolve(self.client, REPO, self.pr_data()).managed_contract.artifact.text
+                admitted_cloud_publication(self.monkeypatch, self.client, self.pr_data(), run, document=document)
             else:
                 from auto_coder.cloud_manager import CloudManager
 
@@ -303,7 +307,7 @@ class Flow:
             body = f"Fixes #2401\nhttps://chatgpt.com/codex/tasks/{self.task_id}"
         else:
             body = f"Fixes #2401\nhttps://claude.ai/code/{self.task_id}"
-        return {"number": self.pr, "body": body, "labels": [], "head": {"repo": {"full_name": REPO}, "ref": "feature-branch", "sha": self.head}, "base": {"ref": "main", "sha": self.env.base}}
+        return {"number": self.pr, "body": body, "labels": [], "head": {"repo": {"full_name": REPO}, "ref": "feature-branch", "sha": self.head}, "base": {"repo": {"full_name": REPO, "id": 31}, "ref": "main", "sha": self.env.base}}
 
     # -- execution -----------------------------------------------------
 
@@ -342,7 +346,6 @@ class Flow:
         client.get_pr_reviews_strict.return_value = []
         client.get_pull_request_head_sha_strict.side_effect = lambda *_a, **_k: self.live_head or self.head
         client.get_pull_request.side_effect = lambda *_a, **_k: {"head": {"sha": self.live_head or self.head}, "base": {"sha": self.current_base}}
-        client.get_pull_request_metadata_strict.side_effect = lambda *_a, **_k: {**self.pr_data(), "head": {**self.pr_data()["head"], "sha": self.live_head or self.head}, "base": {**self.pr_data()["base"], "sha": self.current_base, "repo": {"full_name": REPO}}, "state": "open"}
 
         def current_state(*_a: object, **_k: object) -> ClaimedReviewThreadGateState:
             if self.production_thread_collection:
@@ -395,7 +398,7 @@ class Flow:
             context.pr_body = str(pr_data.get("body") or "")
             resolution = self.specifications.resolve(self.client, repo_name, pr_data)
             manifest = build_issue_requirement_manifest(resolution)
-            context.adopted_specification_id = resolution.adopted_identity
+            context.adopted_specification_id = resolution.managed_contract.adoption.adoption_id
             context.product_head_sha = pr_data["head"]["sha"]
             context.product_base_sha = pr_data["base"]["sha"]
             context.issue_context = resolution.managed_contract.render()

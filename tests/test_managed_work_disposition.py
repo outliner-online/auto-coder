@@ -179,6 +179,7 @@ def test_operator_observes_actual_product_merge_authority_before_cancelling(tmp_
 
     env = Scenario(tmp_path, monkeypatch)
     native = OperatorNative(paired)
+    native.issues[17] = {"id": env.work.known_issue_id(paired.implementation.canonical_name, 17)}
     native.get_pull_request_metadata_strict = env.github.get_pull_request_metadata_strict
     native.get_pr_merge_routes_strict = env.github.get_pr_merge_routes_strict
     pairs = SpecificationPairStore(tmp_path / "pairs")
@@ -272,7 +273,9 @@ def test_no_change_reservation_competes_at_exact_current_native_commit(tmp_path,
         git(env.p, "commit", "-qm", "Change target since verification")
     pairs = SpecificationPairStore(tmp_path / "pairs")
     pairs.bind(17, "initial", paired)
-    service = ManagedWorkDisposition(OperatorNative(paired), work=env.work, pairs=pairs, ledger_for=lambda _: env.ledger, policy_for=lambda _: ProductMergePolicy(verifier, operations))
+    native = OperatorNative(paired)
+    native.issues[17] = {"id": env.work.known_issue_id(repo, 17)}
+    service = ManagedWorkDisposition(native, work=env.work, pairs=pairs, ledger_for=lambda _: env.ledger, policy_for=lambda _: ProductMergePolicy(verifier, operations))
     result = service.cancel(repo, 17, "cancel", "Explicit withdrawal")
     ordered = env.work.work(repo, 17).terminal
     if moved:

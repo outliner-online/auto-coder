@@ -8,15 +8,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from auto_coder.automation_config import ExplicitTargetOutcome
+from auto_coder.automation_config import CandidateProcessingResult, ExplicitTargetOutcome
 from auto_coder.automation_engine import ISSUE_PROCESSING_STAGE, _issue_content_revision, _IssueProcessingStageHandler
-from auto_coder.github_pending_work import PendingWorkScheduler, StageOutcome, WorkIdentity
+from auto_coder.github_pending_work import PendingWorkScheduler, PendingWorkStore, StageOutcome, WorkIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
-from auto_coder.ordinary_issue_adapter import IssueDispatchExecution
-from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
-from tests.objective_submission_fakes import record_owner_submission
-from tests.test_pending_work_resumption import _admission_deferral, _admitted_issue_engine
+from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
+from tests.test_pending_work_resumption import _admission_deferral
+
+pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 
 async def reached(predicate):
@@ -26,19 +26,21 @@ async def reached(predicate):
 
 
 def existing_owner(monkeypatch, tmp_path):
-    issue = {"id": 70, "number": 7, "title": "Retained", "body": "## Objective\nPreserve behavior.\n\n## Requirements\nREQ-001: Preserve behavior.", "labels": [], "state": "open", "user": {"id": 1}}
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine.config.jules_mode = False
-    engine._get_authoritative_parent_number = MagicMock(return_value=None)
-    engine._preflight_explicit_issue_relationships = MagicMock(return_value=dict(issue))
-    slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    adopt_standalone(env)
+    issue = dict(env.github.issues[7])
+    env.github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=issue)
+    engine = env.engine
+    store = PendingWorkStore(tmp_path / "pending.db")
+    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: store)
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
     owner = ImplementationOwner("issue", 7)
     execution = slots.start_execution(owner)
     assert execution is not None
     assert slots.record_provider_session(owner, "existing-provider")
     slots.finish_execution(owner, execution)
     engine.implementation_slots = slots
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
+    identity = WorkIdentity(PRODUCT, "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
     store.defer(identity, _admission_deferral(), ("confirmed-already", "refresh", "implementation"))
     store.complete_effect(identity, "confirmed-already")
     assert store.manual_retry(identity, now=time.time() - 1) is not None
@@ -49,10 +51,10 @@ def existing_owner(monkeypatch, tmp_path):
 @pytest.mark.parametrize("unrelated_deadline", [None, 1, 3600, "due-missing-handler"])
 @pytest.mark.asyncio
 async def test_real_protected_owner_deferred_preserves_armed_wait(tmp_path, monkeypatch, timing, unrelated_deadline):
-    engine, store, identity, slots, owner = existing_owner(monkeypatch, tmp_path)
+    engine, store, identity, slots, owner = await asyncio.to_thread(existing_owner, monkeypatch, tmp_path)
     now = [time.time()]
     if unrelated_deadline is not None:
-        unrelated = WorkIdentity("owner/repo", "issue:8", "future-other-stage", "future-other-revision")
+        unrelated = WorkIdentity(PRODUCT, "issue:8", "future-other-stage", "future-other-revision")
         store.defer(unrelated, _admission_deferral(), ("other",))
         deadline = now[0] - 1 if unrelated_deadline == "due-missing-handler" else now[0] + unrelated_deadline
         assert store.manual_retry(unrelated, now=deadline) is not None
@@ -63,7 +65,7 @@ async def test_real_protected_owner_deferred_preserves_armed_wait(tmp_path, monk
     reader = engine.github.get_issue_dispatch_snapshot_strict.return_value
 
     def strict(repo, number):
-        assert (repo, number) == ("owner/repo", 7)
+        assert (repo, number) == (PRODUCT, 7)
         reader_times.append(now[0])
         return dict(reader)
 
@@ -106,9 +108,9 @@ async def test_real_protected_owner_deferred_preserves_armed_wait(tmp_path, monk
                 dispatch_expiries.append(arms[-1][0] + 30)
             return super()._spawn(obligation, entry)
 
-    scheduler = ObservedScheduler(store, repository="owner/repo", poll_interval=30, clock=lambda: now[0])
+    scheduler = ObservedScheduler(store, repository=PRODUCT, poll_interval=30, clock=lambda: now[0])
     engine.pending_work_scheduler = scheduler
-    scheduler.register_handler(ISSUE_PROCESSING_STAGE, ObservedHandler(engine, "owner/repo"))
+    scheduler.register_handler(ISSUE_PROCESSING_STAGE, ObservedHandler(engine, PRODUCT))
 
     class FutureOtherHandler:
         def dispatch(self, obligation):
@@ -161,7 +163,7 @@ async def test_real_protected_owner_deferred_preserves_armed_wait(tmp_path, monk
             assert retained.throttle_attempts == retained_attempts
             assert scheduler._next_delay() == pytest.approx(expiry - now[0])
             if timing == "unrelated-completion":
-                unrelated = WorkIdentity("owner/repo", "issue:8", "unrelated-stage", "other-revision")
+                unrelated = WorkIdentity(PRODUCT, "issue:8", "unrelated-stage", "other-revision")
 
                 class OtherHandler:
                     def dispatch(self, obligation):
@@ -233,34 +235,23 @@ async def test_real_protected_owner_deferred_preserves_armed_wait(tmp_path, monk
 @pytest.mark.parametrize("allowed", [False, True, "after-deferred"])
 @pytest.mark.asyncio
 async def test_wake_preserves_real_common_allow_or_author_refusal(tmp_path, monkeypatch, independent_wake, allowed):
-    engine, store, identity, slots, owner = existing_owner(monkeypatch, tmp_path)
+    engine, store, identity, slots, owner = await asyncio.to_thread(existing_owner, monkeypatch, tmp_path)
     retained_owner = allowed == "after-deferred"
     if not retained_owner:
         assert slots.finish_provider_session(owner, "existing-provider")
         assert slots.active_owners() == ()
     engine._is_issue_author_allowed = MagicMock(return_value=bool(allowed))
-    engine._get_specification_validator = MagicMock(return_value=SpecificationValidationLifecycle("owner/repo", "test", tmp_path / "validation.json"))
-    engine.github.get_item_type_strict = MagicMock(return_value="issue")
-    engine.github.get_parent_issue_details_strict = MagicMock(return_value=None)
-    engine.github.get_open_sub_issues_strict = MagicMock(return_value=[])
-    issue = engine.github.get_issue_dispatch_snapshot_strict.return_value
-    issue["labels"] = [{"name": "implementation-ready"}]
-    issue["updated_at"] = "2026-01-01T00:00:00Z"
-    engine.github.get_issue_strict = MagicMock(return_value=dict(issue))
-    record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
-    engine.github.get_issue = MagicMock(return_value=dict(issue))
-    engine._reconcile_validation_snapshot.return_value = dict(issue)
     effects = []
 
-    def backend(repo, snapshot, config, github, candidates, **kwargs):
-        assert (repo, snapshot["number"]) == ("owner/repo", 7)
+    def backend(repo, candidate, config, *args, **kwargs):
+        assert (repo, candidate.data["number"]) == (PRODUCT, 7)
         assert kwargs.get("retry_authority") is None
         assert slots.current_execution_id(owner)
         effects.append("ordinary-implementation")
-        return IssueDispatchExecution(DispatchResult(IssueAttemptIdentity("owner", "repo", 7, "test-attempt"), DispatchOutcome.LOCAL_COMPLETED), ["Implemented through the admitted backend boundary"])
+        receipt = DispatchResult(IssueAttemptIdentity(*PRODUCT.split("/"), 7, "test-attempt"), DispatchOutcome.LOCAL_ACCEPTED)
+        return CandidateProcessingResult(type="issue", number=7, success=True, target_outcome=ExplicitTargetOutcome.SUCCESS, dispatch_result=receipt)
 
-    monkeypatch.setattr("auto_coder.issue_processor._dispatch_issue_candidates", backend)
-    monkeypatch.setattr("auto_coder.issue_processor._ordinary_issue_candidates", lambda repo: ["test-backend"])
+    monkeypatch.setattr(engine, "_process_single_candidate_reserved", backend)
     dispositions = []
     common = engine._process_single_candidate_unified
     signature = inspect.signature(common)
@@ -275,7 +266,7 @@ async def test_wake_preserves_real_common_allow_or_author_refusal(tmp_path, monk
         return result
 
     engine._process_single_candidate_unified = observe
-    scheduler = PendingWorkScheduler(store, repository="owner/repo", poll_interval=0.03)
+    scheduler = PendingWorkScheduler(store, repository=PRODUCT, poll_interval=0.03)
     engine.pending_work_scheduler = scheduler
     settle = threading.Event()
 
@@ -286,7 +277,7 @@ async def test_wake_preserves_real_common_allow_or_author_refusal(tmp_path, monk
                 assert settle.wait(5)
             return result
 
-    scheduler.register_handler(ISSUE_PROCESSING_STAGE, TransitionHandler(engine, "owner/repo"))
+    scheduler.register_handler(ISSUE_PROCESSING_STAGE, TransitionHandler(engine, PRODUCT))
     shutdown = asyncio.Event()
     task = asyncio.create_task(scheduler.run(shutdown))
     try:
@@ -319,7 +310,7 @@ async def test_wake_preserves_real_common_allow_or_author_refusal(tmp_path, monk
 @pytest.mark.parametrize("delay_before_spawn", [False, True])
 @pytest.mark.asyncio
 async def test_scan_delay_preserves_the_wait_expiry_of_the_dispatched_issue(tmp_path, monkeypatch, scan_elapsed, delay_before_spawn):
-    engine, store, identity, slots, owner = existing_owner(monkeypatch, tmp_path)
+    engine, store, identity, slots, owner = await asyncio.to_thread(existing_owner, monkeypatch, tmp_path)
     now = [time.time()]
     outcomes = []
     dispatched_expiries = []
@@ -344,8 +335,8 @@ async def test_scan_delay_preserves_the_wait_expiry_of_the_dispatched_issue(tmp_
                 # Time passes before run arms its following controller wait.
                 now[0] = dispatched_expiries[0] - 30 + scan_elapsed
 
-    scheduler = DelayedScanScheduler(store, repository="owner/repo", poll_interval=30, clock=lambda: now[0])
-    scheduler.register_handler(ISSUE_PROCESSING_STAGE, ObservedHandler(engine, "owner/repo"))
+    scheduler = DelayedScanScheduler(store, repository=PRODUCT, poll_interval=30, clock=lambda: now[0])
+    scheduler.register_handler(ISSUE_PROCESSING_STAGE, ObservedHandler(engine, PRODUCT))
     shutdown = asyncio.Event()
     task = asyncio.create_task(scheduler.run(shutdown))
     try:
@@ -377,7 +368,7 @@ async def test_scan_delay_preserves_the_wait_expiry_of_the_dispatched_issue(tmp_
 @pytest.mark.parametrize("elapsed_wait", [30, 37])
 @pytest.mark.asyncio
 async def test_elapsed_preceding_wait_does_not_start_another_dispatch_interval(tmp_path, monkeypatch, elapsed_wait):
-    engine, store, identity, slots, owner = existing_owner(monkeypatch, tmp_path)
+    engine, store, identity, slots, owner = await asyncio.to_thread(existing_owner, monkeypatch, tmp_path)
     started = time.time()
     now = [started]
     outcomes = []
@@ -395,8 +386,8 @@ async def test_elapsed_preceding_wait_does_not_start_another_dispatch_interval(t
             arms.append((now[0], delay))
             return delay
 
-    scheduler = ObservedScheduler(store, repository="owner/repo", poll_interval=30, clock=lambda: now[0])
-    scheduler.register_handler(ISSUE_PROCESSING_STAGE, ObservedHandler(engine, "owner/repo"))
+    scheduler = ObservedScheduler(store, repository=PRODUCT, poll_interval=30, clock=lambda: now[0])
+    scheduler.register_handler(ISSUE_PROCESSING_STAGE, ObservedHandler(engine, PRODUCT))
     shutdown = asyncio.Event()
     task = asyncio.create_task(scheduler.run(shutdown))
     try:

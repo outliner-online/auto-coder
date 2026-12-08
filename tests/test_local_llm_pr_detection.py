@@ -1,5 +1,6 @@
 """Unit tests for local LLM PR identification and fix limitation."""
 
+from tests.issue_execution_support import invoke_adopted
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
@@ -158,7 +159,7 @@ class TestCreatePrForIssueMarker:
             patch("auto_coder.issue_processor.get_ghapi_client", return_value=mock_api),
             patch("auto_coder.issue_processor.validate_issue_references"),
         ):
-            res = _create_pr_for_issue(
+            res = invoke_adopted(_create_pr_for_issue,
                 repo_name="owner/repo",
                 issue_data={"number": 10, "title": "Test Issue", "body": "Issue details"},
                 work_branch="issue-10",

@@ -11311,7 +11311,13 @@ def _resolve_cloud_task_origin_from_sources(
     else:
         # Intake supplies only lifecycle-validated Issue ownership. Review
         # context's broader prose references cannot authorize a new draft slot.
-        issue_numbers = list(source_issue_numbers) if source_issue_numbers is not None else _resolve_pr_issue_numbers(repo_name, pr_data, github_client)
+        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+
+        try:
+            contract = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
+        except ManagedContractUnavailable as exc:
+            return CloudTaskOriginResolution(reason=f"Product PR ownership is unavailable: {exc}")
+        issue_numbers = [contract.adoption.issue_number] if contract is not None and (source_issue_numbers is None or contract.adoption.issue_number in source_issue_numbers) else []
         # An editable session marker can identify a task, but cannot prove that
         # an unrelated Issue's durable task belongs to this PR. Restricted
         # callers use only independently validated lifecycle owners; direct

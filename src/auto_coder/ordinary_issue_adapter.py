@@ -82,7 +82,7 @@ class OrdinaryIssueAdapterComposition:
             baseline = contracts.admitted_baseline(request.repo_name, issue_number)
             if pair != baseline.pair:
                 raise ManagedContractUnavailable("Recorded specification pair does not match the adopted product and specification repositories")
-            retained = self._dispatch_guard.inspect(request.identity)
+            retained = self._dispatch_guard.inspect(request.identity, import_legacy=not request.authorize_new_attempt)
             if retained is not None:
                 contracts.work.pin_implementation_attempt(baseline, request.identity.implementation_attempt_id, retained.claim_incarnation, require_existing=True)
         except Exception as exc:

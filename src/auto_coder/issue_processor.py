@@ -1277,6 +1277,7 @@ def _create_pr_for_issue(
     managed_contract: Optional["ManagedImplementationContract"] = None,
     implementation_attempt: Optional[str] = None,
     implementation_incarnation: str = "",
+    publication_ledger: Optional[WorkflowPrBindingRepository] = None,
 ) -> Union[str, PrCreationEvidence]:
     """
     Create a pull request for the issue.
@@ -1297,8 +1298,17 @@ def _create_pr_for_issue(
     issue_title = issue_data.get("title", "Unknown")
     create_request_entered = False
 
+    def publication_authority():
+        contract = revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
+        adopted = contract.adoption
+        role = (publication_ledger or WorkflowPrBindingRepository(repo_name)).get_active(issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repo_name).binding
+        expected = (base_branch, repo_name, work_branch, (issue_number,), publication_attempt or implementation_attempt, adopted.specification_repository, adopted.pair.specification.target_branch)
+        if adopted.pair.implementation.target_branch != base_branch or role is None or (role.target_branch, role.head_repository, role.head_ref, role.members, role.publication_attempt, role.specification_repository, role.specification_branch) != expected:
+            raise ValueError("The product PR lacks the exact reserved publication role for this work and branch")
+        return contract
+
     try:
-        managed_contract = revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
+        managed_contract = publication_authority()
     except Exception as exc:
         if return_publication_evidence:
             raise PrCreationDefinitelyUnsent(f"Adopted implementation contract unavailable: {exc}") from exc
@@ -1376,7 +1386,7 @@ def _create_pr_for_issue(
                 existing_pr = github_client.find_pr_by_head_branch(repo_name, work_branch)
             if existing_pr:
                 pr_number = existing_pr["number"]
-                if implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), int(pr_number)):
+                if not return_publication_evidence and implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), int(pr_number)):
                     raise RuntimeError(f"Could not retain ownership for existing PR #{pr_number}")
                 pr_url = existing_pr.get("html_url", f"https://github.com/{repo_name}/pull/{pr_number}")
                 logger.info(f"PR already exists for issue #{issue_number}: {pr_url}")
@@ -1405,7 +1415,7 @@ def _create_pr_for_issue(
             # This assignment is the authoritative boundary between a
             # definitely-unsent preparation failure and an ambiguous provider
             # result. Nothing before the following call can have created a PR.
-            revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
+            publication_authority()
             create_request_entered = True
             pr_response = api.pulls.create(owner, repo, title=pr_title, body=pr_body, head=work_branch, base=base_branch)
 
@@ -1429,7 +1439,7 @@ def _create_pr_for_issue(
 
             # Propagate semantic labels from issue to PR if present
             if pr_number:
-                if implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), int(pr_number)):
+                if not return_publication_evidence and implementation_slots is not None and not implementation_slots.record_implementation_pr(ImplementationOwner("issue", int(issue_number)), int(pr_number)):
                     raise RuntimeError(f"Could not retain ownership for PR #{pr_number}")
                 import time
 

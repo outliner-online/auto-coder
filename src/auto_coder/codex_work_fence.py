@@ -65,8 +65,9 @@ class CodexWorkFence:
     to the current Issue reservation before transport can observe it.
     """
 
-    def __init__(self, accounting: CodexWorkAccounting) -> None:
+    def __init__(self, accounting: CodexWorkAccounting, *, check_execution: Callable[[], None] | None = None) -> None:
         self.accounting = accounting
+        self.check_execution = check_execution
 
     def _subject(self, identity: CodexWorkIdentity, provenance: Optional[CodexSendProvenance], *, publication_observation: Optional[CodexRunObservation] = None, incoming: bool = False) -> Optional[_CodexSubject]:
         from .cloud_run import CloudRunRepository
@@ -166,6 +167,8 @@ class CodexWorkFence:
                             else:
                                 continue
                         raise CodexWorkOverlap("Ambiguous wildcard Codex work overlaps this request; duplicate send refused before transport")
+            if self.check_execution is not None:
+                self.check_execution()
             if final_authority_check is not None:
                 try:
                     current = final_authority_check() is True
@@ -264,7 +267,7 @@ def production_codex_fence(repository: str, task_id: str, kind: str, source_requ
         task_id,
         causal_baseline,
     )
-    return CodexWorkFence(accounting), identity
+    return CodexWorkFence(accounting, check_execution=lambda: require_cloud_issue_receipt(run)), identity
 
 
 def production_codex_issue_fence(

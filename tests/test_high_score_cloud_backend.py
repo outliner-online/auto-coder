@@ -155,7 +155,10 @@ class TestDifficultIssueHandling:
             invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, AutomationConfig(), github, backend_name="claude-a")
 
             persisted = CloudManager("owner/repo").get_binding(1748)
-            resolution = _resolve_cloud_task_origin("owner/repo", {"number": 99, "body": "Closes #1748"}, github)
+            external = {"number": 99, "body": "Closes #1748"}
+            assert _resolve_cloud_task_origin("owner/repo", external, github).origin is None
+            assert CloudManager("owner/repo").add_session(99, persisted.task_id, persisted.provider, persisted.backend_name)
+            resolution = _resolve_cloud_task_origin("owner/repo", external, github)
 
         assert persisted is not None
         assert persisted.provider == "claude-routine"

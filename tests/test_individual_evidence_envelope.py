@@ -45,8 +45,8 @@ def test_contained_normative_atoms_are_interned_once_in_actual_request(tmp_path,
 
 
 @pytest.mark.parametrize("role", ["standalone", "child"])
-def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evidence(tmp_path, monkeypatch, role):
-    """Transport oracle starts at the real Review lane, not a supplied predecessor."""
+def test_history_reconstructs_real_persisted_resolved_and_closed_family_evidence(tmp_path, monkeypatch, role):
+    """Read prior evidence through the persisted lifecycle without scheduling retired Issue work."""
     target = 2
     parents = {target: 1, **{number: 1 for number in range(100, 125)}} if role == "child" else {}
     github = FakeGitHub([], parents=parents)
@@ -78,7 +78,6 @@ def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evid
     # only the model transport is controlled, with real lifecycle contextvars.
     monkeypatch.setattr("auto_coder.specification_validation_lifecycle.analyze_issue_specification", lambda manifest, current_body: analyze_issue_specification(manifest, current_body, prompt_runner=model_transport))
     engine = engine_with_lane(tmp_path, github, None, monkeypatch=monkeypatch)
-    service = engine._get_review_service("owner/repo")
     gate = engine._get_specification_validator("owner/repo")
     decisions = []
     try:
@@ -88,10 +87,9 @@ def test_review_lane_reconstructs_real_persisted_resolved_and_closed_family_evid
             elif phase == 2:
                 github.issues[100 if role == "child" else target]["body"] += "\nChanged closed-sibling evidence." if role == "child" else "\nA later non-normative edit."
             github.issues[target]["labels"] = [{"name": "implementation-ready"}]
-            outcome = service.pump_target(target, "lossless-production-boundary")
-            assert outcome is not None and outcome.status == "completed"
-            selected = [decision for decision in outcome.decisions.values() if hasattr(decision.identity, "issue_number") and decision.identity.issue_number == target]
-            assert len(selected) == 1
+            descriptions = engine._review_target_descriptors("owner/repo", target, github.issues[target])
+            descriptor = next(d for d in descriptions if d.kind != "decomposition" and d.number == target)
+            selected = [gate.decide(descriptor.manifest, descriptor.title, descriptor.body, descriptor.relationship)]
             decisions.append(selected[0])
             assert len(captured) == phase + 1
             _, inputs = captured[-1]
