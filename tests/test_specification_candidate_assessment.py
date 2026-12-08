@@ -175,7 +175,7 @@ def test_advisory_scenarios_render_the_actual_shipped_candidate_prompt():
     target = Path(__file__).resolve().parents[1] / "prompt-evals/targets/specification-candidate"
     render = run_path(str(target / "prompt.py"))["render"]
     cases = yaml.safe_load((target / "cases/decisions.yaml").read_text())
-    assert {case["vars"]["id"] for case in cases} == {"determined-missing-limit", "adjacent-automatic-alerting", "distinct-owner-policy"}
+    assert {case["vars"]["id"] for case in cases} == {"determined-missing-limit", "adjacent-automatic-alerting", "distinct-owner-policy", "incompatible-qualified-sibling-requirements"}
     for case in cases:
         prompt = render({"vars": case["vars"]})
         evidence = prompt.split("Exact candidate input:\n")[1].strip()

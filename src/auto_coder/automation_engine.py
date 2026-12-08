@@ -131,6 +131,7 @@ from .llm_backend_config import active_repo_context, get_pr_review_allowlist_fro
 from .local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore, LocalJobStoreUnavailable
 from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
+from .managed_family_admission import FamilyAdmission
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
@@ -1467,6 +1468,10 @@ class AutomationEngine:
         current_identity: Optional[str] = None
 
         def snapshot_generation(snapshot: Dict[str, Any]) -> str:
+            from .managed_family_admission import has_family_role
+
+            if has_family_role(repo_name, issue_number, self.github):
+                return self._compute_implementation_generation(repo_name, snapshot, None)
             parent_number = self._get_authoritative_parent_number(repo_name, issue_number, snapshot)
             family_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number) if parent_number is not None else None
             return self._compute_implementation_generation(repo_name, snapshot, family_set)
@@ -1481,6 +1486,12 @@ class AutomationEngine:
             refreshed = self._authorize_stale_jules_dispatch(repo_name, issue_number, current_snapshot)
             if refreshed is None:
                 return None
+            from .managed_family_admission import has_family_role
+
+            if has_family_role(repo_name, issue_number, self.github):
+                current_snapshot = refreshed
+                current_identity = self._compute_implementation_generation(repo_name, refreshed, None)
+                return current_identity
             parent_number = self._get_authoritative_parent_number(repo_name, issue_number, refreshed)
             family_set = self._fetch_authoritative_decomposition_set(repo_name, parent_number) if parent_number is not None else None
             relationship = self._child_review_context(*family_set, issue_number) if family_set is not None else None
@@ -1794,6 +1805,11 @@ class AutomationEngine:
             return completed, reason
 
         try:
+            from .managed_family import ManagedFamilyStore
+            from .managed_family_admission import complete_managed_family
+
+            if ManagedFamilyStore().by_root(repo_name, parent_number) is not None:
+                return record(*complete_managed_family(self.github, repo_name, parent_number))
             current = self._fetch_authoritative_decomposition_set(repo_name, parent_number)
             if current is None:
                 return record(False, "authoritative parent/direct-child state is unavailable")
@@ -2013,6 +2029,15 @@ class AutomationEngine:
 
     def _reconcile_sibling_dependencies(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> DependencySatisfaction:
         """Materialize and gate a complete sibling dependency family from live REST evidence."""
+        from .managed_family_admission import managed_family_gate
+
+        admission = managed_family_gate(self.github, repo_name, issue_number)
+        if admission is not None:
+            if admission.eligible:
+                return DependencySatisfaction.SATISFIED
+            if admission.status == "blocked":
+                return DependencySatisfaction.INVALID
+            return DependencySatisfaction.UNAVAILABLE if admission.status == "deferred" else DependencySatisfaction.WAITING
         parent_decl = parse_parent_declaration(snapshot.get("body"))
         if parent_decl.status is ParentDeclarationStatus.SUPPORTED:
             snapshot = self._reconcile_parent_issue(repo_name, issue_number, snapshot)
@@ -2140,6 +2165,14 @@ class AutomationEngine:
         later, from a validated HTTP snapshot. Normal callers use cached discovery;
         explicit startup honors discovery and related-Issue HTTP cache expiry.
         """
+        from .managed_family import FamilyBlocked, ManagedFamilyStore
+
+        try:
+            managed = ManagedFamilyStore().for_dispatch(self.github, repo_name, issue_number) is not None
+        except FamilyBlocked:
+            managed = True
+        if managed:
+            return self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
         enumerator = getattr(self.github, "get_open_issue_declarations", None)
         if not callable(enumerator):
             raise ParentOperationalError("open-Issue discovery is unavailable")
@@ -2760,6 +2793,13 @@ class AutomationEngine:
         before closed-state and implementation-owner filtering so those concerns
         cannot consume the invalidation without validating the changed set.
         """
+        from .managed_family import FamilyBlocked, ManagedFamilyStore
+
+        try:
+            if ManagedFamilyStore().for_dispatch(self.github, repo_name, issue_number) is not None:
+                return
+        except FamilyBlocked:
+            return
         declaration = parse_parent_declaration(snapshot.get("body"))
         if isinstance(self.github, GitHubClient) and not relationships_preflight_done:
             snapshot = self._preflight_explicit_issue_relationships(repo_name, issue_number)
@@ -2815,6 +2855,11 @@ class AutomationEngine:
 
     def _authorize_stale_jules_dispatch(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Apply set, ordering, and Issue authorization to daemon replacement work."""
+        from .managed_family_admission import managed_family_gate
+
+        admission = managed_family_gate(self.github, repo_name, issue_number)
+        if admission is not None:
+            return self._managed_dispatch_snapshot(repo_name, issue_number, admission)
         current = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
         if not isinstance(current, dict) or current.get("number") != issue_number or not self._is_open_issue(current):
             return None
@@ -3546,6 +3591,7 @@ class AutomationEngine:
         await self._reconcile_registered_planning_prs(repo_name)
         await self._advance_registered_specification_merges(repo_name)
         await self._reconcile_terminal_specification_cleanup(repo_name)
+        await self._reconcile_managed_families(repo_name)
         # Explicit rerun acceptance precedes its wake.  If the prior process
         # stopped in that gap, the authority journal remains the durable
         # source from which Review-only routing is reconstructed here.
@@ -3569,7 +3615,9 @@ class AutomationEngine:
                     snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, job.target_number)
                     if snapshot.get("state", "").lower() != "open" or not self._is_issue_author_allowed(snapshot):
                         continue
-                    parent = self._get_authoritative_parent_number(repo_name, job.target_number, snapshot)
+                    from .managed_family_admission import has_family_role
+
+                    parent = None if has_family_role(repo_name, job.target_number, self.github) else self._get_authoritative_parent_number(repo_name, job.target_number, snapshot)
                     family = self._fetch_authoritative_decomposition_set(repo_name, parent) if parent is not None else None
                     generation = self._compute_implementation_generation(repo_name, snapshot, family)
                     if slots.restore_local_issue_execution(job, generation):
@@ -3908,6 +3956,29 @@ class AutomationEngine:
         if self.planning_pr_observation_consumer is None:
             role_consumer.refresh(tuple(authoritative))
 
+    async def _reconcile_managed_families(self, repo_name: str) -> None:
+        """Resume accepted specification submissions and reevaluate all affected child lanes."""
+        from .managed_family_admission import complete_managed_family
+        from .managed_specification_workflow import ManagedSpecificationWorkflow, route_managed_family
+
+        try:
+            workflow = await asyncio.to_thread(ManagedSpecificationWorkflow, self.github, self.config)
+            plans = await asyncio.to_thread(workflow.plans.active, repo_name)
+        except Exception as exc:
+            logger.warning("Managed family enumeration for {} remains pending: {}", repo_name, exc)
+            return
+        for plan in plans:
+            try:
+                progress = await asyncio.to_thread(workflow.advance, plan)
+                for group in progress.groups:
+                    if group.status in {"blocked", "deferred", "decision_required"}:
+                        logger.info("Specification for {} members {} is {}: {}", repo_name, group.members, group.status, group.detail)
+                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name)
+                if terminal_family:
+                    await asyncio.to_thread(complete_managed_family, self.github, repo_name, plan.root.issue)
+            except Exception as exc:
+                logger.warning("Managed family {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
+
     async def _advance_registered_specification_merges(self, repo_name: str) -> None:
         """Drive confirmed S roles outside refresh, which is also used by the final authorizer."""
         from .specification_adoption import SpecificationAdoptionService
@@ -3922,6 +3993,20 @@ class AutomationEngine:
                 if registered is None or registered.pair.implementation.canonical_name.casefold() != repo_name.casefold():
                     continue
                 candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
+                if registered.state not in {"adopted", "withdrawn", "rejected"} and observation.state == "open" and await asyncio.to_thread(work.possible_spec_merge, observation.binding_id) is None:
+                    from .managed_family import ManagedFamilyStore
+
+                    if await asyncio.to_thread(ManagedFamilyStore(work).for_issue, repo_name, registered.binding.members[0]):
+                        assessment = await candidates.assess(self, observation)
+                        if assessment.status != "ready" or assessment.ticket is None:
+                            logger.info("Specification review for {}#{} is {}: {}", observation.repository, observation.pr_number, assessment.status, assessment.detail)
+                            continue
+                        # Publishing the review can create a new native observation of the same HEAD.
+                        ticket = assessment.ticket.identity
+                        fresh = next((seen for seen in self.current_planning_pr_observations(repo_name, "specification") if (seen.binding_id, seen.head_sha, seen.revision, seen.delivery_id) == (ticket.binding_id, ticket.head_sha, ticket.observation_revision, ticket.delivery_id)), None)
+                        if fresh is None:
+                            continue
+                        observation = fresh
                 service = SpecificationMergeService(SpecificationAdoptionService(candidates, work))
                 result = await service.advance(self, observation)
                 if result.status in {"adopted", "withdrawn", "rejected"}:
@@ -4004,6 +4089,7 @@ class AutomationEngine:
                 await self._reconcile_registered_planning_prs(repo_name)
                 await self._advance_registered_specification_merges(repo_name)
                 await self._reconcile_terminal_specification_cleanup(repo_name)
+                await self._reconcile_managed_families(repo_name)
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
                 if self.is_draining:
@@ -4183,6 +4269,14 @@ class AutomationEngine:
         issue_id = stable_id if isinstance(stable_id, int) and not isinstance(stable_id, bool) else number
         return ContractIdentity(repo_name, number, issue_id, str(snapshot.get("title") or ""), str(snapshot.get("body") or ""), role)
 
+    def _managed_dispatch_snapshot(self, repository: str, number: int, admission: FamilyAdmission) -> Optional[Dict[str, Any]]:
+        if not admission.eligible:
+            return None
+        snapshot = self.github.get_issue_dispatch_snapshot_strict(repository, number)
+        if not isinstance(snapshot, dict) or snapshot.get("number") != number or snapshot.get("id") != admission.native_id or "pull_request" in snapshot or not self._is_open_issue(snapshot) or not self._is_issue_author_allowed(snapshot):
+            return None
+        return snapshot
+
     def _compute_implementation_generation(
         self,
         repo_name: str,
@@ -4197,6 +4291,14 @@ class AutomationEngine:
         always agrees with the generation the routing store itself would
         compute for the same authoritative snapshot (#2053).
         """
+        from .managed_family_admission import managed_family_gate
+
+        issue = snapshot.get("number")
+        admission = managed_family_gate(self.github, repo_name, issue) if type(issue) is int else None
+        if admission is not None:
+            if not admission.eligible or snapshot.get("id") != admission.native_id:
+                raise ParentOperationalError(admission.reason)
+            return admission.generation
         if family_set is None:
             return implementation_generation(self._routing_contract(repo_name, snapshot, "standalone"))
         parent, children = family_set
@@ -4268,6 +4370,20 @@ class AutomationEngine:
                 stable = False
         return stable
 
+    def _route_registered_issue(self, repo_name: str, number: int) -> bool:
+        from .managed_family import FamilyBlocked, ManagedFamilyStore
+        from .managed_specification_workflow import route_managed_family
+
+        try:
+            plan = ManagedFamilyStore().for_dispatch(self.github, repo_name, number)
+        except FamilyBlocked:
+            self.issue_stage_routing.remove_target(repo_name, number)
+            return True
+        if plan is None:
+            return False
+        route_managed_family(self, plan, repo_name)
+        return True
+
     def _route_standalone_issue(self, repo_name: str, issue: Dict[str, Any]) -> None:
         from .specification_work_state import WorkStateStore
 
@@ -4275,6 +4391,8 @@ class AutomationEngine:
         if WorkStateStore().work(repo_name, number).terminal:
             self.issue_stage_routing.remove(repo_name, REVIEW_STAGE, number)
             self.issue_stage_routing.remove(repo_name, IMPLEMENTATION_STAGE, number)
+            return
+        if self._route_registered_issue(repo_name, number):
             return
         contract = self._routing_contract(repo_name, issue, "standalone")
         requirements: list[ReviewRequirement] = []
@@ -4297,6 +4415,8 @@ class AutomationEngine:
         from .specification_work_state import WorkStateStore
 
         parent_number = int(parent["number"])
+        if self._route_registered_issue(repo_name, parent_number):
+            return
         terminal = {item.issue_number for item in WorkStateStore().terminal_work(repo_name)}
         parent_contract = self._routing_contract(repo_name, parent, "parent")
         child_contracts = [self._routing_contract(repo_name, child, "child") for child in children]
@@ -4393,6 +4513,8 @@ class AutomationEngine:
     def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> None:
         """Classify one invalidated Issue from current GitHub and decision stores."""
         with self._issue_routing_lock(repo_name, issue_number):
+            if self._route_registered_issue(repo_name, issue_number):
+                return
             state = snapshot.get("state")
             if state == "open":
                 self.issue_stage_routing.observe_lifecycle_state(repo_name, issue_number, "open")
@@ -4852,6 +4974,7 @@ class AutomationEngine:
                 entities = await asyncio.to_thread(self.github.get_open_entities_strict, repo_name)
                 candidates: List[Candidate] = []
                 open_issue_snapshots: List[Dict[str, Any]] = []
+                planned_numbers: set[int] = set()
                 for observed in entities.issues:
                     if self._future_issue_admission_deferral(repo_name, observed.number) is not None:
                         blocked_issue_numbers.add(observed.number)
@@ -4882,10 +5005,15 @@ class AutomationEngine:
                         continue
                     pending_identity = WorkIdentity(repo_name, f"issue:{observed.number}", ISSUE_PROCESSING_STAGE, _issue_content_revision(snapshot))
                     pending_reconciliation = get_pending_work_store(repo_name).get(pending_identity)
-                    if pending_reconciliation is not None and _is_issue_reconciliation_wait(pending_reconciliation):
+                    from .managed_family_admission import has_family_role
+
+                    planned = await asyncio.to_thread(has_family_role, repo_name, observed.number, self.github)
+                    if planned:
+                        planned_numbers.add(observed.number)
+                    if not planned and pending_reconciliation is not None and _is_issue_reconciliation_wait(pending_reconciliation):
                         blocked_issue_numbers.add(observed.number)
                         continue
-                    if isinstance(self.github, GitHubClient) and isinstance(snapshot.get("id"), int) and parse_parent_declaration(snapshot.get("body")).status is not ParentDeclarationStatus.ABSENT:
+                    if not planned and isinstance(self.github, GitHubClient) and isinstance(snapshot.get("id"), int) and parse_parent_declaration(snapshot.get("body")).status is not ParentDeclarationStatus.ABSENT:
                         declaration = parse_parent_declaration(snapshot.get("body"))
                         try:
                             snapshot = await asyncio.to_thread(self._reconcile_parent_issue, repo_name, observed.number, snapshot)
@@ -4917,7 +5045,7 @@ class AutomationEngine:
                     open_issue_snapshots.append(issue_data)
                 metadata_children: Dict[int, List[int]] = {}
                 for issue_data in open_issue_snapshots:
-                    if issue_data["number"] in blocked_issue_numbers:
+                    if issue_data["number"] in blocked_issue_numbers or issue_data["number"] in planned_numbers:
                         continue
                     number = issue_data["number"]
                     native_parent = await asyncio.to_thread(self.github.get_parent_issue_number_strict, repo_name, number) if isinstance(self.github, GitHubClient) else issue_data.get("parent_issue_number")
@@ -6994,6 +7122,10 @@ class AutomationEngine:
                         actions=[reason],
                         refill_retry_required=True,
                     )
+                from .managed_family_admission import has_family_role
+
+                cache_issue = not has_family_role(repo_name, cast(int, item_number), self.github)
+            if cache_issue:
                 observed = self.issue_admission_cache.observe(repo_name, candidate.data)
                 epoch = self.issue_admission_cache.epoch(repo_name)
                 policy = self._issue_refusal_policy(repo_name, config)
@@ -7214,7 +7346,24 @@ class AutomationEngine:
                         result.outcome = PRProcessingOutcome.DEFERRED
                         result.retry_not_before = time.time() + 60
                 return result
-        if candidate.type == "issue":
+        from .managed_family_admission import complete_managed_family, managed_family_gate
+
+        family_admission = managed_family_gate(self.github, repo_name, item_number) if candidate.type == "issue" else None
+        if family_admission is not None:
+            if family_admission.status == "tracking":
+                result.success, result.target_reason = complete_managed_family(self.github, repo_name, item_number)
+                result.target_outcome = ExplicitTargetOutcome.SUCCESS if result.success else ExplicitTargetOutcome.DEFERRED
+                result.actions = [result.target_reason]
+                return result
+            dispatch_snapshot = self._managed_dispatch_snapshot(repo_name, item_number, family_admission)
+            if dispatch_snapshot is None:
+                result.target_reason = family_admission.reason if not family_admission.eligible else "Managed Issue is no longer open, identified, and author-allowed"
+                result.target_outcome = ExplicitTargetOutcome.BLOCKED if family_admission.status == "blocked" else ExplicitTargetOutcome.DEFERRED
+                result.actions = [result.target_reason]
+                return result
+            candidate.data.update(dispatch_snapshot)
+
+        if candidate.type == "issue" and family_admission is None:
             collected_candidate = candidate
             if not self._is_issue_author_allowed(candidate.data):
                 logger.info(f"Skipping Issue #{item_number} - author not in Issue allowlist")
@@ -8134,6 +8283,16 @@ class AutomationEngine:
         def issue_generation_is_current() -> bool:
             if candidate.type != "issue":
                 return True
+            if family_admission is not None:
+                fresh = managed_family_gate(self.github, repo_name, item_number)
+                if fresh != family_admission:
+                    return False
+                latest = self._managed_dispatch_snapshot(repo_name, item_number, fresh)
+                if latest is None:
+                    return False
+                generation_context["snapshot"] = latest
+                labels = latest.get("labels", [])
+                return not urgent_issue or any(label == "urgent" or isinstance(label, dict) and label.get("name") == "urgent" for label in labels)
             latest = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
             latest_relationship: Optional[IndividualRelationshipContext] = None
             current_set = None
@@ -8176,10 +8335,14 @@ class AutomationEngine:
                 result.target_outcome = ExplicitTargetOutcome.SKIPPED
                 result.actions = ["Skipped - validated Issue generation changed before ownership admission"]
                 return result
-            initial_implementation_generation = self._compute_implementation_generation(
-                repo_name,
-                generation_context["snapshot"],
-                generation_context.get("family_set"),
+            initial_implementation_generation = (
+                family_admission.generation
+                if family_admission
+                else self._compute_implementation_generation(
+                    repo_name,
+                    generation_context["snapshot"],
+                    generation_context.get("family_set"),
+                )
             )
             slots = self._get_implementation_slots(repo_name)
             owner = ImplementationOwner("issue", item_number)
@@ -8187,10 +8350,14 @@ class AutomationEngine:
             def refresh_generation() -> Optional[str]:
                 if not issue_generation_is_current():
                     return None
-                return self._compute_implementation_generation(
-                    repo_name,
-                    generation_context["snapshot"],
-                    generation_context.get("family_set"),
+                return (
+                    family_admission.generation
+                    if family_admission
+                    else self._compute_implementation_generation(
+                        repo_name,
+                        generation_context["snapshot"],
+                        generation_context.get("family_set"),
+                    )
                 )
 
             def dispatch_issue(retry_authority: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
@@ -8298,7 +8465,7 @@ class AutomationEngine:
                     Outcome.COMPLETED if released else Outcome.DEFERRED,
                     {"slot_released": released, "reason": "Cloud submission did not start"},
                 ),
-                bind_validation_identity=lambda _execution_id: slots.record_validation_identity(owner, expected_identity.key),
+                bind_validation_identity=lambda _execution_id: slots.record_validation_identity(owner, family_admission.generation if family_admission else expected_identity.key),
             )
             try:
                 return service.execute(request, ports)

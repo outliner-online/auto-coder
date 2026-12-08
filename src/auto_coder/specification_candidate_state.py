@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -30,6 +31,7 @@ class CandidateIdentity:
     delivery_id: str
     members: tuple[tuple[int, str, str], ...]
     inputs_digest: str
+    family_digest: str = ""
 
     def __post_init__(self) -> None:
         if not all(value.strip() for value in (self.binding_id, self.pair_identity, self.repository, self.observation_revision, self.delivery_id, self.inputs_digest)):
@@ -40,7 +42,10 @@ class CandidateIdentity:
             raise ValueError("Candidate requires a positive PR and sorted unique members with attributable Objectives")
 
     def encode(self) -> str:
-        return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        fields = asdict(self)
+        if not self.family_digest:
+            fields.pop("family_digest")  # Preserve pre-family occurrence and approval identities.
+        return json.dumps(fields, sort_keys=True, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,15 @@ class CandidateTicket:
 class CandidateChoice:
     option: str
     source_identity: str
+
+
+@dataclass(frozen=True)
+class CandidateFamilyReceipt:
+    scope: dict
+    checks: dict[str, str]
+
+    def scope_digest(self) -> str:
+        return hashlib.sha256(json.dumps(self.scope, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -80,6 +94,9 @@ class CandidateStore:
                     generation INTEGER PRIMARY KEY, binding TEXT NOT NULL, identity TEXT, delivery TEXT,
                     status TEXT, findings TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '[]',
                     selected TEXT, source TEXT UNIQUE, predecessor INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS candidate_family_reviews (
+                    generation INTEGER NOT NULL REFERENCES occurrences(generation), status TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(generation,status)
                 );
                 CREATE TABLE IF NOT EXISTS candidate_repairs (
                     generation INTEGER PRIMARY KEY REFERENCES occurrences(generation), documents TEXT NOT NULL
@@ -143,14 +160,45 @@ class CandidateStore:
             assert cursor.lastrowid is not None
             return CandidateTicket(identity, cursor.lastrowid)
 
-    def invalidate(self, binding_id: str) -> None:
+    def invalidate(self, binding_id: str, *, family_conflict: bool = False) -> None:
         """Fence pending replies and reviews when authoritative evidence becomes unavailable."""
         with self._transaction(write=True) as db:
             row = self._current(db, binding_id)
-            if row is not None and row["identity"] is not None:
-                db.execute("INSERT INTO occurrences(binding) VALUES (?)", (binding_id,))
+            if row is not None and (row["identity"] is not None or family_conflict and row["findings"] != "conflicting-family"):
+                db.execute("INSERT INTO occurrences(binding,findings) VALUES (?,?)", (binding_id, "conflicting-family" if family_conflict else ""))
 
-    def record(self, ticket: CandidateTicket, status: str, findings: str, *, options: tuple[str, ...] = ()) -> bool:
+    def family_pass_survives(self, ticket: CandidateTicket) -> bool:
+        """A merged PR is no longer in the open inbox. Distinguish that absence from a superseding family observation."""
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT * FROM occurrences WHERE binding=? AND (identity IS NOT NULL OR findings='conflicting-family') ORDER BY generation DESC LIMIT 1",
+                (ticket.identity.binding_id,),
+            ).fetchone()
+            return self._matches(row, ticket) and row["status"] == "ready"
+
+    @staticmethod
+    def _retain_family(db: sqlite3.Connection, ticket: CandidateTicket, status: str, family: CandidateFamilyReceipt | None) -> None:
+        if not ticket.identity.family_digest and family is None:
+            return
+        if family is None or family.scope_digest() != ticket.identity.family_digest:
+            raise ValueError("The family review receipt must match the exact occurrence")
+        if family.scope.get("children"):
+            if set(family.checks) != {"ownership", "contradictions", "dependencies"} or any(v not in {"validated", "blocked", "unresolved"} for v in family.checks.values()):
+                raise ValueError("Incomplete family review receipt")
+            if status == "ready" and any(v != "validated" for v in family.checks.values()):
+                raise ValueError("A candidate cannot pass an incomplete family review")
+        db.execute("INSERT OR REPLACE INTO candidate_family_reviews VALUES(?,?,?)", (ticket.generation, status, json.dumps(asdict(family), ensure_ascii=False, sort_keys=True)))
+
+    def family_receipt(self, ticket: CandidateTicket) -> CandidateFamilyReceipt | None:
+        """Read the recorded family checks and attributable sibling revisions even after supersession."""
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT receipt FROM candidate_family_reviews r JOIN occurrences o ON r.generation=o.generation WHERE o.generation=? AND o.identity=? ORDER BY r.rowid DESC LIMIT 1",
+                (ticket.generation, ticket.identity.encode()),
+            ).fetchone()
+            return CandidateFamilyReceipt(**json.loads(row["receipt"])) if row else None
+
+    def record(self, ticket: CandidateTicket, status: str, findings: str, *, options: tuple[str, ...] = (), family: CandidateFamilyReceipt | None = None) -> bool:
         if status not in {"ready", "choice", "blocked"}:
             raise ValueError("Unsupported specification review outcome")
         if not isinstance(findings, str) or (status != "ready" and not findings.strip()):
@@ -168,10 +216,11 @@ class CandidateStore:
             assert row is not None
             if row["status"] not in (None, "chosen"):
                 return (row["status"], row["findings"], row["options"]) == (status, findings, encoded)
+            self._retain_family(db, ticket, status, family)
             db.execute("UPDATE occurrences SET status = ?, findings = ?, options = ? WHERE generation = ?", (status, findings, encoded, ticket.generation))
             return True
 
-    def record_repair(self, ticket: CandidateTicket, findings: str, docs: dict[int, str]) -> bool:
+    def record_repair(self, ticket: CandidateTicket, findings: str, docs: dict[int, str], *, family: CandidateFamilyReceipt | None = None) -> bool:
         """Commit the repair verdict with the exact bytes to be sent for every member."""
         expected = {number for number, _, _ in ticket.identity.members}
         if not findings.strip() or set(docs) != expected or not all(type(number) is int and isinstance(document, str) and document.strip() for number, document in docs.items()):
@@ -187,6 +236,7 @@ class CandidateStore:
                 return bool(payload and payload["documents"] == encoded and row["findings"] == findings)
             if row["status"] not in (None, "chosen"):
                 return False
+            self._retain_family(db, ticket, "repair", family)
             db.execute("UPDATE occurrences SET status = 'repair', findings = ? WHERE generation = ?", (findings, ticket.generation))
             db.execute("INSERT INTO candidate_repairs(generation, documents) VALUES (?, ?)", (ticket.generation, encoded))
             return True

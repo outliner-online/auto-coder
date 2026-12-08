@@ -33,4 +33,30 @@ def render(context):
         "findings": case["findings"],
         "owner_selection": None,
     }
+    if "sibling" in case:
+        sibling = case["sibling"]
+
+        def family_member(n, objective):
+            return {"issue": n, "native_id": 1000 + n, "objective": objective, "source_identity": f"owner-event-{n}", "dependencies": []}
+
+        data["family"] = {
+            "plan_id": "family-fixture",
+            "implementation_repository": data["implementation_repository"],
+            "specification_repository": data["specification_repository"],
+            "parent": family_member(20, case["parent"]),
+            "children": [family_member(42, case["objective"]), family_member(43, sibling)],
+            "groups": [[42], [43]],
+            "selected": [42],
+            "unconfirmed_siblings": [],
+            "sibling_contracts": [
+                {
+                    "issue": 43,
+                    "repository": data["specification_repository"],
+                    "pr_number": 27,
+                    "reviewed_head": "c" * 40,
+                    "path": "changes/43.md",
+                    "document": f"## Objective\n{sibling}\n\n## Requirements\nREQ-001: {sibling}",
+                }
+            ],
+        }
     return prompts["header"].rstrip() + "\n\n" + Template(prompts["specification_candidate"]["assess"]).substitute(evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))

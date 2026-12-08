@@ -466,6 +466,9 @@ class WorkStateStore:
 
     @staticmethod
     def _owned(db: sqlite3.Connection, op: SpecOperation) -> None:
+        from .managed_family import ManagedFamilyStore
+
+        ManagedFamilyStore.check_registration(db, op.pair, op.binding.members, op.binding.publication_attempt, op.binding)
         for n in op.binding.members:
             row = db.execute("SELECT hold,terminal,reservation FROM work WHERE repo=? AND issue=?", _key(op.binding.implementation_repository, n)).fetchone()
             if row is None or row["hold"] != op.binding.binding_id or row["terminal"] or row["reservation"]:
@@ -486,6 +489,14 @@ class WorkStateStore:
             (pair.implementation.canonical_name.casefold(), attempt),
         ).fetchone()
         return _spec(row) if row else None
+
+    def specification_for_attempt(self, pair: ResolvedSpecificationPair, attempt: str) -> SpecOperation | None:
+        """Resume the immutable work registration, including pre-publication and retired roles."""
+        with self._transaction() as db:
+            operation = self._prior_intent(db, pair, attempt)
+            if operation is not None and operation.pair != pair:
+                raise WorkConflict("The retained specification attempt belongs to a different repository pair")
+            return operation
 
     @staticmethod
     def _eligible(db: sqlite3.Connection, pair: ResolvedSpecificationPair, numbers: tuple[int, ...], expected: dict[int, int]) -> None:
@@ -515,7 +526,10 @@ class WorkStateStore:
         self._expected(numbers, expected)
         if not attempt.strip():
             raise WorkConflict("A stable publication attempt is required")
+        from .managed_family import ManagedFamilyStore
+
         with self._transaction(write=True) as db:
+            ManagedFamilyStore.check_registration(db, pair, numbers, attempt)
             previous = self._prior_intent(db, pair, attempt)
             if previous:
                 if previous.pair != pair or previous.binding.members != numbers:
@@ -527,6 +541,7 @@ class WorkStateStore:
                 self._eligible(db, pair, numbers, expected)
                 binding = prepare()
                 self._check_binding(binding, pair)
+                ManagedFamilyStore.check_registration(db, pair, numbers, attempt, binding)
                 if binding.publication_attempt != attempt or binding.members != numbers:
                     raise WorkConflict("Publication plan does not match the ordered request")
                 prepared = self._new_registration(db, binding, pair, preparing=True)
@@ -555,7 +570,10 @@ class WorkStateStore:
         """Register a designated PR or attach its confirmed PR number to the durable creation intent."""
         self._check_binding(binding, pair)
         self._expected(binding.members, expected)
+        from .managed_family import ManagedFamilyStore
+
         with self._transaction(write=True) as db:
+            ManagedFamilyStore.check_registration(db, pair, binding.members, binding.publication_attempt, binding)
             op = self._prior_intent(db, pair, binding.publication_attempt)
             if op is None:
                 self._eligible(db, pair, binding.members, expected)
