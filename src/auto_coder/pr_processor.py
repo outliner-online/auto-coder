@@ -3703,6 +3703,7 @@ def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], gi
             pr_data,
             runs,
             CodexPrAttributionRepository(repo_name),
+            github_client=github_client,
         )
         linked_issues = _resolve_pr_issue_numbers(repo_name, pr_data, None)
         has_accepted_codex_work = any(run.provider == "codex-cloud" and run.submission_outcome == "accepted" for issue_number in linked_issues for run in runs.list_for_issue(issue_number))
@@ -10398,7 +10399,7 @@ def _link_codex_cloud_pr_to_issue(
         from .cloud_run import CloudRunRepository
 
         bindings = CodexPrAttributionRepository(repo_name)
-        attribution = resolve_codex_pr_origin(repo_name, authoritative, CloudRunRepository(repo_name), bindings)
+        attribution = resolve_codex_pr_origin(repo_name, authoritative, CloudRunRepository(repo_name), bindings, github_client=github_client)
         origin = attribution.origin
         if attribution.disposition is not AttributionDisposition.VERIFIED or origin is None or origin.repository != repo_name or origin.pr_number != pr_number or origin.provider != "codex-cloud":
             return CodexTaskProjectionResult(
@@ -11190,6 +11191,7 @@ def _select_review_repair_route(repo_name: str, pr_data: Dict[str, Any], github_
             {**pr_data, "body": evidence.body, "head": {"ref": evidence.head_ref, "sha": evidence.head_sha, "repo": {"full_name": evidence.head_repository}}},
             CloudRunRepository(repo_name),
             CodexPrAttributionRepository(repo_name),
+            github_client=github_client,
         )
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"exact-PR cloud association evidence is unavailable: {type(exc).__name__}: {exc}", evidence)
@@ -11286,7 +11288,7 @@ def _resolve_cloud_task_origin_from_sources(
 
         runs = CloudRunRepository(repo_name)
         attribution_registry = CodexPrAttributionRepository(repo_name)
-        attribution = resolve_codex_pr_origin(repo_name, pr_data, runs, attribution_registry)
+        attribution = resolve_codex_pr_origin(repo_name, pr_data, runs, attribution_registry, github_client=github_client)
         in_scope = bool(attribution.origin or pr_data.get("_codex_pr_attribution_required"))
         if in_scope:
             if attribution.disposition is not AttributionDisposition.VERIFIED or attribution.origin is None:

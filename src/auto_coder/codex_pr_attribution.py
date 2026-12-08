@@ -189,7 +189,7 @@ class CodexPrAttributionRepository:
             return AttributionResult(AttributionDisposition.CONFLICT, boundary=f"attribution record is corrupt: {type(exc).__name__}")
 
 
-def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudRunRepository, bindings: CodexPrAttributionRepository) -> AttributionResult:
+def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudRunRepository, bindings: CodexPrAttributionRepository, *, github_client=None) -> AttributionResult:
     """Resolve and persist a PR origin from accepted launch/publication proof."""
     number = pr.get("number")
     if not isinstance(number, int):
@@ -234,7 +234,7 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
         from .managed_implementation_handoff import require_cloud_issue_receipt
 
         try:
-            require_cloud_issue_receipt(run)
+            require_cloud_issue_receipt(run, github_client)
         except Exception as exc:
             return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Managed publication authority is unavailable: {exc}")
         ledger = WorkflowPrBindingRepository(repository)

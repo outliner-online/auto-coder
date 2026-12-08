@@ -15,6 +15,14 @@ Only a verified matching GitHub PR counts as publication.  Open PRs discovered
 by polling are handed to the ordinary durable PR-processing queue without a
 webhook; publication remains monotonic, and accepted/indeterminate reminders
 continue observation without minting a replacement task or reminder budget.
+Publication attribution uses that same repository-bound controller client to
+verify the admitted Issue receipt. Ordinary PR processing can also reconcile a
+pending Codex publication role from its existing native PR metadata read before
+applying the managed contract gate. Both paths retain the exact adopted
+specification, execution incarnation, publication attempt and base/head checks;
+missing authority or a mismatched role cannot establish an implementation edge.
+Synthetic App-only coverage is in
+`tests/test_managed_codex_app_pr_attribution.py`, including restart and replay.
 
 Initial-publication polling ends durably once an open PR has been accepted by
 the ordinary PR queue. A verified previously published closed/merged PR also

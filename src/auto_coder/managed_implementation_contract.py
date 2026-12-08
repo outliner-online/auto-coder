@@ -315,6 +315,16 @@ class ManagedImplementationContracts:
                 if not matching and any(b.head_repository.casefold() == head_name.casefold() and b.head_ref == head_ref and b.publication_attempt.startswith("claude-routine:") for b in pending):
                     raise ManagedContractUnavailable("The reserved Claude product branch targets a different base")
                 if matching:
+                    if len(matching) == 1 and matching[0].publication_attempt.startswith("codex-cloud:"):
+                        from .cloud_run import CloudRunRepository
+                        from .codex_pr_attribution import resolve_codex_pr_origin
+
+                        # Reuse this authoritative snapshot to recover only the
+                        # admitted task's exact receipt and reserved native role.
+                        origin = resolve_codex_pr_origin(repository, pr, CloudRunRepository(repository), CodexPrAttributionRepository(repository), github_client=self.github)
+                        if origin.disposition is not AttributionDisposition.VERIFIED:
+                            raise ManagedContractUnavailable(f"The pending Codex product PR role could not be confirmed: {origin.boundary}")
+                        return self.product_role(repository, pr_number, require_managed=True)
                     if len(matching) != 1 or not matching[0].publication_attempt.startswith("claude-routine:"):
                         raise ManagedContractUnavailable("The native PR has a pending publication role")
                     return self._confirm_claude_publication(ledger, matching[0], pr)
