@@ -1,9 +1,11 @@
 """Production-oriented regressions for bounded Codex initial-PR recovery."""
 
 import asyncio
+import json
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 from auto_coder.cloud_run import CloudRun, CloudRunRepository
@@ -21,7 +23,8 @@ from auto_coder.codex_pr_recovery import (
     CodexPRRecoveryStore,
     RecoveryOutcome,
 )
-from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDeliveryResult
+from auto_coder.codex_usage_checker import CodexOAuthCredentials
+from auto_coder.codex_wham_client import CodexWhamClient, FollowUpDeliveryOutcome, FollowUpDeliveryResult
 from auto_coder.codex_work_accounting import CodexWorkAccounting
 from auto_coder.codex_work_reconstruction import production_codex_reconstructor
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -283,7 +286,16 @@ def test_production_recovery_registers_before_direct_wham_send(tmp_path, monkeyp
     runs.save(run)
     observations = Observations(run)
     observations.github = github
-    wham = Wham()
+    credentials = CodexOAuthCredentials(access_token="synthetic-recovery-token", account_id="synthetic-recovery-account")
+    monkeypatch.setattr("auto_coder.codex_wham_client.load_codex_oauth_credentials", lambda *, now: credentials)
+    requests: list[httpx.Request] = []
+
+    def handle_request(_transport, request):
+        requests.append(request)
+        return httpx.Response(202)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
+    wham = CodexWhamClient(base_url="https://wham.test/backend-api/wham", timeout=2.0)
     clock = Clock()
 
     async def enqueue(number: int) -> bool:
@@ -294,19 +306,31 @@ def test_production_recovery_registers_before_direct_wham_send(tmp_path, monkeyp
     poll(monitor)
     assert store.get(repository, TASK).state is RecoveryOutcome.COMPLETION_GRACE
     assert receipt_checks == []
+    assert requests == []
     clock.value += 120
     poll(monitor)
 
+    # The successful path checks at fence construction, under the owner lock,
+    # and again in the send callback before reserving the reminder.
     assert receipt_checks == [github] * (denied_check or 3)
     if denied_check is not None:
-        assert wham.posts == []
+        assert requests == []
         assert store.get(repository, TASK).state is RecoveryOutcome.COMPLETION_GRACE
         with slots._state_lock():
             operations = slots._read()[owner.key].get("codex_work_accounting", {}).get("operations", {})
         assert all(value["kind"] != "publication" for value in operations.values())
         return
 
-    assert wham.posts == [(TASK, f"{TASK}~asst_1", "Create PR", False)]
+    (request,) = requests
+    assert request.method == "POST"
+    assert str(request.url) == "https://wham.test/backend-api/wham/tasks"
+    assert request.headers["Authorization"] == "Bearer synthetic-recovery-token"
+    assert request.headers["ChatGPT-Account-Id"] == "synthetic-recovery-account"
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {
+        "follow_up": {"task_id": TASK, "turn_id": f"{TASK}~asst_1", "run_environment_in_qa_mode": False},
+        "input_items": [{"type": "message", "role": "user", "content": [{"content_type": "text", "text": "Create PR"}]}],
+    }
     assert store.get(repository, TASK).state is RecoveryOutcome.REMINDER_ACCEPTED
     with slots._state_lock():
         accounting = slots._read()[owner.key]["codex_work_accounting"]
@@ -317,7 +341,7 @@ def test_production_recovery_registers_before_direct_wham_send(tmp_path, monkeyp
 
     restarted = CodexPRRecoveryMonitor(runs, observations, wham, CodexPRRecoveryStore(), enqueue, now=clock, grace_period=120)
     poll(restarted)
-    assert wham.posts == [(TASK, f"{TASK}~asst_1", "Create PR", False)]
+    assert requests == [request]
     assert receipt_checks == [github] * 3
 
 
