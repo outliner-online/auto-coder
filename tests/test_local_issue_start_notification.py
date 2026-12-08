@@ -515,9 +515,12 @@ def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return
     command = MagicMock(success=True, stdout="main", returncode=1)
     result: list[object] = []
 
+    from tests.issue_execution_support import invoke_adopted
+
     def dispatch() -> None:
         result.append(
-            _dispatch_issue_candidates(
+            invoke_adopted(
+                _dispatch_issue_candidates,
                 "owner/repo",
                 {"number": 2471, "title": "Synchronous", "body": "Implement", "labels": [], "state": "open", "author": "owner"},
                 AutomationConfig(),
@@ -531,7 +534,7 @@ def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return
         patch("auto_coder.issue_processor.get_current_attempt", return_value=7),
         patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config),
         patch("auto_coder.cli_helpers.build_backend_manager", return_value=manager),
-        patch("auto_coder.issue_processor.cmd.run_command", return_value=command),
+        patch("auto_coder.issue_processor.cmd.run_command", side_effect=lambda args, **_: MagicMock(success=True, stdout="https://github.com/owner/repo.git", returncode=0) if args == ["git", "remote", "get-url", "origin"] else command),
         patch("auto_coder.issue_processor.get_current_branch", return_value="main"),
         patch("auto_coder.issue_processor.get_commit_log", return_value=""),
         patch("auto_coder.issue_processor.BranchManager", branch_manager),
@@ -539,7 +542,7 @@ def test_synchronous_candidate_dispatch_binds_attempt_notification_before_return
     ):
         worker = Thread(target=dispatch)
         worker.start()
-        assert entered.wait(10)
+        assert entered.wait(10), result
         deadline = monotonic() + 5
         while github.posts != 1 and monotonic() < deadline:
             sleep(0.01)

@@ -126,7 +126,18 @@ class OrdinaryIssueAdapterComposition:
                         if retry_handoff is not None and retry_handoff.numeric_attempt is not None:
                             match_attempt = retry_handoff.numeric_attempt
                     runs = CloudRunRepository(request.repo_name).list_for_issue(issue_number)
-                    matching = [run for run in runs if str(run.attempt) == str(match_attempt) and run.backend_name == candidate.backend_name and run.task_id and run.submission_outcome == "accepted" and run.adoption_id == managed_contract.adoption.adoption_id and run.implementation_attempt == request.identity.implementation_attempt_id and active is not None and run.implementation_incarnation == active.claim_incarnation]
+                    matching = [
+                        run
+                        for run in runs
+                        if str(run.attempt) == str(match_attempt)
+                        and run.backend_name == candidate.backend_name
+                        and run.task_id
+                        and run.submission_outcome == "accepted"
+                        and run.adoption_id == managed_contract.adoption.adoption_id
+                        and run.implementation_attempt == request.identity.implementation_attempt_id
+                        and active is not None
+                        and run.implementation_incarnation == active.claim_incarnation
+                    ]
                     if matching:
                         run = matching[-1]
                         exact_binding = binding is not None and binding.provider == backend_type and binding.backend_name == candidate.backend_name and binding.task_id == run.task_id

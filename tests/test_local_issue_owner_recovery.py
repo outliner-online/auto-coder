@@ -30,8 +30,8 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     git(tmp_path, "config", "--global", "user.email", "test@example.com")
     git(tmp_path, "config", "--global", "user.name", "Test")
     snapshot = {"number": 61, "title": "Retained implementation", "state": "open", "body": "## Objective\nUpdate the value.\n\n## Requirements\nREQ-001: Update value.txt.", "labels": []}
-    from tests.issue_execution_support import adopt_issue
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+    from tests.issue_execution_support import adopt_issue
 
     admitted = adopt_issue("owner/repo", 61)
     github = MagicMock()

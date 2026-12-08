@@ -268,6 +268,7 @@ def test_overlapping_attempts_keep_their_own_consumed_inputs(tmp_path, monkeypat
     assert first_reviewer.entered.wait(timeout=60)
     # The Issue changes after the first attempt consumed it, before the second starts.
     from tests import test_pr_adversarial_review_audit as audit
+
     audit._audit_specifications.adopt(REPO_NAME, PR_NUMBER, 99, second_body)
     second = threading.Thread(target=_run)
     second.start()
@@ -648,6 +649,7 @@ def test_recorder_health_never_changes_validation_behavior(tmp_path, monkeypatch
             # pending semantic decision from the preceding mode would turn
             # the next run into a durable resumption test instead.
             from tests.fixtures.review_specification import ReviewSpecifications
+
             mp.setattr("tests.test_pr_adversarial_review_audit._audit_specifications", ReviewSpecifications(mp, tmp_path / mode))
             EffectiveDecisionStore(REPO_NAME).storage_path.unlink(missing_ok=True)
             store = ReviewAuditStore(audit_root=tmp_path / mode / "audit")

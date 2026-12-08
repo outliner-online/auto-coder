@@ -416,6 +416,9 @@ def test_cloud_publication_reconciles_role_before_attribution(tmp_path, monkeypa
         specification_repository="owner/spec",
         specification_branch="planning",
     )
+    from tests.issue_execution_support import admitted_cloud_run
+
+    _, run = admitted_cloud_run(run, monkeypatch=monkeypatch)
     runs = CloudRunRepository("owner/repo", tmp_path / "runs.json")
     assert runs.save(run)
     result = resolve_codex_pr_origin(
@@ -454,6 +457,9 @@ def test_cloud_reconciliation_rejects_retargeted_pr_and_recovers_after_restart(t
     )
     runs_path = tmp_path / "runs.json"
     attribution_path = tmp_path / "attribution.json"
+    from tests.issue_execution_support import admitted_cloud_run
+
+    _, run = admitted_cloud_run(run, monkeypatch=monkeypatch)
     runs = CloudRunRepository("owner/repo", runs_path)
     assert runs.save(run)
     pr = {

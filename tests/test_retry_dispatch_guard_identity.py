@@ -7,6 +7,7 @@ attempt counter.
 from __future__ import annotations
 
 from pathlib import Path
+from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock
 
 import pytest
@@ -78,7 +79,7 @@ def test_explicit_retry_reaches_dispatch_under_its_own_durable_attempt(tmp_path,
         lambda **_kwargs: MagicMock(),
     )
 
-    execution = _dispatch_issue_candidates(
+    execution = invoke_adopted(_dispatch_issue_candidates,
         REPO,
         {"number": ISSUE_NUMBER},
         AutomationConfig(),
@@ -126,7 +127,7 @@ def test_replay_of_same_retry_recovers_receipt_without_second_invocation(tmp_pat
     monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_kwargs: MagicMock())
 
     for _ in range(2):
-        execution = _dispatch_issue_candidates(
+        execution = invoke_adopted(_dispatch_issue_candidates,
             REPO,
             {"number": ISSUE_NUMBER},
             AutomationConfig(),
@@ -158,7 +159,7 @@ def test_ordinary_reevaluation_without_retry_authority_stays_suppressed(tmp_path
     )
     monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_kwargs: MagicMock())
 
-    execution = _dispatch_issue_candidates(
+    execution = invoke_adopted(_dispatch_issue_candidates,
         REPO,
         {"number": ISSUE_NUMBER},
         AutomationConfig(),
@@ -190,7 +191,7 @@ def test_stale_generation_retry_authority_defers_without_new_claim(tmp_path, mon
     )
     monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_kwargs: MagicMock())
 
-    execution = _dispatch_issue_candidates(
+    execution = invoke_adopted(_dispatch_issue_candidates,
         REPO,
         {"number": ISSUE_NUMBER},
         AutomationConfig(),

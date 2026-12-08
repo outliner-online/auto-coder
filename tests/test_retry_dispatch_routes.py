@@ -1,4 +1,3 @@
-from tests.issue_execution_support import invoke_adopted
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +13,7 @@ from auto_coder.issue_processor import (
 )
 from auto_coder.issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from auto_coder.retry_dispatch import RetryDispatchRepository
+from tests.issue_execution_support import invoke_adopted
 
 
 def owned_authority(issue_number: int = 41, request_id: str = "request-routes", attempt_id: str = "attempt-routes") -> ImplementationRetryRequest:
@@ -86,6 +86,13 @@ def test_claude_stale_retry_replay_preserves_newer_accepted_pointer(tmp_path, mo
     first_authority = owned_authority(request_id="request-1", attempt_id="attempt-1")
     with patch("auto_coder.claude_routine_client.ClaudeRoutineClient", return_value=client), patch("auto_coder.issue_processor.get_commit_log", return_value=""):
         invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)
+        # Explicitly withdraw the prior product publication before starting its successor.
+        from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+
+        ledger = WorkflowPrBindingRepository("owner/repo")
+        previous = ledger.get_active(41, WorkflowPrPurpose.IMPLEMENTATION).binding
+        assert previous is not None
+        ledger.retire(previous.binding_id, superseded=True)
         second_authority = owned_authority(request_id="request-2", attempt_id="attempt-2")
         invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=second_authority)
         replay = invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)

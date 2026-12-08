@@ -100,8 +100,11 @@ def test_mismatch_is_observable_through_the_mounted_route_by_id_and_sequence(tmp
 
     consumed = evidence["input"]
     assert consumed["pr_body"]["sha256"] == _sha(scenario.pr_data["body"])
-    issue = consumed["resolved_issues"][0]
-    assert issue["body"]["sha256"] == _sha(scenario.issue_body) and issue["github_issue"] == f"https://github.com/{REPO_NAME}/issues/99"
+    assert consumed["resolved_issues"] == []
+    source = consumed["adopted_specification"]
+    assert source["document"]["sha256"] == _sha(scenario.issue_body)
+    assert source["repository"] == "owner/planning" and source["pr_number"] == 71 and source["commit"]
+    assert source["path"]["sha256"] == _sha("changes/99.md")
     supplied = next(m for m in evidence["manifests"]["items"] if m["role"] == "supplied")
     checked = next(m for m in evidence["manifests"]["items"] if m["role"] == "checked")
     assert [e["id"] for e in supplied["entries"]] == qualified == [e["id"] for e in checked["entries"]]
@@ -140,7 +143,7 @@ def test_exact_selection_never_mixes_attempts_prs_or_processes(tmp_path, monkeyp
         for selector in ({"attempt_id": attempt_id}, {"attempt_sequence": sequence}):
             body = client.get(_url(pr_number=PR_NUMBER, **selector)).json()
             assert body["evidence"]["identity"]["attempt_id"] == attempt_id
-            assert body["evidence"]["input"]["resolved_issues"][0]["body"]["sha256"] == expected_sha
+            assert body["evidence"]["input"]["adopted_specification"]["document"]["sha256"] == expected_sha
 
     for wrong in (_url(pr_number=PR_NUMBER + 1, attempt_id=first_id), _url(pr_number=PR_NUMBER, attempt_id="0" * 32), _url(pr_number=PR_NUMBER, attempt_sequence=first_seq + 1000)):
         body = client.get(wrong).json()

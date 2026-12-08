@@ -571,6 +571,12 @@ class TestAS004NoGateOnlyLookup:
 class TestAS005AdversarialValidationRemainsIndependent:
     """AS-005: NEEDS_FIX verdict still blocks and reprioritizes even when gate is disabled."""
 
+    @pytest.fixture(autouse=True)
+    def adopted_specification(self, monkeypatch, tmp_path):
+        from tests.fixtures.review_specification import ReviewSpecifications
+
+        ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 100, 42, "## Requirements\nREQ-001: Preserve the reviewed behavior.")
+
     @patch("auto_coder.util.github_action._check_github_actions_status")
     def test_adversarial_needs_fix_lowers_priority_when_gate_disabled(self, mock_check_actions, mock_github_client):
         """Authoritative NEEDS_FIX still deprioritizes candidate to priority 1."""

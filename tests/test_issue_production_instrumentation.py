@@ -11,10 +11,11 @@ diagnostic evidence is read back from the real ``TraceCollector`` singleton.
 
 from __future__ import annotations
 
-from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+
+from tests.issue_execution_support import invoke_adopted
 
 pytestmark = pytest.mark.usefixtures("admitted_specification_repository_pair")
 
@@ -28,6 +29,7 @@ from auto_coder.automation_engine import (
 from auto_coder.execution_trace import EventKind, Outcome, TraceCollector, get_trace_collector
 from auto_coder.github_pending_work import PendingObligation, PendingReason, WorkIdentity
 from auto_coder.llm_backend_config import LLMBackendConfiguration
+from tests.issue_execution_support import use_adopted_engine_issue
 from tests.objective_submission_fakes import record_owner_submission
 
 
@@ -70,6 +72,7 @@ class TestPreAdmissionGateVisible:
         engine = AutomationEngine(MagicMock(), config)
         candidate = Candidate(type="issue", data={"number": 501, "title": "T", "body": "B", "labels": []}, priority=0)
 
+        use_adopted_engine_issue(engine, candidate)
         result = engine._process_single_candidate_unified("owner/repo", candidate, config)
 
         assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
@@ -110,7 +113,7 @@ class TestDispatchRouteRecorded:
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
         candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 601, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=True)
 
@@ -146,7 +149,7 @@ class TestDispatchRouteRecorded:
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
         candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 604, "title": "Difficult problem", "labels": [{"name": "difficult"}]})
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
 
@@ -183,7 +186,7 @@ class TestDispatchRouteRecorded:
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
         candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 602, "title": "Simple bug", "labels": [{"name": "bug"}]})
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        use_adopted_engine_issue(engine, candidate)
 
         cloud_config = LLMBackendConfiguration.load_from_dict(
             {
@@ -224,7 +227,7 @@ class TestDispatchRouteRecorded:
         config = AutomationConfig()
         engine = AutomationEngine(mock_github, config)
         candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 603, "title": "Simple bug", "labels": [{"name": "bug"}]})
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
 
@@ -362,7 +365,8 @@ class TestNoFabricatedPrPublication:
             patch("auto_coder.issue_processor.validate_issue_references", side_effect=ValueError("bad reference")),
             get_trace_collector().start_execution("owner/repo", "issue", 1001, origin="worker"),
         ):
-            message = invoke_adopted(_create_pr_for_issue,
+            message = invoke_adopted(
+                _create_pr_for_issue,
                 repo_name="owner/repo",
                 issue_data={"number": 1001, "title": "T", "body": "B"},
                 work_branch="issue-1001",
@@ -400,6 +404,7 @@ class TestRecorderFailureIsNonInterfering:
         engine = AutomationEngine(MagicMock(), config)
         candidate = Candidate(type="issue", data={"number": 1201, "title": "T", "body": "B", "labels": []}, priority=0)
 
+        use_adopted_engine_issue(engine, candidate)
         result = engine._process_single_candidate_unified("owner/repo", candidate, config)
 
         assert result.target_outcome is ExplicitTargetOutcome.SKIPPED

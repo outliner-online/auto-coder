@@ -36,12 +36,11 @@ from .implementation_slots import ImplementationOwner, ImplementationSlotReposit
 from .invocation_admission import bind_invocation_target, take_pending_invocation_handle
 from .issue_context import get_linked_issues_context, validate_issue_references
 from .issue_dispatch import AdapterOutcome
-from .issue_job_finalizer import PrCreationEvidence, publication_attempt_marker
+from .issue_job_finalizer import PrCreationDefinitelyUnsent, PrCreationEvidence, publication_attempt_marker
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from .label_manager import LabelManager, LabelManagerContext, LabelOperationError, filter_legacy_auto_coder_label, resolve_pr_labels_with_priority
 from .logger_config import get_gh_logger, get_logger
-from .issue_job_finalizer import PrCreationDefinitelyUnsent
-from .managed_implementation_handoff import implementation_prompt, revalidate_issue_provider, retain_product_role
+from .managed_implementation_handoff import implementation_prompt, retain_product_role, revalidate_issue_provider
 from .ordinary_issue_adapter import IssueDispatchExecution, OrdinaryIssueAdapterComposition, OrdinaryIssueAdapterEffects, OrdinaryIssueAdapterInput
 from .progress_footer import ProgressStage, newline_progress, set_progress_item
 from .prompt_loader import render_prompt
@@ -372,7 +371,6 @@ def _process_issue_claude_routine_mode(
     actions = []
     issue_number = issue_data["number"]
     issue_title = issue_data.get("title", "Unknown")
-    implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
     retry_dispatch: Optional[RetryDispatchRepository] = None
     if manual_retry and retry_authority is None:
         return [f"Deferred Claude Routine session for issue #{issue_number}: durable retry authority is required"]
@@ -383,14 +381,14 @@ def _process_issue_claude_routine_mode(
     except Exception as exc:
         return [f"Deferred implementation for issue #{issue_number}: {exc}"]
     specification_pair = managed_contract.adoption.pair
+    implementation_branch = specification_pair.implementation.target_branch
     try:
         from .claude_routine_client import ClaudeRoutineClient
 
         routine_client = ClaudeRoutineClient(backend_name=backend_name, repo_name=repo_name)
 
-
-        action_prompt = implementation_prompt(managed_contract, remote=True)
-
+        publication_head = f"claude/issue-{issue_number}-{implementation_incarnation}"
+        action_prompt = implementation_prompt(managed_contract, publication_head=publication_head, remote=True)
         if not new_work_allowed():
             _record_dispatch_stage(issue_number, "issue.dispatch.claude-routine", f"issue#{issue_number} Claude Routine dispatch", Outcome.DEFERRED, {"backend": "claude-routine", "reason": "graceful shutdown is draining"})
             return [f"Deferred Claude Routine session for issue #{issue_number}: graceful shutdown is draining"]
@@ -435,9 +433,26 @@ def _process_issue_claude_routine_mode(
                     return [f"Claude Routine session '{handoff.external_id}' already accepted for retry {retry_authority.attempt_id}; skipped duplicate dispatch"]
                 return [f"Deferred Claude Routine session for issue #{issue_number}: retry creation is {handoff.outcome}; no replacement work was started"]
 
+        from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+        publication = WorkflowPrBindingRepository(repo_name).reserve(
+            target_branch=specification_pair.implementation.target_branch,
+            head_repository=repo_name,
+            head_ref=publication_head,
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(issue_number,),
+            publication_attempt=f"claude-routine:{managed_contract.adoption.adoption_id}:{implementation_incarnation}:{implementation_attempt}",
+            implementation_repository=repo_name,
+            specification_repository=specification_pair.specification.canonical_name,
+            specification_branch=specification_pair.specification.target_branch,
+        )
+        if publication.disposition != WorkflowBindingDisposition.RESERVED:
+            if retry_dispatch is not None and retry_authority is not None:
+                retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic=publication.diagnostic)
+            return [f"Deferred Claude Routine session for issue #{issue_number}: product publication is {publication.disposition.value}. {publication.diagnostic}"]
         logger.info(f"Starting Claude Routine session for issue #{issue_number}")
 
-        base_branch = implementation_branch
+        base_branch = specification_pair.implementation.target_branch
 
         session_title = f"{issue_title} (#{issue_number})"
         try:

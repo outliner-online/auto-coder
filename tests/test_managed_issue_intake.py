@@ -135,6 +135,7 @@ def test_signed_label_delivery_and_restart_use_the_same_owner_event_as_discovery
 @pytest.mark.asyncio
 async def test_daemon_polls_owner_change_after_startup_and_retries_incomplete_discovery(tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     from fastcore.xtras import dict2obj
 
     env = installation(tmp_path, monkeypatch)

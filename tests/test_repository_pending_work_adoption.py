@@ -118,11 +118,12 @@ def _engine(repo: str, github=None) -> AutomationEngine:
 
 def test_default_routing_places_each_obligation_in_its_own_store_only(home, monkeypatch):
     """AS-001/AS-006: normal binding, real deferral writer, no injected store."""
-    issue = {"number": 5411, "title": "Same", "body": "Same", "labels": [], "user": {"id": 999}}
+    issue = {"id": 15411, "number": 5411, "title": "Same", "body": "Same", "labels": [], "state": "open", "user": {"id": 999, "login": "untrusted"}}
     revision = _issue_content_revision(issue)
     engines = {}
     for repo in (R, S):
-        engines[repo] = _engine(repo, _RecordingGithub(issue))
+        engines[repo] = _engine(repo, _RecordingGithub({**issue, "url": f"https://api.github.com/repos/{repo}/issues/5411", "repository_url": f"https://api.github.com/repos/{repo}"}))
+        engines[repo].config.ISSUE_ALLOWLIST = [111]
         engines[repo]._bind_pending_work_scheduler(repo)
     # Environment and cwd changes never redirect an already bound repository.
     monkeypatch.setenv("REPO_NAME", S)

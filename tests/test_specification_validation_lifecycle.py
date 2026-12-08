@@ -448,8 +448,6 @@ def test_repair_reservation_write_failure_cannot_leave_count_without_operation(t
     assert rounds.count("individual", 1728) == 0
 
 
-
-
 def test_concurrent_paths_coalesce_semantic_validation(tmp_path):
     barrier = Barrier(2)
     calls = 0
@@ -532,42 +530,6 @@ def engine_with_gate(tmp_path, github, gate):
     return engine, candidate
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_supported_high_score_fallback_model_changes_execution_provenance(monkeypatch):
     """``configured_provider_identity()`` still varies with the configured model.
 
@@ -636,18 +598,6 @@ def test_supported_alias_provider_change_changes_execution_provenance(monkeypatc
     assert '"provider":"claude"' in claude_identity
 
 
-
-
-
-
-
-
-
-
-
-
-
-
 @pytest.mark.parametrize("child_ready", [True, False])
 @pytest.mark.parametrize("failed_target", [None, 1728, 1727])
 def test_inherited_blocked_preserves_parent_with_restart_retry(tmp_path, child_ready, failed_target):
@@ -698,10 +648,6 @@ def test_inherited_blocked_edit_after_comment_preserves_both_labels(tmp_path):
     assert github.removals == 0
     assert len(github.comments) == 1
     assert gate.store.get(decision.identity).readiness_removed is False
-
-
-
-
 
 
 def test_paused_episode_exact_reversion_and_new_episode_are_durable(tmp_path):

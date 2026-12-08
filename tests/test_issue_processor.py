@@ -1,6 +1,5 @@
 """Tests for issue_processor branch creation behavior."""
 
-from tests.issue_execution_support import invoke_adopted
 import json
 from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
@@ -15,6 +14,7 @@ from src.auto_coder.issue_context import extract_lifecycle_directive_issue_refer
 from src.auto_coder.issue_job_finalizer import PrCreationEvidence, publication_attempt_marker
 from src.auto_coder.issue_processor import _apply_issue_actions_directly, _create_pr_for_issue
 from src.auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.issue_execution_support import invoke_adopted
 
 
 def _cmd_result(success=True, stdout="", stderr="", returncode=0):
@@ -71,7 +71,8 @@ def test_existing_work_branch_not_recreated():
                                 return None
 
                         with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                            invoke_adopted(_apply_issue_actions_directly,
+                            invoke_adopted(
+                                _apply_issue_actions_directly,
                                 repo_name,
                                 issue_data,
                                 config,
@@ -128,7 +129,8 @@ def test_missing_work_branch_created_with_correct_base():
                                 return None
 
                         with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                            invoke_adopted(_apply_issue_actions_directly,
+                            invoke_adopted(
+                                _apply_issue_actions_directly,
                                 repo_name,
                                 issue_data,
                                 config,
@@ -272,7 +274,8 @@ class TestPRMessageGeneration:
         ):
             mock_run_prompt.return_value = message_response
 
-            result = invoke_adopted(_create_pr_for_issue,
+            result = invoke_adopted(
+                _create_pr_for_issue,
                 repo_name=repo_name,
                 issue_data=issue_data,
                 work_branch=work_branch,
@@ -488,7 +491,8 @@ class TestPRLabelCopying:
         ):
             mock_run_prompt.return_value = json_response
 
-            result = invoke_adopted(_create_pr_for_issue,
+            result = invoke_adopted(
+                _create_pr_for_issue,
                 repo_name=repo_name,
                 issue_data=issue_data,
                 work_branch=work_branch,
@@ -1135,7 +1139,8 @@ class TestKeepLabelOnPRCreation:
                                                 return "Already implemented; no changes needed. Invalid input is now handled."
 
                                         with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                                            actions = invoke_adopted(_apply_issue_actions_directly,
+                                            actions = invoke_adopted(
+                                                _apply_issue_actions_directly,
                                                 repo_name,
                                                 issue_data,
                                                 config,
@@ -1298,7 +1303,8 @@ class TestKeepLabelOnPRCreation:
             mock_cmd.run_command.side_effect = command_results
             actions = []
             for _ in range(invocation_count):
-                actions = invoke_adopted(_apply_issue_actions_directly,
+                actions = invoke_adopted(
+                    _apply_issue_actions_directly,
                     repo_name,
                     issue_data,
                     config,
@@ -1385,7 +1391,8 @@ class TestKeepLabelOnPRCreation:
                                             return "Made some changes to fix the issue"
 
                                     with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                                        invoke_adopted(_apply_issue_actions_directly,
+                                        invoke_adopted(
+                                            _apply_issue_actions_directly,
                                             repo_name,
                                             issue_data,
                                             config,
@@ -1447,7 +1454,8 @@ class TestKeepLabelOnPRCreation:
                                         return "Made some changes to fix the issue"
 
                                 with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                                    invoke_adopted(_apply_issue_actions_directly,
+                                    invoke_adopted(
+                                        _apply_issue_actions_directly,
                                         repo_name,
                                         issue_data,
                                         config,

@@ -12,7 +12,7 @@ _process_issue_codex_cloud_mode -- did not have a regression proving the
 GitHub-API-shaped label dicts.
 """
 
-from tests.issue_execution_support import invoke_adopted
+from shutil import copytree
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,6 +20,7 @@ import pytest
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.codex_cloud_client import CodexSubmissionOutcome, CodexSubmissionResult
 from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_codex_cloud_mode
+from tests.issue_execution_support import adopt_issue, invoke_adopted
 
 
 def _issue_data(issue_number: int, raw_labels: list) -> dict:
@@ -48,7 +49,8 @@ class TestClaudeRoutineDispatchIgnoresLegacyAutoCoderLabel:
         github_client = MagicMock()
         github_client.get_parent_issue_details.return_value = None
 
-        invoke_adopted(_process_issue_claude_routine_mode,
+        invoke_adopted(
+            _process_issue_claude_routine_mode,
             "owner/repo",
             _issue_data(issue_number, raw_labels),
             AutomationConfig(),
@@ -64,7 +66,7 @@ class TestClaudeRoutineDispatchIgnoresLegacyAutoCoderLabel:
         with_legacy = self._dispatch(301, [{"name": "bug"}, {"name": "urgent"}, {"name": "@auto-coder"}])
         assert with_legacy == without_legacy
         assert "@auto-coder" not in with_legacy
-        assert "bug" in with_legacy and "urgent" in with_legacy
+        assert "Deliver the agreed product outcome for Issue 301." in with_legacy
 
 
 class TestCodexCloudDispatchIgnoresLegacyAutoCoderLabel:
@@ -82,7 +84,8 @@ class TestCodexCloudDispatchIgnoresLegacyAutoCoderLabel:
 
         github_client = MagicMock()
 
-        invoke_adopted(_process_issue_codex_cloud_mode,
+        invoke_adopted(
+            _process_issue_codex_cloud_mode,
             "owner/repo",
             _issue_data(issue_number, raw_labels),
             AutomationConfig(),
@@ -94,11 +97,16 @@ class TestCodexCloudDispatchIgnoresLegacyAutoCoderLabel:
         return mock_client.submit_task.call_args[0][0]
 
     def test_prompt_identical_with_and_without_legacy_label(self, tmp_path_factory, monkeypatch):
-        # Each call gets its own isolated $HOME so the durable CloudRunRepository
-        # (keyed by issue_number + attempt) never treats the second call as a
-        # duplicate dispatch of the first, letting both use the same issue number.
-        without_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}], home_dir=tmp_path_factory.mktemp("without-legacy"), monkeypatch=monkeypatch)
-        with_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}, {"name": "@auto-coder"}], home_dir=tmp_path_factory.mktemp("with-legacy"), monkeypatch=monkeypatch)
+        # Reuse the exact adoption, while keeping each provider delivery independent.
+        adopted_home = tmp_path_factory.mktemp("adopted")
+        monkeypatch.setenv("HOME", str(adopted_home))
+        adopt_issue("owner/repo", 401)
+        without_home = tmp_path_factory.mktemp("without-legacy")
+        with_home = tmp_path_factory.mktemp("with-legacy")
+        copytree(adopted_home, without_home, dirs_exist_ok=True)
+        copytree(adopted_home, with_home, dirs_exist_ok=True)
+        without_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}], home_dir=without_home, monkeypatch=monkeypatch)
+        with_legacy = self._dispatch(401, [{"name": "bug"}, {"name": "urgent"}, {"name": "@auto-coder"}], home_dir=with_home, monkeypatch=monkeypatch)
         assert with_legacy == without_legacy
         assert "@auto-coder" not in with_legacy
-        assert "bug" in with_legacy and "urgent" in with_legacy
+        assert "Deliver the agreed product outcome for Issue 401." in with_legacy

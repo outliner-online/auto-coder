@@ -262,8 +262,8 @@ def test_production_recovery_registers_before_direct_wham_send(tmp_path, monkeyp
     slots = ImplementationSlotRepository(repository, 1)
     assert slots.reserve(owner)
     run = CloudRun(repository, 1864, 3, "codex-cloud", TASK, "codex-prod", "env-prod", "main", launch_identity="attempt-3")
-    from tests.issue_execution_support import admitted_cloud_run
     from auto_coder.util.gh_cache import GitHubClient
+    from tests.issue_execution_support import admitted_cloud_run
 
     github, run = admitted_cloud_run(run)
     monkeypatch.setattr(GitHubClient, "get_instance", lambda: github)

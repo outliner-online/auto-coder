@@ -246,165 +246,36 @@ def test_equal_submission_promotes_legacy_observation_provenance(tmp_path):
     assert persisted["observation_sources"] == ["individual-current-snapshot:v1"]
 
 
-def test_real_readiness_intake_survives_edit_restart_and_refuses_unconfirmed_child(tmp_path, monkeypatch):
-    monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
-    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    submitted = {
-        "id": 8300,
-        "number": 83,
-        "title": "Submitted issue",
-        "body": parent_body("Revision A"),
-        "state": "open",
-        "created_at": "2026-12-04T10:00:00Z",
-        "updated_at": "2026-12-04T12:00:00Z",
-        "labels": [{"name": "implementation-ready"}],
-        "user": {"id": 7001, "login": "issue-owner"},
-    }
-    first_engine = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
+def test_label_delivery_and_restart_cannot_replace_a_historical_objective(tmp_path, monkeypatch):
+    from tests.test_managed_issue_intake import PRODUCT, installation, run
+
+    env = installation(tmp_path, monkeypatch, ())
+    submitted = env.github.issues[7]
+    store = env.engine._get_specification_validator(PRODUCT).objective_store
+    store.capture_submission(7, submitted["body"], "accepted-before-cutover")
+    original = store.path.read_bytes()
+    changed = {**submitted, "body": body("Unconfirmed edit")}
     with patch("auto_coder.webhook_server.init_dashboard"):
-        app = create_app(first_engine, "owner/repo", github_secret="fixture-secret")
+        app = create_app(env.engine, PRODUCT, github_secret="fixture-secret")
     response = post_webhook(
         app,
         {
             "action": "labeled",
-            "issue": submitted,
+            "issue": changed,
             "label": {"name": "implementation-ready"},
-            "repository": {"full_name": "owner/repo"},
-            "sender": {"id": 7001, "login": "issue-owner"},
+            "repository": {"full_name": PRODUCT},
+            "sender": submitted["user"],
         },
-        "ready-83",
+        "old-ready",
         "fixture-secret",
     )
     assert response.status_code == 200
-
-    edited = {**submitted, "body": body("Revision B"), "updated_at": "2026-12-04T12:05:00Z"}
-    github = GitHubClient("test-token")
-    github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=edited)
-    github.get_direct_sub_issues_strict = MagicMock(return_value=[])
-    github.get_parent_issue_details_strict = MagicMock(return_value=None)
-    github.remove_labels = MagicMock()
-    github.add_comment_to_issue = MagicMock()
-    restarted = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
-    dispatch_snapshot = restarted.github.get_issue_dispatch_snapshot_strict("owner/repo", 83)
-    restarted.require_confirmed_issue_objective("owner/repo", dispatch_snapshot)
-    anchor = restarted._get_specification_validator("owner/repo").objective_store.require_confirmed_submission(
-        83,
-        dispatch_snapshot["body"],
-    )
-    assert anchor.original_text == "Revision A"
-    assert anchor.current.text == "Revision B"
-    assert anchor.source_identity == ("github-webhook:ready-83:issues:labeled:implementation-ready:issue-owner:7001:issue-owner:" "issue-id=8300:updated-at=2026-12-04T12:00:00Z")
-
-    draft_calls = []
-    restarted._is_issue_author_allowed = MagicMock(return_value=True)
-    with (
-        patch(
-            "auto_coder.specification_validation_lifecycle.analyze_issue_specification",
-            side_effect=lambda *_args: draft_calls.append(True) or SpecificationAnalysisResult("READY"),
-        ),
-        patch.object(restarted, "_authorize_and_apply_blocked", return_value=None),
-    ):
-        dispatch_result = restarted._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(submitted), priority=0, issue_number=83),
-            restarted.config,
-            generation_serialized=True,
-        )
-    assert dispatch_result.actions == ["Rejected - blocked specification"]
-    assert draft_calls == []
-
-    missing_child = {
-        "id": 8400,
-        "number": 84,
-        "title": "Child",
-        "body": body("Unconfirmed child"),
-        "state": "open",
-        "updated_at": "2026-12-04T12:00:00Z",
-    }
-    with pytest.raises(ValueError, match="unavailable for Issue #84"):
-        restarted._schedule_parent_validations("owner/repo", (dispatch_snapshot, [missing_child]))
-    assert draft_calls == []
-
-
-@pytest.mark.parametrize("failing_write", [1, 2])
-def test_failed_readiness_intake_never_falls_back_to_mutable_snapshot(tmp_path, monkeypatch, failing_write):
-    monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
-    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    submitted = {
-        "id": 8500,
-        "number": 85,
-        "title": "Submitted issue",
-        "body": body("Revision A"),
-        "state": "open",
-        "created_at": "2026-12-04T10:00:00Z",
-        "updated_at": "2026-12-04T12:00:00Z",
-        "labels": [{"name": "implementation-ready"}],
-        "user": {"id": 7001, "login": "issue-owner"},
-    }
-    github = GitHubClient("test-token")
-    engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
-    objective_store = engine._get_specification_validator("owner/repo").objective_store
-    write = objective_store._write
-    write_calls = 0
-
-    def fail_confirmed_write(state):
-        nonlocal write_calls
-        write_calls += 1
-        if write_calls == failing_write:
-            raise OSError("disk unavailable")
-        write(state)
-
-    with patch("auto_coder.webhook_server.init_dashboard"):
-        app = create_app(engine, "owner/repo", github_secret="fixture-secret")
-    with patch.object(objective_store, "_write", side_effect=fail_confirmed_write):
-        response = post_webhook(
-            app,
-            {
-                "action": "labeled",
-                "issue": submitted,
-                "label": {"name": "implementation-ready"},
-                "repository": {"full_name": "owner/repo"},
-                "sender": {"id": 7001, "login": "issue-owner"},
-            },
-            "ready-85",
-            "fixture-secret",
-        )
-    assert response.status_code == 503
-
-    edited = {**submitted, "body": body("Revision B"), "updated_at": "2026-12-04T12:05:00Z"}
-    github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=edited)
-    github.get_direct_sub_issues_strict = MagicMock(return_value=[])
-    github.get_parent_issue_details_strict = MagicMock(return_value=None)
-    engine._is_issue_author_allowed = MagicMock(return_value=True)
-    draft = MagicMock()
-    with patch("auto_coder.specification_validation_lifecycle.analyze_issue_specification", draft):
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(submitted), priority=0, issue_number=85),
-            engine.config,
-            generation_serialized=True,
-        )
-
-    assert result.target_outcome == ExplicitTargetOutcome.DEFERRED
-    assert result.actions == ["Deferred - confirmed Objective submission requires owner decision"]
-    assert objective_store.has_confirmed_submission(85) is False
-    assert objective_store.has_pending_submission(85) is (failing_write == 2)
-    assert objective_store.is_legacy_migration_eligible(85) is False
-    draft.assert_not_called()
-
-    legacy = {**edited, "id": 8600, "number": 86, "body": body("Known legacy purpose")}
-    objective_store.capture(86, legacy["body"], "individual-current-snapshot:v1")
-    assert engine._requires_confirmed_issue_objective("owner/repo", legacy) is True
-    with pytest.raises(ValueError, match="unavailable for Issue #86"):
-        engine._require_confirmed_issue_objectives("owner/repo", (legacy,))
-    github.get_issue_dispatch_snapshot_strict.return_value = legacy
-    with patch("auto_coder.specification_validation_lifecycle.analyze_issue_specification", draft):
-        legacy_result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=legacy, priority=0, issue_number=86), engine.config, generation_serialized=True)
-    assert legacy_result.target_outcome == ExplicitTargetOutcome.DEFERRED
-    draft.assert_not_called()
-
-    with pytest.raises(ValueError, match="unavailable for Issue #86"):
-        engine._schedule_parent_validations("owner/repo", (legacy, [edited]))
+    env.github.issues[7] = changed
+    env.engine = AutomationEngine(env.github, env.config)
+    result = run(env)
+    assert not result.success and result.target_reason
+    assert store.path.read_bytes() == original
+    assert not env.workflow.plans.active(PRODUCT) and not env.prompts and not env.sends
 
 
 def test_owner_readiness_cannot_replace_without_supported_scope_preflight(tmp_path, monkeypatch):
@@ -441,12 +312,13 @@ def test_owner_readiness_cannot_replace_without_supported_scope_preflight(tmp_pa
     first_engine = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
     assert submit(first_engine, "Revision A", "2026-12-04T12:00:00Z", "ready-87-a").status_code == 200
     first_store = first_engine._get_specification_validator("owner/repo").objective_store
+    first_store.capture_submission(87, body("Revision A"), "accepted-before-cutover")
     with pytest.raises(ObjectiveEvidenceConflict):
         first_store.capture_submission(87, body("Revision B"), "attributable-source:pending-conflict")
 
     restarted = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
     # Timestamp-shaped metadata, readiness, and an owner actor are not preflight.
-    assert submit(restarted, "Revision B", "2026-12-04T12:10:00Z", "ready-87-b").status_code == 503
+    assert submit(restarted, "Revision B", "2026-12-04T12:10:00Z", "ready-87-b").status_code == 200
     store = restarted._get_specification_validator("owner/repo").objective_store
     persisted = json.loads(store.path.read_text())["87"]
     assert persisted["objective_anchor"]["original_text"] == "Revision A"
@@ -454,7 +326,7 @@ def test_owner_readiness_cannot_replace_without_supported_scope_preflight(tmp_pa
     with pytest.raises(ObjectiveEvidenceConflict, match="owner confirmation"):
         store.require_confirmed_submission(87, body("Revision B"))
     # Replaying the original decision cannot clear an unresolved scope change.
-    assert submit(restarted, "Revision A", "2026-12-04T12:00:00Z", "ready-87-a").status_code == 503
+    assert submit(restarted, "Revision A", "2026-12-04T12:00:00Z", "ready-87-a").status_code == 200
     reopened = ObjectiveAnchorStore("owner/repo", store.path)
     with pytest.raises(ObjectiveEvidenceConflict):
         reopened.require_confirmed_submission(87, body("Revision A"))
@@ -505,15 +377,10 @@ def test_review_lane_requires_submission_before_creating_review_history(tmp_path
             assert response.status_code == 200
     engine._route_issue_stages_authoritatively("owner/repo", 91, first)
     engine.pump_issue_review_lane("owner/repo", max_items=1)
-    if submitted:
-        assert set(calls) == ({"set", "individual"} if family else {"individual"})
-        for member in snapshots.values():
-            assert store.has_confirmed_submission(member["number"]) is True
-    else:
-        assert calls == []
-        for member in snapshots.values():
-            assert store.has_confirmed_submission(member["number"]) is False
-            assert store.is_legacy_migration_eligible(member["number"]) is False
+    assert calls == []
+    for member in snapshots.values():
+        assert not store.has_confirmed_submission(member["number"])
+        assert not store.is_legacy_migration_eligible(member["number"])
 
 
 @pytest.mark.parametrize("implementation_lane", [False, True])
@@ -532,9 +399,7 @@ def test_retained_ready_cannot_create_missing_submission_authority(tmp_path, imp
 
     decision, applied = engine._review_individual_via_lane("owner/repo", 93, "Retained", current, None, "fixture-resume")
 
-    assert decision.verdict == "ERROR"
-    assert decision.evaluation_source == "local-only"
-    assert decision.remediation_reason == "Objective evidence unavailable: confirmed submission requires owner decision"
+    assert decision is None
     assert applied is False
     assert validator.store.path.read_bytes() == retained
     assert validator.objective_store.is_legacy_migration_eligible(93) is False

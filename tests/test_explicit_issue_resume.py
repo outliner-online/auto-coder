@@ -204,10 +204,10 @@ def retained_job(tmp_path, backend="muse"):
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    from tests.issue_execution_support import adopt_issue
     from auto_coder.managed_family_admission import managed_family_gate
     from auto_coder.managed_implementation_contract import ManagedImplementationContracts
     from auto_coder.specification_repository import specification_pair_identity
+    from tests.issue_execution_support import adopt_issue
 
     admitted = adopt_issue("owner/repo", 41)
     generation = managed_family_gate(admitted.github, "owner/repo", 41).generation
@@ -218,7 +218,23 @@ def retained_job(tmp_path, backend="muse"):
     claim = guard.reserve(identity, CandidateHandoff(backend, "local"))
     assert claim.admitted
     contract = ManagedImplementationContracts(admitted.github).resolve_attempt("owner/repo", 41, "0", incarnation=claim.claim_incarnation)
-    accepted = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, "0", backend, contract.render(), execution, admitted.pair.specification.canonical_name, admitted.pair.specification.target_branch, specification_pair_identity=specification_pair_identity(admitted.pair), adopted_specification_id=contract.adoption.adoption_id), identity, guard)
+    accepted = store.offer_issue(
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            41,
+            "0",
+            backend,
+            contract.render(),
+            execution,
+            admitted.pair.specification.canonical_name,
+            admitted.pair.specification.target_branch,
+            specification_pair_identity=specification_pair_identity(admitted.pair),
+            adopted_specification_id=contract.adoption.adoption_id,
+        ),
+        identity,
+        guard,
+    )
     assert accepted is not None
     dead = "process:999999999:1"
     claim = store.claim(accepted.job_id, dead)
@@ -414,6 +430,7 @@ def _exercise_retained_resume(mock_ui, tmp_path, monkeypatch, refusal, reason, b
     monkeypatch.setattr("auto_coder.muse_client.get_llm_config", lambda **_kwargs: config)
     monkeypatch.setattr(IssueLocalJobAdapter, "authorize_recovery", lambda _self, _job: True)
     from tests.issue_execution_support import adopt_issue
+
     engine = AutomationEngine(adopt_issue("owner/repo", 41, delegate=Mock()).github, AutomationConfig())
     engine.local_job_store = store
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)

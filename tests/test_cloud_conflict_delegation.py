@@ -39,12 +39,14 @@ from src.auto_coder.pr_processor import (
 from src.auto_coder.pr_repair_dispatch import RepairDisposition
 from src.auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
 from src.auto_coder.utils import CommandResult
+from tests.issue_execution_support import invoke_adopted
 from tests.pr_automation_fakes import install_pr_history
 
 
 def _conflict_github(head_sha: str = "H1", **kwargs) -> Mock:
     """Declare the controlled PR history on the supplied conflict client."""
     github = Mock(**kwargs)
+    github.search_issues_strict.return_value = []
     install_pr_history(github, head_sha)
     return github
 
@@ -136,9 +138,11 @@ def test_named_claude_dispatch_survives_restart_through_conflict_delivery(tmp_pa
     )
     llm_config = MagicMock()
     llm_config.get_backend_config.side_effect = {"claude-a": backend_a, "claude-routine": backend_b}.get
-    github = _conflict_github()
+    github = _conflict_github("a" * 40)
     issue = {"number": 1748, "title": "Preserve backend", "body": "Details", "labels": [], "state": "open"}
-    pull_request = pr_data()
+    pull_request = pr_data(head_sha="a" * 40, base_sha="b" * 40)
+    pull_request["head"]["repo"] = {"full_name": "owner/repo"}
+    pull_request["base"]["repo"] = {"id": 1, "full_name": "owner/repo"}
     pull_request["body"] = body
     pull_request["user"] = {"login": "claude[bot]"}
     pull_request.update({"state": "open", "merged": False, "mergeable": False, "mergeable_state": "dirty"})
@@ -158,14 +162,37 @@ def test_named_claude_dispatch_survives_restart_through_conflict_delivery(tmp_pa
         patch("src.auto_coder.claude_routine_client.CommandExecutor.run_command", return_value=CommandResult(True, "", "", 0)) as command,
         patch("src.auto_coder.pr_processor._checkout_pr_branch") as checkout,
     ):
-        _process_issue_claude_routine_mode("owner/repo", issue, AutomationConfig(), github, backend_name="claude-a")
+        from auto_coder.specification_work_state import WorkStateStore
+        from src.auto_coder.issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+        from src.auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+        from tests.issue_execution_support import adopt_issue
+
+        config = AutomationConfig()
+        config.MAIN_BRANCH = "release/2.x"
+        identity = IssueAttemptIdentity("owner", "repo", 1748, "direct-provider")
+        outcomes = []
+        actions = invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, config, github, backend_name="claude-a", acceptance_observer=outcomes.append)
+        assert len(outcomes) == 1, actions
+        guard = IssueDispatchGuard()
+        guard.finalize(guard.inspect(identity), outcomes[0])
+        ledger = WorkflowPrBindingRepository("owner/repo")
+        binding = ledger.get_active(1748, WorkflowPrPurpose.IMPLEMENTATION).binding
+        assert binding is not None and binding.state == "reserved"
+        pull_request["head"]["ref"] = binding.head_ref
+        adoption = WorkStateStore().work("owner/repo", 1748).adopted
+        native = adopt_issue("owner/repo", 1748, pair=adoption.pair).github
+        for name in ("get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
+            getattr(github, name).side_effect = getattr(native, name)
+
         api = MagicMock()
         api.pulls.get.return_value = pull_request
-        github.api_for.return_value = api
+        github.api_for.side_effect = lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else api
         github.get_pull_request_metadata_strict.return_value = pull_request
-        result = _start_mergeability_remediation(1589, "DIRTY", "owner/repo", github).repair_result
+        actions = _start_mergeability_remediation(1589, "DIRTY", "owner/repo", github)
+        result = actions.repair_result
+        assert ledger.get_by_pr(1589).binding is not None, actions
 
-    assert result is not None and result.disposition is RepairDisposition.ACCEPTED_OR_UNCERTAIN
+    assert result is not None and result.disposition is RepairDisposition.ACCEPTED_OR_UNCERTAIN, (result, command.call_args)
     checkout.assert_not_called()
     args, kwargs = command.call_args
     assert args[0][2] == "--cloud=session-a"
@@ -204,11 +231,14 @@ def test_duplicate_named_backend_session_url_fails_closed_after_dispatch(tmp_pat
     ):
         for issue_number, backend_name in ((1, "claude-b"), (2, "claude-a")):
             issue = {"number": issue_number, "title": "Shared session", "body": "Details", "labels": [], "state": "open"}
-            _process_issue_claude_routine_mode("owner/repo", issue, AutomationConfig(), github, backend_name=backend_name)
+            invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, AutomationConfig(), github, backend_name=backend_name)
 
         pull_request = pr_data()
         pull_request["body"] = "Created by Claude: https://claude.ai/code/shared-session"
         pull_request["user"] = {"login": "claude[bot]"}
+        pull_request["head"]["repo"] = {"full_name": "owner/repo"}
+        pull_request["base"]["repo"] = {"id": 1, "full_name": "owner/repo"}
+        github.get_pull_request_metadata_strict.return_value = pull_request
         original_body = pull_request["body"]
         github.search_issues.return_value = [{"number": 1, "body": ""}, {"number": 2, "body": ""}]
         github.get_issue_comments.side_effect = lambda _repo, issue_number: session_comments[issue_number]
@@ -370,9 +400,8 @@ def test_production_conflict_path_reports_confirmed_followup_in_actions_and_pr(t
     assert "merge-conflict-repair" in comment
 
 
-def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path) -> None:
+def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path, monkeypatch) -> None:
     """A failed API merge must expose acceptance before deferring cloud repair."""
-    from src.auto_coder.cloud_run import CloudRunRepository
     from src.auto_coder.merge_operation_state import MergeOperationStore
     from src.auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance
 
@@ -386,12 +415,17 @@ def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path
     context = GitHubRequestContext(operation_id="op", attempt_id="attempt", subsystem="test", api_origin="https://api.github.com", method="PUT", kind="mutation", endpoint_template="/pulls/{n}/merge")
     outcome = GitHubRequestOutcome(context=context, status=405, classification=GitHubApiOutcome.REMOTE_ERROR, provenance=RequestProvenance.NETWORK, delivery=DeliveryCertainty.HTTP_RESPONSE_RECEIVED, metadata=GitHubResponseMetadata(), elapsed_ms=1.0, message="Pull Request is not mergeable")
     api.pulls.merge.side_effect = GitHubRequestError(outcome)
-    conflicting_pr = pr_data()
-    conflicting_pr["body"] = "Closes #1588\n\nhttps://chatgpt.com/remote/task_e_direct"
+    conflicting_pr = pr_data(head_sha="a" * 40, base_sha="b" * 40)
+    conflicting_pr["base"]["repo"] = {"id": 1, "full_name": "owner/repo"}
+    github.get_pull_request_metadata_strict.return_value = conflicting_pr
+    install_pr_history(github, "a" * 40)
+    conflicting_pr["user"] = {"login": "contributor"}
+    conflicting_pr["head"]["ref"] = "work/repair"
+    conflicting_pr["body"] = "<!-- auto-coder:local-llm -->\nRepair the reported failure."
     conflicting_pr["head"]["repo"] = {"full_name": "owner/repo"}
-    CloudRunRepository("owner/repo").save(CloudRun("owner/repo", 1588, 0, "codex-cloud", task_id="task_e_direct", backend_name="codex-cloud", submission_outcome="accepted", launch_identity="launch-direct"))
     conflicting_pr["mergeable"] = False
     api.pulls.get.return_value = conflicting_pr
+    api.pulls.list_reviews.return_value = [{"id": 1, "user": {"login": "auto-coder-reviewer[bot]"}, "state": "APPROVED", "commit_id": conflicting_pr["head"]["sha"]}]
 
     store = MergeOperationStore(db_path=tmp_path / "merge_ops.db")
     with (
@@ -408,8 +442,8 @@ def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path
         merged = _merge_pr("owner/repo", 1589, {}, AutomationConfig(), github)
 
     assert merged is False
-    assert len(cloud_client.messages) == 1
-    action_sink.assert_any_call("Codex Cloud task 'task_e_direct' accepted merge-conflict-repair follow-up for PR #1589 at head H1")
+    assert len(cloud_client.messages) == 1, action_sink.call_args_list
+    action_sink.assert_any_call("Codex Cloud task 'task_e_direct' accepted merge-conflict-repair follow-up for PR #1589 at head " + "a" * 40)
     action_sink.assert_any_call("Delegated merge-conflict repair for PR #1589 to its existing cloud session")
     local_resolution.assert_not_called()
 

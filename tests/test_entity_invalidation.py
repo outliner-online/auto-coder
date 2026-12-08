@@ -1697,29 +1697,23 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setenv("AUTO_CODER_ISSUE_STAGE_ROUTING_DB", str(tmp_path / "routing.sqlite3"))
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
-    created_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-    parent = {
-        "id": 100,
-        "number": 10,
-        "title": "Parent",
-        "body": "## Objective\n\nCoordinate children.",
-        "state": "open",
-        "created_at": created_at,
-        "labels": [{"name": "implementation-ready"}],
-        "user": {"id": 1, "login": "owner"},
-    }
-    child = {
-        "id": 110,
-        "number": 11,
-        "title": "Child",
-        "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #10\n\n## Requirements\n\nREQ-001: Ship child.",
-        "state": "open",
-        "created_at": created_at,
-        "labels": [],
-        "user": {"id": 1, "login": "owner"},
-    }
-    resources = {10: parent, 11: child}
+    from auto_coder.managed_family import ManagedFamilyAuthority
+    from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+    from tests.issue_execution_support import adopt_issue
+    from tests.test_managed_family import FamilyNative
+
+    product = ResolvedRepositoryIdentity("owner/repo", 1, "main")
+    spec = ResolvedRepositoryIdentity("owner/specifications", 2, "main")
+    pair = ResolvedSpecificationPair(product, spec, spec.canonical_name)
+    native = FamilyNative(pair, 10, (11,))
+    resources = native.issues
+    parent, child = resources[10], resources[11]
+    for snapshot in resources.values():
+        snapshot.update(created_at=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(), labels=[])
+    ManagedFamilyAuthority(native).submit("owner/repo", 10, "owner-submission", pair=pair, capture_submission=True)
+    adopted = adopt_issue("owner/repo", 11, pair=pair)
     github = GitHubClient("test-token")
+    monkeypatch.setattr(github, "api_for", adopted.github.api_for)
 
     def read_resource(_repo, number, relation="", **_kwargs):
         if relation == "parent":
@@ -1728,6 +1722,8 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
             return dict(parent) if number == 11 else None
         if relation == "sub_issues":
             return [dict(child)] if number == 10 else []
+        if relation:
+            return []
         return dict(resources[number])
 
     monkeypatch.setattr(github, "_read_issue_resource", read_resource)
@@ -1739,9 +1735,6 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     config.issue_specification_validation = True
     config.issue_decomposition_validation = True
     engine = AutomationEngine(github, config)
-    engine._decomposition_validators["owner/repo"] = DecompositionValidationLifecycle("owner/repo", "provider/model", tmp_path / "decomposition.json", lambda *_args: DecompositionAnalysisResult("READY"))
-    engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "provider/model", tmp_path / "individual.json", lambda *_args: SpecificationAnalysisResult("READY"))
-    record_owner_submission("owner/repo", *resources.values(), store=engine._get_specification_validator("owner/repo").objective_store)
     monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _issue: True)
     dispatches = []
     monkeypatch.setattr(
@@ -1766,14 +1759,11 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
 
     asyncio.run(scenario())
 
-    subject = ReviewSubject("owner/repo", "individual", 11)
-    assert engine._get_specification_validator("owner/repo").reruns.authority(subject)[2] == "deferred"
     assert engine.issue_stage_routing.get("owner/repo", REVIEW_STAGE, 11) is None
     assert engine.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 11) is None
     assert dispatches == [11]
-    # Definitive malformed/contradictory relationships complete the claimed
-    # evaluation; unavailable native evidence remains operationally retryable.
-    assert engine.invalidations.pending_count("owner/repo") == int(parent_unavailable)
+    assert adopted.adoption == adopt_issue("owner/repo", 11, pair=pair).adoption
+    assert engine.invalidations.pending_count("owner/repo") == 0
     github.add_sub_issue_strict.assert_not_called()
     github.remove_labels.assert_not_called()
     github.add_comment_to_issue.assert_not_called()
@@ -1787,25 +1777,16 @@ def test_closed_revocation_failure_recovers_across_engine_reconstruction(tmp_pat
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(invalidations))
     monkeypatch.setenv("AUTO_CODER_ISSUE_STAGE_ROUTING_DB", str(routing))
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(validation))
-    created_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-    snapshot = {
-        "id": 70,
-        "number": 7,
-        "title": "Standalone",
-        "body": "## Requirements\n\nREQ-001: Ship.",
-        "state": "open",
-        "created_at": created_at,
-        "labels": [{"name": "implementation-ready"}],
-        "user": {"id": 1, "login": "owner"},
-    }
+    from tests.issue_execution_support import adopt_issue
+
+    adopted = adopt_issue("owner/repo", 7)
+    snapshot = adopted.github.issues[7]
+    snapshot.update(created_at=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(), labels=[])
 
     def build_engine() -> AutomationEngine:
         github = GitHubClient("test-token")
-        monkeypatch.setattr(
-            github,
-            "_read_issue_resource",
-            lambda _repo, _number, relation="", **_kwargs: ([] if relation == "sub_issues" else None) if relation else dict(snapshot),
-        )
+        monkeypatch.setattr(github, "_read_issue_resource", lambda _repo, _number, relation="", **_kwargs: (None if relation == "parent" else []) if relation else dict(snapshot))
+        monkeypatch.setattr(github, "api_for", adopted.github.api_for)
         monkeypatch.setattr(github, "get_open_issue_declarations", lambda _repo: [dict(snapshot)] if snapshot["state"] == "open" else [])
         config = AutomationConfig(repo_name="owner/repo")
         config.issue_specification_validation = False
@@ -1830,10 +1811,13 @@ def test_closed_revocation_failure_recovers_across_engine_reconstruction(tmp_pat
     first = build_engine()
     subject = ReviewSubject("owner/repo", "individual", 7)
 
+    accepted = first._get_specification_validator("owner/repo").reruns.accept("pre-closure", (subject,))[0]
+    history = first._get_specification_validator("owner/repo").reruns.authority(subject)
+    assert history[0] == accepted.authority
+
     async def fail_after_authority_commit() -> None:
         await run_claim(first, enqueue=True)
         assert first.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 7) is not None
-        first._get_specification_validator("owner/repo").reruns.accept("pre-closure", (subject,))
         snapshot["state"] = "closed"
         first.issue_stage_routing._connection.execute("""CREATE TRIGGER fail_closure_cleanup BEFORE DELETE ON issue_lane_arrivals
             WHEN OLD.target_number = 7 BEGIN SELECT RAISE(ABORT, 'injected closure failure'); END""")
@@ -1842,7 +1826,7 @@ def test_closed_revocation_failure_recovers_across_engine_reconstruction(tmp_pat
     asyncio.run(fail_after_authority_commit())
     assert first.invalidations.pending_count("owner/repo") == 1
     assert first.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 7) is not None
-    assert first._get_specification_validator("owner/repo").reruns.authority(subject)[2] == "deferred"
+    assert first._get_specification_validator("owner/repo").reruns.authority(subject) == history
     first._process_single_candidate.assert_called_once()
     first.issue_stage_routing._connection.execute("DROP TRIGGER fail_closure_cleanup")
 
@@ -1855,16 +1839,16 @@ def test_closed_revocation_failure_recovers_across_engine_reconstruction(tmp_pat
     asyncio.run(run_claim(restarted, enqueue=False))
     assert restarted.invalidations.pending_count("owner/repo") == 0
     assert restarted.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 7) is None
-    assert restarted._get_specification_validator("owner/repo").reruns.authority(subject)[2] == "deferred"
+    assert restarted._get_specification_validator("owner/repo").reruns.authority(subject) == history
     restarted._process_single_candidate.assert_not_called()
 
     reconstructed = build_engine()
     assert reconstructed.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 7) is None
-    assert reconstructed._get_specification_validator("owner/repo").reruns.authority(subject)[2] == "deferred"
+    assert reconstructed._get_specification_validator("owner/repo").reruns.authority(subject) == history
 
 
-def test_real_closed_child_webhook_supplies_edited_contract_to_family_review(tmp_path: Path, monkeypatch):
-    """REQ-005: closure cleanup preserves current closed-child family evidence."""
+def test_legacy_closed_child_webhook_keeps_edited_issue_out_of_specification_review(tmp_path: Path, monkeypatch):
+    """Edits to a closed Issue cannot authorize specification review of its family."""
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setenv("AUTO_CODER_ISSUE_STAGE_ROUTING_DB", str(tmp_path / "routing.sqlite3"))
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
@@ -1916,8 +1900,8 @@ def test_real_closed_child_webhook_supplies_edited_contract_to_family_review(tmp
 
     asyncio.run(scenario())
 
-    assert reviewed_bodies == [(closed_child["body"], sibling["body"])]
-    assert individual_calls == [12]
+    assert reviewed_bodies == []
+    assert individual_calls == []
     assert engine.issue_stage_routing.get("owner/repo", REVIEW_STAGE, 11) is None
     assert engine.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 11) is None
     assert parent["labels"] == [{"name": "implementation-ready"}]
@@ -1926,8 +1910,8 @@ def test_real_closed_child_webhook_supplies_edited_contract_to_family_review(tmp
 
 
 @pytest.mark.parametrize("child_state", ["open", "closed"])
-def test_child_edit_webhook_validates_submitted_generation_before_eligibility_filter(tmp_path: Path, monkeypatch, child_state: str):
-    """A child-only webhook reaches set validation despite ownership or closure."""
+def test_legacy_child_edit_webhook_preserves_ownership_without_scheduling_review(tmp_path: Path, monkeypatch, child_state: str):
+    """Historical owner submission and a child edit cannot start a specification review."""
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the edited behavior."
     parent = {"id": 100, "number": 10, "title": "Parent", "body": body, "state": "open", "labels": [{"name": "implementation-ready"}], "user": {"id": 1}}
@@ -1943,6 +1927,9 @@ def test_child_edit_webhook_validates_submitted_generation_before_eligibility_fi
     }
     github = MagicMock()
     snapshots = {10: parent, 11: child}
+    for number, snapshot in snapshots.items():
+        snapshot.update(url=f"https://api.github.com/repos/owner/repo/issues/{number}", repository_url="https://api.github.com/repos/owner/repo", created_at="2020-01-01T00:00:00Z", updated_at="2020-01-02T00:00:00Z")
+
     github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: dict(snapshots[number])
     github.get_issue_details.side_effect = lambda value: dict(value)
     github.get_direct_sub_issues_strict.side_effect = lambda _repo, number: [dict(child)] if number == 10 else []
@@ -1975,7 +1962,7 @@ def test_child_edit_webhook_validates_submitted_generation_before_eligibility_fi
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         asyncio.run(scenario())
 
-    assert set(events) == ({"set", "child:11"} if child_state == "open" else {"set"})
+    assert events == []
     dispatch.assert_not_called()
     assert slots.active_execution_ids(owner) == ()
     assert slots.has_provider_sessions(owner) is (child_state == "open")
@@ -1983,7 +1970,7 @@ def test_child_edit_webhook_validates_submitted_generation_before_eligibility_fi
 
 
 def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monkeypatch):
-    """A closed child edit refreshes decomposition without individual review work."""
+    """A closed child edit cannot schedule a decomposition or individual retry."""
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the edited behavior."
     parent = {"id": 100, "number": 10, "title": "Parent", "body": body, "state": "open", "labels": [{"name": "implementation-ready"}], "user": {"id": 1}}
@@ -2037,7 +2024,7 @@ def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monke
         relationship = engine._child_review_context(parent, [child], 11)
         child_identity = individual.identity(11, child["title"], child["body"], relationship)
         assert individual.store.get(child_identity) is None
-        assert set_calls == ["set"]
+        assert set_calls == []
         assert child_calls == []
         assert parent["labels"] == [{"name": "implementation-ready"}]
         github.remove_labels.assert_not_called()
@@ -2045,7 +2032,7 @@ def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monke
 
     asyncio.run(scenario())
 
-    assert set_calls == ["set"]
+    assert set_calls == []
     assert child_calls == []
     relationship = engine._child_review_context(parent, [child], 11)
     child_identity = individual.identity(11, child["title"], child["body"], relationship)
@@ -2054,8 +2041,8 @@ def test_closed_child_edit_does_not_start_individual_retry(tmp_path: Path, monke
 
 
 @pytest.mark.parametrize("child_state", ["open", "closed"])
-def test_explicit_child_processing_validates_submitted_generation_before_eligibility_filter(tmp_path: Path, child_state: str):
-    """The operator entry point validates a child's set before implementation filters."""
+def test_explicit_legacy_child_processing_preserves_ownership_without_scheduling_review(tmp_path: Path, child_state: str):
+    """Explicit processing preserves provider ownership of a historical child."""
     body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Preserve the edited behavior."
     parent = {"id": 100, "number": 10, "title": "Parent", "body": body, "state": "open", "labels": [{"name": "implementation-ready"}], "user": {"id": 1}}
     child = {
@@ -2071,6 +2058,9 @@ def test_explicit_child_processing_validates_submitted_generation_before_eligibi
     github = MagicMock()
     github.get_open_issue_declarations.return_value = [dict(parent)] + ([dict(child)] if child_state == "open" else [])
     snapshots = {10: parent, 11: child}
+    for number, snapshot in snapshots.items():
+        snapshot.update(url=f"https://api.github.com/repos/owner/repo/issues/{number}", repository_url="https://api.github.com/repos/owner/repo", created_at="2020-01-01T00:00:00Z", updated_at="2020-01-02T00:00:00Z")
+
     github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: dict(snapshots[number])
     github.get_issue.return_value = child
     github.get_issue_details.side_effect = lambda value: dict(value)
@@ -2095,7 +2085,7 @@ def test_explicit_child_processing_validates_submitted_generation_before_eligibi
     with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
         result = engine.process_single("owner/repo", "issue", 11, explicit_only=True)
 
-    assert set(events) == ({"set", "child:11"} if child_state == "open" else {"set"})
+    assert events == []
     dispatch.assert_not_called()
     assert result["errors"] == []
     assert slots.active_execution_ids(owner) == ()

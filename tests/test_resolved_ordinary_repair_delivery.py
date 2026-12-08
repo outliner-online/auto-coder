@@ -418,7 +418,7 @@ def test_advanced_generation_still_requires_final_current_authority(flow_env, mo
         elif change == "base":
             flow.current_base = "e" * 40
         elif change == "contract":
-            flow.requirement_text = "Preserve all state even after explicit deletion."
+            flow.change_requirement("Preserve all state even after explicit deletion.")
         else:
             snapshot = flow.env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
             flow.env.ledger.record_transition("https://api.github.com", REPO, flow.pr, "independent-close", snapshot.ledger_revision, flow.retained().blocker_ids[0], BlockerDisposition.VERIFIED_CORRECTION, "Independent canonical correction.")
@@ -604,7 +604,7 @@ def test_resolved_repair_rechecks_authority_at_delivery(flow_env, monkeypatch, c
         elif changed == "base":
             flow.current_base = "e" * 40
         elif changed == "contract":
-            flow.requirement_text = "Preserve all state even after explicit deletion."
+            flow.change_requirement("Preserve all state even after explicit deletion.")
         elif changed == "owner":
             # Existing origin revalidation refuses an owner changed at transport.
             with patch.object(pr_processor, "_revalidate_cloud_origin", return_value="owning task changed"):

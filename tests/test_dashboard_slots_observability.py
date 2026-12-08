@@ -25,7 +25,7 @@ from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.dashboard import init_dashboard
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotSnapshotUnavailable
-from tests.objective_submission_fakes import record_owner_submission
+from tests.issue_execution_support import adopt_issue
 
 REPO = "owner/repo"
 
@@ -552,8 +552,12 @@ def test_real_controller_admission_origin_reaches_mounted_page(mock_ui, tmp_path
         "user": {"id": 1},
         "created_at": "2020-01-01T00:00:00Z",
     }
+    admitted = adopt_issue(REPO, 9001)
+    issue.update(admitted.github.issues[9001])
     github = MagicMock(spec=GitHubClient)
     github.token = "test-token"
+    github.api_for.side_effect = admitted.github.api_for
+    github.get_blocked_by_strict.return_value = []
     github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_: dict(issue)
     github.get_parent_issue_details_strict.return_value = None
     github.get_direct_sub_issues_strict.return_value = []
@@ -568,13 +572,12 @@ def test_real_controller_admission_origin_reaches_mounted_page(mock_ui, tmp_path
     github.get_issue_hierarchy_generation_strict.return_value = "standalone-generation"
 
     config = AutomationConfig()
-    config.ISSUE_ALLOWLIST = [1]
+    config.ISSUE_ALLOWLIST = [issue["user"]["id"]]
     engine = AutomationEngine(github, config)
     slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
     engine.implementation_slots = slots
     analyzer = MagicMock(return_value=SpecificationAnalysisResult("READY"))
     engine._specification_validators[REPO] = SpecificationValidationLifecycle(REPO, "test/model", tmp_path / "spec.json", analyzer)
-    record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
 
     with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult("issue", 9001, issue["title"], True, ["implementation reached"])):
         result = engine._process_single_candidate_unified(REPO, Candidate("issue", dict(issue), 0), config)

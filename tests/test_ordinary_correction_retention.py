@@ -214,7 +214,7 @@ def test_base_shift_spends_one_fresh_admission_before_review_and_keeps_history(f
         _seed_legacy_blocked_envelope(flow, retain_corrective_payload=False)
     original = flow.retained()
     assert original is not None and (original.ordinary_correction is None) is legacy_envelope
-    flow.env = replace(flow.env, base="advanced-base")
+    flow.env = replace(flow.env, base="d" * 40)
     flow.current_base = flow.env.base
     flow.quota_hold = False
     raw["thread_dispositions"] = [{"thread_id": thread.id, "status": "STILL_VALID", "rationale": "The distinct correction remains required on the advanced base.", "evidence": "src/state.py:40 still drops state."} for thread in flow.threads() if not thread.is_resolved]
@@ -415,7 +415,7 @@ def test_without_strong_policy_changed_requirements_cannot_dispatch_the_saved_co
     assert not original.requires_strong_policy
     assert original_context is not None and original_context.validation_snapshot and original_context.requirement_manifest_identity
 
-    flow.requirement_text = "Preserve accepted findings until the operator explicitly removes the archived history."
+    flow.change_requirement("Preserve accepted findings until the operator explicitly removes the archived history.")
     flow.quota_hold = False
     flow.model_responses = [
         json.dumps(

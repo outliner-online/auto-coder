@@ -133,6 +133,7 @@ def test_unaccepted_run_and_foreign_head_cannot_become_verified(tmp_path):
 def test_initial_dispatch_persists_intent_before_submit_and_recovers_accepted_receipt(tmp_path, monkeypatch):
     """REQ-002: the real dispatch boundary never submits before durable intent."""
     from tests.issue_execution_support import invoke_adopted
+
     monkeypatch.setenv("HOME", str(tmp_path))
     issue = {
         "number": 2229,
@@ -159,7 +160,7 @@ def test_initial_dispatch_persists_intent_before_submit_and_recovers_accepted_re
         patch("auto_coder.issue_processor.get_commit_log", return_value=""),
         patch("auto_coder.cloud_run.CloudRunRepository.acquire_submission_claim", side_effect=OSError("intent unavailable")),
     ):
-        blocked = invoke_adopted(_process_issue_codex_cloud_mode,"owner/repo", issue, AutomationConfig(), MagicMock(), "codex-alias")
+        blocked = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, AutomationConfig(), MagicMock(), "codex-alias")
 
     client_type.return_value.submit_task.assert_not_called()
     assert blocked == ["Deferred Codex Cloud task for issue #2229: could not persist submission claim: intent unavailable"]
@@ -192,7 +193,7 @@ def test_initial_dispatch_persists_intent_before_submit_and_recovers_accepted_re
         patch("auto_coder.issue_processor.get_commit_log", return_value=""),
         patch("auto_coder.issue_processor._durable_retry_authority", return_value=retry),
     ):
-        recovered = invoke_adopted(_process_issue_codex_cloud_mode,"owner/repo", issue, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=retry)
+        recovered = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=retry)
 
     replay_client_type.return_value.submit_task.assert_not_called()
     assert "retry receipt lacks this execution's adopted specification" in recovered[0]

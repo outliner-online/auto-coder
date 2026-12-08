@@ -91,6 +91,12 @@ def require_cloud_issue_receipt(run, github=None) -> None:
     result = resolver.ledger_for(run.repo_name).get_active(run.issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=run.repo_name)
     role = result.binding
     if role is None or (role.members, role.target_branch, role.publication_attempt, role.head_repository, role.head_ref, role.specification_repository, role.specification_branch) != (
-        (run.issue_number,), run.base_branch, f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}", run.publication_head_repository, run.publication_head_ref, run.specification_repository, run.specification_branch
+        (run.issue_number,),
+        run.base_branch,
+        f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
+        run.publication_head_repository,
+        run.publication_head_ref,
+        run.specification_repository,
+        run.specification_branch,
     ):
         raise ManagedContractUnavailable("The cloud task has no matching retained product publication role")

@@ -9,7 +9,6 @@ These tests cover the acceptance scenarios from the issue:
 - AC-005/AC-006: CodexCloudRunPolicy allows only explicit manual retries.
 """
 
-from tests.issue_execution_support import invoke_adopted
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -24,6 +23,7 @@ from auto_coder.implementation_slots import ImplementationOwner, ImplementationS
 from auto_coder.issue_processor import _process_issue_codex_cloud_mode
 from auto_coder.issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from auto_coder.retry_dispatch import RetryDispatchRepository
+from tests.issue_execution_support import invoke_adopted
 
 
 def _issue_data(number: int = 100) -> dict:
@@ -50,7 +50,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         github_client = MagicMock()
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = invoke_adopted(_process_issue_codex_cloud_mode,
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -78,7 +79,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         label_context = MagicMock()
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = invoke_adopted(_process_issue_codex_cloud_mode,
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -110,7 +112,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         issue_data["labels"] = []  # @auto-coder absent
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = invoke_adopted(_process_issue_codex_cloud_mode,
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 issue_data,
                 AutomationConfig(),
@@ -136,7 +139,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         client = mock_client_type.return_value
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = invoke_adopted(_process_issue_codex_cloud_mode,
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -164,7 +168,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task-B")
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=1):
-            actions = invoke_adopted(_process_issue_codex_cloud_mode,
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -231,6 +236,7 @@ class TestCodexCloudDispatchDuplicateProtection:
         client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task_e_123")
 
         from tests.issue_execution_support import adopt_issue
+
         adopt_issue("owner/repo", 100).provider("direct-provider")
 
         def dispatch() -> list[str]:

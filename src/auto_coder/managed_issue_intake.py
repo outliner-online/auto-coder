@@ -8,16 +8,20 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .github_request_governor import GitHubRequestDeferred
 from .managed_family import FamilyBlocked, FamilyDeferred, _Issue, _link
 from .managed_family_admission import FamilyAdmission, managed_family_gate
 from .managed_specification_workflow import ManagedSpecificationWorkflow
 from .objective_evidence import extract_objective
 from .security_utils import redact_string
 from .specification_work_state import WorkStateStore
-from .github_request_governor import GitHubRequestDeferred
 
 SUBMISSION_LABELS = frozenset({"implementation-ready", "review-ready"})
 SUBMIT_AGAIN = "Submit the fixed Objective with management submit-work or apply a submission label as the Issue owner"
+
+
+class _OwnerSubmissionRequired(FamilyDeferred):
+    """A complete native observation requires a new owner action."""
 
 
 def _time(value: object) -> datetime:
@@ -101,6 +105,8 @@ class ManagedIssueIntake:
         actor = _user(snapshot.get("user"))
         if actor is not None and not allowed(snapshot):
             raise FamilyBlocked("An allowed owner must submit the Issue")
+        if snapshot.get("state") == "closed":
+            raise _OwnerSubmissionRequired("An open Issue is required for submission")
         if snapshot.get("state") != "open" or actor is None:
             raise FamilyDeferred("An open, identified Issue from an allowed owner is required")
         updated = _time(snapshot.get("updated_at"))
@@ -110,7 +116,7 @@ class ManagedIssueIntake:
         names = {label.get("name") if isinstance(label, dict) else label for label in snapshot.get("labels") or []}
         current_labels = SUBMISSION_LABELS.intersection(names)
         if not current_labels:
-            raise FamilyDeferred(SUBMIT_AGAIN)
+            raise _OwnerSubmissionRequired(SUBMIT_AGAIN)
         events = workflow.github.get_issue_timeline_strict(repo, number)
         if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
             raise FamilyDeferred("The current native submission timeline is unavailable")
@@ -142,16 +148,16 @@ class ManagedIssueIntake:
                 continue
             if stamp > since and stamp >= updated and event["event"] == "labeled" and _user(event.get("actor")) == actor:
                 return f"{native_id}:event:{event_id}:{actor}", stamp
-        raise FamilyDeferred(SUBMIT_AGAIN)
+        raise _OwnerSubmissionRequired(SUBMIT_AGAIN)
 
     def _pin(self, request: str, graph: tuple[_Issue, ...], snapshot: dict[str, Any], stamp: datetime) -> None:
         root = graph[0]
         if root.native_id != snapshot["id"] or root.number != snapshot["number"] or root.body != snapshot.get("body") or _time(root.updated_at) != _time(snapshot["updated_at"]):
-            raise FamilyDeferred("The submitted Issue changed during intake; repeat the owner submission")
+            raise _OwnerSubmissionRequired("The submitted Issue changed during intake; repeat the owner submission")
         rows = []
         for member in graph:
             if _time(member.updated_at) > stamp:
-                raise FamilyDeferred(f"Member #{member.number} changed after submission; repeat the owner submission")
+                raise _OwnerSubmissionRequired(f"Member #{member.number} changed after submission; repeat the owner submission")
             objective = extract_objective(member.body)
             if objective.status != "PRESENT":
                 raise FamilyBlocked(f"Issue #{member.number} requires a single fixed Objective")
@@ -198,6 +204,8 @@ class ManagedIssueIntake:
             raise
         except FamilyBlocked as exc:
             return FamilyAdmission("blocked", redact_string(str(exc)))
+        except _OwnerSubmissionRequired as exc:
+            return FamilyAdmission("deferred", str(exc))
         except FamilyDeferred as exc:
             return FamilyAdmission("deferred", redact_string(str(exc)), retryable=exc.__cause__ is not None, failure=exc)
         except Exception as exc:

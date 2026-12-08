@@ -161,6 +161,11 @@ class IssueJobFinalizer:
             service = managed_no_change(self._github, Path(record.workspace_path) if record.workspace_path else None)
             row = service.get(key)
             historic = ""
+            if row is not None and record.state is LocalJobState.SETTLED and record.diagnostic == "no_change":
+                for name in ("commit", "publication"):
+                    effect = self._store.get_effect_strict(record.job_id, record.execution_incarnation, name)
+                    if effect is None or effect.state != "skipped":
+                        raise ValueError("Settled no-change job lacks its skipped publication receipts")
             if not authenticated and row is None:
                 historic = self._completed_evidence(record, "product_verification")
                 if not historic and record.state is not LocalJobState.SETTLED:

@@ -16,7 +16,7 @@ from auto_coder.cli_commands_main import process_issues
 from auto_coder.deployment_channel import DeploymentChannelError, assign_repository, validate_repository_ownership
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.update_manager import maybe_run_auto_update
-from tests.objective_submission_fakes import record_owner_submission
+from tests.issue_execution_support import adopt_issue
 
 RELEASE_SHA = "a" * 40
 EXPECTED_DIGEST = "sha256:" + "1" * 64
@@ -234,7 +234,6 @@ def test_running_old_channel_cannot_dispatch_after_idle_reassignment(monkeypatch
     beta._process_single_candidate_reserved = lambda *_args: pytest.fail("revoked beta dispatched work")
     candidate = Candidate(type="issue", data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve channel dispatch.", "number": 101, "title": "New work", "author_id": 1}, priority=0)
 
-    record_owner_submission("owner/repo", candidate.data, store=beta._get_specification_validator("owner/repo").objective_store)
     assign_repository("owner/repo", "release", ownership, tmp_path / "runtime")
 
     with pytest.raises(DeploymentChannelError, match="release.*refuses to dispatch"):
@@ -243,11 +242,13 @@ def test_running_old_channel_cannot_dispatch_after_idle_reassignment(monkeypatch
 
     monkeypatch.setenv("AUTO_CODER_CHANNEL", "release")
     monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(tmp_path / "runtime/release"))
-    release = AutomationEngine(GitHubStub(), config=AutomationConfig())
+    admitted = adopt_issue("owner/repo", 101, delegate=GitHubStub())
+    release = AutomationEngine(admitted.github, config=AutomationConfig())
+    release.config.ISSUE_ALLOWLIST = [7001]
     release.implementation_slots = ImplementationSlotRepository("owner/repo", 1)
     release._process_single_candidate_reserved = lambda *_args: CandidateProcessingResult(type="issue", number=101, title="New work", success=True)
 
-    record_owner_submission("owner/repo", candidate.data, store=release._get_specification_validator("owner/repo").objective_store)
+    candidate.data = admitted.github.issues[101]
     result = release._process_single_candidate_unified("owner/repo", candidate, release.config)
     assert result.success is True
     assert release.implementation_slots.storage_path != beta.implementation_slots.storage_path

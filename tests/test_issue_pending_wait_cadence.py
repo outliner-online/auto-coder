@@ -13,7 +13,7 @@ from auto_coder.automation_engine import ISSUE_PROCESSING_STAGE, _issue_content_
 from auto_coder.github_pending_work import PendingWorkScheduler, PendingWorkStore, StageOutcome, WorkIdentity
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
-from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
+from tests.test_managed_specification_workflow import PRODUCT, FamilyScenario, adopt_standalone
 from tests.test_pending_work_resumption import _admission_deferral
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -131,7 +131,7 @@ async def test_real_protected_owner_deferred_preserves_armed_wait(tmp_path, monk
         assert scheduler._regular_wait_deadline == pytest.approx(expiry, rel=0, abs=1e-6)
         assert outcomes == [StageOutcome()]
         assert dispositions[-1].target_outcome is ExplicitTargetOutcome.DEFERRED
-        assert "ownership already exists" in dispositions[-1].actions[0]
+        assert dispositions[-1].actions == ["Deferred - logical implementation limit is occupied (issue:7)"]
         during = store.get(identity)
         assert during.status == "running"
         assert during.unfinished_effects == ("refresh", "implementation")

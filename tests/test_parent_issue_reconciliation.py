@@ -129,8 +129,6 @@ def test_native_member_missing_from_cache_still_rejects_conflicting_declaration(
     assert github.events == []
 
 
-
-
 def test_family_discovery_reuses_valid_production_list_cache():
     github = GraphGitHub({100: graph_issue(100, ""), 101: graph_issue(101, "Parent-Issue: #100")}, {101: 100}, {100: [101]})
     github._open_issues_cache_lock = RLock()
@@ -146,14 +144,6 @@ def test_family_discovery_reuses_valid_production_list_cache():
 
     assert github.parents == {101: 100}
     assert {call.args[1] for call in github.get_issue_dispatch_snapshot_strict.call_args_list} == {101}
-
-
-
-
-
-
-
-
 
 
 @pytest.mark.parametrize("key", ["Parent-Issue", "parent_issue", "PARENT ISSUE"])
@@ -176,46 +166,6 @@ def test_parser_rejects_every_malformed_or_ambiguous_candidate(body: str):
     declaration = parse_parent_declaration(body)
     assert declaration.status is ParentDeclarationStatus.INVALID
     assert declaration.parent_number is None
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 @pytest.mark.parametrize("body", ["Blocked-By:", "", "blocked-by:   "])
@@ -252,10 +202,6 @@ def test_empty_dependency_declaration_requires_available_parent_evidence():
     assert github.removals == []
 
 
-
-
-
-
 @pytest.mark.parametrize("role", ["standalone", "parent", "child"])
 @pytest.mark.parametrize("state", ["open", "closed"])
 def test_ordinary_or_explicit_observation_of_an_unsubmitted_graph_never_writes_native_relationships(tmp_path, role, state):
@@ -264,15 +210,15 @@ def test_ordinary_or_explicit_observation_of_an_unsubmitted_graph_never_writes_n
     child = graph_issue(101, "Parent-Issue: #100\n" + body)
     native = {100: parent, 101: child}
     for n, row in native.items():
-        row.update(id=n*10, url=f"https://api.github.com/repos/owner/repo/issues/{n}", created_at="2020-01-01T00:00:00Z", updated_at="2020-01-01T00:00:00Z", user={"id": 7, "login": "owner"})
+        row.update(id=n * 10, url=f"https://api.github.com/repos/owner/repo/issues/{n}", created_at="2020-01-01T00:00:00Z", updated_at="2020-01-01T00:00:00Z", user={"id": 7, "login": "owner"})
     target = 101 if role == "child" else 100
     native[target]["state"] = state
-    github = GraphGitHub(native, {} if role=="standalone" else {101:100}, {} if role=="standalone" else {100:[101]})
+    github = GraphGitHub(native, {} if role == "standalone" else {101: 100}, {} if role == "standalone" else {100: [101]})
     github.invalidate_issue_reads_for_adjudication = lambda *_: None
     github.get_issue_timeline_strict = lambda *_: []
     engine = AutomationEngine(github, AutomationConfig())
     engine._process_single_candidate_reserved = Mock()
-    before = {n: dict(row) for n,row in native.items()}
+    before = {n: dict(row) for n, row in native.items()}
     for explicit in (False, True):
         current = engine._preflight_explicit_issue_relationships("owner/repo", target)
         assert current == native[target]

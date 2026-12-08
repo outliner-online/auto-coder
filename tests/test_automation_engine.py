@@ -529,11 +529,11 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
     @pytest.mark.usefixtures("_use_real_commands")
     def test_codex_transport_outage_defers_issue_without_consuming_attempt(self, tmp_path, monkeypatch):
         """A subprocess-originated outage remains retryable across the Issue boundary."""
+        from types import SimpleNamespace
+
         from auto_coder.codex_client import CodexClient
         from auto_coder.utils import CommandResult
-
-        from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
-        from types import SimpleNamespace
+        from tests.test_managed_specification_workflow import PRODUCT, FamilyScenario, adopt_standalone
 
         env = FamilyScenario(tmp_path, monkeypatch, (), {})
         adopt_standalone(env)
@@ -554,9 +554,11 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         label_context.__exit__.return_value = None
         backend_manager = MagicMock()
         backend_manager._run_llm_cli.side_effect = lambda _prompt: CodexClient()._run_llm_cli("implement issue 1673")
+
         def successful_command(args, *unused, **options):
             output = f"https://github.com/{PRODUCT}.git" if args == ["git", "remote", "get-url", "origin"] else ""
             return CommandResult(True, output, "", 0)
+
         with (
             patch.object(engine, "_get_authoritative_item_type", return_value="issue"),
             patch("auto_coder.automation_engine.LabelManager", return_value=label_context),
@@ -622,7 +624,13 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         """Cached labels, cloud routing, --only, and --force cannot bypass readiness."""
         github = MagicMock()
         github.get_issue_dispatch_snapshot_strict.return_value = {
-            "number": 1699, "id": 101699, "url": "https://api.github.com/repos/owner/repo/issues/1699", "state": "open", "created_at": "2020-01-01T00:00:00Z", "updated_at": "2020-01-01T00:00:00Z", "user": {"id": 7, "login": "owner"},
+            "number": 1699,
+            "id": 101699,
+            "url": "https://api.github.com/repos/owner/repo/issues/1699",
+            "state": "open",
+            "created_at": "2020-01-01T00:00:00Z",
+            "updated_at": "2020-01-01T00:00:00Z",
+            "user": {"id": 7, "login": "owner"},
             "body": "## Requirements\n- REQ-001: Implement the feature.",
             "labels": [],
         }
@@ -653,19 +661,15 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         engine._process_single_candidate_reserved.assert_not_called()
         github.try_add_labels.assert_not_called()
 
-
-
-
-
-
-
-
-    @pytest.mark.parametrize("body", [
-        "## Objective\nRetain intent.\n",
-        "## Objective\nRetain intent.\n## Requirements\nREQ-001: Old contract.\n",
-        "## Objective\nRetain intent.\n## Requirements\nREQ-001: Duplicate.\nREQ-001: Again.\n",
-        "## Objective\nRetain intent.\n## Requirements\n### 1. Noncanonical old body\n",
-    ])
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "## Objective\nRetain intent.\n",
+            "## Objective\nRetain intent.\n## Requirements\nREQ-001: Old contract.\n",
+            "## Objective\nRetain intent.\n## Requirements\nREQ-001: Duplicate.\nREQ-001: Again.\n",
+            "## Objective\nRetain intent.\n## Requirements\n### 1. Noncanonical old body\n",
+        ],
+    )
     def test_mutable_historic_body_never_authorizes_diagnostics_or_coding(self, body, tmp_path):
         github = MagicMock()
         raw = {"number": 1684, "id": 1001684, "url": "https://api.github.com/repos/owner/repo/issues/1684", "body": body, "user": {"id": 7, "login": "author"}, "created_at": "2020-01-01T00:00:00Z", "updated_at": "2020-01-02T00:00:00Z", "state": "open", "labels": [{"name": "implementation-ready"}]}
@@ -688,7 +692,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
     @pytest.mark.usefixtures("_use_real_commands")
     @pytest.mark.parametrize("withdrawn", [False, True])
     def test_adopted_urgent_issue_rechecks_current_label_before_emergency_admission(self, tmp_path, monkeypatch, withdrawn):
-        from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
+        from tests.test_managed_specification_workflow import PRODUCT, FamilyScenario, adopt_standalone
 
         env = FamilyScenario(tmp_path, monkeypatch, (), {})
         adopt_standalone(env)
@@ -1024,7 +1028,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
     @pytest.mark.usefixtures("_use_real_commands")
     def test_adopted_issue_dispatches_and_returns_the_typed_provider_receipt(self, tmp_path, monkeypatch):
         from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
-        from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
+        from tests.test_managed_specification_workflow import PRODUCT, FamilyScenario, adopt_standalone
 
         env = FamilyScenario(tmp_path, monkeypatch, (), {})
         adopt_standalone(env)
@@ -1259,7 +1263,6 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
     def test_process_single_propagates_codex_review_state_failure_from_pr_processor(self, tmp_path, monkeypatch, mock_github_client):
         """The real PR-processing chain must classify a failed Codex-state lookup as failed."""
         from auto_coder.pr_processor import ClaimedReviewThreadGateState, CodexReviewState
-
         from tests.fixtures.review_specification import ReviewSpecifications
 
         ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 90, 99, "## Requirements\nREQ-001: Preserve the visible review outcome.")
@@ -1518,7 +1521,6 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
         from auto_coder.execution_trace import TraceCollector, get_trace_collector
         from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
-
         from tests.fixtures.review_specification import ReviewSpecifications
 
         ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 94, 99, "## Requirements\nREQ-001: Preserve the gate.")
@@ -4722,7 +4724,8 @@ class TestUrgentLabelPropagation:
         config = AutomationConfig()
         from tests.issue_execution_support import invoke_adopted
 
-        result = invoke_adopted(_create_pr_for_issue,
+        result = invoke_adopted(
+            _create_pr_for_issue,
             repo_name="test/repo",
             issue_data=issue_data,
             work_branch="issue-123",
@@ -4785,7 +4788,8 @@ class TestUrgentLabelPropagation:
         config = AutomationConfig()
         from tests.issue_execution_support import invoke_adopted
 
-        result = invoke_adopted(_create_pr_for_issue,
+        result = invoke_adopted(
+            _create_pr_for_issue,
             repo_name="test/repo",
             issue_data=issue_data,
             work_branch="issue-123",

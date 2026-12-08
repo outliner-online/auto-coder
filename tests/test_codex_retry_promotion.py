@@ -1,4 +1,3 @@
-from tests.issue_execution_support import invoke_adopted
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +40,7 @@ from auto_coder.local_review_repair import LocalReviewRepairStore
 from auto_coder.retry_dispatch import RetryDispatchRepository
 from auto_coder.util.gh_cache import OpenGitHubEntities
 from auto_coder.util.github_request_outcome import GitHubApiOutcome
+from tests.issue_execution_support import invoke_adopted
 
 from .specification_repository_fakes import bind_specification_pair
 from .test_local_issue_owner_recovery import retained_result
@@ -73,9 +73,9 @@ def _authority(request_id: str = "request-1", attempt_id: str = "logical-1") -> 
 
 
 def accepted_retry_authority(authority, monkeypatch, config, numeric=5):
-    from tests.issue_execution_support import admitted_cloud_run
     from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
     from auto_coder.util.gh_cache import GitHubClient
+    from tests.issue_execution_support import admitted_cloud_run
 
     repo = authority.repository
     number = authority.target_number
@@ -83,11 +83,10 @@ def accepted_retry_authority(authority, monkeypatch, config, numeric=5):
     spec = config.get("specification_repository", "owner/spec")
     spec_branch = config.get("specification_branch", "planning")
     pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(repo, 1, branch), ResolvedRepositoryIdentity(spec, 2, spec_branch), spec)
-    source = CloudRun(repo, number, numeric, "codex-cloud", backend_name="codex-alias", launch_identity=authority.request_id,
-        publication_head_ref=config.get("publication_head_ref", ""), publication_head_repository=repo)
+    source = CloudRun(repo, number, numeric, "codex-cloud", backend_name="codex-alias", launch_identity=authority.request_id, publication_head_ref=config.get("publication_head_ref", ""), publication_head_repository=repo)
     native, run = admitted_cloud_run(source, pair=pair, attempt=authority.attempt_id)
     monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(lambda: native))
-    return {**config, **{key: getattr(run, key) for key in ("adoption_id","implementation_attempt","implementation_incarnation","publication_head_repository","publication_head_ref","specification_repository","specification_branch")}}
+    return {**config, **{key: getattr(run, key) for key in ("adoption_id", "implementation_attempt", "implementation_incarnation", "publication_head_repository", "publication_head_ref", "specification_repository", "specification_branch")}}
 
 
 def accepted_retry_run(authority, monkeypatch, run):
@@ -103,9 +102,10 @@ def accepted_retry_run(authority, monkeypatch, run):
 def _dispatch(authority: ImplementationRetryRequest, backend: str = "codex-alias", branch: str = "main") -> list[str]:
     config = AutomationConfig()
     config.MAIN_BRANCH = branch
-    from tests.issue_execution_support import adopt_issue
-    from auto_coder.specification_work_state import WorkStateStore
     from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+    from auto_coder.specification_work_state import WorkStateStore
+    from tests.issue_execution_support import adopt_issue
+
     current = WorkStateStore().work("owner/repo", 2223).adopted
     fixed = current.pair if current else ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/repo", 1, branch), ResolvedRepositoryIdentity("owner/spec", 2, "planning"), "owner/spec")
     native = adopt_issue("owner/repo", 2223, pair=fixed).github
@@ -115,7 +115,8 @@ def _dispatch(authority: ImplementationRetryRequest, backend: str = "codex-alias
         patch("auto_coder.issue_processor.increment_attempt", return_value=5),
         patch("auto_coder.issue_processor.get_commit_log", return_value=""),
     ):
-        return invoke_adopted(_process_issue_codex_cloud_mode,
+        return invoke_adopted(
+            _process_issue_codex_cloud_mode,
             "owner/repo",
             {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 2223, "title": "Retry safely", "body": "", "labels": []},
             config,
@@ -349,18 +350,22 @@ def test_startup_rediscovers_unfinished_receipt_through_ordinary_scheduler(mock_
     dispatch.record_outcome(authority.request_id, "accepted", external_id="task-startup", tracking_complete=True)
     dispatch.mark_tracking_complete(authority.request_id)
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="task-startup",
-            backend_name="codex-alias",
-            environment_id="environment-startup",
-            base_branch="main",
-            submission_outcome="accepted",
-            launch_identity=authority.request_id,
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="task-startup",
+                backend_name="codex-alias",
+                environment_id="environment-startup",
+                base_branch="main",
+                submission_outcome="accepted",
+                launch_identity=authority.request_id,
+            ),
+        )
     )
     assert CloudManager("owner/repo").add_session(2223, "task-startup", "codex-cloud", "codex-alias")
 
@@ -412,18 +417,22 @@ def test_startup_rediscovery_preserves_retained_retry_deadline(mock_client_type,
     dispatch.record_outcome(authority.request_id, "accepted", external_id="task-retained-deadline", tracking_complete=True)
     dispatch.mark_tracking_complete(authority.request_id)
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="task-retained-deadline",
-            backend_name="codex-alias",
-            environment_id="environment-retained-deadline",
-            base_branch="main",
-            submission_outcome="accepted",
-            launch_identity=authority.request_id,
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="task-retained-deadline",
+                backend_name="codex-alias",
+                environment_id="environment-retained-deadline",
+                base_branch="main",
+                submission_outcome="accepted",
+                launch_identity=authority.request_id,
+            ),
+        )
     )
     assert CloudManager("owner/repo").add_session(2223, "task-retained-deadline", "codex-cloud", "codex-alias")
 
@@ -502,18 +511,22 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
     dispatch.record_outcome(authority.request_id, "accepted", external_id="task-composed", tracking_complete=True)
     dispatch.mark_tracking_complete(authority.request_id)
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="task-composed",
-            backend_name="codex-alias",
-            environment_id="environment-composed",
-            base_branch="main",
-            submission_outcome="accepted",
-            launch_identity=authority.request_id,
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="task-composed",
+                backend_name="codex-alias",
+                environment_id="environment-composed",
+                base_branch="main",
+                submission_outcome="accepted",
+                launch_identity=authority.request_id,
+            ),
+        )
     )
     assert CloudManager("owner/repo").add_session(2223, "task-composed", "codex-cloud", "codex-alias")
 
@@ -759,18 +772,22 @@ def test_pending_reconciliation_cannot_reclaim_pointer_after_newer_acceptance_at
     dispatch.allocate_numeric_attempt(first.request_id, [4])
     dispatch.record_outcome(first.request_id, "accepted", external_id="task-first")
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(first, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="task-first",
-            backend_name="codex-alias",
-            environment_id="environment-first",
-            base_branch="main",
-            submission_outcome="accepted",
-            launch_identity=first.request_id,
-        ))
+        accepted_retry_run(
+            first,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="task-first",
+                backend_name="codex-alias",
+                environment_id="environment-first",
+                base_branch="main",
+                submission_outcome="accepted",
+                launch_identity=first.request_id,
+            ),
+        )
     )
     manager = CloudManager("owner/repo")
     assert manager.add_session(2223, "task-first", "codex-cloud", "codex-alias")
@@ -828,18 +845,22 @@ def test_pending_reconciliation_retries_failed_handoff_persistence(mock_client_t
     dispatch.allocate_numeric_attempt(authority.request_id, [4])
     dispatch.record_outcome(authority.request_id, "accepted", external_id="task-persistence")
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="task-persistence",
-            backend_name="codex-alias",
-            environment_id="environment-persistence",
-            base_branch="main",
-            submission_outcome="accepted",
-            launch_identity=authority.request_id,
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="task-persistence",
+                backend_name="codex-alias",
+                environment_id="environment-persistence",
+                base_branch="main",
+                submission_outcome="accepted",
+                launch_identity=authority.request_id,
+            ),
+        )
     )
     manager = CloudManager("owner/repo")
     assert manager.add_session(2223, "task-persistence", "codex-cloud", "codex-alias")
@@ -900,18 +921,22 @@ def test_pending_reconciliation_preserves_exact_retired_session_history(mock_cli
     dispatch.allocate_numeric_attempt(authority.request_id, [4])
     dispatch.record_outcome(authority.request_id, "accepted", external_id="task-retired")
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="task-retired",
-            backend_name="codex-alias",
-            environment_id="environment-retired",
-            base_branch="main",
-            submission_outcome="accepted",
-            launch_identity=authority.request_id,
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="task-retired",
+                backend_name="codex-alias",
+                environment_id="environment-retired",
+                base_branch="main",
+                submission_outcome="accepted",
+                launch_identity=authority.request_id,
+            ),
+        )
     )
     manager = CloudManager("owner/repo")
     assert manager.add_session(2223, "unrelated-current", "codex-cloud", "other-backend")
@@ -991,11 +1016,15 @@ def test_daemon_reconstructs_run_and_promotes_captured_legacy_predecessor(tmp_pa
         authority,
         "codex-cloud",
         "codex-alias",
-        accepted_retry_authority(authority, monkeypatch, {
-            "base_branch": "original-base",
-            "publication_head_repository": "owner/repo",
-            "publication_head_ref": "issue-2223-attempt-5-codex-cloud",
-        }),
+        accepted_retry_authority(
+            authority,
+            monkeypatch,
+            {
+                "base_branch": "original-base",
+                "publication_head_repository": "owner/repo",
+                "publication_head_ref": "issue-2223-attempt-5-codex-cloud",
+            },
+        ),
         predecessor=("jules", "jules-predecessor", ""),
     )
     store.allocate_numeric_attempt(authority.request_id, [4])
@@ -1046,11 +1075,15 @@ def test_daemon_reconstructs_canonical_url_from_retained_task_identity(tmp_path,
         authority,
         "codex-cloud",
         "codex-alias",
-        accepted_retry_authority(authority, monkeypatch, {
-            "base_branch": "main",
-            "publication_head_repository": "owner/repo",
-            "publication_head_ref": "issue-2223-attempt-5-codex-cloud",
-        }),
+        accepted_retry_authority(
+            authority,
+            monkeypatch,
+            {
+                "base_branch": "main",
+                "publication_head_repository": "owner/repo",
+                "publication_head_ref": "issue-2223-attempt-5-codex-cloud",
+            },
+        ),
     )
     store.allocate_numeric_attempt(authority.request_id, [4])
     store.record_outcome(
@@ -1183,7 +1216,8 @@ def test_ordinary_retry_dispatch_prefers_exact_receipt_over_predecessor_pointer(
         patch.object(CloudManager, "_write_bindings", side_effect=OSError("projection unavailable")),
         patch("auto_coder.cli_helpers.build_backend_manager") as fallback,
     ):
-        first = invoke_adopted(_dispatch_issue_candidates,
+        first = invoke_adopted(
+            _dispatch_issue_candidates,
             "owner/repo",
             {"number": 2223, "title": "Retry safely", "body": "", "labels": [], "specification_repository": "owner/spec", "specification_branch": "planning"},
             AutomationConfig(),
@@ -1191,7 +1225,8 @@ def test_ordinary_retry_dispatch_prefers_exact_receipt_over_predecessor_pointer(
             [alias, "local-fallback"],
             retry_authority=authority,
         )
-        replay = invoke_adopted(_dispatch_issue_candidates,
+        replay = invoke_adopted(
+            _dispatch_issue_candidates,
             "owner/repo",
             {"number": 2223, "title": "Retry safely", "body": "", "labels": [], "specification_repository": "owner/spec", "specification_branch": "planning"},
             AutomationConfig(),
@@ -1299,29 +1334,37 @@ def test_claimed_retry_canonicalizes_retained_run_url_without_resubmission(mock_
         authority,
         "codex-cloud",
         "codex-alias",
-        accepted_retry_authority(authority, monkeypatch, {
-            "base_branch": "main",
-            "publication_head_repository": "owner/repo",
-            "publication_head_ref": "issue-2223-attempt-5-codex-cloud",
-        }),
+        accepted_retry_authority(
+            authority,
+            monkeypatch,
+            {
+                "base_branch": "main",
+                "publication_head_repository": "owner/repo",
+                "publication_head_ref": "issue-2223-attempt-5-codex-cloud",
+            },
+        ),
     )
     store.allocate_numeric_attempt(authority.request_id, [4])
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="task_e_Recovered8",
-            backend_name="codex-alias",
-            environment_id="retained-environment",
-            base_branch="main",
-            submission_outcome="accepted",
-            task_url=retained_url,
-            launch_identity=authority.request_id,
-            publication_head_repository="owner/repo",
-            publication_head_ref="issue-2223-attempt-5-codex-cloud",
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="task_e_Recovered8",
+                backend_name="codex-alias",
+                environment_id="retained-environment",
+                base_branch="main",
+                submission_outcome="accepted",
+                task_url=retained_url,
+                launch_identity=authority.request_id,
+                publication_head_repository="owner/repo",
+                publication_head_ref="issue-2223-attempt-5-codex-cloud",
+            ),
+        )
     )
 
     result = _dispatch(authority)
@@ -1393,17 +1436,21 @@ def test_reconciler_repairs_indeterminate_run_claim_without_resubmission(mock_cl
         environment_id="environment-retained",
     )
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            backend_name="codex-alias",
-            environment_id="environment-retained",
-            base_branch="main",
-            submission_outcome="indeterminate",
-            launch_identity=authority.request_id,
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                backend_name="codex-alias",
+                environment_id="environment-retained",
+                base_branch="main",
+                submission_outcome="indeterminate",
+                launch_identity=authority.request_id,
+            ),
+        )
     )
     engine = AutomationEngine(MagicMock(), config=AutomationConfig())
 
@@ -1473,17 +1520,21 @@ def test_legacy_accepted_retry_confirms_matching_current_projection(mock_client_
         external_url="https://example.test/legacy-task",
     )
     CloudRunRepository("owner/repo").save(
-        accepted_retry_run(authority, monkeypatch, CloudRun(
-            "owner/repo",
-            2223,
-            5,
-            "codex-cloud",
-            task_id="legacy-task",
-            backend_name="codex-alias",
-            environment_id="legacy-environment",
-            base_branch="main",
-            task_url="https://example.test/legacy-task",
-        ))
+        accepted_retry_run(
+            authority,
+            monkeypatch,
+            CloudRun(
+                "owner/repo",
+                2223,
+                5,
+                "codex-cloud",
+                task_id="legacy-task",
+                backend_name="codex-alias",
+                environment_id="legacy-environment",
+                base_branch="main",
+                task_url="https://example.test/legacy-task",
+            ),
+        )
     )
     assert CloudManager("owner/repo").add_session(2223, "legacy-task", "codex-cloud", "codex-alias")
 
@@ -1507,7 +1558,8 @@ def test_unreadable_or_mismatched_durable_authority_prevents_creation(mock_clien
         patch("auto_coder.issue_processor.get_current_attempt", return_value=4),
         patch("auto_coder.issue_processor.get_commit_log", return_value=""),
     ):
-        mismatched = invoke_adopted(_process_issue_codex_cloud_mode,
+        mismatched = invoke_adopted(
+            _process_issue_codex_cloud_mode,
             "owner/repo",
             {"number": 2224, "title": "Wrong target", "body": "", "labels": []},
             AutomationConfig(),

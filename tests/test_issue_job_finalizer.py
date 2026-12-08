@@ -35,10 +35,10 @@ def admitted_job(repository, number, delegate=None):
 
 
 def publish_job(record, issue, summary, github, config, store):
-    from auto_coder.managed_implementation_handoff import current_job_contract
-
     from contextlib import ExitStack
     from unittest.mock import patch
+
+    from auto_coder.managed_implementation_handoff import current_job_contract
 
     native = admitted_job(record.repository, record.target_number).github
     with ExitStack() as scope:
@@ -46,7 +46,21 @@ def publish_job(record, issue, summary, github, config, store):
         scope.enter_context(patch.object(github, "api_for", side_effect=lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else original_api(repo, **kw)))
         for method in ("get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
             scope.enter_context(patch.object(github, method, side_effect=getattr(native, method)))
-        return _create_pr_for_issue(record.repository, issue, record.work_branch, record.implementation_target_branch, summary, github, config, return_publication_evidence=True, publication_attempt=record.job_id, publication_ledger=IssueJobFinalizer.publication_ledger(record.repository, store), managed_contract=current_job_contract(github, record), implementation_attempt=record.upstream_attempt, implementation_incarnation=record.upstream_incarnation)
+        return _create_pr_for_issue(
+            record.repository,
+            issue,
+            record.work_branch,
+            record.implementation_target_branch,
+            summary,
+            github,
+            config,
+            return_publication_evidence=True,
+            publication_attempt=record.job_id,
+            publication_ledger=IssueJobFinalizer.publication_ledger(record.repository, store),
+            managed_contract=current_job_contract(github, record),
+            implementation_attempt=record.upstream_attempt,
+            implementation_incarnation=record.upstream_incarnation,
+        )
 
 
 def _finalizer(store, slots, lookup_pr, create_pr):
@@ -423,7 +437,23 @@ def test_failed_preparation_releases_only_transferred_execution(tmp_path: Path, 
     admitted = admitted_job("owner/repo", 49)
     from auto_coder.specification_repository import specification_pair_identity
 
-    offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 49, "0", "codex", "implement", execution, specification_repository="owner/spec", specification_branch="planning", specification_pair_identity=specification_pair_identity(admitted.pair), adopted_specification_id=admitted.adoption.adoption_id), identity, guard)
+    offered = store.offer_issue(
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            49,
+            "0",
+            "codex",
+            "implement",
+            execution,
+            specification_repository="owner/spec",
+            specification_branch="planning",
+            specification_pair_identity=specification_pair_identity(admitted.pair),
+            adopted_specification_id=admitted.adoption.adoption_id,
+        ),
+        identity,
+        guard,
+    )
     assert offered is not None
     acquired = store.claim(offered.job_id)
     assert acquired is not None
@@ -660,7 +690,7 @@ def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
     monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
 
     def publisher(record, summary):
-        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig(), store)
+        return publish_job(record, {"number": record.target_number, "title": "Issue", "body": ""}, summary, github, AutomationConfig(), store)
 
     result = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
     replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
@@ -705,7 +735,7 @@ def test_production_publisher_lookup_failure_blocks_create_and_remains_retryable
     api.pulls.create.side_effect = accepted
 
     def publisher(record, summary):
-        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig(), store)
+        return publish_job(record, {"number": record.target_number, "title": "Issue", "body": ""}, summary, github, AutomationConfig(), store)
 
     first = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
 
@@ -776,7 +806,7 @@ def test_publisher_precreate_candidate_remains_unbound_after_restart(tmp_path: P
         return None if lookups == 1 else candidate
 
     def publisher(record, summary):
-        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig(), store)
+        return publish_job(record, {"number": record.target_number, "title": "Issue", "body": ""}, summary, github, AutomationConfig(), store)
 
     first = _finalizer(store, slots, lookup, publisher).finalize(checkpoint.job_id)
     second = _finalizer(LocalJobStore(store.path), slots, lambda *_: candidate, publisher).finalize(checkpoint.job_id)
@@ -808,7 +838,7 @@ def test_publisher_failure_before_create_cannot_authorize_later_candidate(
     monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
 
     def publisher(record, summary):
-        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig(), store)
+        return publish_job(record, {"number": record.target_number, "title": "Issue", "body": ""}, summary, github, AutomationConfig(), store)
 
     first = _finalizer(store, slots, lambda *_: None, publisher).finalize(checkpoint.job_id)
     second = _finalizer(

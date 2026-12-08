@@ -220,13 +220,8 @@ def test_executor_preserves_repository_context_through_real_analyzer_factories(t
     engine.validation_scheduler.shutdown()
 
 
-def test_all_closed_parent_processing_uses_shared_validation_capacity(tmp_path: Path) -> None:
-    """Review proceeds on its independent lane while shared validation capacity is full.
-
-    Issue #2054 REQ-009/AS-001: the Review lane runs on its own scheduler,
-    so saturating the shared validation scheduler must not starve semantic
-    review. Implementation dispatch still follows durable review decisions.
-    """
+def test_all_closed_legacy_parent_cannot_schedule_review_or_close_while_validation_is_busy(tmp_path: Path) -> None:
+    """Historical submission and closed children cannot confer completion authority."""
     release = threading.Event()
     occupied = threading.Event()
     decomposition_started = threading.Event()
@@ -264,12 +259,15 @@ def test_all_closed_parent_processing_uses_shared_validation_capacity(tmp_path: 
     assert occupied.wait(2)
     with ThreadPoolExecutor(max_workers=1) as pool:
         processing = pool.submit(engine._process_single_candidate_unified, "owner/repo", Candidate("issue", parent, 0, issue_number=10), engine.config)
-        assert decomposition_started.wait(5)
-        release.set()
+        try:
+            result = processing.result(timeout=2)
+        finally:
+            release.set()
         assert blocker.result() is True
-        result = processing.result(timeout=10)
 
-    assert decomposition_started.is_set()
-    assert result.actions == ["Deferred - container parent completion requires retry"]
+    assert not decomposition_started.is_set()
+    assert not result.success
+    assert result.target_reason
+    github.close_issue.assert_not_called()
     engine.validation_scheduler.shutdown()
     engine.review_scheduler.shutdown()

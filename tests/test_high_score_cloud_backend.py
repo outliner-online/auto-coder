@@ -2,7 +2,6 @@
 Unit and integration tests for backend_with_high_score_cloud and difficult label handling.
 """
 
-from tests.issue_execution_support import invoke_adopted
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -15,6 +14,7 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_high_score_cloud
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.pr_processor import _resolve_cloud_task_origin
+from tests.issue_execution_support import invoke_adopted
 from tests.objective_submission_fakes import record_owner_submission
 
 
@@ -102,7 +102,8 @@ class TestDifficultIssueHandling:
             "state": "open",
         }
 
-        actions = invoke_adopted(_process_issue_claude_routine_mode,
+        actions = invoke_adopted(
+            _process_issue_claude_routine_mode,
             "owner/repo",
             issue_data,
             config,
@@ -192,7 +193,8 @@ class TestDifficultIssueHandling:
         )
 
         with patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config):
-            actions = invoke_adopted(_process_issue_high_score_cloud,
+            actions = invoke_adopted(
+                _process_issue_high_score_cloud,
                 "owner/repo",
                 issue_data,
                 config,
@@ -209,7 +211,9 @@ class TestDifficultIssueHandling:
             label_context=None,
             acceptance_observer=ANY,
             specification_pair=ANY,
-            managed_contract=ANY, implementation_attempt=ANY, implementation_incarnation=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
@@ -243,7 +247,9 @@ class TestDifficultIssueHandling:
             backend_name="codex-cloud",
             label_context=None,
             specification_pair=ANY,
-            managed_contract=ANY, implementation_attempt=ANY, implementation_incarnation=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
 
     @pytest.mark.parametrize("active_dispatch", [False, True])

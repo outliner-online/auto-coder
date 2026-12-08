@@ -224,36 +224,6 @@ def test_decomposition_repair_budget_is_generation_bound_and_independent_from_ch
     assert policy_rerun.repair_rounds.count("individual", 11) == 0
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_strict_membership_keeps_closed_child_and_reuses_ready_after_restart(tmp_path):
     parent = issue(10, "Parent", PARENT_BODY, ready=True)
     first = issue(11, "First", CHILD_BODY, state="open")
@@ -321,12 +291,6 @@ def test_engine_validator_model_change_reuses_persisted_set(monkeypatch, tmp_pat
     assert changed_identity == first_identity
     assert restarted_gate.decide(changed_identity, parent_input, child_inputs).verdict == "READY"
     calls.assert_not_called()
-
-
-
-
-
-
 
 
 def test_closed_parent_cannot_publish_pause_or_create_continuation_episode(tmp_path):
@@ -448,8 +412,6 @@ def test_decomposition_competing_worker_cannot_settle_live_editor(tmp_path):
     release.set()
     worker.join(5)
     assert results[0].observation == "CONTRACT_CHANGED"
-
-
 
 
 # ---------------------------------------------------------------------------

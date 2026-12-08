@@ -1375,6 +1375,7 @@ class TestStaleHeadPublicationAndRestart:
         _apply_standard_merge_gates(monkeypatch, mergeable=True, merge_result=True)
         _wire_backend(monkeypatch, manager)
         monkeypatch.setattr("auto_coder.pr_processor.isolated_pr_head_worktree", lambda *a, **k: _static_worktree(repo))
+
         # A newly adopted specification at the acceptance boundary invalidates
         # a decision from the previous manifest even when the product head is fixed.
         def _advance_requirement_at_acceptance(*_args, **_kwargs):

@@ -567,7 +567,9 @@ def test_issue_pr_publication_retains_server_author_observation():
         get_trace_collector().start_execution("owner/repo", "issue", 42, origin="worker"),
     ):
         from tests.issue_execution_support import invoke_adopted
-        result = invoke_adopted(_create_pr_for_issue,
+
+        result = invoke_adopted(
+            _create_pr_for_issue,
             "owner/repo",
             {"number": 42, "title": "Route controller auth", "body": "Body", "labels": []},
             "issue-42",
@@ -626,7 +628,9 @@ def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
         patch.object(client, "api_for") as api_for,
     ):
         from tests.issue_execution_support import invoke_adopted
-        result = invoke_adopted(_create_pr_for_issue,
+
+        result = invoke_adopted(
+            _create_pr_for_issue,
             "owner/repo",
             {"number": 42, "title": "Route controller auth", "body": "Body"},
             "issue-42",

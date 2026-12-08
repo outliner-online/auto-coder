@@ -12,7 +12,6 @@ from auto_coder.issue_admission_cache import IssueAdmissionCache
 from auto_coder.reissue_required_store import ReissueRequiredStore
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.webhook_server import process_github_payload
-from tests.objective_submission_fakes import record_owner_submission
 
 
 def issue(number=2000, body="Parent-Issue: #1999", updated_at="2026-09-12T08:00:00Z"):
@@ -94,16 +93,15 @@ def test_equal_timestamp_conflicts_require_authoritative_refresh():
     assert cache.snapshot("owner/repo", 2000)["body"] == "No parent declaration"
 
 
-def test_terminal_parent_refuses_before_any_github_or_slot_call():
+def test_retained_parent_refusal_does_not_prevent_native_intake():
     github = MagicMock(spec=GitHubClient)
     config = AutomationConfig(repo_name="owner/repo")
     engine = AutomationEngine(github, config)
     mark_parent()
     result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue(), priority=0), config)
-    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED
-    assert result.error == "Parent specification set requires a replacement Issue number"
-    assert result.blocked_cacheable is True
-    assert github.mock_calls == []
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert result.blocked_cacheable is False
+    github.get_issue_dispatch_snapshot_strict.assert_called_with("owner/repo", 2000)
     assert engine.implementation_slots is None
 
 
@@ -122,7 +120,7 @@ def test_webhook_updates_body_and_does_not_restore_old_parent():
     engine = AutomationEngine(MagicMock(spec=GitHubClient), AutomationConfig(repo_name="owner/repo"))
     mark_parent()
     engine.issue_admission_cache.observe("owner/repo", issue())
-    assert engine._cached_issue_refusal("owner/repo", 2000, engine.config) is not None
+    assert engine._cached_issue_refusal("owner/repo", 2000, engine.config) is None
     newer = issue(body="No parent declaration", updated_at="2026-09-12T09:00:00Z")
     payload = {"repository": {"full_name": "owner/repo"}, "action": "edited", "issue": newer, "changes": {"body": {"from": "Parent-Issue: #1999"}}}
     asyncio.run(process_github_payload("issues", payload, engine, "owner/repo", "newer"))
@@ -162,134 +160,18 @@ class StandaloneGitHub:
         self.comments.append({"body": body})
 
 
-def test_completed_contract_refusal_is_reused_until_webhook_then_strictly_refreshed():
+def test_historical_refusal_does_not_authorize_or_block_a_new_native_observation():
     github = StandaloneGitHub()
-    config = AutomationConfig(repo_name="owner/repo")
-    config.ISSUE_ALLOWLIST = [1]
-    engine = AutomationEngine(github, config)
+    engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
+    engine.issue_admission_cache.remember("owner/repo", 2000, "legacy-policy", 0, blocked())
     candidate = Candidate(type="issue", data=deepcopy(github.current), priority=0)
-    record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
-    first = engine._process_single_candidate_unified("owner/repo", candidate, config)
-    assert first.target_outcome is ExplicitTargetOutcome.BLOCKED
-    assert first.blocked_cacheable is True
-    assert github.reads > 0
-    assert len(github.comments) == 1
-    github.reads = 0
-    second = engine._process_single_candidate_unified("owner/repo", candidate, config)
-    assert second.error == first.error
-    assert second.target_outcome is ExplicitTargetOutcome.BLOCKED
-    assert github.reads == 0
-    assert len(github.comments) == 1
-
-    github.current.update(state="closed", updated_at="2026-09-12T10:00:00Z")
-    asyncio.run(engine.invalidate_entity("owner/repo", "issue", 2000, issue_snapshot=deepcopy(github.current)))
-    refreshed = engine._process_single_candidate_unified("owner/repo", candidate, config)
-    assert refreshed.target_outcome is ExplicitTargetOutcome.SKIPPED
-    assert github.reads > 0
-    assert len(github.comments) == 1
-
-
-def test_worker_acknowledges_terminal_refusal_without_strict_refresh_or_validation():
-    engine = AutomationEngine(MagicMock(spec=GitHubClient), AutomationConfig(repo_name="owner/repo"))
-    mark_parent()
-
-    async def scenario():
-        await engine.invalidate_entity("owner/repo", "issue", 2000, issue_snapshot=issue())
-        worker = asyncio.create_task(engine._worker_loop("owner/repo", 0))
-        try:
-            await asyncio.wait_for(engine.queue.join(), timeout=2)
-            assert engine.invalidations.claim("owner/repo") is None
-            assert engine.active_workers[0] is None
-        finally:
-            worker.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await worker
-
-    asyncio.run(scenario())
-    assert engine.github.mock_calls == []
-    assert engine.implementation_slots is None
-    assert engine._specification_validators == {}
-    assert engine._decomposition_validators == {}
-
-
-@pytest.mark.parametrize("refusal_survives", [True, False])
-def test_worker_cancels_waiting_refresh_when_webhook_supplies_refusal(tmp_path, monkeypatch, refusal_survives):
-    import httpx
-
-    from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
-    from auto_coder.execution_trace import EventKind, Outcome, TraceCollector, get_trace_collector
-    from auto_coder.util.github_request_outcome import GitHubRequestContext, github_http_client
-
-    monkeypatch.setattr(TraceCollector, "_instance", None)
-    engine = AutomationEngine(MagicMock(spec=GitHubClient), AutomationConfig(repo_name="owner/repo"))
-    engine.invalidations = DurableInvalidationQueue(tmp_path / "invalidations.sqlite3")
-    identity = EntityIdentity("owner/repo", "issue", 2000)
-    engine.invalidations.invalidate(identity)
-    initial = issue(body="No parent declaration")
-    engine.issue_admission_cache.observe("owner/repo", initial)
-    engine.dependency_observations.observe("owner/repo", initial)
-    governor = engine.github_request_governor
-    assert governor.admit(GitHubRequestContext("held", "held", "test", "https://api.github.com", "GET", "read", "/held"))
-    sends = []
-
-    def deliver(_seconds):
-        mark_parent()
-        payload = {"repository": {"full_name": "owner/repo"}, "action": "edited", "issue": issue(updated_at="2026-09-12T09:00:00Z")}
-        asyncio.run(process_github_payload("issues", payload, engine, "owner/repo", "during-refresh"))
-
-    governor._waiter = deliver
-    original_refusal = engine._cached_issue_refusal
-    cancelled = []
-    original_cancel = governor._cancel_waiter
-
-    def cancel(request):
-        original_cancel(request)
-        cancelled.append(request.attempt_id)
-        if not refusal_survives:
-            engine.issue_admission_cache.invalidate("owner/repo")
-            engine.issue_admission_cache.observe("owner/repo", issue(body="No parent declaration", updated_at="2026-09-12T10:00:00Z"))
-        engine.request_graceful_shutdown("test cancellation checkpoint")
-
-    monkeypatch.setattr(governor, "_cancel_waiter", cancel)
-
-    def read(repository, number):
-        with github_http_client(subsystem="test", admission_hook=governor.admit_blocking, observation_hook=governor.observe, transport=httpx.MockTransport(lambda request: sends.append(request.url.path) or httpx.Response(200))) as client:
-            return client.get(f"https://api.github.com/repos/{repository}/issues/{number}").json()
-
-    engine.github.get_issue_dispatch_snapshot_strict.side_effect = read
-    engine._validate_submitted_parent_generation_for_child = MagicMock(side_effect=AssertionError("unexpected validation"))
-    engine._process_single_candidate = MagicMock(side_effect=AssertionError("unexpected implementation"))
-
-    async def scenario():
-        await engine._enqueue_pending_invalidations("owner/repo")
-        worker = asyncio.create_task(engine._worker_loop("owner/repo", 0))
-        try:
-            await asyncio.wait_for(engine.queue.join(), timeout=5)
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
-
-    try:
-        asyncio.run(scenario())
-        assert len(cancelled) == 1
-        assert sends == []
-        engine._validate_submitted_parent_generation_for_child.assert_not_called()
-        engine._process_single_candidate.assert_not_called()
-        assert engine.implementation_slots is None
-        assert (original_refusal("owner/repo", 2000, engine.config) is not None) is refusal_survives
-        assert engine.active_workers[0] is None
-        followup = engine.invalidations.claim("owner/repo")
-        assert followup is not None
-        assert followup.identity == identity
-        assert followup.generation == 2
-        events = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=2000).events
-        results = [event for event in events if event.kind == EventKind.STAGE_RESULT.value]
-        assert [event.stage_id for event in results] == (["issue.cached-blocked-admission"] if refusal_survives else [])
-        if refusal_survives:
-            assert results[0].outcome == Outcome.BLOCKED.value
-            assert results[0].facts["authorizes_execution"] is False
-    finally:
-        governor.close()
+    for _ in range(2):
+        before = github.reads
+        result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
+        assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+        assert github.reads > before
+        assert not github.comments and engine.implementation_slots is None
+    assert engine.issue_admission_cache.get("owner/repo", 2000, "legacy-policy") is not None
 
 
 @pytest.mark.parametrize("cancel_initial_refusal", [False, True])
@@ -306,11 +188,11 @@ def test_initial_refusal_cancellation_scope_ends_before_closed_issue_cleanup(can
         assert github_read_cancellation_requested(request) is False
         mark_parent()
         engine.issue_admission_cache.observe("owner/repo", issue())
-        assert github_read_cancellation_requested(request) is cancel_initial_refusal
+        assert github_read_cancellation_requested(request) is False
         return closed
 
     def revoke(repository, number):
-        assert engine._cached_issue_refusal(repository, number, engine.config) is not None
+        assert engine._cached_issue_refusal(repository, number, engine.config) is None
         assert github_read_cancellation_requested(request) is False
         cleanup.append((repository, number))
 

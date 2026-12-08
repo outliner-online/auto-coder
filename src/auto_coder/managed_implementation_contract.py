@@ -159,7 +159,7 @@ class ManagedImplementationContracts:
         gate = managed_family_gate(self._github, repository, number, work=self.work)
         if gate is None:
             raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
-        if (not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption):
+        if not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption:
             raise ManagedContractUnavailable(f"Submitted family does not authorize this implementation: {gate.reason}")
 
     @_checked()
@@ -200,9 +200,7 @@ class ManagedImplementationContracts:
         return ManagedImplementationContract(adopted, artifact)
 
     @_checked()
-    def resolve_attempt(
-        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None
-    ) -> ManagedImplementationContract:
+    def resolve_attempt(self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None) -> ManagedImplementationContract:
         """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
         self._require_family(repository, issue_number, adoption=expected_adoption_id)
         admitted = _execution_adoption.get()
@@ -242,6 +240,32 @@ class ManagedImplementationContracts:
             self._require_family(repository, current.adoption.issue_number, adoption=captured_id)
         return current
 
+    def _confirm_claude_publication(self, ledger: WorkflowPrBindingRepository, binding: WorkflowPrBinding, pr: dict) -> WorkflowPrBinding:
+        """Correlate native PR coordinates with the exact accepted Claude invocation."""
+        from .issue_dispatch import DispatchOutcome
+
+        _, adoption_id, incarnation, attempt = binding.publication_attempt.split(":", 3)
+        repo, issue = binding.implementation_repository, binding.members[0]
+        owner, name = repo.split("/", 1)
+        identity = IssueAttemptIdentity(owner, name, issue, attempt)
+        claim = self.dispatch_guard.inspect(identity, import_legacy=False)
+        if not claim or claim.outcome != DispatchOutcome.REMOTE_ACCEPTED or claim.provider != "claude-routine" or claim.claim_incarnation != incarnation or not claim.provider_reference:
+            raise ManagedContractUnavailable("The reserved Claude product branch lacks its accepted session receipt")
+        contract = self.resolve_attempt(repo, issue, attempt, incarnation=incarnation, expected_adoption_id=adoption_id)
+        pair = contract.adoption.pair
+        product = pair.implementation
+        base, head = pr["base"], pr["head"]
+        if product.repository_id is not None and base["repo"].get("id") != product.repository_id:
+            raise ManagedContractUnavailable("The native Claude product repository differs from the adopted target")
+        if (binding.repository, binding.target_branch, binding.specification_repository, binding.specification_branch) != (product.canonical_name, product.target_branch, pair.specification.canonical_name, pair.specification.target_branch):
+            raise ManagedContractUnavailable("The reserved Claude product target differs from the adopted repository pair")
+        _object_id(head.get("sha"))
+        confirmed = ledger.confirm(binding.binding_id, pr["number"], repository=base["repo"]["full_name"], target_branch=base["ref"], head_repository=head["repo"]["full_name"], head_ref=head["ref"])
+        if confirmed.disposition != WorkflowBindingDisposition.CONFIRMED or confirmed.binding is None:
+            raise ManagedContractUnavailable(f"The Claude product PR role could not be confirmed: {confirmed.diagnostic}")
+        self.work.retain_implementation_binding(confirmed.binding)
+        return confirmed.binding
+
     @_checked()
     def product_role(self, repository: str, pr_number: int, *, require_managed: bool = False) -> WorkflowPrBinding | None:
         """Resolve a confirmed P role before any Issue-body or independent PR fallback."""
@@ -266,8 +290,14 @@ class ManagedImplementationContracts:
                 if pr.get("number") != pr_number or not isinstance(base_name, str) or not isinstance(head_name, str) or not all(isinstance(value, str) and value.strip() for value in (base_name, base_ref, head_name, head_ref)) or base_name.casefold() != repository.casefold():
                     raise ManagedContractUnavailable("Native product PR identity is missing or ambiguous")
                 native = (base_ref, head_name.casefold(), head_ref)
-                if any((b.target_branch, b.head_repository.casefold(), b.head_ref) == native for b in pending):
-                    raise ManagedContractUnavailable("The native PR has a pending publication role")
+                matching = [b for b in pending if (b.target_branch, b.head_repository.casefold(), b.head_ref) == native]
+                if not matching and any(b.head_repository.casefold() == head_name.casefold() and b.head_ref == head_ref and b.publication_attempt.startswith("claude-routine:") for b in pending):
+                    raise ManagedContractUnavailable("The reserved Claude product branch targets a different base")
+                if matching:
+                    if len(matching) != 1 or not matching[0].publication_attempt.startswith("claude-routine:"):
+                        raise ManagedContractUnavailable("The native PR has a pending publication role")
+                    return self._confirm_claude_publication(ledger, matching[0], pr)
+
             return None
         b = result.binding
         if result.disposition is not WorkflowBindingDisposition.CONFIRMED or b is None or b.state != "confirmed" or b.purpose != WorkflowPrPurpose.IMPLEMENTATION.value or b.pr_number != pr_number or len(b.members) != 1 or b.repository.casefold() != repository.casefold():

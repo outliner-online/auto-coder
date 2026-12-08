@@ -43,7 +43,8 @@ class AdmittedIssueNative(FamilyNative):
         if repo == self.pair.specification.canonical_name:
             api.git.get_commit = lambda _o, _r, rev: {"sha": self.commit, "tree": {"sha": self.root_tree}} if rev == self.commit else {}
             api.git.get_tree = lambda _o, _r, tree: {
-                "sha": tree, "truncated": False,
+                "sha": tree,
+                "truncated": False,
                 "tree": [{"type": "tree", "mode": "040000", "path": "changes", "sha": self.directory}] if tree == self.root_tree else [{"type": "blob", "mode": "100644", "path": f"{self.number}.md", "sha": self.blob}],
             }
             api.git.get_blob = lambda _o, _r, _sha: {"sha": self.blob, "size": len(self.document), "encoding": "base64", "content": base64.b64encode(self.document).decode()}
@@ -66,15 +67,17 @@ class AdmittedIssue:
         return dict(managed_contract=contract, implementation_attempt=attempt, implementation_incarnation=claim.claim_incarnation)
 
 
-def adopt_issue(repository, number, *, pair=None, delegate=None, document=None):
+def adopt_issue(repository, number, *, pair=None, delegate=None, document=None, native_id=None, amend=False):
     """Explicitly submit, review and atomically adopt a single test Issue."""
     pair = pair or ResolvedSpecificationPair(ResolvedRepositoryIdentity(repository, 1, "main"), ResolvedRepositoryIdentity("owner/specifications", 2, "main"), "owner/specifications")
     github = AdmittedIssueNative(pair, number, delegate, document)
+    if native_id is not None:
+        github.issues[number]["id"] = native_id
     work = WorkStateStore()
     plans = ManagedFamilyStore(work)
     plan = plans.for_issue(repository, number) or ManagedFamilyAuthority(github, store=plans).submit(repository, number, f"test-submission:{repository}:{number}", pair=pair, capture_submission=True)
     existing = work.work(repository, number).adopted
-    if existing:
+    if existing and (not amend or existing.commit == github.commit):
         assert existing.commit == github.commit and existing.pair == pair
         return AdmittedIssue(github, pair, existing)
     member = plan.member(number)
@@ -82,12 +85,22 @@ def adopt_issue(repository, number, *, pair=None, delegate=None, document=None):
     ledger = WorkflowPrBindingRepository(s.canonical_name)
     attempt = plan.group_attempt((number,))
     head = "test-spec-" + str(number)
-    reserved = ledger.reserve(target_branch=s.target_branch, head_repository=s.canonical_name, head_ref=head, purpose=WorkflowPrPurpose.SPECIFICATION, members=(number,), publication_attempt=attempt, implementation_repository=repository, specification_repository=s.canonical_name, specification_branch=s.target_branch)
-    binding = ledger.confirm(reserved.binding.binding_id, number + 10000, repository=s.canonical_name, target_branch=s.target_branch, head_repository=s.canonical_name, head_ref=head).binding
+    pr_number = number + 10000
+    if existing:
+        assert existing.pair == pair
+        previous = work.specification(existing.adoption_id)
+        ledger.retire(previous.binding.binding_id, superseded=True, prepared_binding=previous.binding)
+        attempt = f"test-amendment:{number}:{github.commit}"
+        head = f"{head}-{github.commit[:12]}"
+        pr_number = existing.pr_number + 1
+    reserved = ledger.reserve(
+        target_branch=s.target_branch, head_repository=s.canonical_name, head_ref=head, purpose=WorkflowPrPurpose.SPECIFICATION, members=(number,), publication_attempt=attempt, implementation_repository=repository, specification_repository=s.canonical_name, specification_branch=s.target_branch
+    )
+    binding = ledger.confirm(reserved.binding.binding_id, pr_number, repository=s.canonical_name, target_branch=s.target_branch, head_repository=s.canonical_name, head_ref=head).binding
     work.register(binding, pair, {number: work.work(repository, number).generation})
     review = CandidateTicket(CandidateIdentity(binding.binding_id, specification_pair_identity(pair), s.canonical_name, binding.pr_number, github.commit, "a" * 40, "review", "receipt", ((number, member.objective, member.source_identity),), "review-input", "family-pass"), 1)
     work.authorize(binding.binding_id, review, {number: hashlib.sha256(github.document).hexdigest()})
-    adoption, = work.adopt(binding.binding_id, review, github.commit)
+    (adoption,) = work.adopt(binding.binding_id, review, github.commit)
     return AdmittedIssue(github, pair, adoption)
 
 
@@ -119,7 +132,8 @@ def invoke_adopted(function, *args, adopted_document=None, **kwargs):
     original_github = admitted.github.delegate
     if name in {"_process_issue_codex_cloud_mode", "_process_issue_claude_routine_mode", "_apply_issue_actions_directly", "_take_issue_actions", "_create_pr_for_issue"}:
         current_attempt = values.get("implementation_attempt") or (values["retry_authority"].attempt_id if values.get("retry_authority") else "direct-provider")
-        values.update(admitted.provider(current_attempt))
+        provider = {"_process_issue_claude_routine_mode": "claude-routine", "_process_issue_codex_cloud_mode": "codex-cloud"}.get(name, "local")
+        values.update(admitted.provider(current_attempt, values.get("backend_name") or "codex", provider))
         target_module = importlib.import_module(function.__module__)
         contract_module = importlib.import_module(target_module.__package__ + ".managed_implementation_contract")
         values["managed_contract"] = contract_module.ManagedImplementationContracts(admitted.github).current(repository, n)
@@ -127,24 +141,37 @@ def invoke_adopted(function, *args, adopted_document=None, **kwargs):
             values["specification_pair"] = values["managed_contract"].adoption.pair
     if name == "_create_pr_for_issue":
         pair = admitted.pair
-        reserved = WorkflowPrBindingRepository(repository).reserve(target_branch=values["base_branch"], head_repository=repository, head_ref=values["work_branch"], purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(n,), publication_attempt=values.get("publication_attempt") or current_attempt, implementation_repository=repository, specification_repository=pair.specification.canonical_name, specification_branch=pair.specification.target_branch)
+        reserved = WorkflowPrBindingRepository(repository).reserve(
+            target_branch=values["base_branch"],
+            head_repository=repository,
+            head_ref=values["work_branch"],
+            purpose=WorkflowPrPurpose.IMPLEMENTATION,
+            members=(n,),
+            publication_attempt=values.get("publication_attempt") or current_attempt,
+            implementation_repository=repository,
+            specification_repository=pair.specification.canonical_name,
+            specification_branch=pair.specification.target_branch,
+        )
         assert reserved.binding is not None
     with ExitStack() as patching:
         from auto_coder.util.gh_cache import GitHubClient
+
         if isinstance(original_github, GitHubClient) and type(original_github).__module__.startswith("auto_coder"):
             native = AdmittedIssueNative(admitted.pair, n, document=adopted_document)
             patching.enter_context(patch("auto_coder.util.gh_cache.create_controller_client", side_effect=lambda repo, **_: native if repo == admitted.pair.specification.canonical_name else original_github))
             original_api = original_github.api_for
-            patching.enter_context(patch.object(original_github, "api_for", side_effect=lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents":"read"} else original_api(repo, **kw)))
+            patching.enter_context(patch.object(original_github, "api_for", side_effect=lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else original_api(repo, **kw)))
             for method in ("invalidate_issue_reads_for_adjudication", "get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
                 patching.enter_context(patch.object(original_github, method, side_effect=getattr(native, method)))
             values["github_client"] = original_github
         if name in {"_apply_issue_actions_directly", "_take_issue_actions"}:
             command = target_module.cmd.run_command
+
             def run(args, *positional, **kwargs):
                 if args == ["git", "remote", "get-url", "origin"]:
                     return SimpleNamespace(success=True, stdout=f"https://github.com/{repository}.git", stderr="", returncode=0)
                 return command(args, *positional, **kwargs)
+
             patching.enter_context(patch.object(target_module.cmd, "run_command", side_effect=run))
         return function(*bound.args, **bound.kwargs)
 
@@ -152,6 +179,7 @@ def invoke_adopted(function, *args, adopted_document=None, **kwargs):
 def admitted_cloud_publication(monkeypatch, github, data, run, *, attempt=None, document=None):
     """Seed the accepted, role-bound Issue task consumed by a native PR repair test."""
     from dataclasses import replace
+
     from auto_coder.cloud_run import CloudRunRepository
     from auto_coder.util.gh_cache import GitHubClient
 
@@ -168,30 +196,65 @@ def admitted_cloud_publication(monkeypatch, github, data, run, *, attempt=None, 
     monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(lambda: github))
     run = replace(run, base_branch=branch, adoption_id=admitted.adoption.adoption_id, implementation_attempt=ticket["implementation_attempt"], implementation_incarnation=ticket["implementation_incarnation"], specification_repository=spec, specification_branch="main")
     ledger = WorkflowPrBindingRepository(repo)
-    reserved = ledger.reserve(target_branch=branch, head_repository=repo, head_ref=run.publication_head_ref, purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(run.issue_number,), publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}", implementation_repository=repo, specification_repository=spec, specification_branch="main")
+    reserved = ledger.reserve(
+        target_branch=branch,
+        head_repository=repo,
+        head_ref=run.publication_head_ref,
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(run.issue_number,),
+        publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
+        implementation_repository=repo,
+        specification_repository=spec,
+        specification_branch="main",
+    )
     binding = ledger.confirm(reserved.binding.binding_id, data["number"], repository=repo, target_branch=branch, head_repository=repo, head_ref=run.publication_head_ref).binding
     WorkStateStore().retain_implementation_binding(binding)
     CloudRunRepository(repo).save(run)
     return run
 
 
-def admitted_cloud_run(run, *, pair=None, attempt=None):
+def admitted_cloud_run(run, *, pair=None, attempt=None, monkeypatch=None, native_id=None):
     from dataclasses import replace
 
     repo = run.repo_name
-    admitted = adopt_issue(repo, run.issue_number, pair=pair)
+    if pair is None and run.specification_repository:
+        product = ResolvedRepositoryIdentity(repo, 1, run.base_branch or "main")
+        specification = ResolvedRepositoryIdentity(run.specification_repository, 2, run.specification_branch or "main")
+        pair = ResolvedSpecificationPair(product, specification, specification.canonical_name)
+    admitted = adopt_issue(repo, run.issue_number, pair=pair, native_id=native_id)
+    if monkeypatch is not None:
+        from auto_coder.util.gh_cache import GitHubClient
+
+        monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(lambda: admitted.github))
     ticket = admitted.provider(attempt or str(run.attempt), run.backend_name, "codex-cloud")
     launch = run.launch_identity or f"attempt-{run.attempt}"
     head = run.publication_head_ref or f"issue-{run.issue_number}-attempt-{run.attempt}-codex-cloud"
     branch = admitted.pair.implementation.target_branch
     spec = admitted.pair.specification
-    reserved = WorkflowPrBindingRepository(repo).reserve(target_branch=branch, head_repository=repo, head_ref=head,
-        purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(run.issue_number,), publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{launch}",
-        implementation_repository=repo, specification_repository=spec.canonical_name, specification_branch=spec.target_branch)
+    reserved = WorkflowPrBindingRepository(repo).reserve(
+        target_branch=branch,
+        head_repository=repo,
+        head_ref=head,
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(run.issue_number,),
+        publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{launch}",
+        implementation_repository=repo,
+        specification_repository=spec.canonical_name,
+        specification_branch=spec.target_branch,
+    )
     assert reserved.binding is not None
-    return admitted.github, replace(run, launch_identity=launch, publication_head_ref=head, publication_head_repository=repo,
-        base_branch=branch, specification_repository=spec.canonical_name, specification_branch=spec.target_branch, adoption_id=admitted.adoption.adoption_id,
-        implementation_attempt=ticket["implementation_attempt"], implementation_incarnation=ticket["implementation_incarnation"])
+    return admitted.github, replace(
+        run,
+        launch_identity=launch,
+        publication_head_ref=head,
+        publication_head_repository=repo,
+        base_branch=branch,
+        specification_repository=spec.canonical_name,
+        specification_branch=spec.target_branch,
+        adoption_id=admitted.adoption.adoption_id,
+        implementation_attempt=ticket["implementation_attempt"],
+        implementation_incarnation=ticket["implementation_incarnation"],
+    )
 
 
 def use_adopted_engine_issue(engine, candidate):

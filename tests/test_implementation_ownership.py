@@ -170,8 +170,8 @@ def test_unknown_truthy_nonstart_does_not_authorize_a_second_dispatch(tmp_path, 
     assert not engine.issue_stage_routing.implementation_not_started(REPO, 1, generation)
     assert engine.issue_stage_routing.is_implementation_owned(REPO, 1, generation)
     duplicate = engine._process_single_candidate_unified(REPO, Candidate("issue", dict(snapshot), 0), config, origin="worker")
-    assert duplicate.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert duplicate.actions == ["Deferred - implementation ownership already exists (issue:1)"]
+    assert duplicate.target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert "duplicate automatic-start suppression" in duplicate.actions[0]
     assert reserved.call_count == 1
 
 
@@ -225,6 +225,7 @@ def test_idle_bound_and_tombstoned_owner_refuses_duplicate_start(tmp_path):
 
 def test_ordinary_duplicate_reports_honest_unknown_evidence_and_trace(tmp_path, monkeypatch):
     """#2484 REQ-001/005: production admission stays skipped when details are absent."""
+    get_trace_collector().clear()
     snapshot = _standalone_snapshot(1, (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
     config = AutomationConfig(repo_name=REPO)
     config.issue_specification_validation = True
@@ -566,7 +567,7 @@ def test_ordinary_local_issue_stays_owned_until_its_published_pr_is_validated_an
         }
         return PrCreationEvidence("accepted", pr_number=77)
 
-    published = IssueJobFinalizer(jobs, engine.implementation_slots, lookup, create).finalize(checkpoint.job_id)
+    published = IssueJobFinalizer(jobs, engine.implementation_slots, lookup, create, github=github).finalize(checkpoint.job_id)
     assert published.disposition == "published", published.diagnostic
     assert published.pr_number == 77
     pr_data = observed_prs[checkpoint.work_branch]
@@ -818,18 +819,40 @@ def _standalone_snapshot(number: int, created_at: str) -> dict:
     }
 
 
-def _ready_engine(tmp_path, monkeypatch, snapshots, config):
+def _ready_engine(tmp_path, monkeypatch, snapshots, config, *, adopted=True, pair=None):
     """A ``_routing_engine`` with the real admission path restored (REQ-010)."""
     engine, github = _routing_engine(tmp_path, monkeypatch, snapshots, [], config)
     engine._process_single_candidate = AutomationEngine._process_single_candidate.__get__(engine)
-    for number in snapshots:
-        identity_body = snapshots[number]["body"]
-        engine._specification_validators.setdefault(
-            REPO,
-            SpecificationValidationLifecycle(REPO, "policy", tmp_path / "ready.json", lambda *_args: SpecificationAnalysisResult("READY")),
-        )
+    from tests.issue_execution_support import adopt_issue
+
     engine.implementation_slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
-    record_owner_submission(REPO, *snapshots.values(), store=engine._get_specification_validator(REPO).objective_store)
+    if not adopted:
+        return engine, github
+    natives = {}
+    for number, snapshot in snapshots.items():
+        admitted = adopt_issue(REPO, number, pair=pair)
+        native = admitted.github
+        natives[number] = native
+        # Retain labels and scheduling metadata while exposing the stable identity
+        # and fixed Objective already recorded by the native submission.
+        snapshot.update(native.issues[number])
+    github.get_blocked_by_strict.return_value = []
+
+    def api(repository, **kwargs):
+        service = next(iter(natives.values())).api_for(repository, **kwargs)
+        if repository == next(iter(natives.values())).pair.specification.canonical_name:
+            for method, attr in (("get_commit", "commit"), ("get_tree", "root_tree"), ("get_blob", "blob")):
+
+                def read(owner, name, sha, *, method=method, attr=attr):
+                    for native in natives.values():
+                        if sha == getattr(native, attr) or method == "get_tree" and sha == native.directory:
+                            return getattr(native.api_for(repository, **kwargs).git, method)(owner, name, sha)
+                    raise KeyError(sha)
+
+                setattr(service.git, method, read)
+        return service
+
+    github.api_for.side_effect = api
     return engine, github
 
 
@@ -840,7 +863,18 @@ def test_managed_production_entry_stops_before_provider_without_repository_pair(
     config = AutomationConfig(repo_name=REPO)
     config.issue_specification_validation = True
     config.issue_decomposition_validation = False
-    engine, github = _ready_engine(tmp_path, monkeypatch, {1: snapshot}, config)
+    engine, github = _ready_engine(tmp_path, monkeypatch, {1: snapshot}, config, adopted=False)
+    from auto_coder.managed_issue_intake import ManagedIssueIntake
+    from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+    from auto_coder.specification_work_state import WorkStateStore
+    from tests.test_managed_family import PAIR, FamilyNative
+
+    pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(REPO, 101, "main"), PAIR.specification, PAIR.configured_specification_repository)
+    native = FamilyNative(pair, 1)
+    snapshot.update(native.issues[1], created_at="2025-02-01T00:00:00Z", updated_at="2025-02-01T00:00:00Z")
+    native.issues[1] = snapshot
+    ManagedIssueIntake().activate(REPO, since=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    engine.github = native
     github.get_issue_comments_strict.return_value = []
     provider = MagicMock()
     monkeypatch.setattr("auto_coder.issue_processor._take_issue_actions", provider)
@@ -850,9 +884,9 @@ def test_managed_production_entry_stops_before_provider_without_repository_pair(
 
     result = engine._process_single_candidate_unified(REPO, Candidate("issue", dict(snapshot), 0), config, origin="worker")
 
-    assert result.dispatch_result is not None
-    assert result.dispatch_result.outcome is DispatchOutcome.DEFERRED
-    assert "specification repository is not configured" in result.dispatch_result.diagnostic
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert "specification repository is not configured" in result.target_reason.lower(), result.target_reason
+    assert not WorkStateStore().work(REPO, 1).adopted
     provider.assert_not_called()
 
 
@@ -870,7 +904,10 @@ def test_managed_production_entry_resolves_persists_and_delivers_configured_pair
     config = AutomationConfig(repo_name=REPO)
     config.issue_specification_validation = True
     config.issue_decomposition_validation = False
-    engine, github = _ready_engine(tmp_path, monkeypatch, {2: snapshot}, config)
+    from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+
+    configured_pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(REPO, 101, "main"), ResolvedRepositoryIdentity("owner/specs", 202, "spec-main"), "owner/specs")
+    engine, github = _ready_engine(tmp_path, monkeypatch, {2: snapshot}, config, pair=configured_pair)
     github.get_issue_comments_strict.return_value = []
     repositories = {
         REPO: {"id": 101, "full_name": REPO, "default_branch": "main"},
@@ -953,7 +990,12 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
     issue = _standalone_snapshot(73, datetime.now(timezone.utc).isoformat())
 
-    first = _dispatch_issue_candidates(REPO, issue, config, github, ["controlled-local"], local_job_store=jobs)
+    from tests.issue_execution_support import adopt_issue
+
+    configured_pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(REPO, 101, "main"), ResolvedRepositoryIdentity("owner/specs", 202, "main"), "owner/specs")
+    admitted_issue = adopt_issue(REPO, 73, pair=configured_pair, delegate=github)
+    native_github = admitted_issue.github
+    first = _dispatch_issue_candidates(REPO, issue, config, native_github, ["controlled-local"], local_job_store=jobs)
     assert first.result.outcome is DispatchOutcome.LOCAL_ACCEPTED
     assert len(jobs.discover_unsettled()) == 1
     admitted_job = jobs.discover_unsettled()[0]
@@ -967,7 +1009,7 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     config.SPECIFICATION_REPOSITORY = "owner/replacement"
     config.SPECIFICATION_TARGET_BRANCH = "next"
 
-    reevaluated = _dispatch_issue_candidates(REPO, issue, config, github, ["controlled-local"], local_job_store=jobs)
+    reevaluated = _dispatch_issue_candidates(REPO, issue, config, native_github, ["controlled-local"], local_job_store=jobs)
 
     assert reevaluated.result.outcome is DispatchOutcome.DEFERRED
     assert "recorded specification repository pair is missing" in reevaluated.result.diagnostic
@@ -992,7 +1034,7 @@ def test_ordinary_reevaluation_does_not_replace_missing_active_pair(tmp_path, mo
     job = jobs.discover_unsettled()[0]
     provider_entry = MagicMock(side_effect=AssertionError("provider must not run without its recorded pair"))
     adapter = IssueLocalJobAdapter(
-        issue_job_authorization_ports(MagicMock(config=config, github=github)),
+        issue_job_authorization_ports(MagicMock(config=config, github=native_github)),
         REPO,
         jobs,
         ImplementationSlotRepository(REPO, 1, tmp_path / "provider-slots.json"),
@@ -1278,7 +1320,7 @@ def test_tracking_incomplete_cloud_retry_reentry_retains_receipt_and_exact_settl
     assert replayed is not None
     assert (replayed.external_id, replayed.creation_id) == first_identity
     assert replayed.tracking_complete is False
-    assert replay.dispatch_result is not None
+    assert replay.dispatch_result is not None, replay.actions
     assert replay.dispatch_result.provider_reference == retained.external_id
     assert replay.dispatch_result.claim_incarnation == dispatch_incarnation
     assert client.submit_task.call_count == 1
@@ -1399,7 +1441,7 @@ def test_retry_flag_gate_and_same_request_competition_cross_production_candidate
     assert len(candidate_threads_at_ownership_boundary) == 2
     assert acquisition_entries == 2
     assert retry_slot_acquisitions == 1
-    assert all(result.success for result in results)
+    assert all(result.success for result in results), [result.actions for result in results]
     assert len(downstream_authorities) == 2
     assert all(authority is not None for authority in downstream_authorities)
     identities = {
@@ -1443,8 +1485,13 @@ def test_manual_retry_generation_change_checkpoint_has_zero_downstream_entries(t
     config.issue_decomposition_validation = False
     engine, github = _ready_engine(tmp_path, monkeypatch, {1: new_snapshot}, config)
     github.get_issue_comments_strict.return_value = []
-    old_generation = engine._compute_implementation_generation(REPO, old_snapshot, None)
+    from tests.issue_execution_support import adopt_issue
+
+    old_generation = engine._compute_implementation_generation(REPO, new_snapshot, None)
     pending = engine.issue_stage_routing.accept_retry_request("generation-checkpoint", REPO, 1, old_generation)
+    amendment = adopt_issue(REPO, 1, amend=True, document="## Objective\nDeliver outcome 1.\n\n## Requirements\nREQ-001: Verify the amended outcome.\n")
+    github.api_for.side_effect = amendment.github.api_for
+    assert engine._compute_implementation_generation(REPO, new_snapshot, None) != old_generation
     downstream = MagicMock()
     engine._process_single_candidate_reserved = downstream
 
@@ -1667,56 +1714,30 @@ async def test_capacity_deferred_generation_remains_retryable_until_acquired(tmp
     await asyncio.gather(worker, return_exceptions=True)
 
 
-@pytest.mark.asyncio
-async def test_family_supersession_and_exact_reversion_do_not_rebind_old_ownership(tmp_path, monkeypatch):
-    """AS-003 at the real admission boundary: editing then exactly reverting a
-    child's family must not resurrect its already-owned generation."""
-    created_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-    parent_body = "## Objective\n\nCoordinate delivery."
-    child_body = "Parent-Issue: #10\n\n## Objective\n\nShip child.\n\n## Requirements\n\nREQ-001: Ship child."
-    snapshots = {
-        10: {"id": 100, "number": 10, "title": "P", "body": parent_body, "state": "open", "created_at": created_at, "labels": [{"name": "implementation-ready"}]},
-        11: {"id": 110, "number": 11, "title": "A", "body": child_body, "state": "open", "created_at": created_at, "labels": [], "parent_issue_number": 10},
-    }
-    config = AutomationConfig(repo_name=REPO)
-    config.issue_specification_validation = True
-    config.issue_decomposition_validation = False
-    engine, github = _routing_engine(tmp_path, monkeypatch, snapshots, [11], config)
-    engine._process_single_candidate = AutomationEngine._process_single_candidate.__get__(engine)
-    engine._specification_validators[REPO] = SpecificationValidationLifecycle(REPO, "policy", tmp_path / "ready.json", lambda *_args: SpecificationAnalysisResult("READY"))
-    record_owner_submission(REPO, *snapshots.values(), store=engine._get_specification_validator(REPO).objective_store)
-    engine.implementation_slots = ImplementationSlotRepository(REPO, 1, tmp_path / "slots.json")
-    engine._process_single_candidate_reserved = MagicMock(return_value=CandidateProcessingResult(type="issue", number=11, success=True, actions=["dispatched"]))
-    github.get_issue_comments_strict.return_value = []
+def test_tracking_issue_edits_and_reversion_never_rebind_child_ownership(tmp_path, monkeypatch, _use_real_commands):
+    from tests.test_managed_family_admission import PRODUCT, Scenario
 
-    worker = asyncio.create_task(engine._worker_loop(REPO, 0, "issue"))
-    await engine.invalidate_entity(REPO, "issue", 11)
-    await asyncio.wait_for(engine.queue.join(), timeout=5)
+    family = Scenario(tmp_path, monkeypatch)
+    family.adopt((11, 12))
+    engine = AutomationEngine(family.github, AutomationConfig(repo_name=PRODUCT))
+    engine.implementation_slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+    family.github.get_item_type_strict = lambda *_: "issue"
+    engine._is_issue_author_allowed = lambda _: True
+    child = family.github.issues[11]
+    dispatch = MagicMock(return_value=CandidateProcessingResult("issue", 11, success=True))
+    engine._process_single_candidate_reserved = dispatch
+
+    def process():
+        return engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(child), 0), engine.config)
+
+    assert process().success
     owner = ImplementationOwner("issue", 11)
-    original_generation = engine.implementation_slots.implementation_generation(owner)
-    assert original_generation is not None
-    assert engine.issue_stage_routing.is_implementation_owned(REPO, 11, original_generation)
-
-    # Release the local execution/PR evidence (as a real completed/abandoned
-    # attempt would) while keeping the routing tombstone, then edit the
-    # child so its Implementation generation changes.
+    generation = engine.implementation_slots.implementation_generation(owner)
+    assert generation and engine.issue_stage_routing.is_implementation_owned(PRODUCT, 11, generation)
     assert engine.implementation_slots.release_unbound_idle_owner(owner)
-    snapshots[11] = {**snapshots[11], "title": "A - edited"}
-    await engine.invalidate_entity(REPO, "issue", 11)
-    await asyncio.wait_for(engine.queue.join(), timeout=5)
-    superseded_generation = engine.implementation_slots.implementation_generation(owner)
-    assert superseded_generation is not None and superseded_generation != original_generation
-    assert engine.issue_stage_routing.is_implementation_owned(REPO, 11, original_generation)
-    assert engine.issue_stage_routing.is_implementation_owned(REPO, 11, superseded_generation)
-
-    # Exact reversion: restore the original title and re-release evidence.
-    assert engine.implementation_slots.release_unbound_idle_owner(owner)
-    snapshots[11] = {**snapshots[11], "title": "A"}
-    await engine.invalidate_entity(REPO, "issue", 11)
-    await asyncio.wait_for(engine.queue.join(), timeout=5)
-    # The reverted generation is still suppressed by its recovered tombstone;
-    # the owner record must not have been rebound to the old generation.
-    assert engine.implementation_slots.implementation_generation(owner) != original_generation
-
-    worker.cancel()
-    await asyncio.gather(worker, return_exceptions=True)
+    original = child["body"]
+    for body in (original + "\n## Requirements\nREQ-999: Invent an obligation.", original):
+        child["body"] = body
+        assert family.gate(11).generation == generation
+        assert not process().success
+    dispatch.assert_called_once()

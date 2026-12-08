@@ -213,7 +213,9 @@ def test_ordinary_dispatch_runs_opencode_before_later_codex(monkeypatch, tmp_pat
     monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
 
     from tests.issue_execution_support import invoke_adopted
-    execution = invoke_adopted(_dispatch_issue_candidates,
+
+    execution = invoke_adopted(
+        _dispatch_issue_candidates,
         "owner/repo",
         {"number": 2079},
         AutomationConfig(),
@@ -266,7 +268,9 @@ def test_ordinary_dispatch_reaches_candidate_when_binding_is_attributed_to_anoth
     monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
 
     from tests.issue_execution_support import invoke_adopted
-    execution = invoke_adopted(_dispatch_issue_candidates,
+
+    execution = invoke_adopted(
+        _dispatch_issue_candidates,
         repo_name,
         {"number": issue_number},
         AutomationConfig(),

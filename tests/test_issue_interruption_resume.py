@@ -22,12 +22,14 @@ from auto_coder.issue_local_job import IssueJobAuthorizationPorts, IssueLocalJob
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_job_runner import LocalJobRunner, writer_group_settled
+from auto_coder.managed_family_admission import managed_family_gate
 from auto_coder.specification_repository import (
     ResolvedRepositoryIdentity,
     ResolvedSpecificationPair,
     SpecificationPairStore,
     specification_pair_identity,
 )
+from tests.issue_execution_support import adopt_issue
 
 from .test_issue_job_workspace import git
 from .test_muse_msp import _host, _repository
@@ -46,7 +48,8 @@ def _crash_controller(source: Path, root: Path) -> None:
     config = LLMBackendConfiguration(backends={"muse": BackendConfig(name="muse", backend_type="muse", model="muse-spark-1.3", timeout=60)})
     store = LocalJobStore(root / "jobs.sqlite3")
     slots = ImplementationSlotRepository("owner/repo", 1, root / "slots.json", root / "retired.json")
-    ports = IssueJobAuthorizationPorts(SimpleNamespace(), "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
+    admitted = adopt_issue("owner/repo", 41)
+    ports = IssueJobAuthorizationPorts(admitted.github, "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
     adapter = IssueLocalJobAdapter(ports, "owner/repo", store, slots, source)
     with (
         patch("auto_coder.llm_backend_config.get_llm_config", return_value=config),
@@ -92,16 +95,14 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
     slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json", tmp_path / "retired.json")
     owner = ImplementationOwner("issue", 41)
-    execution_id = slots.start_execution(owner, generation="generation")
+    admitted = adopt_issue("owner/repo", 41)
+    pair = admitted.pair
+    generation = managed_family_gate(admitted.github, "owner/repo", 41).generation
+    execution_id = slots.start_execution(owner, generation=generation)
     assert execution_id
     identity = IssueAttemptIdentity("owner", "repo", 41, "0")
-    guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
-    assert guard.reserve(identity, CandidateHandoff("muse", "local")).admitted
-    pair = ResolvedSpecificationPair(
-        ResolvedRepositoryIdentity("owner/repo", 1, "main"),
-        ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
-        "owner/specifications",
-    )
+    guard = IssueDispatchGuard()
+    ticket = admitted.provider("0", "muse", "local")
     SpecificationPairStore().bind(41, "0", pair)
     accepted = store.offer_issue(
         LocalJobOffer(
@@ -110,17 +111,18 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
             41,
             "0",
             "muse",
-            "Implement and preserve partial work",
+            ticket["managed_contract"].render(),
             execution_id,
             "owner/specifications",
             "main",
             specification_pair_identity=specification_pair_identity(pair),
+            adopted_specification_id=admitted.adoption.adoption_id,
         ),
         identity,
         guard,
     )
     assert accepted is not None
-    ports = IssueJobAuthorizationPorts(SimpleNamespace(), "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
+    ports = IssueJobAuthorizationPorts(admitted.github, "main", lambda _: True, lambda *_args: {}, lambda *_args: None, lambda *_args: None, lambda *_args: "generation")
 
     def adapter_for(job_store):
         adapter = IssueLocalJobAdapter(ports, "owner/repo", job_store, slots, source)
@@ -212,7 +214,7 @@ def test_interrupted_issue_resumes_original_edits_session_and_attempt(tmp_path, 
             observed = pr
             return PrCreationEvidence("accepted", pr_number=91)
 
-        result = IssueJobFinalizer(reopened, slots, lambda *_args: observed, create).finalize(after.job_id)
+        result = IssueJobFinalizer(reopened, slots, lambda *_args: observed, create, github=admitted.github).finalize(after.job_id)
         assert result.disposition == "published", result.diagnostic
         assert git(remote, "show", f"{after.work_branch}:partial.txt") == "first segment"
         assert git(remote, "show", f"{after.work_branch}:continued.txt") == "continued"

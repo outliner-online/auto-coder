@@ -22,7 +22,7 @@ import pytest
 
 from auto_coder.accepted_finding_bridge import RootObservation
 from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
-from auto_coder.adversarial_validator import run_adversarial_validation
+from auto_coder.adversarial_validator import IssueRequirement, run_adversarial_validation
 from auto_coder.automation_config import AutomationConfig, ProcessedPRResult, PRProcessingOutcome
 from auto_coder.canonical_pr_blocker_ledger import BlockerDisposition, CanonicalPRBlockerLedger
 from auto_coder.ci_observation import (
@@ -57,8 +57,8 @@ from auto_coder.pr_review_execution import FindingDisposition, ReviewExecutionRe
 from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.utils import CommandResult
-from tests.fixtures.review_specification import ReviewSpecifications
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.fixtures.review_specification import ReviewSpecifications
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_accepted_finding_bridge import (  # noqa: F401  (env is a shared fixture)
     CONTRACT,
@@ -203,6 +203,7 @@ class Flow:
     origin: str = "cloud"
     provider_name: str = "claude-routine"
     requirement_text: Optional[str] = None
+    spec_navigation: str = ""
     auto_status: bool = False
     saved_status: Optional[str] = "PASS"
     head: str = ""
@@ -233,8 +234,14 @@ class Flow:
     production_thread_collection: bool = False
 
     def __post_init__(self) -> None:
+        from tests.test_accepted_finding_bridge import _context
+
         self.specifications = ReviewSpecifications(self.monkeypatch, self.env.tmp)
-        self.specifications.adopt(REPO, self.pr, 2401, "## Requirements\nREQ-001: " + (self.requirement_text or "Preserve accepted findings.") + "\n")
+        requirements = _context().issue_requirements
+        if self.requirement_text is not None:
+            requirements = [IssueRequirement("#2401/REQ-001", self.requirement_text)]
+        document = "## Requirements\n" + "".join(f"{req.requirement_id.split('/')[-1]}: {req.text}\n" for req in requirements)
+        self.specifications.adopt(REPO, self.pr, 2401, document)
         self.head = self.head or self.env.head
         self.current_base = self.current_base or self.env.base
         self.router = RouterClient(self.head)
@@ -249,10 +256,50 @@ class Flow:
                 run = CloudRun(REPO, 2401, 0, "codex-cloud", task_id=self.task_id, backend_name="codex-cloud", submission_outcome="accepted", launch_identity=f"flow-{self.pr}", publication_head_repository=REPO, publication_head_ref="feature-branch")
                 document = self.specifications.resolve(self.client, REPO, self.pr_data()).managed_contract.artifact.text
                 admitted_cloud_publication(self.monkeypatch, self.client, self.pr_data(), run, document=document)
+                resolution = self.specifications.previous(self.client, REPO, self.pr_data())
+                assert resolution.managed_contract is not None, resolution.error
+                self.specifications.revisions[REPO, self.pr] = resolution
+                self._publish_spec_navigation(resolution.managed_contract)
             else:
                 from auto_coder.cloud_manager import CloudManager
 
                 assert CloudManager(REPO).add_session(2401, self.task_id, provider="claude-routine", backend_name="claude-routine")
+
+    def _publish_spec_navigation(self, contract) -> None:
+        import base64
+
+        from tests.issue_execution_support import oid
+
+        self.spec_navigation = contract.navigation()
+        content = b"guard = True\n"
+        sha = oid("blob", content)
+        self.client.get_pr_changed_files_strict.return_value = [{"filename": "src/state.py", "status": "modified", "sha": sha}]
+        specification_api = self.client.api_for.side_effect
+
+        def native_api(repository, **kwargs):
+            api = specification_api(repository, **kwargs)
+            if repository == REPO:
+                api.git.get_blob = lambda _owner, _repo, blob: {"encoding": "base64", "sha": sha, "size": len(content), "content": base64.b64encode(content).decode()} if blob == sha else {}
+            return api
+
+        self.client.api_for.side_effect = native_api
+
+    def change_requirement(self, text: str) -> None:
+        """Adopt the amended specification before the next review authority check."""
+        self.requirement_text = text
+        document = f"## Requirements\nREQ-001: {text}\n"
+        if self.origin == "cloud" and self.provider_name == "codex-cloud":
+            from tests.issue_execution_support import adopt_issue
+
+            old = self.specifications.resolve(self.client, REPO, self.pr_data()).managed_contract
+            amended = adopt_issue(REPO, 2401, pair=old.adoption.pair, document=document, amend=True)
+            self.client.api_for.side_effect = amended.github.api_for
+            current = self.specifications.previous(self.client, REPO, self.pr_data())
+            assert current.managed_contract is not None, current.error
+            self.specifications.revisions[REPO, self.pr] = current
+            self._publish_spec_navigation(current.managed_contract)
+        else:
+            self.specifications.adopt(REPO, self.pr, 2401, document)
 
     @property
     def task_id(self) -> str:
@@ -307,7 +354,9 @@ class Flow:
             body = f"Fixes #2401\nhttps://chatgpt.com/codex/tasks/{self.task_id}"
         else:
             body = f"Fixes #2401\nhttps://claude.ai/code/{self.task_id}"
-        return {"number": self.pr, "body": body, "labels": [], "head": {"repo": {"full_name": REPO}, "ref": "feature-branch", "sha": self.head}, "base": {"repo": {"full_name": REPO, "id": 31}, "ref": "main", "sha": self.env.base}}
+        if self.spec_navigation:
+            body += "\n" + self.spec_navigation
+        return {"number": self.pr, "body": body, "labels": [], "merged": False, "changed_files": 1, "head": {"repo": {"full_name": REPO}, "ref": "feature-branch", "sha": self.head}, "base": {"repo": {"full_name": REPO, "id": 31}, "ref": "main", "sha": self.env.base}}
 
     # -- execution -----------------------------------------------------
 

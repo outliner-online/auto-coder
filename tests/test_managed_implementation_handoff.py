@@ -77,7 +77,18 @@ async def test_actual_product_pr_body_contains_both_immutable_links(tmp_path, mo
     publish_api = client.api_for.return_value
     client.api_for.side_effect = lambda repo, **kw: env.github.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else publish_api
     from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
-    WorkflowPrBindingRepository(PRODUCT).reserve(target_branch="main", head_repository=PRODUCT, head_ref="impl-17", purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(17,), publication_attempt=receipt["implementation_attempt"], implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch=PAIR.specification.target_branch)
+
+    WorkflowPrBindingRepository(PRODUCT).reserve(
+        target_branch="main",
+        head_repository=PRODUCT,
+        head_ref="impl-17",
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(17,),
+        publication_attempt=receipt["implementation_attempt"],
+        implementation_repository=PRODUCT,
+        specification_repository=SPEC,
+        specification_branch=PAIR.specification.target_branch,
+    )
     evidence = _create_pr_for_issue(PRODUCT, {"number": 17, "body": "Unrelated Issue requirements"}, "impl-17", "main", "Retried jobs", client, AutomationConfig(), return_publication_evidence=True, **receipt)
     assert evidence.disposition == "accepted"
     call = client.api_for.return_value.pulls.create.call_args

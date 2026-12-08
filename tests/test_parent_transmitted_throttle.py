@@ -46,7 +46,16 @@ def test_reconciliation_throttle_retry_requires_received_network_read(classifica
 @pytest.mark.parametrize("throttled,repeat,secondary", [(True, False, False), (True, True, False), (True, False, True), (False, False, False)], ids=["primary-throttled-403", "repeated-wire-throttle", "secondary-throttled-403", "ordinary-forbidden-403"])
 def test_transmitted_parent_403_at_capacity_dispatch(tmp_path, monkeypatch, throttled, repeat, secondary):
     issue = {"id": 60910, "number": 6091, "title": "Current issue", "body": "## Requirements\nREQ-001: Preserve behavior.", "labels": [{"name": "implementation-ready"}], "state": "open", "user": {"id": 1}}
+    from datetime import datetime, timezone
+
+    from auto_coder.managed_issue_intake import ManagedIssueIntake
+
+    native = "https://api.github.com/repos/owner/repo"
+    issue.update(url=f"{native}/issues/6091", repository_url=native, created_at="2025-01-02T00:00:00Z", updated_at="2025-01-02T00:00:00Z", user={"id": 1, "login": "owner", "type": "User"})
+    ManagedIssueIntake().activate("owner/repo", since=datetime(2025, 1, 1, tzinfo=timezone.utc))
     engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
+    engine.github.get_blocked_by_strict = MagicMock(return_value=[])
+    engine.github.get_issue_details = MagicMock(side_effect=lambda raw: dict(raw))
     engine._reconcile_validation_snapshot.side_effect = lambda _repo, _number, snapshot: dict(snapshot)
     clock = [time.time()]
     monkeypatch.setattr(time, "time", lambda: clock[0])
@@ -75,9 +84,9 @@ def test_transmitted_parent_403_at_capacity_dispatch(tmp_path, monkeypatch, thro
             # subsequent transmitted 403 cannot inherit that absence.
             assert engine.github.get_parent_issue_details_strict("owner/repo", 6091) is None
             if not throttled:
-                with pytest.raises(httpx.HTTPStatusError) as failure:
-                    engine._process_single_candidate_unified("owner/repo", candidate, engine.config, origin="capacity-refill-intake")
-                assert failure.value.response.status_code == 403
+                denied = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, origin="capacity-refill-intake")
+                assert denied.target_outcome is ExplicitTargetOutcome.DEFERRED
+                assert "403" in denied.error
                 assert store.get(identity) is None
                 implementation.assert_not_called()
                 return
@@ -155,10 +164,10 @@ def test_transmitted_parent_403_at_capacity_dispatch(tmp_path, monkeypatch, thro
             outcome = _IssueProcessingStageHandler(engine, "owner/repo").dispatch(due[0])
             assert outcome.completed_effects == obligation.unfinished_effects
             scheduler._apply_outcome(identity, outcome)
-            assert len(sends) == 5 + int(repeat)
+            assert len(sends) == 4 + int(repeat)
             assert store.get(identity) is None
             assert all(method == "GET" for method, _path in sends)
-            assert sends == [("GET", "/repos/owner/repo/issues/6091/parent")] * (5 + int(repeat))
+            assert sends == [("GET", "/repos/owner/repo/issues/6091/parent")] * (4 + int(repeat))
             implementation.assert_not_called()
     finally:
         configure_github_request_boundary()

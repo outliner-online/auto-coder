@@ -1,6 +1,5 @@
 """Resolved pairs gate new work, while retained receipts own recovery."""
 
-from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,6 +12,7 @@ from auto_coder.execution_trace import Outcome, get_trace_collector
 from auto_coder.issue_processor import _process_issue_codex_cloud_mode
 from auto_coder.retry_dispatch import RetryDispatchRepository
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.issue_execution_support import invoke_adopted
 from tests.test_codex_retry_promotion import _authority
 
 
@@ -27,7 +27,7 @@ def test_unadmitted_pair_cannot_start_new_cloud_work(tmp_path, monkeypatch, retr
         receipts.record_outcome(authority.request_id, "definitely-not-started")
     before = receipts.get("request-1")
     with patch("auto_coder.codex_cloud_client.CodexCloudClient") as client, patch("auto_coder.issue_processor.get_current_attempt", return_value=4):
-        actions = _process_issue_codex_cloud_mode( "owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
+        actions = _process_issue_codex_cloud_mode("owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
     assert len(actions) == 1 and "adopted specification" in actions[0]
     client.assert_not_called()
     assert CloudRunRepository("owner/repo").list_for_issue(2223) == []
@@ -59,7 +59,7 @@ def test_pair_gate_cannot_reacquire_retry_when_another_worker_records_unsent(tmp
         patch.object(RetryDispatchRepository, "allocate_numeric_attempt") as allocate,
         patch.object(WorkflowPrBindingRepository, "reserve") as reserve,
     ):
-        actions = _process_issue_codex_cloud_mode( "owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
+        actions = _process_issue_codex_cloud_mode("owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
 
     assert settled == []
     assert writer.get(authority.request_id) == claimed
@@ -80,6 +80,7 @@ def test_retained_cloud_attempt_recovers_without_current_pair(tmp_path, monkeypa
     config = AutomationConfig()
     config.MAIN_BRANCH = "release"
     from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+
     fixed = ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/repo", 1, "release"), ResolvedRepositoryIdentity("owner/spec", 2, "planning"), "owner/spec")
     with (
         patch("auto_coder.codex_cloud_client.CodexCloudClient") as client_type,

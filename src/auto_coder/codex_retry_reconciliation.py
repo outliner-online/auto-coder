@@ -114,25 +114,25 @@ class CodexRetryReconciler:
                 if not isinstance(base_branch, str) or not base_branch or not handoff.environment_id:
                     raise ValueError("retained environment/base provenance is incomplete")
                 restored = CloudRun(
-                        repo_name=self.repository,
-                        issue_number=handoff.issue_number,
-                        attempt=handoff.numeric_attempt,
-                        provider="codex-cloud",
-                        task_id=handoff.external_id,
-                        backend_name=handoff.backend_name,
-                        environment_id=handoff.environment_id,
-                        base_branch=base_branch,
-                        submission_outcome="accepted",
-                        task_url=canonical_codex_cloud_task_url(handoff.external_id) or handoff.external_url or "",
-                        launch_identity=handoff.request_id,
-                        publication_head_repository=str(retained_config.get("publication_head_repository", "")),
-                        publication_head_ref=str(retained_config.get("publication_head_ref", "")),
-                        specification_repository=str(retained_config.get("specification_repository", "")),
-                        specification_branch=str(retained_config.get("specification_branch", "")),
-                        adoption_id=str(retained_config.get("adoption_id", "")),
-                        implementation_attempt=str(retained_config.get("implementation_attempt", "")),
-                        implementation_incarnation=str(retained_config.get("implementation_incarnation", "")),
-                    )
+                    repo_name=self.repository,
+                    issue_number=handoff.issue_number,
+                    attempt=handoff.numeric_attempt,
+                    provider="codex-cloud",
+                    task_id=handoff.external_id,
+                    backend_name=handoff.backend_name,
+                    environment_id=handoff.environment_id,
+                    base_branch=base_branch,
+                    submission_outcome="accepted",
+                    task_url=canonical_codex_cloud_task_url(handoff.external_id) or handoff.external_url or "",
+                    launch_identity=handoff.request_id,
+                    publication_head_repository=str(retained_config.get("publication_head_repository", "")),
+                    publication_head_ref=str(retained_config.get("publication_head_ref", "")),
+                    specification_repository=str(retained_config.get("specification_repository", "")),
+                    specification_branch=str(retained_config.get("specification_branch", "")),
+                    adoption_id=str(retained_config.get("adoption_id", "")),
+                    implementation_attempt=str(retained_config.get("implementation_attempt", "")),
+                    implementation_incarnation=str(retained_config.get("implementation_incarnation", "")),
+                )
                 from .managed_implementation_handoff import require_cloud_issue_receipt
 
                 require_cloud_issue_receipt(restored)

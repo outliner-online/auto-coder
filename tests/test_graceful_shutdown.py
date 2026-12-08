@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -320,110 +321,58 @@ def test_running_parent_validation_error_keeps_precedence_over_routing_error(mon
     assert engine.invalidations.pending_count("owner/repo") == 1
 
 
-def test_parent_validation_error_joins_running_sibling_before_releasing_claim(monkeypatch, tmp_path):
-    """An early batch ERROR cannot outlive production worker ownership."""
+@pytest.mark.parametrize("read_failure", [False, True])
+def test_managed_routing_finishes_its_native_read_and_retains_followup_through_drain(monkeypatch, tmp_path, read_failure):
+    from tests.issue_execution_support import adopt_issue
+
+    repository = "owner/repo"
+    number = 22
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    config = AutomationConfig()
-    object.__setattr__(config, "validation_concurrency", 2)
-    engine = AutomationEngine(MagicMock(), config)
-    decomposition_started = threading.Event()
-    child_started = threading.Event()
-    release_decomposition = threading.Event()
-    release_child = threading.Event()
-    candidate = Candidate(type="issue", data={"number": 22, "state": "open"}, priority=0, issue_number=22)
-    parent = {"number": 1, "state": "open", "labels": [{"name": "implementation-ready"}]}
-    child = {"number": 22, "state": "open"}
+    admitted = adopt_issue(repository, number, delegate=MagicMock())
+    github = admitted.github
+    engine = AutomationEngine(github, AutomationConfig())
+    engine._is_issue_author_allowed = lambda _issue: True
+    candidate = Candidate("issue", dict(github.issues[number]), 0, issue_number=number)
     monkeypatch.setattr(engine, "_create_candidate_from_single", lambda *_args: candidate)
-    monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_args: 1)
-    monkeypatch.setattr(engine, "_reconcile_parent_issue", lambda _repo, _number, snapshot: snapshot)
-    monkeypatch.setattr(engine, "_fetch_authoritative_decomposition_set", lambda *_args: (parent, [child]))
-    monkeypatch.setattr(engine, "_defer_initial_issue_stabilization", lambda *_args: False)
+    entered = threading.Event()
+    release = threading.Event()
+    native_read = github.get_issue_dispatch_snapshot_strict
 
-    def decomposition():
-        decomposition_started.set()
-        assert release_decomposition.wait(5)
-        return SimpleNamespace(verdict="ERROR")
+    def read(*args):
+        entered.set()
+        assert release.wait(5)
+        if read_failure:
+            raise OSError("native family evidence unavailable")
+        return native_read(*args)
 
-    def individual():
-        child_started.set()
-        assert release_child.wait(5)
-        return SimpleNamespace(verdict="READY")
-
-    def schedule(*_args, **_kwargs):
-        return (
-            engine.validation_scheduler.submit("decomposition:test", decomposition),
-            {22: engine.validation_scheduler.submit("individual:test", individual)},
-        )
-
-    monkeypatch.setattr(engine, "_schedule_parent_validations", schedule)
+    monkeypatch.setattr(github, "get_issue_dispatch_snapshot_strict", read)
+    dispatch = MagicMock()
+    monkeypatch.setattr(engine, "_process_single_candidate", dispatch)
+    legacy = MagicMock()
+    monkeypatch.setattr(engine, "_schedule_parent_validations", legacy)
 
     async def scenario():
-        assert await engine.invalidate_entity("owner/repo", "issue", 22, "batch-delivery")
-        worker = asyncio.create_task(engine._worker_loop("owner/repo", 0))
-        assert await asyncio.to_thread(decomposition_started.wait, 2)
-        assert await asyncio.to_thread(child_started.wait, 2)
-        engine.request_graceful_shutdown("SIGTERM")
-        worker.cancel()
-        release_decomposition.set()
-        await asyncio.sleep(0.05)
-        assert not worker.done()
-        assert engine.invalidations.claim("owner/repo") is None
-        assert engine._critical_operations
-        release_child.set()
-        await worker
+        await engine.invalidate_entity(repository, "issue", number, "delivery")
+        worker = asyncio.create_task(engine._worker_loop(repository, 0))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert engine.request_graceful_shutdown("SIGTERM")
+            await engine.invalidate_entity(repository, "issue", number, "followup")
+            worker.cancel()
+            await asyncio.sleep(0.05)
+            assert not worker.done()
+            assert engine.invalidations.claim(repository) is None
+        finally:
+            release.set()
+        await asyncio.wait_for(worker, 3)
 
     asyncio.run(scenario())
-    assert engine.invalidations.pending_count("owner/repo") == 1
-
-
-def test_queued_child_validation_is_not_started_during_drain(monkeypatch, tmp_path):
-    """The production worker leaves executor-backlogged validation for restart."""
-    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    config = AutomationConfig()
-    object.__setattr__(config, "validation_concurrency", 1)
-    engine = AutomationEngine(MagicMock(), config)
-    decomposition_started = threading.Event()
-    release_decomposition = threading.Event()
-    child_calls = 0
-    candidate = Candidate(type="issue", data={"number": 22, "state": "open"}, priority=0, issue_number=22)
-    parent = {"number": 1, "state": "open", "labels": [{"name": "implementation-ready"}]}
-    child = {"number": 22, "state": "open"}
-    monkeypatch.setattr(engine, "_create_candidate_from_single", lambda *_args: candidate)
-    monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_args: 1)
-    monkeypatch.setattr(engine, "_reconcile_parent_issue", lambda _repo, _number, snapshot: snapshot)
-    monkeypatch.setattr(engine, "_fetch_authoritative_decomposition_set", lambda *_args: (parent, [child]))
-    monkeypatch.setattr(engine, "_defer_initial_issue_stabilization", lambda *_args: False)
-
-    def decomposition():
-        decomposition_started.set()
-        assert release_decomposition.wait(5)
-        return SimpleNamespace(verdict="READY")
-
-    def individual():
-        nonlocal child_calls
-        child_calls += 1
-        return SimpleNamespace(verdict="READY")
-
-    def schedule(*_args, **_kwargs):
-        return (
-            engine.validation_scheduler.submit("decomposition:queued", decomposition),
-            {22: engine.validation_scheduler.submit("individual:queued", individual)},
-        )
-
-    monkeypatch.setattr(engine, "_schedule_parent_validations", schedule)
-
-    async def scenario():
-        assert await engine.invalidate_entity("owner/repo", "issue", 22, "queued-delivery")
-        worker = asyncio.create_task(engine._worker_loop("owner/repo", 0))
-        assert await asyncio.to_thread(decomposition_started.wait, 2)
-        engine.request_graceful_shutdown("SIGTERM")
-        worker.cancel()
-        release_decomposition.set()
-        await worker
-
-    asyncio.run(scenario())
-    assert child_calls == 0
-    assert engine.invalidations.pending_count("owner/repo") == 1
+    dispatch.assert_not_called()
+    legacy.assert_not_called()
+    restarted = AutomationEngine(github, engine.config)
+    recovered = restarted.invalidations.claim(repository)
+    assert recovered is not None and recovered.identity == EntityIdentity(repository, "issue", number)
+    assert recovered.generation == 2
 
 
 def test_supervisor_cancellation_waits_for_owned_work_then_stops_caller(monkeypatch, tmp_path):
@@ -524,203 +473,70 @@ def test_cancelled_async_wrapper_does_not_release_running_thread(monkeypatch, tm
         release.set()
 
 
-def test_stale_parent_authorization_joins_child_validation_during_drain(monkeypatch, tmp_path):
-    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    config = AutomationConfig()
-    object.__setattr__(config, "validation_concurrency", 2)
+def test_stale_parent_and_refill_do_not_schedule_historical_validation(monkeypatch, tmp_path):
+    repository = "owner/repo"
+    parent = {"id": 100, "number": 1, "state": "open", "labels": [{"name": "implementation-ready"}], "body": "## Objective\nCoordinate child work."}
+    child = {"id": 220, "number": 22, "state": "open", "body": "## Objective\nComplete the child work."}
     github = MagicMock()
-    github.get_issue_dispatch_snapshot_strict.return_value = {
-        "number": 1,
-        "state": "open",
-        "labels": [{"name": "implementation-ready"}],
-    }
-    github.get_direct_sub_issues_strict.return_value = [{"number": 22, "state": "open"}]
-    engine = AutomationEngine(github, config)
-    decomposition_started = threading.Event()
-    child_started = threading.Event()
-    release_decomposition = threading.Event()
-    release_child = threading.Event()
-    authoritative = (github.get_issue_dispatch_snapshot_strict.return_value, github.get_direct_sub_issues_strict.return_value)
-    monkeypatch.setattr(engine, "_fetch_authoritative_decomposition_set", lambda *_args: authoritative)
-    monkeypatch.setattr(engine, "_defer_initial_issue_stabilization", lambda *_args: False)
-    monkeypatch.setattr(engine, "_get_decomposition_validator", lambda *_args: MagicMock())
-
-    def decomposition():
-        decomposition_started.set()
-        assert release_decomposition.wait(5)
-        return SimpleNamespace(verdict="READY")
-
-    def individual():
-        child_started.set()
-        assert release_child.wait(5)
-        return SimpleNamespace(verdict="READY")
-
-    monkeypatch.setattr(
-        engine,
-        "_schedule_parent_validations",
-        lambda *_args: (
-            engine.validation_scheduler.submit("decomposition:stale-parent", decomposition),
-            {22: engine.validation_scheduler.submit("individual:stale-child", individual)},
-        ),
-    )
-
-    async def scenario():
-        authorization = asyncio.create_task(
-            engine._run_local_critical(
-                "stale remote session reconciliation",
-                engine._authorize_stale_jules_dispatch,
-                "owner/repo",
-                1,
-                github.get_issue_dispatch_snapshot_strict.return_value,
-            )
-        )
-        assert await asyncio.to_thread(decomposition_started.wait, 2)
-        assert await asyncio.to_thread(child_started.wait, 2)
-        engine.request_graceful_shutdown("SIGTERM")
-        authorization.cancel()
-        release_decomposition.set()
-        await asyncio.sleep(0.05)
-        assert not authorization.done()
-        assert list(engine._critical_operations.values()) == ["stale remote session reconciliation"]
-        release_child.set()
-        assert await authorization is None
-
-    asyncio.run(scenario())
-
-
-def test_parent_routing_snapshot_failure_cannot_abandon_validation_batch(monkeypatch, tmp_path):
-    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    config = AutomationConfig()
-    object.__setattr__(config, "validation_concurrency", 2)
-    github = MagicMock()
-    parent = {"number": 1, "state": "open", "labels": [{"name": "implementation-ready"}]}
-    child = {"number": 22, "state": "open"}
     github.get_direct_sub_issues_strict.return_value = [child]
-    # The cold dependency observation precedes the parent-routing reads.
-    github.get_issue_dispatch_snapshot_strict.side_effect = [parent, parent, RuntimeError("snapshot unavailable")]
-    engine = AutomationEngine(github, config)
-    candidate = Candidate(type="issue", data=parent.copy(), priority=0, issue_number=1)
-    decomposition_started = threading.Event()
-    child_started = threading.Event()
-    release_decomposition = threading.Event()
-    release_child = threading.Event()
-
-    monkeypatch.setattr(engine, "_create_candidate_from_single", lambda *_args: candidate)
-    monkeypatch.setattr(engine, "_validate_submitted_parent_generation_for_child", lambda *_args: None)
-    monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda *_args: True)
-    monkeypatch.setattr(engine, "_defer_initial_issue_stabilization", lambda *_args: False)
-    monkeypatch.setattr(engine, "_fetch_authoritative_decomposition_set", lambda *_args: (parent, [child]))
-
-    def decomposition():
-        decomposition_started.set()
-        assert release_decomposition.wait(5)
-        return SimpleNamespace(verdict="READY")
-
-    def individual():
-        child_started.set()
-        assert release_child.wait(5)
-        return SimpleNamespace(verdict="READY")
-
-    monkeypatch.setattr(
-        engine,
-        "_schedule_parent_validations",
-        lambda *_args, **_kwargs: (
-            engine.validation_scheduler.submit("decomposition:routing", decomposition),
-            {22: engine.validation_scheduler.submit("individual:routing", individual)},
-        ),
-    )
-    monkeypatch.setattr(engine, "_process_single_candidate", lambda repo, current, **kwargs: engine._process_single_candidate_unified(repo, current, config, **kwargs))
-
-    async def scenario():
-        assert await engine.invalidate_entity("owner/repo", "issue", 1, "parent-routing")
-        worker = asyncio.create_task(engine._worker_loop("owner/repo", 0))
-        assert await asyncio.to_thread(decomposition_started.wait, 2)
-        assert await asyncio.to_thread(child_started.wait, 2)
-        engine.request_graceful_shutdown("SIGTERM")
-        worker.cancel()
-        release_decomposition.set()
-        await asyncio.sleep(0.05)
-        assert not worker.done()
-        assert engine.invalidations.claim("owner/repo") is None
-        assert engine._critical_operations
-        release_child.set()
-        await worker
-
-    asyncio.run(scenario())
-    assert engine.invalidations.pending_count("owner/repo") == 1
-
-
-def test_refill_inherited_validation_error_joins_running_child(monkeypatch, tmp_path):
-    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    config = AutomationConfig()
-    object.__setattr__(config, "validation_concurrency", 2)
-    github = MagicMock()
-    parent = {"number": 1, "body": "## Objective\nCoordinate child work.", "state": "open", "labels": [{"name": "implementation-ready"}]}
-    child = {"number": 22, "state": "open", "title": "Child", "body": "## Objective\nComplete the child work."}
-    github.get_direct_sub_issues_strict.return_value = []
     github.get_issue_dispatch_snapshot_strict.return_value = child
-    engine = AutomationEngine(github, config)
-    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
-    decomposition_started = threading.Event()
-    child_started = threading.Event()
-    release_decomposition = threading.Event()
-    release_child = threading.Event()
-    monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda *_args: True)
-    monkeypatch.setattr(engine, "_reconcile_validation_snapshot", lambda _repo, _number, snapshot: snapshot)
-    monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_args: 1)
-    monkeypatch.setattr(engine, "_fetch_authoritative_decomposition_set", lambda *_args: (parent, [child]))
-    monkeypatch.setattr(engine, "_defer_initial_issue_stabilization", lambda *_args: False)
-    monkeypatch.setattr(engine, "_get_decomposition_validator", lambda *_args: MagicMock())
+    engine = AutomationEngine(github, AutomationConfig())
+    record_owner_submission(repository, parent, child, store=engine._get_specification_validator(repository).objective_store)
+    legacy = MagicMock()
+    monkeypatch.setattr(engine, "_schedule_parent_validations", legacy)
+    dispatch = MagicMock()
+    monkeypatch.setattr(engine, "_process_single_candidate_reserved", dispatch)
 
-    def decomposition():
-        decomposition_started.set()
-        assert release_decomposition.wait(5)
-        return SimpleNamespace(verdict="ERROR")
+    assert engine._authorize_stale_jules_dispatch(repository, 1, parent) is None
+    candidate = Candidate("issue", child, 0, issue_number=22)
+    result = engine._process_single_candidate_unified(repository, candidate, engine.config, generation_serialized=True, authoritative_parent_number=1, origin="capacity-refill")
+    assert not result.success
+    legacy.assert_not_called()
+    dispatch.assert_not_called()
 
-    def individual():
-        child_started.set()
-        assert release_child.wait(5)
-        return SimpleNamespace(verdict="READY")
 
-    monkeypatch.setattr(
-        engine,
-        "_schedule_parent_validations",
-        lambda *_args, **_kwargs: (
-            engine.validation_scheduler.submit("decomposition:refill", decomposition),
-            {22: engine.validation_scheduler.submit("individual:refill", individual)},
-        ),
-    )
+def test_refill_drains_an_adopted_issue_before_implementation_ownership(monkeypatch):
+    from tests.issue_execution_support import adopt_issue
+
+    repository = "owner/repo"
+    number = 22
+    adopted = adopt_issue(repository, number)
+    github = adopted.github
+    engine = AutomationEngine(github, AutomationConfig())
+    monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _issue: True)
+    entered = threading.Event()
+    release = threading.Event()
+    native_read = github.get_issue_dispatch_snapshot_strict
+
+    def read(*args):
+        entered.set()
+        assert release.wait(5)
+        return native_read(*args)
+
+    monkeypatch.setattr(github, "get_issue_dispatch_snapshot_strict", read)
+    reserve = MagicMock()
+    monkeypatch.setattr(engine, "_get_implementation_slots", reserve)
+    candidate = Candidate("issue", dict(github.issues[number]), 0, issue_number=number)
 
     async def scenario():
-        refill = asyncio.create_task(
-            engine._run_local_critical(
-                "capacity refill issue #22",
-                engine._process_single_candidate_unified,
-                "owner/repo",
-                Candidate(type="issue", data=child, priority=0, issue_number=22),
-                config,
-                False,
-                False,
-                False,
-                False,
-                False,
-                True,
-                1,
-            )
-        )
-        assert await asyncio.to_thread(decomposition_started.wait, 2)
-        assert await asyncio.to_thread(child_started.wait, 2)
-        engine.request_graceful_shutdown("SIGTERM")
-        refill.cancel()
-        release_decomposition.set()
-        await asyncio.sleep(0.05)
-        assert not refill.done()
-        assert list(engine._critical_operations.values()) == ["capacity refill issue #22"]
-        release_child.set()
-        result = await refill
-        assert result.actions == ["Deferred - decomposition validation error"]
+        refill = asyncio.create_task(engine._run_local_critical(
+            "capacity refill issue #22", engine._process_single_candidate_unified,
+            repository, candidate, engine.config, False, False, False, False, False, True, 1,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert engine.request_graceful_shutdown("SIGTERM")
+            refill.cancel()
+            await asyncio.sleep(0.05)
+            assert not refill.done()
+            assert list(engine._critical_operations.values()) == ["capacity refill issue #22"]
+        finally:
+            release.set()
+        result = await asyncio.wait_for(refill, 3)
+        assert result.actions == ["Deferred - graceful shutdown began before implementation dispatch"]
 
     asyncio.run(scenario())
+    reserve.assert_not_called()
 
 
 def test_producer_returns_at_update_check_drain_checkpoint(monkeypatch, tmp_path):
@@ -826,6 +642,7 @@ def test_local_issue_implementation_rechecks_drain_after_prompt_context(monkeypa
         implementation = asyncio.create_task(
             engine._run_local_critical(
                 "worker 0 issue #91",
+                invoke_adopted,
                 _apply_issue_actions_directly,
                 "owner/repo",
                 {"number": 91, "title": "Implement", "body": "", "labels": []},
@@ -885,6 +702,7 @@ def test_local_issue_backend_fallback_is_not_started_during_drain(monkeypatch, t
         implementation = asyncio.create_task(
             engine._run_local_critical(
                 "worker 0 issue #92",
+                invoke_adopted,
                 _apply_issue_actions_directly,
                 "owner/repo",
                 {"number": 92, "title": "Implement", "body": "", "labels": []},
@@ -1099,7 +917,7 @@ def test_remote_cloud_ownership_survives_graceful_stop_and_restart(monkeypatch, 
     ):
         client_type.return_value.environment_id = "env-test"
         client_type.return_value.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "remote-task")
-        first = _process_issue_codex_cloud_mode("owner/repo", issue, AutomationConfig(), MagicMock(), backend_name="codex-cloud-luna")
+        first = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, AutomationConfig(), MagicMock(), backend_name="codex-cloud-luna")
         assert first == ["Started Codex Cloud task 'remote-task' for issue #1777"]
 
         engine = AutomationEngine(MagicMock(), AutomationConfig())
@@ -1111,7 +929,7 @@ def test_remote_cloud_ownership_survives_graceful_stop_and_restart(monkeypatch, 
         # CloudRun, not in-memory engine state, suppresses duplicate launch.
         restarted_client = MagicMock()
         client_type.return_value = restarted_client
-        second = _process_issue_codex_cloud_mode("owner/repo", issue, AutomationConfig(), MagicMock(), backend_name="codex-cloud-luna")
+        second = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, AutomationConfig(), MagicMock(), backend_name="codex-cloud-luna")
         restarted_client.submit_task.assert_not_called()
         assert second == ["Codex Cloud task 'remote-task' already running for issue #1777 attempt 0; skipped duplicate dispatch"]
 
@@ -1129,12 +947,12 @@ def test_initial_cloud_launch_rechecks_drain_after_prompt_context(monkeypatch, t
     client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task-after-restart")
     issue = {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 1778, "title": "Cloud", "body": "", "labels": []}
 
-    def context_lookup(**_kwargs):
+    def context_lookup(*_args, **_kwargs):
         entered.set()
         assert release.wait(5)
         return "context"
 
-    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", context_lookup)
+    monkeypatch.setattr("auto_coder.issue_processor.implementation_prompt", context_lookup)
     monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_args: 0)
     monkeypatch.setattr("auto_coder.codex_cloud_client.CodexCloudClient", lambda **_kwargs: client)
     monkeypatch.setattr("auto_coder.issue_processor.CloudManager", MagicMock())
@@ -1143,6 +961,7 @@ def test_initial_cloud_launch_rechecks_drain_after_prompt_context(monkeypatch, t
         launch = asyncio.create_task(
             engine._run_local_critical(
                 "worker 0 issue #1778",
+                invoke_adopted,
                 _process_issue_codex_cloud_mode,
                 "owner/repo",
                 issue,
@@ -1164,7 +983,7 @@ def test_initial_cloud_launch_rechecks_drain_after_prompt_context(monkeypatch, t
 
     # Restart has a fresh RUNNING admission context and no false durable run,
     # so the same production dispatcher can launch the still-eligible Issue.
-    actions = _process_issue_codex_cloud_mode("owner/repo", issue, AutomationConfig(), MagicMock(), backend_name="codex-cloud-luna")
+    actions = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, AutomationConfig(), MagicMock(), backend_name="codex-cloud-luna")
     assert actions == ["Started Codex Cloud task 'task-after-restart' for issue #1778"]
     client.submit_task.assert_called_once()
 
@@ -1181,19 +1000,19 @@ def test_claude_session_launch_rechecks_drain_after_prompt_context(monkeypatch, 
     cloud_manager.add_session.return_value = True
     issue = {"number": 1779, "title": "Remote", "body": "", "labels": [], "user": {}}
 
-    def context_lookup(**_kwargs):
+    def context_lookup(*_args, **_kwargs):
         entered.set()
         assert release.wait(5)
         return "context"
 
-    monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", context_lookup)
+    monkeypatch.setattr("auto_coder.issue_processor.implementation_prompt", context_lookup)
     monkeypatch.setattr("auto_coder.issue_processor.CloudManager", lambda *_args: cloud_manager)
     monkeypatch.setattr("auto_coder.claude_routine_client.ClaudeRoutineClient", lambda **_kwargs: client)
     operation_args = ("owner/repo", issue, AutomationConfig(), MagicMock(), "claude-routine")
     expected = ["Deferred Claude Routine session for issue #1779: graceful shutdown is draining"]
 
     async def scenario():
-        launch = asyncio.create_task(engine._run_local_critical("worker 0 issue #1779 claude-routine", _process_issue_claude_routine_mode, *operation_args))
+        launch = asyncio.create_task(engine._run_local_critical("worker 0 issue #1779 claude-routine", invoke_adopted, _process_issue_claude_routine_mode, *operation_args))
         assert await asyncio.to_thread(entered.wait, 2)
         engine.request_graceful_shutdown("SIGTERM")
         launch.cancel()
@@ -1203,7 +1022,7 @@ def test_claude_session_launch_rechecks_drain_after_prompt_context(monkeypatch, 
     asyncio.run(scenario())
     client.fire_routine.assert_not_called()
     cloud_manager.add_session.assert_not_called()
-    assert _process_issue_claude_routine_mode(*operation_args) != expected
+    assert invoke_adopted(_process_issue_claude_routine_mode, *operation_args) != expected
     cloud_manager.add_session.assert_called_once()
 
 

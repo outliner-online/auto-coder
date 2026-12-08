@@ -9,13 +9,13 @@ import pytest
 from fastcore.xtras import dict2obj
 
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.managed_family import ManagedFamilyAuthority, ManagedFamilyStore
 from auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 from auto_coder.specification_candidate_state import CandidateIdentity, CandidateTicket
 from auto_coder.specification_repository import specification_pair_identity
 from auto_coder.specification_work_state import WorkStateStore
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.test_managed_family import FamilyNative
-from auto_coder.managed_family import ManagedFamilyAuthority, ManagedFamilyStore
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, PlanningGitHub, git, make_repo
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -76,6 +76,7 @@ class Scenario:
         self.github = NativeContractSource(self.s, self.product_sha)
         self.work = WorkStateStore() if runtime else WorkStateStore(path / "decisions.db")
         self.github.family = FamilyNative(PAIR, 17)
+        self.github.family.issues[17]["id"] = 1017
         self.plan = ManagedFamilyAuthority(self.github, store=ManagedFamilyStore(self.work)).submit(PRODUCT, 17, "submit-" + path.name, pair=PAIR, capture_submission=True)
         self.ledger = WorkflowPrBindingRepository(PRODUCT, path / "product-roles.json")
         self.dispatch = IssueDispatchGuard() if runtime else IssueDispatchGuard(path / "dispatch.sqlite3")
@@ -95,7 +96,17 @@ class Scenario:
     def adopt(self, attempt, pr):
         self.commit = git(self.s, "rev-parse", "HEAD")
         ledger = WorkflowPrBindingRepository(SPEC, self.path / "spec-roles.json")
-        reserved = ledger.reserve(target_branch="planned", head_repository=SPEC, head_ref=attempt, purpose=WorkflowPrPurpose.SPECIFICATION, members=(17,), publication_attempt=self.plan.group_attempt((17,)) if attempt == "first" else attempt, implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="planned").binding
+        reserved = ledger.reserve(
+            target_branch="planned",
+            head_repository=SPEC,
+            head_ref=attempt,
+            purpose=WorkflowPrPurpose.SPECIFICATION,
+            members=(17,),
+            publication_attempt=self.plan.group_attempt((17,)) if attempt == "first" else attempt,
+            implementation_repository=PRODUCT,
+            specification_repository=SPEC,
+            specification_branch="planned",
+        ).binding
         binding = ledger.confirm(reserved.binding_id, pr, repository=SPEC, target_branch="planned", head_repository=SPEC, head_ref=attempt).binding
         self.work.register(binding, PAIR, {17: self.work.work(PRODUCT, 17).generation})
         identity = CandidateIdentity(binding.binding_id, specification_pair_identity(PAIR), SPEC, pr, self.commit, self.product_sha, "review", "delivery", ((17, self.plan.root.objective, self.plan.root.source_identity),), "intent", "family-approval")

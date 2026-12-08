@@ -272,6 +272,7 @@ def no_source_publication(monkeypatch):
 def test_ordinary_reviewer_can_try_fix_and_report_original_failure(flow, no_source_publication):
     registry = ReviewerSessionRegistry()
     from tests import test_pr_adversarial_review_audit as audit
+
     adoption = audit._audit_specifications.resolve(flow.client, REPO_NAME, {"number": PR_NUMBER}).managed_contract.adoption
     retained = ReviewerSession(REPO_NAME, PR_NUMBER, "reviewer", "codex-cloud", "reviewer-model", "prior-review-session", flow.initial_head, adopted_specification_id=adoption.adoption_id)
     registry.save(retained)
@@ -300,6 +301,7 @@ def test_changed_requirement_invalidates_experimental_finding(flow, no_source_pu
     def change_requirement(root):
         _edit_source(root)
         from tests import test_pr_adversarial_review_audit as audit
+
         audit._audit_specifications.adopt(REPO_NAME, PR_NUMBER, audit.ISSUE_NUMBER, audit.VALID_ISSUE_BODY.replace("string hello.", "string goodbye."))
 
     flow.reviewer.mutation = change_requirement
@@ -564,6 +566,7 @@ def test_renewed_strong_experiment_rejects_changed_target(flow, monkeypatch, cha
             flow.base = flow.initial_head
         elif changed_target == "contract":
             from tests import test_pr_adversarial_review_audit as audit
+
             audit._audit_specifications.adopt(REPO_NAME, PR_NUMBER, audit.ISSUE_NUMBER, audit.VALID_ISSUE_BODY.replace("string hello", "string hello world"))
         else:
             config.backend_strong_pr_adversarial_validation_order = ["reviewer", "new-policy-reviewer"]

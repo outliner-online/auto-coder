@@ -121,8 +121,6 @@ def test_pending_label_worker_pause_reaches_mounted_detail(mock_ui, tmp_path, mo
     _assert_required_stage_visible(_mounted_detail(mock_ui, "pr", number), "Paused by user")
 
 
-
-
 @patch("auto_coder.dashboard.ui")
 def test_interrupted_local_repair_recovery_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch, _use_custom_subprocess_mock):
     from dataclasses import replace
@@ -162,8 +160,6 @@ def test_interrupted_local_repair_recovery_reaches_mounted_detail(mock_ui, tmp_p
         if process.is_alive():
             process.kill()
             process.join()
-
-
 
 
 @patch("auto_coder.dashboard.ui")
@@ -232,6 +228,7 @@ def test_ambiguous_review_split_reaches_mounted_detail(mock_ui, tmp_path):
 @patch("auto_coder.dashboard.ui")
 def test_owner_lock_timeout_defers_and_retries_with_mounted_evidence(mock_ui, origin, tmp_path, monkeypatch):
     from auto_coder.implementation_slots import ImplementationOwner
+
     engine, candidate = _adopted_dashboard_engine(1728, tmp_path)
     slots = engine.implementation_slots
     owner = ImplementationOwner("issue", candidate.data["number"])
@@ -484,10 +481,6 @@ def test_family_discovery_scope_reaches_mounted_detail(mock_ui):
     _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 100), "family discovery")
 
 
-
-
-
-
 def _run_admission_to_view(mock_ui, item_type: str, item_number: int) -> None:
     """A real pre-worker denial is displayed without fabricated downstream work."""
     config = AutomationConfig()
@@ -671,7 +664,6 @@ class TestNewOriginCoverage:
         assert len(started) == 1
         assert started[0].origin == "explicit-single-target"
 
-
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -724,6 +716,7 @@ class TestNewOriginCoverage:
         pr_data = {"number": 2701, "body": "Fixes #99", "labels": [], "head": {"ref": "feature-branch", "sha": "abc123456789"}}
         client = MagicMock()
         from tests.fixtures.review_specification import ReviewSpecifications
+
         ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 2701, 99, "## Requirements\nREQ-001: Preserve idempotency.")
         install_pr_history(client, pr_data["head"]["sha"])
         client.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=20)
@@ -1006,8 +999,13 @@ def test_codex_app_server_failure_remains_deferred_in_detail_view(mock_ui, tmp_p
         from tests.issue_execution_support import invoke_adopted
 
         with pytest.raises(AutoCoderUsageLimitError):
-            invoke_adopted(_process_issue_codex_cloud_mode,
-                "owner/repo", {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 3501, "title": "Fix", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": []}, AutomationConfig(), github, "codex-cloud"
+            invoke_adopted(
+                _process_issue_codex_cloud_mode,
+                "owner/repo",
+                {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 3501, "title": "Fix", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": []},
+                AutomationConfig(),
+                github,
+                "codex-cloud",
             )
         assert CloudRunRepository("owner/repo").get(3501, 0) is None
     submit.assert_not_called()
@@ -1126,8 +1124,6 @@ def test_cloud_submission_slot_cleanup_reaches_detail_view(mock_ui, tmp_path, mo
         assert slots.has_provider_sessions(owner) is (submission == "accepted")
 
 
-
-
 @pytest.mark.parametrize("known_session", [True, False])
 @pytest.mark.parametrize("stored_session", ["session_recorded", "cse_recorded"])
 @pytest.mark.parametrize("active_execution", [False, True])
@@ -1189,6 +1185,7 @@ def test_claude_pr_slot_admission_reaches_detail_view(mock_ui, tmp_path, known_s
 @patch("auto_coder.dashboard.ui")
 def test_manual_retry_authorization_reaches_mounted_detail(mock_ui, tmp_path):
     from auto_coder.implementation_slots import ImplementationOwner
+
     engine, candidate = _adopted_dashboard_engine(1728, tmp_path)
     slots = engine.implementation_slots
     owner = ImplementationOwner("issue", 1728)
@@ -1227,8 +1224,6 @@ def test_manual_retry_authorization_reaches_mounted_detail(mock_ui, tmp_path):
     assert event.facts["attempt_id"] == authority.attempt_id
     assert event.facts["generation"] == generation
     _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 1728), "manual retry authorized")
-
-
 
 
 @patch("auto_coder.dashboard.ui")
@@ -1336,7 +1331,7 @@ def test_old_issue_wait_is_visible_without_replaying_publication(mock_ui, tmp_pa
     result = engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(issue), 0), config, origin="worker")
     assert result.target_outcome is ExplicitTargetOutcome.DEFERRED and issue == original
     events = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=73).events
-    stage, = [e for e in events if e.stage_id == "issue.specification-intake"]
+    (stage,) = [e for e in events if e.stage_id == "issue.specification-intake"]
     assert stage.outcome == Outcome.DEFERRED.value and stage.facts["reason"] == result.target_reason
     assert not [e for e in events if e.stage_id in {"issue.dispatch.selection", "issue.individual-validation-job"}]
     engine._process_single_candidate_reserved.assert_not_called()

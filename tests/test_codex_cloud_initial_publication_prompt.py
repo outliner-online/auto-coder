@@ -1,11 +1,11 @@
 """Production-path coverage for managed Codex Cloud intake authority."""
 
-from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, patch
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.issue_processor import _process_issue_codex_cloud_mode
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
+from tests.issue_execution_support import invoke_adopted
 
 
 def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_path, monkeypatch):

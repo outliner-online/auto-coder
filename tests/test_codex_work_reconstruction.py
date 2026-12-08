@@ -122,7 +122,10 @@ def test_production_followup_is_registered_before_wham_post(tmp_path, monkeypatc
         assert before.operations[0].task_id is None
         assert before.operations[0].phase is CodexWorkPhase.RESERVED
         dispatch.record_outcome("retry-request", "accepted", external_id=task)
-    CloudRunRepository(repository).save(CloudRun(repository, 2334, 0, "codex-cloud", task, "codex-cloud", "env", "main", launch_identity="attempt-0"))
+    from tests.issue_execution_support import admitted_cloud_run
+
+    _, run = admitted_cloud_run(CloudRun(repository, 2334, 0, "codex-cloud", task, "codex-cloud", "env", "main", launch_identity="attempt-0"), monkeypatch=monkeypatch)
+    CloudRunRepository(repository).save(run)
 
     class Wham:
         def resolve_latest_assistant_turn(self, task_id):

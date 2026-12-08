@@ -51,7 +51,6 @@ from auto_coder.implementation_slots import ImplementationOwner, ImplementationS
 from auto_coder.logger_config import setup_logger
 from auto_coder.parent_issue_reconciliation import ParentOperationalError, ParentSpecificationError
 from auto_coder.pr_processor import PR_PROCESSING_STAGE
-from auto_coder.sibling_dependencies import DependencySatisfaction
 from auto_coder.util.gh_cache import GitHubClient, OpenGitHubEntities, OpenGitHubIssue, get_ghapi_client
 from auto_coder.util.github_request_outcome import (
     DeliveryCertainty,
@@ -582,66 +581,6 @@ def test_issue_stage_handler_redefers_on_second_operational_failure():
 # ---------------------------------------------------------------------------
 
 
-def test_process_single_candidate_defers_issue_hierarchy_observation_failure(tmp_path, monkeypatch):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: store)
-
-    class _ThrottledDirectChildGithub:
-        def get_direct_sub_issues_strict(self, repo_name, issue_number):
-            raise _github_error(GitHubApiOutcome.PRIMARY_THROTTLED)
-
-    engine = AutomationEngine(_ThrottledDirectChildGithub(), AutomationConfig())
-    issue_data = {"number": 7, "title": "T", "body": "B", "labels": []}
-    candidate = Candidate(type="issue", data=issue_data, priority=0, issue_number=7)
-
-    result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue_data))
-    obligation = store.get(identity)
-    assert obligation is not None
-    assert obligation.reason is PendingReason.THROTTLED
-    # Never a semantic success, empty collection, or unrelated verdict (REQ-001).
-    assert result.success is False
-    assert result.error is not None
-
-
-@pytest.mark.parametrize("reason", ["request_in_flight", "admission_queue"])
-def test_wrapped_reconciliation_admission_deferral_is_durably_retained(tmp_path, monkeypatch, reason):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: store)
-
-    context = GitHubRequestContext("op", "attempt", "parent", "https://api.github.com", "GET", "read", "/repos/{repo}/issues/{number}/parent", "owner/repo", "issue:7", strict_read=True)
-    deferred = GitHubRequestDeferred(context, reason, retry_at=time.time() + 20)
-
-    class _ParentGithub(GitHubClient):
-        def __init__(self):
-            pass
-
-        def get_issue_dispatch_snapshot_strict(self, _repo, _number):
-            return {"id": 70, "number": 7, "title": "T", "body": "Parent-Issue: #6", "labels": [], "state": "open"}
-
-    engine = AutomationEngine(_ParentGithub(), AutomationConfig())
-
-    def fail_reconciliation(*_args):
-        try:
-            raise deferred
-        except GitHubRequestDeferred as cause:
-            raise ParentOperationalError("cannot read native parent") from cause
-
-    monkeypatch.setattr(engine, "_reconcile_parent_issue", fail_reconciliation)
-    issue_data = {"number": 7, "title": "T", "body": "Parent-Issue: #6", "labels": []}
-    result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue_data, priority=0, issue_number=7), engine.config)
-
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert reason in (result.target_reason or "")
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue_data))
-    obligation = store.get(identity)
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-
-
 def test_reconciliation_deferral_classification_never_parses_messages():
     misleading = ParentOperationalError("request_in_flight; definitely_not_sent")
 
@@ -650,27 +589,11 @@ def test_reconciliation_deferral_classification_never_parses_messages():
 
 @pytest.mark.parametrize("declared_parent", [True, False])
 def test_native_parent_transport_failure_defers_candidate_without_dispatch(tmp_path, monkeypatch, declared_parent):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": ("Parent-Issue: #6\n" if declared_parent else "") + "## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
+    engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
+    if declared_parent:
+        issue["body"] += "\nParent-Issue: #6"
     error = _github_error(GitHubApiOutcome.TRANSPORT_FAILURE, delivery=DeliveryCertainty.INDETERMINATE, status=None)
     engine.github.get_parent_issue_details_strict = MagicMock(side_effect=error)
-    # Exercise the real reconciliation wrapper, both at initial admission and
-    # through the later native-parent lookup boundary.
-    engine._reconcile_parent_issue = AutomationEngine._reconcile_parent_issue.__get__(engine)
-    if not declared_parent:
-
-        def read_parent(repo, number, snapshot):
-            engine._reconcile_parent_issue(repo, number, snapshot)
-
-        engine._get_authoritative_parent_number = read_parent
 
     with patch.object(engine, "_process_single_candidate_reserved") as implementation:
         result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=dict(issue), priority=0), engine.config)
@@ -697,19 +620,6 @@ def test_reconciliation_transport_classification_requires_explicit_typed_cause()
     assert _reconciliation_request_error(misleading) is None
     misleading.__cause__ = transport
     assert _reconciliation_request_error(misleading) is transport
-
-
-def test_unwrapped_parent_operational_failure_does_not_stop_candidate_worker(tmp_path, monkeypatch):
-    issue = {"id": 70, "number": 7, "title": "T", "body": "## Requirements\nREQ-001: Preserve behavior.", "labels": [], "state": "open", "user": {"id": 1}}
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(side_effect=ParentOperationalError("native parent unavailable"))
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=issue, priority=0), engine.config)
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.refill_retry_required is True
-    assert result.error == "Parent-Issue reconciliation is temporarily unavailable: native parent unavailable"
-    assert store.get(WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))) is None
-    implementation.assert_not_called()
 
 
 def test_reconciliation_deferral_classification_ignores_unrelated_suppressed_context():
@@ -1153,296 +1063,6 @@ def test_initial_dispatch_snapshot_does_not_reclassify_unsupported_refusal(tmp_p
     implementation.assert_not_called()
 
 
-def test_sibling_gate_retains_wrapped_admission_deferral(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "## Requirements\n- REQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=None)
-    engine._standalone_relationship_is_current = MagicMock(return_value=True)
-    deferred = _admission_deferral()
-    engine._reconcile_sibling_dependencies = MagicMock(side_effect=ParentOperationalError("dependency read unavailable"))
-    engine._reconcile_sibling_dependencies.side_effect.__cause__ = deferred
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=dict(issue), priority=0, issue_number=7), engine.config)
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.refill_retry_required is True
-    assert obligation is not None
-    assert result.target_reason == ("Deferred reconciliation for owner/repo issue #7: " "stage=issue-processing; reason=request_in_flight; " f"api_origin=https://api.github.com; retry_at={obligation.not_before}; " "delivery=definitely_not_sent")
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-def test_family_recheck_retains_wrapped_admission_deferral(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "Parent-Issue: #6\n## Requirements\n- REQ-001: Preserve behavior.",
-        "labels": [],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    parent = {**issue, "id": 60, "number": 6, "body": "## Objective\nCoordinate work.", "labels": [{"name": "implementation-ready"}]}
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=6)
-    engine._reconcile_sibling_dependencies = MagicMock(return_value=DependencySatisfaction.SATISFIED)
-    deferred = _admission_deferral()
-    wrapped = ParentOperationalError("family read unavailable")
-    wrapped.__cause__ = deferred
-    # The unified wrapper first refreshes admission policy for this family;
-    # the second successful read is the implementation path's initial family
-    # evidence, and the refusal interrupts its final dispatch-time recheck.
-    family = (parent, [dict(issue)])
-    engine._fetch_authoritative_decomposition_set = MagicMock(side_effect=[family, family, wrapped])
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=dict(issue), priority=0, issue_number=7), engine.config)
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.refill_retry_required is True
-    assert "request_in_flight" in (result.target_reason or "")
-    assert "https://api.github.com" in (result.target_reason or "")
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-def test_early_live_parent_family_refresh_retains_wrapped_admission_deferral(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "Parent-Issue: #6\n## Requirements\n- REQ-001: Preserve behavior.",
-        "labels": [],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    parent = {**issue, "id": 60, "number": 6, "body": "## Objective\nCoordinate work.", "labels": [{"name": "implementation-ready"}]}
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=6)
-    deferred = _admission_deferral()
-    wrapped = ParentOperationalError("early family refresh unavailable")
-    wrapped.__cause__ = deferred
-    # The unified admission wrapper establishes the first family observation;
-    # the typed refusal then interrupts the implementation path's early live
-    # parent refresh, before validation or implementation can run.
-    engine._fetch_authoritative_decomposition_set = MagicMock(side_effect=[(parent, [dict(issue)]), wrapped])
-
-    with (
-        patch.object(engine, "_process_single_candidate_reserved") as implementation,
-        patch("auto_coder.automation_engine.logger.warning") as warning,
-    ):
-        result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data=dict(issue), priority=0, issue_number=7), engine.config)
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.refill_retry_required is True
-    assert obligation is not None
-    expected_reason = "Deferred reconciliation for owner/repo issue #7: " "stage=issue-processing; reason=request_in_flight; " f"api_origin=https://api.github.com; retry_at={obligation.not_before}; " "delivery=definitely_not_sent"
-    assert result.target_reason == expected_reason
-    assert result.actions == [expected_reason]
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    warning.assert_called_once_with(
-        "Deferred GitHub reconciliation repository={} issue={} stage={} reason={} api_origin={} retry_at={} delivery={}",
-        "owner/repo",
-        7,
-        ISSUE_PROCESSING_STAGE,
-        "request_in_flight",
-        "https://api.github.com",
-        obligation.not_before,
-        DeliveryCertainty.DEFINITELY_NOT_SENT.value,
-    )
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-def test_capacity_dispatch_retains_bare_native_parent_admission_deferral(tmp_path, monkeypatch):
-    """A refusal after candidate selection must not escape the refill worker."""
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    deferred = _admission_deferral()
-    engine._get_authoritative_parent_number = MagicMock(side_effect=deferred)
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-            origin="capacity-refill-intake",
-        )
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.refill_retry_required is True
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    assert "request_in_flight" in (result.target_reason or "")
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-def test_generation_serialized_reentry_retains_wrapped_native_parent_deferral(tmp_path, monkeypatch):
-    """The second lookup under the owner lock uses the same durable boundary."""
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    deferred = _admission_deferral()
-    wrapped = ParentOperationalError("native parent unavailable after serialization")
-    wrapped.__cause__ = deferred
-    engine._get_authoritative_parent_number = MagicMock(side_effect=[None, wrapped])
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-            origin="capacity-refill-intake",
-        )
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert engine._get_authoritative_parent_number.call_count == 2
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-def test_generation_serialized_snapshot_retains_bare_admission_deferral(tmp_path, monkeypatch):
-    """A later strict read under owner serialization uses durable retention."""
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "Carried title",
-        "body": "## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-    owner = ImplementationOwner("issue", 7)
-    assert slots.reserve(owner) is True
-    engine.implementation_slots = slots
-    engine._get_implementation_slots = MagicMock(return_value=slots)
-    engine._get_authoritative_parent_number = MagicMock(return_value=None)
-    engine._standalone_relationship_is_current = MagicMock(return_value=True)
-    deferred = _admission_deferral()
-    engine.github.get_issue_dispatch_snapshot_strict.side_effect = [dict(issue), deferred]
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-            origin="capacity-refill-intake",
-        )
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert engine.github.get_issue_dispatch_snapshot_strict.call_count == 2
-    assert result.success is False
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.refill_retry_required is True
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    assert obligation.unfinished_effects == (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE)
-    assert "reason=request_in_flight" in (result.target_reason or "")
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-@pytest.mark.parametrize("refused_read", ["current-admission", "final-dispatch"])
-def test_later_strict_snapshot_retains_bare_admission_deferral(tmp_path, monkeypatch, refused_read):
-    """Generic error handling cannot flatten later typed snapshot refusals."""
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "Carried title",
-        "body": "## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=None)
-    engine._standalone_relationship_is_current = MagicMock(return_value=True)
-    engine._reconcile_sibling_dependencies = MagicMock(return_value=DependencySatisfaction.SATISFIED)
-    deferred = _admission_deferral()
-    refused_call = {"current-admission": 3, "final-dispatch": 4}[refused_read]
-    calls = 0
-
-    def strict_snapshot(_repo_name, _item_number):
-        nonlocal calls
-        calls += 1
-        if calls == refused_call:
-            raise deferred
-        return dict(issue)
-
-    engine.github.get_issue_dispatch_snapshot_strict.side_effect = strict_snapshot
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-            origin="capacity-refill-intake",
-        )
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert calls == refused_call
-    assert result.success is False
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.refill_retry_required is True
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    assert obligation.unfinished_effects == (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE)
-    assert "reason=request_in_flight" in (result.target_reason or "")
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
 def test_future_retained_deadline_blocks_duplicate_common_dispatch(tmp_path, monkeypatch):
     """An automatic duplicate cannot refresh a retained target before its deadline."""
     issue = {
@@ -1571,18 +1191,7 @@ def test_future_retained_deadline_blocks_invalidation_worker_before_strict_read(
 )
 def test_due_resumption_preserves_effects_after_later_snapshot_failure(tmp_path, monkeypatch, later_failure, expected_reason):
     """A failed common evaluation is not an acknowledgement of retained effects."""
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "Carried title",
-        "body": "## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=None)
-    engine._standalone_relationship_is_current = MagicMock(return_value=True)
+    engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
     identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
     retained = store.defer(identity, _admission_deferral(), (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE))
     assert store.manual_retry(identity, now=time.time() - 1) is not None
@@ -1595,7 +1204,7 @@ def test_due_resumption_preserves_effects_after_later_snapshot_failure(tmp_path,
             raise later_failure
         return dict(issue)
 
-    engine.github.get_issue_dispatch_snapshot_strict.side_effect = strict_snapshot
+    monkeypatch.setattr(engine.github, "get_issue_dispatch_snapshot_strict", strict_snapshot)
     handler = _IssueProcessingStageHandler(engine, "owner/repo")
     scheduler = PendingWorkScheduler(store, repository="owner/repo")
 
@@ -1706,7 +1315,7 @@ def test_ordinary_worker_reports_retained_issue_as_deferred(tmp_path, monkeypatc
     for output in (console.getvalue(), log_file.read_text()):
         assert "Worker 0 deferred issue #7" in output
         assert "repository=owner/repo" in output
-        assert "stage=issue-processing" in output
+        assert f"stage={ISSUE_PROCESSING_STAGE}" in output
         assert "reason=request_in_flight" in output
         assert "api_origin=https://api.github.com" in output
         assert f"retry_at={obligation.not_before}" in output
@@ -1717,260 +1326,94 @@ def test_ordinary_worker_reports_retained_issue_as_deferred(tmp_path, monkeypatc
     assert worker_events[0].kwargs["details"]["outcome"] == "deferred"
 
 
-def test_final_ownership_freshness_retains_native_parent_deferral(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._reconcile_sibling_dependencies = MagicMock(return_value=DependencySatisfaction.SATISFIED)
-    engine.github.get_open_sub_issues_strict = MagicMock(return_value=[])
-    engine._preflight_explicit_issue_relationships = MagicMock(side_effect=lambda _repo, _number: dict(issue))
+def _native_pending_engine(tmp_path, monkeypatch):
+    """A real, already-adopted Issue at the durable reauthorization boundary."""
+    from tests.issue_execution_support import adopt_issue
+
+    github = adopt_issue("owner/repo", 7, delegate=MagicMock()).github
+    engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
+    engine._is_issue_author_allowed = MagicMock(return_value=True)
+    engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
+    store = PendingWorkStore(tmp_path / "pending.db")
+    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: store)
+    engine.pending_work_scheduler = MagicMock()
+    return engine, store, github.issues[7]
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "get_issue_dispatch_snapshot_strict",
+        "get_parent_issue_details_strict",
+        "get_direct_sub_issues_strict",
+        "get_blocked_by_strict",
+    ],
+)
+@pytest.mark.parametrize("refused_read", [1, 2, 3])
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_native_family_recheck_retains_admission_deferral(tmp_path, monkeypatch, reader, refused_read, wrapped):
+    engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
     deferred = _admission_deferral()
-    original_relationship_check = engine._standalone_relationship_is_current
-    relationship_checks = 0
+    original = getattr(engine.github, reader)
+    observed = 0
 
-    def defer_on_final_relationship_check(repo_name, issue_number, snapshot):
-        nonlocal relationship_checks
-        relationship_checks += 1
-        if relationship_checks == 1:
-            return True
-        return original_relationship_check(repo_name, issue_number, snapshot)
-
-    engine._standalone_relationship_is_current = MagicMock(side_effect=defer_on_final_relationship_check)
-
-    def native_parent(_repo_name, _issue_number, _snapshot):
-        if relationship_checks >= 2:
+    def read(*args, **kwargs):
+        nonlocal observed
+        observed += 1
+        if observed == refused_read:
+            if wrapped:
+                raise ParentOperationalError("Native family evidence unavailable") from deferred
             raise deferred
-        return None
+        return original(*args, **kwargs)
 
-    engine._get_authoritative_parent_number = MagicMock(side_effect=native_parent)
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-            origin="capacity-refill-intake",
-        )
-
+    monkeypatch.setattr(engine.github, reader, read)
+    with patch.object(engine, "_process_single_candidate_reserved") as provider:
+        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), engine.config)
+    assert observed == refused_read
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED and not result.success, result
+    assert result.refill_retry_required and deferred.reason in result.target_reason
     identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
     obligation = store.get(identity)
-    assert relationship_checks == 2
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED, result.error
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
+    assert obligation.reason is PendingReason.ADMISSION_DEFERRED and obligation.not_before >= deferred.retry_at
+    assert obligation.unfinished_effects == (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE)
+    assert obligation.throttle_attempts == 0
+    provider.assert_not_called()
 
 
-def test_retained_owner_family_recheck_retains_admission_deferral(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "Parent-Issue: #6\n## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    parent = {**issue, "id": 60, "number": 6, "body": "## Objective\nCoordinate work.", "labels": [{"name": "implementation-ready"}]}
-    family = (parent, [dict(issue)])
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
+@pytest.mark.parametrize("boundary", ["direct", "refill"])
+def test_native_family_transport_throttle_is_retained_across_intake_origins(tmp_path, monkeypatch, boundary):
+    engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
+    github = engine.github
+    github.get_open_entities_strict.return_value = OpenGitHubEntities(issues=[OpenGitHubIssue(7)])
+    github.get_issue_details.side_effect = lambda raw: dict(raw)
+    error = _github_error(GitHubApiOutcome.PRIMARY_THROTTLED, retry_after=90)
+    monkeypatch.setattr(github, "get_direct_sub_issues_strict", MagicMock(side_effect=error))
+    with patch.object(engine, "_process_single_candidate_reserved") as provider:
+        if boundary == "refill":
+            assert not asyncio.run(engine._refill_normal_implementation_slots("owner/repo"))
+        else:
+            result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), engine.config)
+            assert result.target_outcome is ExplicitTargetOutcome.DEFERRED and not result.success
+    retained = store.get(WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue)))
+    assert retained.reason is PendingReason.THROTTLED and retained.throttle_attempts == 1
+    assert retained.not_before > time.time()
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize("retained_owner", [False, True])
+def test_changed_native_family_never_dispatches_an_adopted_revision(tmp_path, monkeypatch, retained_owner):
+    engine, store, issue = _native_pending_engine(tmp_path, monkeypatch)
+    slots = engine.implementation_slots
     owner = ImplementationOwner("issue", 7)
-    execution_id = slots.start_execution(owner)
-    assert execution_id is not None
-    assert slots.record_provider_session(owner, "provider-session") is True
-    slots.finish_execution(owner, execution_id)
-    engine.implementation_slots = slots
-    engine._get_authoritative_parent_number = MagicMock(return_value=6)
-    engine._preflight_explicit_issue_relationships = MagicMock(return_value=dict(issue))
-    deferred = _admission_deferral()
-    engine._fetch_authoritative_decomposition_set = MagicMock(side_effect=[family, deferred])
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-            origin="capacity-refill-intake",
-        )
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert engine._fetch_authoritative_decomposition_set.call_count == 2
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    assert slots.has_provider_sessions(owner) is True
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-def test_retained_owner_parent_generation_preflight_isolates_transport_failure(tmp_path, monkeypatch):
-    """Reproduce the retained-owner -> preflight -> family -> native-parent stack."""
-    issue = {"id": 70, "number": 7, "title": "T", "body": "Parent-Issue: #6\n## Requirements\nREQ-001: Preserve behavior.", "labels": [], "state": "open", "user": {"id": 1}}
-    parent = {**issue, "id": 60, "number": 6, "body": "## Objective\nCoordinate work.", "labels": [{"name": "implementation-ready"}]}
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-    owner = ImplementationOwner("issue", 7)
-    execution_id = slots.start_execution(owner)
-    assert execution_id is not None
-    assert slots.record_provider_session(owner, "provider-session") is True
-    slots.finish_execution(owner, execution_id)
-    engine.implementation_slots = slots
-    engine._get_authoritative_parent_number = MagicMock(return_value=6)
-    engine.github.get_open_issue_declarations = MagicMock(return_value=[])
-    engine.github.get_issue_dispatch_snapshot_strict = MagicMock(side_effect=lambda _repo, number: dict(parent if number == 6 else issue))
-    error = _github_error(GitHubApiOutcome.TRANSPORT_FAILURE, delivery=DeliveryCertainty.INDETERMINATE, status=None)
-
-    def native_parent(_repo, number):
-        if number == 6:
-            raise error
-        return dict(parent)
-
-    engine.github.get_parent_issue_details_strict = MagicMock(side_effect=native_parent)
-    engine._reconcile_parent_issue = AutomationEngine._reconcile_parent_issue.__get__(engine)
-    engine._reconcile_declared_family = MagicMock()
-    family_reads = 0
-
-    def family(repo, number):
-        nonlocal family_reads
-        family_reads += 1
-        if family_reads == 1:
-            return dict(parent), [dict(issue)]
-        return AutomationEngine._fetch_authoritative_decomposition_set(engine, repo, number)
-
-    engine._fetch_authoritative_decomposition_set = family
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), engine.config, origin="capacity-refill-intake")
-
-    assert family_reads == 2
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.error == "GitHub request failed: transport_failure"
-    assert result.refill_retry_required is True
-    obligation = store.get(WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue)))
-    assert obligation is not None
-    assert obligation.reason is PendingReason.INDETERMINATE
-    assert slots.has_provider_sessions(owner) is True
-    assert slots.active_owners() == (owner,)
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    implementation.assert_not_called()
-
-
-def test_early_live_parent_family_refresh_preserves_definitive_refusal_type(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "Parent-Issue: #6\n## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    parent = {**issue, "id": 60, "number": 6, "body": "## Objective\nCoordinate work.", "labels": [{"name": "implementation-ready"}]}
-    engine, _store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=6)
-    refusal = ParentSpecificationError("sibling declaration conflicts with its native parent")
-    # Admission sees a valid family. Ordinary processing then observes the
-    # newly contradictory sibling while refreshing the live family.
-    engine._fetch_authoritative_decomposition_set = MagicMock(side_effect=[(parent, [dict(issue)]), refusal])
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-        )
-
-    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED
-    assert result.definitive_parent_refusal is True
-    assert result.error == "Parent-Issue reconciliation blocked processing: sibling declaration conflicts with its native parent"
-    assert result.actions == ["Blocked - invalid Parent-Issue relationship metadata"]
-    implementation.assert_not_called()
-
-
-def test_inherited_family_refresh_preserves_definitive_refusal_type(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "Parent-Issue: #6\n## Requirements\nREQ-001: Preserve behavior.",
-        "labels": [],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    parent = {**issue, "id": 60, "number": 6, "body": "## Objective\nCoordinate work.", "labels": [{"name": "implementation-ready"}]}
-    family = (parent, [dict(issue)])
-    engine, _store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=6)
-    refusal = ParentSpecificationError("sibling declaration conflicts with its native parent")
-    # Admission and the early live-parent refresh see a consistent family.
-    # The inherited-authority refresh then observes the sibling contradiction.
-    engine._fetch_authoritative_decomposition_set = MagicMock(side_effect=[family, family, refusal])
-
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data=dict(issue), priority=0, issue_number=7),
-            engine.config,
-        )
-
-    assert engine._fetch_authoritative_decomposition_set.call_count == 3
-    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED
-    assert result.definitive_parent_refusal is True
-    assert result.error == "Parent-Issue reconciliation blocked processing: sibling declaration conflicts with its native parent"
-    assert result.actions == ["Blocked - invalid Parent-Issue relationship metadata"]
-    implementation.assert_not_called()
-
-
-def test_capacity_refill_durably_retains_wrapped_admission_deferral(tmp_path, monkeypatch):
-    issue = {
-        "id": 70,
-        "number": 7,
-        "title": "T",
-        "body": "Parent-Issue: #6\n## Requirements\n- REQ-001: Preserve behavior.",
-        "labels": [{"name": "implementation-ready"}],
-        "state": "open",
-        "user": {"id": 1},
-    }
-    engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine.github.get_open_entities_strict = MagicMock(return_value=OpenGitHubEntities(issues=[OpenGitHubIssue(7)]))
-    deferred = _admission_deferral()
-    wrapped = ParentOperationalError("refill reconciliation unavailable")
-    wrapped.__cause__ = deferred
-    engine._reconcile_parent_issue = MagicMock(side_effect=wrapped)
-    engine._process_single_candidate = MagicMock()
-
-    with patch("auto_coder.automation_engine.logger.warning") as warning:
-        first_completed = asyncio.run(engine._refill_normal_implementation_slots("owner/repo"))
-        second_completed = asyncio.run(engine._refill_normal_implementation_slots("owner/repo"))
-
-    identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
-    obligation = store.get(identity)
-    assert first_completed is True
-    assert second_completed is True
-    assert obligation is not None
-    assert obligation.reason is PendingReason.ADMISSION_DEFERRED
-    assert obligation.not_before >= deferred.retry_at
-    warning.assert_called_once_with(
-        "Deferred GitHub reconciliation repository={} issue={} stage={} reason={} api_origin={} retry_at={} delivery={}",
-        "owner/repo",
-        7,
-        ISSUE_PROCESSING_STAGE,
-        "request_in_flight",
-        "https://api.github.com",
-        obligation.not_before,
-        DeliveryCertainty.DEFINITELY_NOT_SENT.value,
-    )
-    engine.pending_work_scheduler.wake.assert_called_once_with()
-    engine._reconcile_parent_issue.assert_called_once_with("owner/repo", 7, issue)
-    engine._process_single_candidate.assert_not_called()
+    if retained_owner:
+        execution = slots.start_execution(owner)
+        assert slots.record_provider_session(owner, "earlier-provider")
+        slots.finish_execution(owner, execution)
+    issue["body"] += "\nParent-Issue: #6"
+    with patch.object(engine, "_process_single_candidate_reserved") as provider:
+        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), engine.config)
+    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED and not result.success, result
+    assert "parent" in result.target_reason.lower()
+    assert not store.all_pending()
+    assert slots.has_provider_sessions(owner) is retained_owner
+    provider.assert_not_called()

@@ -1251,24 +1251,7 @@ implementation, handoff, publication or merge. Start is dispatch evidence, not
 provider liveness. Existing schema version 1, scope propagation, generic diagram
 and decision-log rendering, and the public API fact allowlist are preserved.
 
-Muse individual specification and decomposition review resolve the exact lifecycle repository's
-explicit `issue_review.checkout` before private-workspace preparation. Invalid
-or missing checkout evidence produces an explicit retryable local setup `ERROR`
-with no `llm.local-execution` start or implementation handoff.
-`tests/test_issue_review_checkout.py::test_invalid_checkout_never_launches_or_authorizes_and_is_retryable`
-drives ordinary intake and the actual scheduler and asserts absence of that start
-alongside absence of a host launch or terminal authorization. Its positive and
-overlapping-repository cases cross real Muse Git preflight and the launch
-boundary. `test_inherited_origin_cannot_replace_checkout_metadata` additionally
-checks stale controller/global/injected/included origin configuration through
-the same ordinary lane: no host launch, terminal authority, or implementation
-handoff occurs. The scoped-origin repair stays before the existing dispatch
-stage and adds no event or projection. Decomposition uses the same pre-dispatch
-checkout binding; `tests/test_decomposition_review_checkout.py` drives actual
-scheduled parent-set analysis and real Muse Git preparation, stopping before
-MSP host launch. Invalid selections emit no local-dispatch start, terminal
-authorization, or implementation handoff. Existing mounted-view dispatch regressions below remain applicable;
-the event schema and projection are unchanged. Run
+A historical Muse `issue_review.checkout` setting cannot start an individual Issue-body review. The current controller reviews the registered specification PR. `tests/test_issue_review_checkout.py` verifies that the historical checkout remains unchanged and no provider process starts. Checkout-binding regressions independently exercise repository-owned Git metadata and the retained decomposition analyzer. Run
 `bash scripts/test.sh tests/test_issue_review_checkout.py tests/test_decomposition_review_checkout.py tests/test_dashboard_observability.py::test_local_llm_preparation_failure_never_emits_start tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`.
 
 Local Issue implementation start comments consume this same production start
@@ -1927,22 +1910,7 @@ reason, API origin, generation, and deadline are operational queue diagnostics, 
 drives the production worker and strict-read adapter and verifies that processing is
 not dispatched.
 
-Late native-parent admission deferrals after capacity-refill candidate selection
-reuse the existing `capacity-refill-intake` execution origin and
-`issue-processing` pending-work stage. They change durable resumption and the
-execution's outcome from an escaped failure to `deferred`, but add no processing
-origin, event field, provider route, or dashboard renderer. The operational
-diagnostic and pending record remain authoritative for the reason, API origin,
-Issue identity, and retry deadline. Runnable coverage in
-`tests/test_pending_work_resumption.py::test_capacity_dispatch_retains_bare_native_parent_admission_deferral`
-and
-`tests/test_pending_work_resumption.py::test_generation_serialized_reentry_retains_wrapped_native_parent_deferral`
-exercises the initial and generation-serialized lookup boundaries.
-`test_final_ownership_freshness_retains_native_parent_deferral` and
-`test_retained_owner_family_recheck_retains_admission_deferral` cover the final
-ownership-freshness and retained-family boundaries. Each verifies durable
-deferral without implementation dispatch; the existing event schema remains
-unchanged.
+The `specification-intake` pending-work stage retains native family read failures from ordinary and capacity-refill intake. Its diagnostic records the Issue, API origin, delivery certainty, and retry deadline. `tests/test_pending_work_resumption.py::test_native_family_recheck_retains_admission_deferral` exercises bare and wrapped unsent deferrals during repeated reads of Issue identity, parent, children and dependencies. `test_native_family_transport_throttle_is_retained_across_intake_origins` checks received throttles through both ordinary and refill dispatch.
 
 The initial strict target snapshot in common Issue dispatch now retains the same
 typed, definitely-not-sent Governor refusals before any implementation effect.
@@ -1953,13 +1921,6 @@ in `tests/test_pending_work_resumption.py::test_initial_dispatch_snapshot_retain
 asserts the diagnostic and durable handoff, while
 `test_initial_dispatch_snapshot_does_not_reclassify_unsupported_refusal` guards
 the failure/deferred distinction.
-The same existing diagnostic is retained when a generation-serialized strict
-snapshot refuses admission; `test_generation_serialized_snapshot_retains_bare_admission_deferral`
-drives common dispatch through the owner lock and verifies the durable Deferred
-result without adding a dashboard event shape.
-`test_later_strict_snapshot_retains_bare_admission_deferral` exercises both the
-current-admission and final pre-dispatch strict reads and verifies that neither
-generic error boundary flattens the same diagnostic or durable outcome.
 `test_future_retained_deadline_blocks_duplicate_common_dispatch` and
 `test_future_retained_deadline_blocks_capacity_refill_before_strict_read`
 verify that worker and refill wakes do not create an early strict-read trace or

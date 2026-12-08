@@ -7090,6 +7090,9 @@ def _coordinate_pr_review(
                         _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.FAILED, {"examined_head": head_sha_for_gate, "phase": "saved-result-lookup", "reason": current_status_error})
                         return actions
                     else:
+                        # A historical nonpass may identify retained work that needs
+                        # bounded reassessment. Only a current receipt permits replay.
+                        recovery_status = current_status if current_status in {"BLOCKED", "NEEDS_FIX", "NEEDS_TESTS"} else None
                         if managed is not None and current_status != managed_verdict:
                             current_status = None
                         current_head_unreviewed = current_status is None
@@ -7105,7 +7108,7 @@ def _coordinate_pr_review(
                         # outstanding publication/thread effects below; its accepted finding is
                         # closed, so no repair is replayed or requested for it.
                         gate_retained_resume = _gate_resumption is not None and _gate_resumption.ordinary_pass_retained and current_status != "PASS"
-                        gate_assessment = _assess_saved_review_state(repo_name, pr_data, head_sha_for_gate, current_status, _authentic_root_threads(repo_name, claimed_thread_state), force_adversarial_validation, github_client, config)
+                        gate_assessment = _assess_saved_review_state(repo_name, pr_data, head_sha_for_gate, current_status or recovery_status, _authentic_root_threads(repo_name, claimed_thread_state), force_adversarial_validation, github_client, config)
                         if gate_assessment.action == SAVED_REVIEW_WAIT and deferred_result is None:
                             _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, gate_assessment.reason)
                             return actions
@@ -7549,6 +7552,7 @@ def _coordinate_pr_review(
                 pr_number,
                 head_sha,
             )
+            recovery_status = published_status if published_status in {"BLOCKED", "NEEDS_FIX", "NEEDS_TESTS"} else None
             if managed is not None and published_status != managed_verdict:
                 published_status = None
                 saved_review_revalidation = True
@@ -7629,7 +7633,7 @@ def _coordinate_pr_review(
             # state is re-acquired: a saved PASS is not clearance while an
             # accepted correction is open, retained reconciliation resumes on
             # new evidence, and unchanged evidence waits without repeating work.
-            reuse_assessment = _assess_saved_review_state(repo_name, pr_data, head_sha, published_status, claimed_review_threads, force_adversarial_validation, github_client, config)
+            reuse_assessment = _assess_saved_review_state(repo_name, pr_data, head_sha, published_status or recovery_status, claimed_review_threads, force_adversarial_validation, github_client, config)
             if reuse_assessment.action == SAVED_REVIEW_WAIT and deferred_result is None:
                 _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reuse_assessment.reason)
                 return actions

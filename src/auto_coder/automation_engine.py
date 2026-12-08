@@ -131,6 +131,7 @@ from .llm_backend_config import active_repo_context, get_pr_review_allowlist_fro
 from .local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore, LocalJobStoreUnavailable
 from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
+from .managed_family import FamilyDeferred
 from .managed_family_admission import FamilyAdmission
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
@@ -226,7 +227,7 @@ def _reconciliation_admission_deferral(error: BaseException) -> GitHubRequestDef
         # Only that explicit causal chain is authoritative: implicit or
         # suppressed ``__context__`` may belong to an unrelated programming
         # error raised while a prior deferral was being handled.
-        if not isinstance(current, ParentOperationalError):
+        if not isinstance(current, (ParentOperationalError, FamilyDeferred)):
             return None
         current = current.__cause__
     return None
@@ -253,7 +254,7 @@ def _reconciliation_request_error(error: BaseException) -> GitHubRequestError | 
                 and outcome.provenance is RequestProvenance.NETWORK
             ):
                 return current
-        if not isinstance(current, ParentOperationalError):
+        if not isinstance(current, (ParentOperationalError, FamilyDeferred)):
             return None
         current = current.__cause__
     return None
@@ -3829,7 +3830,8 @@ class AutomationEngine:
         if self.config.ISSUE_ALLOWLIST == [] and workflow.plans.for_issue(repository, number) is None:
             admission = FamilyAdmission("blocked", "No Issue owner is currently allowed to submit new work")
         else:
-            admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed)
+            with repository_dispatch_authority(repository):
+                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed)
         if admission.failure is not None:
             native_deferral = _reconciliation_admission_deferral(admission.failure)
             if native_deferral:
@@ -7438,6 +7440,8 @@ class AutomationEngine:
         )
         self._wake_pending_work()
         result.error = str(error)
+        if isinstance(error, GitHubRequestDeferred):
+            result.failure = error
         result.target_outcome = ExplicitTargetOutcome.DEFERRED
         result.target_reason = (
             f"Deferred reconciliation for {repo_name} issue #{item_number}: "
@@ -8506,7 +8510,6 @@ class AutomationEngine:
         from .issue_processor import _format_feature_issue_body
 
         return _format_feature_issue_body(suggestion)
-
 
     def _should_auto_merge_pr(self, analysis: Dict[str, Any], pr_data: Dict[str, Any]) -> bool:
         """Determine if PR should be auto-merged."""
