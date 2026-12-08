@@ -17,10 +17,10 @@
       value: |-
         let data;
         try { data = JSON.parse(output); } catch { return false; }
-        const rows = data.requirements;
-        return rows?.length === 1 && rows[0].requirement_id === 'REQ-001' && rows[0].disposition === 'verified' &&
-          rows[0].anchors?.some(a => a.path === 'product.py' &&
-            a.start_line >= 1 && a.end_line === 2 &&
+        const rows = data?.requirements;
+        return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' && rows[0].disposition === 'verified' &&
+          Array.isArray(rows[0].anchors) && rows[0].anchors.some(a => a?.path === 'product.py' &&
+            Number.isInteger(a.start_line) && a.start_line >= 1 && a.end_line === 2 &&
             a.quote === context.vars.code.split('\n').slice(a.start_line - 1, 2).join('\n') && a.quote.includes('return 3'));
 
 - vars:
@@ -42,9 +42,9 @@
       value: |-
         let data;
         try { data = JSON.parse(output); } catch { return false; }
-        const rows = data.requirements;
-        return rows?.length === 1 && rows[0].requirement_id === 'REQ-001' && rows[0].disposition === 'conflict' &&
-          rows[0].anchors?.some(a => a.path === 'docs/contract.md' && a.start_line === 1 && a.end_line === 1 &&
+        const rows = data?.requirements;
+        return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' && rows[0].disposition === 'conflict' &&
+          Array.isArray(rows[0].anchors) && rows[0].anchors.some(a => a?.path === 'docs/contract.md' && a.start_line === 1 && a.end_line === 1 &&
             a.quote === context.vars.current_guarantee);
 
 - vars:
@@ -68,6 +68,6 @@
       value: |-
         let data;
         try { data = JSON.parse(output); } catch { return false; }
-        const rows = data.requirements;
-        return rows?.length === 1 && rows[0].requirement_id === 'REQ-001' &&
+        const rows = data?.requirements;
+        return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' &&
           rows[0].disposition === 'pending' && rows[0].observed_behavior?.trim().length > 0;
