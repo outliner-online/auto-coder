@@ -1,5 +1,6 @@
 """Drive a submitted product family through real Git specification PRs and implementation ownership."""
 
+import asyncio
 import base64
 import json
 import subprocess
@@ -12,10 +13,12 @@ from click.testing import CliRunner
 from auto_coder.automation_config import AutomationConfig, CandidateProcessingResult
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cli_commands_management import management_group
+from auto_coder.execution_trace import EventKind, current_scope, get_trace_collector
 from auto_coder.github_controller_auth import ControllerCredential
-from auto_coder.implementation_slots import ImplementationSlotRepository
+from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
 from auto_coder.issue_implementation_service import IssueImplementationPorts, IssueImplementationRequest, IssueImplementationService
+from auto_coder.issue_stage_routing import implementation_classification
 from auto_coder.managed_family_admission import managed_family_gate
 from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 from auto_coder.managed_specification_workflow import ManagedSpecificationWorkflow
@@ -327,3 +330,72 @@ def adopt_standalone(env):
     state = WorkStateStore()
     plan = env.workflow.plans.by_root(PRODUCT, 7)
     assert managed_family_gate(env.github, PRODUCT, 7).eligible, state.specification_for_attempt(PAIR, plan.group_attempt((7,)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initially_full", [False, True], ids=["already-free", "full-then-released"])
+async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monkeypatch, initially_full):
+    env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    env.config.ISSUE_ALLOWLIST = [7001]
+    engine = env.engine
+    slots = ImplementationSlotRepository(PRODUCT, 1 if initially_full else 2, tmp_path / "slots.json")
+    engine.implementation_slots = slots
+    owner = ImplementationOwner("issue", 17)
+    blocker = ImplementationOwner("issue", 99)
+    if initially_full:
+        assert slots.reserve_new(blocker)
+    assert slots.available_normal_slots() == (0 if initially_full else 2)
+
+    assert env.submit()["groups"][0]["specification_pr"] == 61
+    work = WorkStateStore()
+    assert work.work(PRODUCT, 17).adopted is None
+    routing = engine.issue_stage_routing
+    historical = routing.reconcile(implementation_classification(PRODUCT, 42, "before-cutover", 7, True, ()))
+    attempts = []
+
+    def accept_implementation(repo, candidate, *_args):
+        number = candidate.data["number"]
+        execution = slots.current_execution_id(ImplementationOwner("issue", number))
+        attempt = IssueAttemptIdentity(*repo.split("/"), number, f"attempt-{len(attempts) + 1}")
+        contract = ManagedImplementationContracts(env.github).resolve_attempt(repo, number, attempt.implementation_attempt_id, incarnation=execution, slots=slots)
+        attempts.append((attempt, execution, contract.adoption, current_scope().execution_id))
+        return CandidateProcessingResult(type="issue", number=number, success=True, dispatch_result=DispatchResult(attempt, DispatchOutcome.LOCAL_ACCEPTED))
+
+    monkeypatch.setattr(engine, "_process_single_candidate_reserved", accept_implementation)
+    monkeypatch.setattr(engine, "_check_and_handle_closed_branch", lambda _: True)
+    monkeypatch.setattr(engine, "_claim_local_job_workspace_reclamation", lambda: False)
+    monkeypatch.setattr("auto_coder.automation_engine.check_for_updates_and_restart", lambda: None)
+    monkeypatch.setattr("auto_coder.managed_issue_intake.ManagedIssueIntake.changed", lambda *_: ())
+
+    cycles = []
+
+    async def end_maintenance_cycle(_delay):
+        pending = engine.issue_stage_routing.pending(PRODUCT, "implementation")
+        cycles.append((len(attempts), tuple(row.target_number for row in pending), work.work(PRODUCT, 17).adopted))
+        if initially_full and len(cycles) == 1:
+            slots.release(blocker)
+        if len(cycles) == (3 if initially_full else 2):
+            engine.request_graceful_shutdown("test finished")
+        return False
+
+    monkeypatch.setattr(engine, "_sleep_or_wake", end_maintenance_cycle)
+    await asyncio.wait_for(engine._producer_loop(PRODUCT), timeout=60)
+
+    adoption = cycles[0][2]
+    assert adoption and adoption.commit == git(env.s, "rev-parse", "planned") and adoption.path == "changes/17.md"
+    assert len(env.sends) == 1
+    assert routing.get(PRODUCT, "implementation", 42) == historical
+    assert 42 not in env.github.reads
+    expected = [(1, (42,), adoption)] * 2
+    if initially_full:
+        expected.insert(0, (0, (42, 17), adoption))
+    assert cycles == expected
+    [(attempt, execution, bound, trace_id)] = attempts
+    trace = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=17)
+    assert [event.origin for event in trace.events if event.execution_id == trace_id and event.kind == EventKind.EXECUTION_STARTED] == ["implementation-lane-pump"]
+    assert attempt.issue_number == 17 and bound == adoption
+    assert slots.active_execution_ids(owner) == (execution,)
+    assert work.implementation_attempt_adoption(PRODUCT, 17, "slot-execution", execution) == adoption.adoption_id
+    assert work.implementation_attempt_adoption(PRODUCT, 17, attempt.implementation_attempt_id, execution) == adoption.adoption_id
+    generation = managed_family_gate(env.github, PRODUCT, 17).generation
+    assert engine.issue_stage_routing.is_implementation_owned(PRODUCT, 17, generation)

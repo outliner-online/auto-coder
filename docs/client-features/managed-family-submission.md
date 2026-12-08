@@ -33,9 +33,15 @@ a review of the individual documents and of the family at the same commit.
 Every included document must pass before the controller adopts any member.
 Specifications can be written before prerequisites are implemented.
 
-Children with adopted specifications and no outstanding prerequisites can use
-available implementation slots concurrently. An integrated product PR or verified
-no-change delivery satisfies a direct prerequisite. Specification cleanup can
-continue while a dependent starts. The tracking Issue completes after every
-intended child has successful product delivery and its specification cleanup
-has settled. A cancelled child keeps that family pending for owner disposition.
+After specification adoption, each maintenance cycle checks the implementation
+queue. If a normal slot is already free, the worker can start the adopted
+revision in that cycle without another webhook or label change. If slots are
+full, eligible work stays queued. Once the worker records ownership of that
+generation, later maintenance cycles skip it.
+
+Independent children can use available slots concurrently. An integrated
+product PR or verified no-change delivery satisfies a direct prerequisite.
+Specification cleanup can continue while a dependent starts. The tracking
+Issue completes after every intended child has successful product delivery
+and its specification cleanup has settled. A cancelled child keeps that family
+pending for owner disposition.
