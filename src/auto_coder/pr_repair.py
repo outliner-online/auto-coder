@@ -115,11 +115,7 @@ def build_existing_pr_repair_prompt(
     if contract is not None and bundle is not None and bundle.requirement_manifest_revision and bundle.requirement_manifest_revision != IssueOracleResolution(managed_contract=contract).adopted_identity:
         raise ManagedContractUnavailable("The bounded repair belongs to a different adopted specification")
     if contract is not None:
-        details = (
-            contract.render() + "\n\nRepair only the implementation repository. Preserve required permanent regression coverage or documentation. "
-            "Report any unresolved conflict with a known current guarantee and its source before changing behavior. "
-            "Evaluate the following repair observations against the adopted requirements.\n\n" + details
-        )
+        details = render_prompt("pr.adopted_repair_context", contract=contract.render(), details=details, include_header=False)
     return _render_existing_pr_repair(target, details)
 
 

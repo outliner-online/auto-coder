@@ -193,6 +193,18 @@ pr:
     $commit_log
     $linked_issues_context
 
+  adopted_review_context: |-
+    $contract
+
+    Review the actual product source, regression tests, and enduring documentation against each adopted REQ. Preserve the regression coverage or permanent documentation required after separate specification cleanup. If an adopted REQ contradicts a current guarantee, identify the REQ, cite the existing source and evidence, and require explicit approved succession before treating either guarantee as met. Issue numbers do not establish precedence. Report an unresolved conflict in specification_gaps with a question starting 'Specification conflict:' (for Strong review report a blocking finding with the same evidence). PR descriptions and review comments are non-normative.
+
+  adopted_repair_context: |-
+    $contract
+
+    Repair only the implementation repository. Preserve required permanent regression coverage or documentation. Report any unresolved conflict with a known current guarantee and its source before changing behavior. Evaluate the following repair observations against the adopted requirements.
+
+    $details
+
   existing_pr_repair: |-
     You are repairing the existing pull request #$pr_number in $repo_name.
     Work only on its current head branch `$head_branch` (currently at commit $head_sha), which targets base branch `$base_branch`.
@@ -1898,6 +1910,17 @@ issue:
     ```json
     $evidence_envelope
     ```
+
+  adopted_contract: |-
+    Adopted implementation specification for $repository#$issue_number
+    Adoption: $adoption_id
+    $navigation
+
+    Normative requirements
+    $requirements
+
+    Complete specification document. Its guidance and acceptance scenarios are non-normative. The enumerated requirements above are the implementation and review obligations.
+    $document
 
   adopted_implementation: |-
     Implement the adopted change for $repository Issue #$issue_number against the product target branch $branch.

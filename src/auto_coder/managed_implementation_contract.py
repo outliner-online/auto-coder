@@ -13,6 +13,7 @@ from typing import Any
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+from .prompt_loader import render_prompt
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactResult, SpecificationArtifactSuccess, parse_specification_artifact, validate_artifact_reference
 from .specification_repository import ResolvedSpecificationPair
 from .specification_work_state import AdoptedRevision, WorkStateStore
@@ -61,12 +62,15 @@ class ManagedImplementationContract:
     def render(self) -> str:
         """Render the same complete, verified source and explicit obligations to every consumer."""
         requirements = "\n".join(f"{req.requirement_id}: {req.text}" for req in self.artifact.manifest.requirements)
-        return (
-            f"Adopted implementation specification for {self.adoption.repository}#{self.adoption.issue_number}\nAdoption: {self.adoption.adoption_id}\n{self.navigation()}\n\n"
-            f"Normative requirements\n{requirements}\n\n"
-            "Complete specification document. Its guidance and acceptance scenarios are non-normative. "
-            "The enumerated requirements above are the implementation and review obligations.\n"
-            f"{self.artifact.text}"
+        return render_prompt(
+            "issue.adopted_contract",
+            repository=self.adoption.repository,
+            issue_number=self.adoption.issue_number,
+            adoption_id=self.adoption.adoption_id,
+            navigation=self.navigation(),
+            requirements=requirements,
+            document=self.artifact.text,
+            include_header=False,
         )
 
 

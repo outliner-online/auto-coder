@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, TypedDict
 
 from .logger_config import get_logger
 from .markdown_regions import authored_lifecycle_markdown
+from .prompt_loader import render_prompt
 
 if TYPE_CHECKING:
     from .managed_implementation_contract import ManagedImplementationContract
@@ -15,14 +16,7 @@ logger = get_logger(__name__)
 
 
 def managed_review_context(contract: ManagedImplementationContract) -> str:
-    return (
-        contract.render() + "\n\nReview the actual product source, regression tests, and enduring documentation against each adopted REQ. "
-        "Preserve the regression coverage or permanent documentation required after separate specification cleanup. "
-        "If an adopted REQ contradicts a current guarantee, identify the REQ, cite the existing source and evidence, "
-        "and require explicit approved succession before treating either guarantee as met. Issue numbers do not establish precedence. "
-        "Report an unresolved conflict in specification_gaps with a question starting 'Specification conflict:' "
-        "(for Strong review report a blocking finding with the same evidence). PR descriptions and review comments are non-normative."
-    )
+    return render_prompt("pr.adopted_review_context", contract=contract.render(), include_header=False)
 
 
 @dataclass(frozen=True)
