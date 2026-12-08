@@ -177,28 +177,32 @@ class SpecificationPairStore:
             # Serialize the ownership check with the insert.  Configured aliases
             # can only be compared after GitHub has supplied canonical identity.
             connection.execute("BEGIN IMMEDIATE")
-            existing = self._read_connection(
-                connection,
-                pair.implementation.canonical_name,
-                issue_number,
-                pair.implementation.repository_id,
-            )
-            if existing is not None:
-                return existing
-            for row in connection.execute("SELECT * FROM specification_repository_bindings").fetchall():
-                recorded = self._from_row(row)
-                same_specification = (
-                    pair.specification.repository_id is not None and recorded.specification.repository_id is not None and pair.specification.repository_id == recorded.specification.repository_id
-                ) or pair.specification.canonical_name.casefold() == recorded.specification.canonical_name.casefold()
-                same_implementation = (
-                    pair.implementation.repository_id is not None and recorded.implementation.repository_id is not None and pair.implementation.repository_id == recorded.implementation.repository_id
-                ) or pair.implementation.canonical_name.casefold() == recorded.implementation.canonical_name.casefold()
-                if same_specification and not same_implementation:
-                    raise ValueError(f"specification repository {pair.specification.canonical_name!r} is already assigned " f"to implementation repository {recorded.implementation.canonical_name!r}")
-            connection.execute(
-                "INSERT INTO specification_repository_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (pair.implementation.canonical_name, issue_number, attempt_id, pair.implementation.repository_id, pair.implementation.target_branch, pair.specification.canonical_name, pair.specification.repository_id, pair.specification.target_branch, pair.configured_specification_repository),
-            )
+            return self.bind_in_transaction(connection, issue_number, attempt_id, pair)
+
+    def bind_in_transaction(self, connection: sqlite3.Connection, issue_number: int, attempt_id: str, pair: ResolvedSpecificationPair) -> ResolvedSpecificationPair:
+        """Participate in an ordered local work transaction using the same ownership check as admission."""
+        existing = self._read_connection(
+            connection,
+            pair.implementation.canonical_name,
+            issue_number,
+            pair.implementation.repository_id,
+        )
+        if existing is not None:
+            return existing
+        for row in connection.execute("SELECT * FROM specification_repository_bindings").fetchall():
+            recorded = self._from_row(row)
+            same_specification = (
+                pair.specification.repository_id is not None and recorded.specification.repository_id is not None and pair.specification.repository_id == recorded.specification.repository_id
+            ) or pair.specification.canonical_name.casefold() == recorded.specification.canonical_name.casefold()
+            same_implementation = (
+                pair.implementation.repository_id is not None and recorded.implementation.repository_id is not None and pair.implementation.repository_id == recorded.implementation.repository_id
+            ) or pair.implementation.canonical_name.casefold() == recorded.implementation.canonical_name.casefold()
+            if same_specification and not same_implementation:
+                raise ValueError(f"specification repository {pair.specification.canonical_name!r} is already assigned " f"to implementation repository {recorded.implementation.canonical_name!r}")
+        connection.execute(
+            "INSERT INTO specification_repository_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (pair.implementation.canonical_name, issue_number, attempt_id, pair.implementation.repository_id, pair.implementation.target_branch, pair.specification.canonical_name, pair.specification.repository_id, pair.specification.target_branch, pair.configured_specification_repository),
+        )
         return pair
 
     def read(

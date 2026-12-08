@@ -480,6 +480,18 @@ class WorkflowPrBindingRepository:
             )
         )
 
+    def implementation_history(self, issue: int) -> tuple[WorkflowPrBinding, ...]:
+        """Return published product roles for this work, including historical retired PRs."""
+        rows = self._read()["bindings"]
+        if not isinstance(rows, dict):
+            raise ValueError("Invalid workflow PR bindings")
+        return tuple(
+            sorted(
+                (binding for raw in rows.values() if (binding := self._binding(raw)).pr_number is not None and binding.purpose == WorkflowPrPurpose.IMPLEMENTATION.value and binding.members == (issue,)),
+                key=lambda role: (role.pr_number or 0, role.binding_id),
+            )
+        )
+
     def registered_product_prs(self) -> tuple[WorkflowPrBinding, ...]:
         """Include managed product PRs which closed while their controller was offline."""
         rows = self._read()["bindings"]

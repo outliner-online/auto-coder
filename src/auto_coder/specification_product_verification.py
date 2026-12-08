@@ -207,6 +207,15 @@ class ProductVerificationService:
             return None
         return VerificationOutcome(row["status"], row["reason"], tuple(RequirementEvidence(**item) for item in json.loads(row["evidence"])), verification_id)
 
+    def historical_no_change(self, verification_id: str, repository: str, issue: int, adoption: str, source: str) -> bool:
+        """Authenticate the old local job's evidence before resuming its missing ordered handoff."""
+        with closing(self._db()) as db:
+            row = db.execute("SELECT * FROM product_verifications WHERE id=? AND status='pass' AND subject='no_change'", (verification_id,)).fetchone()
+        if not row or (row["repo"].casefold(), row["issue"], row["adoption"]) != (repository.casefold(), issue, adoption):
+            return False
+        target = ProductRevision(**json.loads(row["target"]))
+        return (target.repository.casefold(), target.issue_number, target.sha, target.base_sha, target.pr_number) == (repository.casefold(), issue, source, source, None)
+
     @staticmethod
     def _gate_digest(evidence: list[object]) -> str:
         return hashlib.sha256(json.dumps(evidence, sort_keys=True, default=str).encode()).hexdigest()

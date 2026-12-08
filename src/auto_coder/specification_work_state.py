@@ -12,9 +12,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterator
 
+from .objective_evidence import submitted_native_issue_id
 from .specification_artifact import canonical_specification_path
 from .specification_candidate_state import CandidateIdentity, CandidateTicket
-from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, specification_pair_identity
+from .specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
 from .workflow_pr_binding import WorkflowPrBinding, WorkflowPrPurpose
 
 
@@ -125,6 +126,24 @@ class TerminalDecision:
 
 
 @dataclass(frozen=True)
+class WorkSuccessor:
+    request_id: str
+    pair: ResolvedSpecificationPair
+    prior: int
+    issue: int
+    prior_request: str
+    prior_native_id: int
+    native_id: int
+
+    def url(self, number: int) -> str:
+        return f"https://github.com/{self.pair.implementation.canonical_name}/issues/{number}"
+
+
+def _successor(row: sqlite3.Row) -> WorkSuccessor:
+    return WorkSuccessor(row["request"], _pair(row["pair_json"]), row["prior"], row["issue"], row["prior_request"], row["prior_native_id"], row["native_id"])
+
+
+@dataclass(frozen=True)
 class ProductMergeApproval:
     issue: int
     adoption: str
@@ -213,6 +232,14 @@ class WorkStateStore:
                     target TEXT, result_sha TEXT NOT NULL, reason TEXT NOT NULL,
                     PRIMARY KEY(repo, issue)
                 );
+                CREATE TABLE IF NOT EXISTS work_issue_identities (
+                    repo TEXT NOT NULL, issue INTEGER NOT NULL, native_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(repo,issue)
+                );
+                CREATE TABLE IF NOT EXISTS work_successors (
+                    request TEXT PRIMARY KEY, repo TEXT NOT NULL, prior INTEGER NOT NULL, issue INTEGER NOT NULL,
+                    prior_request TEXT NOT NULL, prior_native_id INTEGER NOT NULL, native_id INTEGER NOT NULL,
+                    pair_json TEXT NOT NULL, UNIQUE(repo,issue)
+                );
                 CREATE TABLE IF NOT EXISTS implementation_contract_attempts (
                     repo TEXT NOT NULL, issue INTEGER NOT NULL, attempt TEXT NOT NULL, incarnation TEXT NOT NULL,
                     adoption TEXT NOT NULL, PRIMARY KEY(repo, issue, attempt, incarnation)
@@ -253,6 +280,120 @@ class WorkStateStore:
         with self._transaction() as db:
             return tuple(_revision(row) for row in db.execute("SELECT * FROM adoptions WHERE repo=? AND issue=? ORDER BY seq", _key(repository, issue_number)))
 
+    def observe_issue_id(self, repository: str, issue_number: int, native_id: int) -> None:
+        """Pin the first verified native destination for later operator and projection replays."""
+        with self._transaction(write=True) as db:
+            key = _key(repository, issue_number)
+            if not db.execute("SELECT 1 FROM work WHERE repo=? AND issue=?", key).fetchone():
+                raise WorkConflict("Cannot pin a native Issue identity for absent work")
+            self._identify_issue(db, *key, native_id)
+
+    @staticmethod
+    def _native_issue_id(db: sqlite3.Connection, key: tuple[str, int]) -> int | None:
+        row = db.execute("SELECT native_id FROM work_issue_identities WHERE repo=? AND issue=?", key).fetchone()
+        return int(row["native_id"]) if row else None
+
+    def native_issue_id(self, repository: str, issue_number: int) -> int | None:
+        with self._transaction() as db:
+            return self._native_issue_id(db, _key(repository, issue_number))
+
+    @classmethod
+    def _known_issue_id(cls, db: sqlite3.Connection, key: tuple[str, int]) -> int | None:
+        known = {cls._native_issue_id(db, key)}
+        rows = db.execute("SELECT s.ticket FROM adoptions a JOIN specifications s ON s.id=a.adoption WHERE a.repo=? AND a.issue=? AND s.ticket IS NOT NULL", key)
+        for row in rows:
+            known.update(submitted_native_issue_id(source) for number, _, source in _ticket(row["ticket"]).identity.members if number == key[1])
+        known.discard(None)
+        if len(known) > 1:
+            raise WorkConflict("Historical submissions identify different native product Issues")
+        return next(iter(known), None)
+
+    def known_issue_id(self, repository: str, issue_number: int) -> int | None:
+        """Recover the native ID from submitted adoption evidence and any earlier operator or projection pin."""
+        with self._transaction() as db:
+            return self._known_issue_id(db, _key(repository, issue_number))
+
+    def ordered_pair(self, repository: str, issue_number: int) -> ResolvedSpecificationPair | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT pair_json FROM work WHERE repo=? AND issue=?", _key(repository, issue_number)).fetchone()
+            return _pair(row["pair_json"]) if row and row["pair_json"] else None
+
+    def predecessor_url(self, repository: str, issue_number: int) -> str | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM work_successors WHERE repo=? AND issue=?", _key(repository, issue_number)).fetchone()
+            if not row:
+                return None
+            edge = _successor(row)
+            return edge.url(edge.prior)
+
+    def successor_urls(self, repository: str, issue_number: int) -> tuple[str, ...]:
+        with self._transaction() as db:
+            edges = (_successor(row) for row in db.execute("SELECT * FROM work_successors WHERE repo=? AND prior=? ORDER BY issue", _key(repository, issue_number)))
+            return tuple(edge.url(edge.issue) for edge in edges)
+
+    def successor_request(self, request_id: str) -> WorkSuccessor | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM work_successors WHERE request=?", (request_id,)).fetchone()
+            return _successor(row) if row else None
+
+    @classmethod
+    def _identify_issue(cls, db: sqlite3.Connection, repo: str, issue: int, native_id: int) -> None:
+        if type(native_id) is not int or native_id <= 0:
+            raise WorkConflict("The native Issue ID is unavailable")
+        key = _key(repo, issue)
+        if cls._known_issue_id(db, key) not in (None, native_id):
+            raise WorkConflict("The native Issue identity conflicts with previously ordered work")
+        db.execute("INSERT OR IGNORE INTO work_issue_identities VALUES(?,?,?)", (*key, native_id))
+        row = db.execute("SELECT native_id FROM work_issue_identities WHERE repo=? AND issue=?", key).fetchone()
+        if not row or row["native_id"] != native_id:
+            raise WorkConflict("The native Issue identity conflicts with previously ordered work")
+
+    def register_successor(self, edge: WorkSuccessor, pairs: SpecificationPairStore) -> WorkSuccessor:
+        """Atomically pin the fresh Issue's pair, ordered generation and immutable prior-decision edge."""
+        repo = edge.pair.implementation.canonical_name
+        key = _key(repo, edge.issue)
+        if not edge.request_id.strip() or edge.prior == edge.issue or edge.prior_native_id == edge.native_id:
+            raise WorkConflict("The successor requires a distinct Issue and explicit request")
+        # Both authorities are local SQLite databases. Ordinary admission and an operator
+        # registering a successor must observe the same immutable repository assignment.
+        with self._transaction(write=True) as db:
+            db.execute("ATTACH DATABASE ? AS pair_authority", (str(pairs.path),))
+            existing = db.execute("SELECT * FROM work_successors WHERE request=?", (edge.request_id,)).fetchone()
+            if existing:
+                if _successor(existing) != edge:
+                    raise WorkConflict("The successor request already identifies different work")
+                return edge
+            if db.execute("SELECT 1 FROM terminal WHERE request=? UNION SELECT 1 FROM finalizations WHERE request=?", (edge.request_id, edge.request_id)).fetchone():
+                raise WorkConflict("The successor request already identifies a disposition")
+            prior = self._work(db, repo, edge.prior).terminal
+            if not prior or prior.request_id != edge.prior_request:
+                raise WorkConflict("The predecessor has no matching ordered terminal disposition")
+            if db.execute("SELECT 1 FROM work WHERE repo=? AND issue=?", key).fetchone() or db.execute("SELECT 1 FROM implementation_contract_prs WHERE repo=? AND issue=?", key).fetchone():
+                raise WorkConflict("The proposed successor already has independent work history")
+            pair_json = _encoded(asdict(edge.pair))
+            previous_pair = db.execute("SELECT pair_json FROM work WHERE repo=? AND issue=?", _key(repo, edge.prior)).fetchone()["pair_json"]
+            if previous_pair and previous_pair != pair_json:
+                raise WorkConflict("The predecessor's repository pair changed")
+            self._identify_issue(db, repo, edge.prior, edge.prior_native_id)
+            self._identify_issue(db, repo, edge.issue, edge.native_id)
+            if pairs.bind_in_transaction(db, edge.issue, edge.request_id, edge.pair) != edge.pair:
+                raise WorkConflict("The successor's immutable repository pair conflicts with the predecessor")
+            db.execute("INSERT INTO work(repo,issue,generation,pair_json) VALUES(?,?,1,?)", (*key, pair_json))
+            db.execute("INSERT INTO work_successors VALUES(?,?,?,?,?,?,?,?)", (edge.request_id, key[0], edge.prior, edge.issue, edge.prior_request, edge.prior_native_id, edge.native_id, pair_json))
+            return edge
+
+    def specification_publications(self, repository: str, issue_number: int) -> tuple[WorkflowPrBinding, ...]:
+        """Retain published proposals and amendments even when they never became an adoption."""
+        repo, issue = _key(repository, issue_number)
+        with self._transaction() as db:
+            rows = db.execute(
+                """SELECT binding_json FROM specifications WHERE lower(json_extract(binding_json,'$.implementation_repository'))=?
+                   AND json_extract(binding_json,'$.pr_number') IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM json_each(binding_json,'$.members') WHERE value=?) ORDER BY rowid""",
+                (repo, issue),
+            )
+            return tuple(_binding(row["binding_json"]) for row in rows)
+
     def pin_implementation_attempt(self, revision: AdoptedRevision, attempt: str, incarnation: str, *, require_existing: bool = False) -> None:
         """Bind an attributable controller attempt exactly once against the active adoption."""
         if not attempt.strip() or not incarnation.strip():
@@ -274,6 +415,10 @@ class WorkStateStore:
         with self._transaction() as db:
             row = db.execute("SELECT binding FROM implementation_contract_prs WHERE repo=? AND pr=?", _key(repository, pr_number)).fetchone()
             return row["binding"] if row else None
+
+    def retained_product_prs(self, repository: str, issue_number: int) -> tuple[int, ...]:
+        with self._transaction() as db:
+            return tuple(row["pr"] for row in db.execute("SELECT pr FROM implementation_contract_prs WHERE repo=? AND issue=? ORDER BY pr", _key(repository, issue_number)))
 
     def retained_implementation_work(self, repository: str, issue_number: int) -> bool:
         key = _key(repository, issue_number)
@@ -549,8 +694,8 @@ class WorkStateStore:
                 if (old.repository, old.issue_number, old.adoption_id, old.target) != (*key, adoption_id, target):
                     raise WorkConflict("Finalization request already identifies a different operation")
                 return old
-            if db.execute("SELECT 1 FROM terminal WHERE request=?", (request_id,)).fetchone():
-                raise WorkConflict("Request already identifies a terminal operation")
+            if db.execute("SELECT 1 FROM terminal WHERE request=? UNION SELECT 1 FROM work_successors WHERE request=?", (request_id, request_id)).fetchone():
+                raise WorkConflict("Request already identifies a terminal operation or successor")
             if target.kind == "no_change" and target.verification_id and db.execute("SELECT 1 FROM retired_verifications WHERE repo=? AND issue=? AND verification=?", (*key, target.verification_id)).fetchone():
                 raise WorkConflict("No-change verification was invalidated; fresh verification is required")
             work = self._work(db, *key)
@@ -631,7 +776,7 @@ class WorkStateStore:
             db.execute("UPDATE finalizations SET state='completed',reason='' WHERE request=?", (request_id,))
             return _terminal(db.execute("SELECT * FROM terminal WHERE repo=? AND issue=?", key).fetchone())
 
-    def cancel(self, repository: str, issue_number: int, request_id: str, reason: str) -> TerminalDecision:
+    def cancel(self, repository: str, issue_number: int, request_id: str, reason: str, *, pair: ResolvedSpecificationPair | None = None, native_id: int | None = None, expected_generation: int | None = None) -> TerminalDecision:
         key = _key(repository, issue_number)
         if not request_id.strip() or not reason.strip():
             raise WorkConflict("Cancellation requires an explicit attributable request and reason")
@@ -642,14 +787,23 @@ class WorkStateStore:
                 if (decision.repository, decision.issue_number, decision.kind, decision.reason) != (*key, "cancelled", reason):
                     raise WorkConflict("Prior decision has a different disposition or subject")
                 return decision
-            if db.execute("SELECT 1 FROM finalizations WHERE request=?", (request_id,)).fetchone():
-                raise WorkConflict("Request already identifies a finalization")
+            if db.execute("SELECT 1 FROM finalizations WHERE request=? UNION SELECT 1 FROM work_successors WHERE request=?", (request_id, request_id)).fetchone():
+                raise WorkConflict("Request already identifies a finalization or successor")
             work = self._work(db, *key)
             if work.hold:
                 raise WorkConflict("Reconcile or explicitly withdraw the outstanding specification registration before cancellation")
             if work.terminal or work.reservation:
                 raise WorkConflict("A terminal disposition or outstanding finalization prevents cancellation")
+            if expected_generation is not None and work.generation != expected_generation:
+                raise WorkConflict("The work changed during cancellation; reconcile again")
             db.execute("INSERT OR IGNORE INTO work(repo,issue) VALUES(?,?)", key)
+            if pair is not None:
+                if pair.implementation.canonical_name.casefold() != key[0] or native_id is None:
+                    raise WorkConflict("The cancellation requires the fixed pair and native Issue identity")
+                self._identify_issue(db, *key, native_id)
+                pair_json = _encoded(asdict(pair))
+                if db.execute("UPDATE work SET pair_json=? WHERE repo=? AND issue=? AND (pair_json IS NULL OR pair_json=?)", (pair_json, *key, pair_json)).rowcount != 1:
+                    raise WorkConflict("The cancellation points to a different ordered repository pair")
             db.execute("INSERT INTO terminal VALUES(?,?,'cancelled',?,?,NULL,'',?)", (*key, request_id, work.adopted.adoption_id if work.adopted else None, reason))
             db.execute("UPDATE work SET terminal=?,generation=generation+1 WHERE repo=? AND issue=?", (request_id, *key))
             return _terminal(db.execute("SELECT * FROM terminal WHERE repo=? AND issue=?", key).fetchone())

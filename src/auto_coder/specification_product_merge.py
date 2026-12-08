@@ -25,6 +25,7 @@ class ProductMergeOutcome:
     reason: str
     decision: TerminalDecision | None = None
     open_for_attempt: bool = False
+    closed_without_delivery: bool = False
 
     @property
     def permitted_to_finalize(self) -> bool:
@@ -247,11 +248,16 @@ class ProductMergePolicy:
                 return ProductMergeOutcome("pending", "The previous native attempt has no definitive non-delivery evidence")
             return ProductMergeOutcome("pending", "Product PR is open", open_for_attempt=True)
         if pr.get("state") != "closed" or pr.get("merged") is not True:
-            return ProductMergeOutcome("pending", "The native product PR has no confirmed integration")
+            closed_unsent = pr.get("state") == "closed" and pr.get("merged") is False and native_state not in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}
+            return ProductMergeOutcome("pending", "The native product PR has no confirmed integration", closed_without_delivery=closed_unsent)
         approval = self.work.merge_approval(binding.repository, binding.pr_number)
         if approval is None:
             return ProductMergeOutcome("pending", "An external merge has no retained complete open-PR approval")
         return self._external(binding, approval, full_sha(pr.get("merge_commit_sha")))
+
+    def reconcile_finalization(self, final: FinalReservation) -> FinalReservation | TerminalDecision:
+        """Resolve a previously ordered finalization before deciding a competing disposition."""
+        return self._recover_reservation(final)
 
     def reconcile(self, repository: str, pr_number: int) -> ProductMergeOutcome:
         """Read native facts and settle only locally attributable product deliveries."""

@@ -7,3 +7,5 @@ The controller publishes at most one cleanup PR for the terminal decision. The P
 The merge uses the exact reviewed deletion head, applicable checks and review findings in the planning repository. The controller verifies the native integration commit, its ancestry and the deletion before recording the result. A lost create or merge response is reconciled against the previous attempt. An independently removed file is recorded as already clean after verifying the deletion of the adopted file through the recorded branch history.
 
 The cleanup record preserves the terminal decision, adopted commit and path, cleanup PR, reviewed head and integration commit. An unavailable read or failed cleanup leaves product delivery or cancellation intact. A subsequent restoration of the historical file is reported as a discrepancy and retains the original receipt. The accepted specification remains readable at its commit after removal from the target branch.
+
+[Managed work settlement](managed-work-settlement.md) describes how the work Issue reports delivery, cancellation, cleanup and its final closure.
