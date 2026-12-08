@@ -7,12 +7,13 @@ import hashlib
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
+from .merge_operation_state import ConfirmationSource, EffectName, EffectReceipt, MergeOperationIdentity, MergeOperationStore, get_merge_operation_store
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
 from .specification_candidate_publication import _checkout_objects, _sha
 from .specification_candidate_state import CandidateTicket
 from .specification_candidates import SpecificationCandidateService
 from .specification_repository import specification_pair_identity
-from .specification_work_state import AdoptedRevision, SpecOperation, WorkStateStore
+from .specification_work_state import AdoptedRevision, SpecificationMergeAttempt, SpecOperation, WorkStateStore
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrPurpose
 
 if TYPE_CHECKING:
@@ -33,9 +34,10 @@ def _digest(text: str) -> str:
 
 
 class SpecificationAdoptionService:
-    def __init__(self, candidates: SpecificationCandidateService, store: WorkStateStore | None = None) -> None:
+    def __init__(self, candidates: SpecificationCandidateService, store: WorkStateStore | None = None, *, merge_operations: MergeOperationStore | None = None) -> None:
         self.candidates = candidates
         self.store = store or WorkStateStore()
+        self.merge_operations = merge_operations
 
     def _confirmed(self, operation: SpecOperation, ticket: CandidateTicket) -> WorkflowPrBinding:
         binding, pair, identity = operation.binding, operation.pair, ticket.identity
@@ -122,9 +124,12 @@ class SpecificationAdoptionService:
             if operation.state != "authorized" or ticket is None:
                 raise ValueError("Awaiting the confirmed specification publication and its authorized passing review")
             binding = self._confirmed(operation, ticket)
+            attempt = self.store.possible_spec_merge(binding_id)
+            if attempt is not None:
+                self._check_receipt(binding_id, ticket, attempt)
             result_sha = self._merged_commit(operation, ticket)
             checkout = self.candidates.specification_checkout
-            _checkout_objects(checkout, binding.repository, result_sha)
+            _checkout_objects(checkout, binding.repository, result_sha, github=self.candidates.planning)
             actual = {}
             for number in binding.members:
                 reference = SpecificationArtifactReference(binding.implementation_repository, binding.repository, number, result_sha, canonical_specification_path(number))
@@ -143,10 +148,31 @@ class SpecificationAdoptionService:
             history = self.candidates.state.history(binding_id)
             if history and history[-1].ticket.generation > ticket.generation:
                 raise ValueError("A later specification assessment superseded the captured passing review")
-            revisions = self.store.adopt(binding_id, ticket, result_sha)
+            if attempt is not None:
+                self._check_receipt(binding_id, ticket, attempt, result_sha)
+            revisions = self.store.adopt(binding_id, ticket, result_sha, merge_attempt=attempt)
             return self._release(AdoptionOutcome("adopted", binding_id, revisions=revisions))
         except Exception as exc:
             return self._pending(binding_id, str(exc) or type(exc).__name__, ticket)
+
+    def _check_receipt(self, binding_id: str, ticket: CandidateTicket, attempt: SpecificationMergeAttempt, result_sha: str | None = None) -> None:
+        identity = MergeOperationIdentity("https://api.github.com", attempt.repository, attempt.pr_number)
+        store = self.merge_operations or get_merge_operation_store()
+        args = (identity, EffectName.MERGE, attempt.generation, attempt.attempt_id)
+        record = store.get_attempt(*args)
+        if not record or record.attempt_scope != "specification:" + binding_id or record.expected_head_sha != attempt.head_sha or (attempt.repository, attempt.pr_number, attempt.head_sha) != (ticket.identity.repository, ticket.identity.pr_number, ticket.identity.head_sha):
+            raise ValueError("Native attempt evidence does not identify this specification and its reviewed head")
+        if record.outcome.removeprefix("stale_") in {"confirmed_unsent", "confirmed_rejected"}:
+            self.store.release_spec_merge(binding_id, attempt)
+            raise ValueError("The specification merge was definitively unsent or rejected")
+        if result_sha is None:
+            return
+        if record.receipt is None:
+            receipt = EffectReceipt(ConfirmationSource.STATE_OBSERVATION, target_head_sha=attempt.head_sha, merge_commit_sha=result_sha)
+            store.record_confirmed_complete(identity, EffectName.MERGE, attempt.attempt_id, attempt.generation, receipt)
+            record = store.get_attempt(*args)
+        if not record or record.outcome.removeprefix("stale_") != "confirmed_complete" or not record.receipt or (record.receipt.target_head_sha, record.receipt.merge_commit_sha) != (attempt.head_sha, result_sha):
+            raise ValueError("Native specification merge receipt disagrees with the observed integration")
 
     def withdraw(self, binding_id: str, reason: str, *, rejected: bool = False) -> AdoptionOutcome:
         """Apply the controller's explicit disposition, including an unpublished creation intent."""

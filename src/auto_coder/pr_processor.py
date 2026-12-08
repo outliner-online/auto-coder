@@ -13527,10 +13527,17 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     re-merge/re-approval. Historical Jules sessions are intentionally left
     untouched: a merged PR is not authority to mutate or replace them.
     """
+    from .specification_product_merge import product_merge_policy
+
+    result = product_merge_policy(github_client).reconcile(repo_name, pr_number)
+    if not result.permitted_to_finalize:
+        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"method": method, "reason": result.reason})
+        return False
     get_trace_logger().log("Merging", f"Successfully merged PR #{pr_number}", item_type="pr", item_number=pr_number, details={"method": method})
     log_action(f"Successfully merged PR #{pr_number} (method: {method})")
     _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
-    _close_linked_issues(repo_name, pr_number, github_client)
+    if result.status == "unmanaged":
+        _close_linked_issues(repo_name, pr_number, github_client)
     return True
 
 
@@ -13543,10 +13550,15 @@ def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> Non
 
     store = get_merge_operation_store()
     identity = MergeOperationIdentity("https://api.github.com", repo_name, pr_number)
-    operational_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}) if isinstance(client, SharedGitHubClient) else get_ghapi_client(client.token)
+    from .specification_product_merge import product_merge_policy
+
     current = store.get(identity)
     if current is None:
         return
+    result = product_merge_policy(client, operations=store).reconcile(repo_name, pr_number)
+    if result.status != "unmanaged":
+        return
+    operational_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}) if isinstance(client, SharedGitHubClient) else get_ghapi_client(client.token)
     if current.effect(EffectName.APPROVAL).state is EffectState.DELIVERY_UNKNOWN:
         credential = resolve_reviewer_mutation_credential(repo_name)
         reconcile_approval(
@@ -13592,12 +13604,21 @@ def _merge_pr(
     """
     from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, observe_required_approval, reconcile_approval, reconcile_merge
     from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
+    from .specification_product_merge import product_merge_policy
+    from .specification_work_state import WorkConflict
 
     try:
         from auto_coder.util.gh_cache import GitHubClient as SharedGitHubClient
         from auto_coder.util.gh_cache import get_ghapi_client
 
         client = github_client or GitHubClient.get_instance()
+        store = get_merge_operation_store()
+        policy = product_merge_policy(client, config=config, operations=store)
+        retained = policy.reconcile(repo_name, pr_number)
+        if retained.status == "delivered":
+            return _finalize_merge_success(repo_name, pr_number, config.MERGE_METHOD, client)
+        if retained.status != "unmanaged" and not retained.open_for_attempt:
+            raise WorkConflict(retained.reason)
         guard = _pr_automation_decision(client, repo_name, pr_number)
         if not guard.allowed:
             if route_disposition is not None:
@@ -13632,7 +13653,6 @@ def _merge_pr(
             # must never enter this path or fall back after provider failure.
             api = get_ghapi_client(token)
         owner, repo = repo_name.split("/")
-        store = get_merge_operation_store()
         identity = MergeOperationIdentity("https://api.github.com", repo_name, pr_number)
 
         try:
@@ -13703,6 +13723,10 @@ def _merge_pr(
             logger.warning(f"Controller and reviewer roles use the same GitHub App for PR #{pr_number}; refusing merge")
             return False
 
+        # Keep qualified evidence of an open, reviewed product PR even if another
+        # actor integrates it before our native request. It grants no send on its own.
+        attempt_scope = policy.capture_approval(repo_name, pr_number, head_sha)
+
         def _authorize_new_merge_effect() -> None:
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
@@ -13745,24 +13769,9 @@ def _merge_pr(
                 return reconcile_fn(store, mutation_token, identity, observation_api=api)
             _authorize_new_merge_effect()
             if effect_name is EffectName.MERGE and isinstance(client, SharedGitHubClient) and getattr(client, "_auth_provider", None) is not None:
-                # The REST merge mutation requires Contents write; PR reads
-                # and the separate Reviewer approval keep their own scopes.
-                controller_credential = client._credential_for(repo_name, {"contents": "write"})
-                mutation_token = controller_credential.token
-                if controller_credential.mode == "app":
-                    controller = client.get_authenticated_controller_identity(repo_name)
-                    if controller_credential.app_id is None or controller_credential.installation_id is None or controller.app_id != controller_credential.app_id:
-                        raise RuntimeError("Controller App mutation identity is unavailable")
-                    sender_binding = EffectSenderBinding(
-                        "controller",
-                        controller_credential.api_origin,
-                        repo_name,
-                        controller_credential.app_id,
-                        controller_credential.installation_id,
-                        controller.login,
-                    )
-                elif controller_credential.mode != "personal":
-                    raise RuntimeError("Controller mutation credential mode is unavailable")
+                from .merge_operation_adapter import controller_merge_sender
+
+                mutation_token, sender_binding = controller_merge_sender(client, repo_name)
             correlation = {}
             if expected_operation is not None:
                 correlation = {
@@ -13771,6 +13780,8 @@ def _merge_pr(
                 }
                 if effect_name is EffectName.MERGE:
                     correlation["require_approval_complete"] = require_approval_complete
+                    correlation["attempt_scope"] = attempt_scope
+                    correlation["attempt_authorizer"] = lambda operation_id, generation, attempt_id: policy.authorize(operation_id, generation, attempt_id, expected_operation.expected_head_sha)
             return attempt_fn(
                 store,
                 mutation_token,
@@ -13847,6 +13858,10 @@ def _merge_pr(
                 expected_operation=operation,
                 require_approval_complete=needs_approval,
             )
+            if merge_result.kind is AdapterOutcomeKind.DEFINITIVE_REJECTION:
+                # Only a correlated rejection can release a claimed attempt for
+                # an allowed alternate method. Every new attempt rechecks authority.
+                policy.reconcile(repo_name, pr_number)
             if merge_result.kind in (AdapterOutcomeKind.CONFIRMED_COMPLETE, AdapterOutcomeKind.ALREADY_SATISFIED) and not _confirms_invocation_effect(merge_result, EffectName.MERGE):
                 return AdapterResult(
                     AdapterOutcomeKind.SUPERSEDED,
@@ -13896,6 +13911,12 @@ def _merge_pr(
             route_disposition,
         )
 
+    except WorkConflict as exc:
+        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"reason": str(exc)})
+        if route_disposition is not None:
+            route_disposition.outcome = PRProcessingOutcome.DEFERRED
+            route_disposition.reason = str(exc)
+        return False
     except PRAutomationRefused as exc:
         guard = exc.decision
         _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.BLOCKED if guard.blocked else Outcome.DEFERRED, {"reason": guard.reason})

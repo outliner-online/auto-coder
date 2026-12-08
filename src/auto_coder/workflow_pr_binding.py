@@ -480,12 +480,22 @@ class WorkflowPrBindingRepository:
             )
         )
 
+    def registered_product_prs(self) -> tuple[WorkflowPrBinding, ...]:
+        """Include managed product PRs which closed while their controller was offline."""
+        rows = self._read()["bindings"]
+        if not isinstance(rows, dict):
+            raise ValueError("Invalid workflow PR bindings")
+        return tuple(b for raw in rows.values() if (b := self._binding(raw)).state == "confirmed" and b.pr_number is not None and b.purpose == WorkflowPrPurpose.IMPLEMENTATION.value)
+
     def pending_implementation_bindings(self) -> tuple[WorkflowPrBinding, ...]:
+        return tuple(b for b in self.pending_publication_bindings() if b.purpose == WorkflowPrPurpose.IMPLEMENTATION.value)
+
+    def pending_publication_bindings(self) -> tuple[WorkflowPrBinding, ...]:
         """Return prepublication roles which may already have a native PR after a crash."""
         raw = self._read()["bindings"]
         if not isinstance(raw, dict):
             raise ValueError("invalid workflow PR bindings")
-        return tuple(b for row in raw.values() if (b := self._binding(row)).state == "reserved" and b.purpose == WorkflowPrPurpose.IMPLEMENTATION.value)
+        return tuple(b for row in raw.values() if (b := self._binding(row)).state == "reserved")
 
     def get_active(
         self,

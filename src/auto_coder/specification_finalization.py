@@ -23,6 +23,8 @@ class ProductVerification:
     adoption_id: str
     specification: SpecificationArtifactReference
     target: FinalTarget
+    base_sha: str = ""
+    gates: str = ""
 
 
 class ProductVerificationAuthority(Protocol):
@@ -135,6 +137,8 @@ class ProductFinalizationService:
         if target.kind == "pr":
             binding = self._product_binding(proof.issue_number, target, adopted)
             pr = self._product_pr(binding, target, adopted)
+            if proof.base_sha and pr.get("base", {}).get("sha") != proof.base_sha:
+                raise WorkConflict("The reviewed product base changed during finalization")
             if pr.get("state") != "open" or pr.get("merged") is not False:
                 raise WorkConflict("The product PR is not confirmed open and unmerged")
         elif target.kind == "no_change":

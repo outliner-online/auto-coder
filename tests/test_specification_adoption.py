@@ -180,14 +180,7 @@ async def test_unpublished_group_can_be_rejected_and_stale_evidence_cannot_resur
         assert active.binding == replacement
 
 
-async def test_group_amendment_replaces_history_without_reviving_an_old_adoption(tmp_path, monkeypatch):
-    env = GroupScenario(tmp_path)
-    binding, ticket = await env.reviewed()
-    assert (await env.adoption.authorize(env.engine, ticket)).status == "authorized"
-    first_sha = env.merge(binding)
-    original = env.adoption.reconcile(binding.binding_id)
-    assert original.status == "adopted"
-
+def switch_to_amendment(env, monkeypatch, first_sha):
     # The controlled S adapter now serves a different PR and review collection.
     env.planning.pr = None
     env.planning.reviewer.history.clear()
@@ -210,6 +203,17 @@ async def test_group_amendment_replaces_history_without_reviving_an_old_adoption
     env.restart()
     env.adoption = env.reopen()
     env.base = first_sha
+
+
+async def test_group_amendment_replaces_history_without_reviving_an_old_adoption(tmp_path, monkeypatch):
+    env = GroupScenario(tmp_path)
+    binding, ticket = await env.reviewed()
+    assert (await env.adoption.authorize(env.engine, ticket)).status == "authorized"
+    first_sha = env.merge(binding)
+    original = env.adoption.reconcile(binding.binding_id)
+    assert original.status == "adopted"
+
+    switch_to_amendment(env, monkeypatch, first_sha)
     amended = {n: text + "\nUse the revised implementation instructions.\n" for n, text in DOCS.items()}
     replacement, review = await env.reviewed("formal-amendment", amended)
     assert replacement.binding_id != binding.binding_id and review.identity.pr_number == 62

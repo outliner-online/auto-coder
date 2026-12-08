@@ -6,7 +6,7 @@ import base64
 import hashlib
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 from .ci_observation import CIConclusion, WorkflowObservation
@@ -152,7 +152,7 @@ def check_product_diff(github: GitHubClient, contract: ManagedImplementationCont
             raise ProductShapeError(f"Product PR embeds the temporary specification in {path}")
 
 
-def check_product_ci(github: GitHubClient, target: ProductRevision) -> None:
+def check_product_ci(github: GitHubClient, target: ProductRevision, *, evidence: list[object] | None = None) -> None:
     """Require ordinary exact-revision CI plus all effective native branch requirements."""
     repo, sha = target.repository, target.sha
     api = github.api_for(repo, required_permissions={"actions": "read", "checks": "read"}, extra_headers={"Cache-Control": "no-cache"})
@@ -170,17 +170,21 @@ def check_product_ci(github: GitHubClient, target: ProductRevision) -> None:
         if fact.conclusion not in {CIConclusion.SUCCESS, CIConclusion.NEUTRAL, CIConclusion.SKIPPED}:
             raise ValueError(f"An applicable product CI run is {fact.conclusion.value} at {sha}")
     runs = github.get_check_runs_for_ref_strict(repo, sha)
-    pending = pending_required_checks(github, repo, target.branch, sha, runs, target.pr_number)
+    if evidence is not None:
+        evidence.extend(asdict(fact) for fact in facts)
+        evidence.extend(runs)
+    pending = pending_required_checks(github, repo, target.branch, sha, runs, target.pr_number, evidence=evidence)
     if pending:
         raise ValueError("Product branch requirements are pending: " + ", ".join(pending))
 
 
-def check_product_pr_gates(github: GitHubClient, target: ProductRevision, pr: Mapping) -> None:
+def check_product_pr_gates(github: GitHubClient, target: ProductRevision, pr: Mapping, *, evidence: list[object] | None = None) -> None:
     from .pr_processor import _two_tier_gate_inputs
 
     assert target.pr_number is not None
     number = target.pr_number
-    if any(thread.comments_truncated or not thread.is_resolved for thread in github.get_pr_review_threads_strict(target.repository, number)):
+    threads = github.get_pr_review_threads_strict(target.repository, number)
+    if any(thread.comments_truncated or not thread.is_resolved for thread in threads):
         raise ValueError("An unresolved or incompletely observed review thread remains")
     reviews = github.get_pr_reviews_strict(target.repository, number, require_complete=True)
     latest: dict[str, str] = {}
@@ -196,3 +200,11 @@ def check_product_pr_gates(github: GitHubClient, target: ProductRevision, pr: Ma
     gate = _two_tier_gate_inputs(github, target.repository, dict(pr))
     if gate and (gate.head_sha != target.sha or gate.base_sha != target.base_sha or not gate.gate.authorize_merge(number, current_head_sha=target.sha, current_base_sha=target.base_sha, current_contract=gate.contract, current_policy=gate.policy)):
         raise ValueError("The configured strong reviewer has no current completion for this product revision")
+    if evidence is not None:
+        evidence.extend(asdict(thread) for thread in threads)
+        evidence.extend(reviews)
+        if gate:
+            completion = gate.gate.reusable_completion(number, current_head_sha=target.sha, current_base_sha=target.base_sha, current_contract=gate.contract, current_policy=gate.policy)
+            if not completion:
+                raise ValueError("The exact strong-review completion changed")
+            evidence.append(asdict(completion))

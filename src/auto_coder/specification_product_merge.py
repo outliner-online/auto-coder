@@ -1,0 +1,270 @@
+"""Authorize immediate managed product merges and reconcile independently observed integration."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal
+
+from .automation_config import AutomationConfig
+from .issue_context import merge_closing_issue_references
+from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
+from .security_utils import redact_string
+from .specification_finalization import ProductFinalizationService
+from .specification_product_evidence import ProductRevision, full_sha, product_pr
+from .specification_product_verification import ProductVerificationService, product_verifier
+from .specification_work_state import FinalReservation, ProductMergeApproval, TerminalDecision, WorkConflict
+from .util.gh_cache import GitHubClient
+from .workflow_pr_binding import WorkflowPrBinding
+
+
+@dataclass(frozen=True)
+class ProductMergeOutcome:
+    status: Literal["unmanaged", "delivered", "pending", "conflict"]
+    reason: str
+    decision: TerminalDecision | None = None
+    open_for_attempt: bool = False
+
+    @property
+    def permitted_to_finalize(self) -> bool:
+        return self.status in {"unmanaged", "delivered"}
+
+
+class ProductMergePolicy:
+    def __init__(self, verification: ProductVerificationService, operations: MergeOperationStore | None = None) -> None:
+        self.verification = verification
+        self.github = verification.github
+        self.contracts = verification.contracts
+        self.work = self.contracts.work
+        self._operations = operations
+
+    def _finalizer(self) -> ProductFinalizationService:
+        return ProductFinalizationService(self.work, self.github, self.verification, self._operations, ledger_for=self.contracts.ledger_for)
+
+    def _routes(self, binding: WorkflowPrBinding, expected_head: str, *, observed_base: str | None = None) -> None:
+        assert binding.pr_number is not None
+        routes = self.github.get_pr_merge_routes_strict(binding.repository, binding.pr_number)
+        if (routes.repository.casefold(), routes.pr_number, routes.head_sha) != (binding.repository.casefold(), binding.pr_number, expected_head):
+            raise WorkConflict("Native merge routes differ from the registered product PR and head")
+        if routes.auto_merge or routes.queued:
+            raise WorkConflict("An independently armed deferred merge route prevents immediate work authorization")
+        pr = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
+        base, head = pr.get("base", {}), pr.get("head", {})
+        count = pr.get("commits")
+        if (
+            (pr.get("number"), head.get("sha"), base.get("repo", {}).get("full_name"), base.get("ref")) != (binding.pr_number, expected_head, binding.repository, binding.target_branch)
+            or type(count) is not int
+            or count < 1
+            or not isinstance(pr.get("title"), str)
+            or not isinstance(pr.get("body"), str)
+        ):
+            raise WorkConflict("Incomplete product PR metadata for native Issue-closing effects")
+        if observed_base is not None and (base.get("sha") != observed_base or pr.get("state") != "open" or pr.get("merged") is not False):
+            raise WorkConflict("The native product head or base changed during merge authorization")
+        messages = self.github.get_pr_commit_messages_strict(binding.repository, binding.pr_number, expected_head, count)
+        closing = {(repo.casefold(), number) for repo, number in routes.closing_issues}
+        for text in (pr["title"], pr["body"], *messages):
+            closing.update(merge_closing_issue_references(text, binding.repository))
+        if closing - {(binding.repository.casefold(), binding.members[0])}:
+            raise WorkConflict("The native product PR would close an Issue outside its registered work")
+
+    def _approval(self, binding: WorkflowPrBinding, expected_head: str) -> ProductMergeApproval:
+        assert binding.pr_number is not None
+        repo, issue = binding.repository, binding.members[0]
+        state = self.work.work(repo, issue)
+        if not state.adopted or state.hold or state.reservation or state.terminal:
+            raise WorkConflict("Product work is not available for a new merge approval")
+        contract = self.contracts.resolve_pr(repo, binding.pr_number, require_managed=True)
+        if not contract or contract.binding != binding or contract.adoption != state.adopted:
+            raise WorkConflict("The product binding or adopted specification changed")
+        target, _ = product_pr(self.github, contract, binding.pr_number)
+        if target.sha != expected_head:
+            raise WorkConflict("The current product head differs from the requested merge")
+        verification_id = self.verification.ordinary_verification_id(contract, binding.pr_number, target.sha, target.base_sha)
+        proof = self.verification.current_pass(verification_id) if verification_id else None
+        if not proof or proof.base_sha != target.base_sha or not proof.gates or proof.target.sha != expected_head or proof.target.binding_id != binding.binding_id or not ProductFinalizationService._agrees(proof, state.adopted, verification_id or ""):
+            raise WorkConflict("No complete current product approval matches the reviewed specification, head and base")
+        self._routes(binding, expected_head, observed_base=target.base_sha)
+        approval = ProductMergeApproval(issue, state.adopted.adoption_id, state.generation, proof.target, target.base_sha, proof.gates)
+        self.work.retain_merge_approval(approval)
+        return approval
+
+    def capture_approval(self, repository: str, pr_number: int, expected_head: str) -> str:
+        """Remember the complete approved pair while the native implementation PR is open."""
+        try:
+            binding = self.contracts.product_role(repository, pr_number)
+            if binding is None:
+                return ""
+            self._approval(binding, expected_head)
+            return f"implementation:{binding.binding_id}"
+        except WorkConflict:
+            raise
+        except Exception as exc:
+            raise WorkConflict(redact_string(f"Cannot capture current product approval: {exc}")) from exc
+
+    @staticmethod
+    def _request(identity: MergeOperationIdentity, generation: int, attempt_id: str) -> str:
+        return "product-merge:" + json.dumps([identity.api_origin, identity.repository, identity.pr_number, generation, attempt_id], separators=(",", ":"))
+
+    def authorize(self, identity: MergeOperationIdentity, generation: int, attempt_id: str, expected_head: str) -> None:
+        """Last pre-wire authorization, shared by original, fallback and resumed sends."""
+        binding = self.contracts.product_role(identity.repository, identity.pr_number)
+        operations = self._finalizer().operations
+        attempt = operations.get_attempt(identity, EffectName.MERGE, generation, attempt_id)
+        expected_scope = f"implementation:{binding.binding_id}" if binding else ""
+        if not attempt or attempt.attempt_scope != expected_scope:
+            raise WorkConflict("The native attempt and the currently registered merge role differ")
+        if binding is None:
+            return
+        state = self.work.work(binding.repository, binding.members[0])
+        if state.reservation:
+            self._reconcile(binding)
+        approval = self._approval(binding, expected_head)
+        finalizer = self._finalizer()
+        request = self._request(identity, generation, attempt_id)
+        final = finalizer.reserve(request, approval.target.verification_id)
+        try:
+            if final.target != approval.target:
+                raise WorkConflict("The reserved product does not match the requested native attempt")
+            # Recheck the native closure and deferred-route evidence under the work reservation.
+            self._routes(binding, expected_head, observed_base=approval.base_sha)
+            finalizer.claim_merge(request, final.token, identity, generation, attempt_id)
+        except Exception:
+            if finalizer.work.final(request) == final and final.state == "reserved":
+                finalizer.release_unsent(request, final.token, "Pre-send product authorization was refused")
+            raise
+
+    def _recover_before_claim(self, binding: WorkflowPrBinding) -> EffectState | None:
+        """Fence a scoped interrupted sender only if it provably never claimed the native effect."""
+        assert binding.pr_number is not None
+        identity = MergeOperationIdentity("https://api.github.com", binding.repository, binding.pr_number)
+        operations = self._finalizer().operations
+        operation = operations.get(identity)
+        if not operation:
+            return None
+        effect = operation.effect(EffectName.MERGE)
+        if effect.state is not EffectState.DELIVERY_UNKNOWN or effect.generation != operation.generation or not effect.attempt_id:
+            return effect.state
+        record = operations.get_attempt(identity, EffectName.MERGE, effect.generation, effect.attempt_id)
+        if not record or record.attempt_scope != f"implementation:{binding.binding_id}" or record.outcome not in {"reserved", "reopen_delivery_unknown"} or record.expected_head_sha != operation.expected_head_sha:
+            return effect.state
+        request = self._request(identity, effect.generation, effect.attempt_id)
+        if not self.work.fence_unsent_product_attempt(request, binding, record.expected_head_sha):
+            return effect.state
+        if operations.record_confirmed_unsent(identity, EffectName.MERGE, effect.attempt_id, effect.generation, detail="Interrupted before the ordered work claim"):
+            return EffectState.CONFIRMED_UNSENT
+        return effect.state
+
+    def _recover_reservation(self, final: FinalReservation) -> FinalReservation | TerminalDecision:
+        service = self._finalizer()
+        if final.state == "reserved" and final.request_id.startswith("product-merge:"):
+            origin, repo, pr, generation, attempt_id = json.loads(final.request_id.removeprefix("product-merge:"))
+            record = service.operations.get_attempt(MergeOperationIdentity(origin, repo, pr), EffectName.MERGE, generation, attempt_id)
+            # A wire send requires the atomic reserved -> possible transition first.
+            # A stopped native sender cannot subsequently claim this reservation.
+            if record and record.outcome != "reserved":
+                return service.release_unsent(final.request_id, final.token, "Native attempt stopped before the work's pre-send claim")
+        return service.reconcile(final.request_id, final.token)
+
+    def _delivered(self, decision: TerminalDecision, binding: WorkflowPrBinding) -> ProductMergeOutcome:
+        target = decision.target
+        if decision.kind == "delivered" and target and (target.kind, target.binding_id, target.pr_number, target.repository) == ("pr", binding.binding_id, binding.pr_number, binding.repository):
+            return ProductMergeOutcome("delivered", decision.reason or "Confirmed attributable product integration", decision)
+        return ProductMergeOutcome("conflict", "A different terminal decision already owns this work", decision)
+
+    def _external(self, binding: WorkflowPrBinding, approval: ProductMergeApproval, result: str) -> ProductMergeOutcome:
+        target = approval.target
+        assert binding.pr_number is not None
+        state = self.work.work(binding.repository, binding.members[0])
+        if not state.adopted or state.generation != approval.generation or state.adopted.adoption_id != approval.adoption or state.hold or state.reservation or state.terminal:
+            raise WorkConflict("Work changed after the last complete open-PR approval")
+        service = self._finalizer()
+        service._product_binding(approval.issue, target, state.adopted)
+        native = service._product_pr(binding, target, state.adopted)
+        if native.get("merged") is not True or native.get("state") != "closed" or native.get("merge_commit_sha") != result:
+            raise WorkConflict("The native product integration changed during reconciliation")
+        merged_at = datetime.fromisoformat(str(native["merged_at"]).replace("Z", "+00:00"))
+        updated_at = datetime.fromisoformat(str(native["updated_at"]).replace("Z", "+00:00"))
+        if updated_at > merged_at:
+            return ProductMergeOutcome("pending", "Later PR activity prevents dating the external merge evidence")
+        self._routes(binding, target.sha)
+        owner, name = binding.repository.split("/")
+        api = self.github.api_for(binding.repository, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+        commit = api.git.get_commit(owner, name, result)
+        if commit.get("sha") != result:
+            raise WorkConflict("The native result does not identify the observed integration commit")
+        parents = [full_sha(parent["sha"]) for parent in commit["parents"]]
+        if parents not in ([approval.base_sha], [approval.base_sha, target.sha]):
+            return ProductMergeOutcome("conflict", "The external result cannot be attributed to the reviewed product base and head")
+        if len(parents) == 1:
+            comparison = api.repos.compare_commits(owner, name, f"{approval.base_sha}...{target.sha}")
+            if comparison.get("merge_base_commit", {}).get("sha") != approval.base_sha:
+                return ProductMergeOutcome("pending", "A divergent squash needs independent integration-tree evidence")
+            head_commit = api.git.get_commit(owner, name, target.sha)
+            if head_commit.get("sha") != target.sha or full_sha(head_commit["tree"]["sha"]) != full_sha(commit["tree"]["sha"]):
+                return ProductMergeOutcome("conflict", "The externally integrated product tree differs from the approved head")
+        tip = service._target_commit(target, state.adopted)
+        if tip != result:
+            comparison = api.repos.compare_commits(owner, name, f"{result}...{tip}")
+            if comparison.get("status") != "ahead" or comparison.get("merge_base_commit", {}).get("sha") != result:
+                return ProductMergeOutcome("conflict", "The external result is outside the recorded product target")
+        contract = self.contracts.resolve_pr(binding.repository, binding.pr_number, require_managed=True)
+        if not contract or contract.binding != binding:
+            raise WorkConflict("The external integration lost its confirmed role")
+        revision = ProductRevision(target.repository, approval.issue, target.branch, target.sha, approval.base_sha, binding.pr_number, target.binding_id)
+        # GitHub's current base.sha can move after merge. Its proven parent above
+        # supplies the historical base used for the independent review evidence.
+        historical = {**native, "base": {**native["base"], "sha": approval.base_sha}}
+        if self.verification.retained_pr_gates(target.verification_id, contract, revision, historical) != approval.gates:
+            return ProductMergeOutcome("conflict", "The verification or native review and check evidence differs from the approved integration")
+        return self._delivered(self.work.complete_external_merge(approval, result), binding)
+
+    def _reconcile(self, binding: WorkflowPrBinding) -> ProductMergeOutcome:
+        assert binding.pr_number is not None
+        state = self.work.work(binding.repository, binding.members[0])
+        if state.terminal:
+            return self._delivered(state.terminal, binding)
+        native_state = self._recover_before_claim(binding)
+        if native_state is EffectState.CONFIRMED_UNSENT:
+            state = self.work.work(binding.repository, binding.members[0])
+        if state.reservation:
+            final = self.work.final(state.reservation)
+            if not final or final.target.kind != "pr" or final.target.binding_id != binding.binding_id:
+                return ProductMergeOutcome("pending", "A different work finalization still owns the decision")
+            recovered = self._recover_reservation(final)
+            if isinstance(recovered, TerminalDecision):
+                return self._delivered(recovered, binding)
+            if recovered.state != "released":
+                return ProductMergeOutcome("pending", recovered.reason or "Awaiting attributable native delivery")
+        if state.hold:
+            return ProductMergeOutcome("pending", "A formal specification change holds this work")
+        pr = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
+        if pr.get("number") != binding.pr_number or pr.get("base", {}).get("repo", {}).get("full_name") != binding.repository:
+            raise WorkConflict("Native product PR identity differs from the registered work")
+        if pr.get("state") == "open" and pr.get("merged") is False:
+            if native_state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}:
+                return ProductMergeOutcome("pending", "The previous native attempt has no definitive non-delivery evidence")
+            return ProductMergeOutcome("pending", "Product PR is open", open_for_attempt=True)
+        if pr.get("state") != "closed" or pr.get("merged") is not True:
+            return ProductMergeOutcome("pending", "The native product PR has no confirmed integration")
+        approval = self.work.merge_approval(binding.repository, binding.pr_number)
+        if approval is None:
+            return ProductMergeOutcome("pending", "An external merge has no retained complete open-PR approval")
+        return self._external(binding, approval, full_sha(pr.get("merge_commit_sha")))
+
+    def reconcile(self, repository: str, pr_number: int) -> ProductMergeOutcome:
+        """Read native facts and settle only locally attributable product deliveries."""
+        try:
+            binding = self.contracts.product_role(repository, pr_number)
+            if binding is None:
+                return ProductMergeOutcome("unmanaged", "No product workflow binding")
+            return self._reconcile(binding)
+        except WorkConflict as exc:
+            return ProductMergeOutcome("conflict", str(exc))
+        except Exception as exc:
+            return ProductMergeOutcome("pending", redact_string(f"Product merge evidence is unavailable ({type(exc).__name__}): {exc}"))
+
+
+def product_merge_policy(github: GitHubClient, config: AutomationConfig | None = None, operations: MergeOperationStore | None = None) -> ProductMergePolicy:
+    return ProductMergePolicy(product_verifier(github, config=config), operations)

@@ -251,6 +251,7 @@ class EffectAttemptRecord:
     receipt: EffectReceipt | None
     outcome: str
     expected_head_sha: str = ""
+    attempt_scope: str = ""
 
 
 class MergeOperationPersistenceError(RuntimeError):
@@ -304,8 +305,10 @@ class MergeOperationStore:
                 op_key TEXT NOT NULL, effect_name TEXT NOT NULL, generation INTEGER NOT NULL,
                 attempt_id TEXT NOT NULL, sender_binding_json TEXT NOT NULL,
                 receipt_json TEXT NOT NULL, outcome TEXT NOT NULL, updated_at REAL NOT NULL,
-                expected_head_sha TEXT NOT NULL DEFAULT '',
+                expected_head_sha TEXT NOT NULL DEFAULT '', attempt_scope TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (op_key, effect_name, generation, attempt_id))""")
+            if attempt_columns and "attempt_scope" not in attempt_columns:
+                connection.execute("ALTER TABLE merge_operation_effect_attempts ADD COLUMN attempt_scope TEXT NOT NULL DEFAULT ''")
             if attempt_columns and "expected_head_sha" not in attempt_columns:
                 connection.execute("ALTER TABLE merge_operation_effect_attempts ADD COLUMN expected_head_sha TEXT NOT NULL DEFAULT ''")
             if "expected_head_sha" not in attempt_columns:
@@ -438,8 +441,8 @@ class MergeOperationStore:
     ) -> None:
         connection.execute(
             "INSERT INTO merge_operation_effect_attempts "
-            "(op_key,effect_name,generation,attempt_id,sender_binding_json,receipt_json,outcome,updated_at,expected_head_sha) "
-            "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(op_key,effect_name,generation,attempt_id) DO UPDATE SET "
+            "(op_key,effect_name,generation,attempt_id,sender_binding_json,receipt_json,outcome,updated_at,expected_head_sha,attempt_scope) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(op_key,effect_name,generation,attempt_id) DO UPDATE SET "
             "receipt_json=CASE WHEN merge_operation_effect_attempts.receipt_json='' THEN excluded.receipt_json ELSE merge_operation_effect_attempts.receipt_json END, "
             "outcome=CASE WHEN merge_operation_effect_attempts.receipt_json='' THEN excluded.outcome ELSE merge_operation_effect_attempts.outcome END, "
             "updated_at=excluded.updated_at",
@@ -453,6 +456,7 @@ class MergeOperationStore:
                 effect.outcome,
                 now,
                 effect.expected_head_sha,
+                effect.attempt_scope,
             ),
         )
 
@@ -510,12 +514,12 @@ class MergeOperationStore:
         attempt_id: str,
     ) -> EffectAttemptRecord | None:
         row = connection.execute(
-            "SELECT sender_binding_json, receipt_json, outcome, expected_head_sha FROM merge_operation_effect_attempts " "WHERE op_key=? AND effect_name=? AND generation=? AND attempt_id=?",
+            "SELECT sender_binding_json, receipt_json, outcome, expected_head_sha, attempt_scope FROM merge_operation_effect_attempts " "WHERE op_key=? AND effect_name=? AND generation=? AND attempt_id=?",
             (identity.key(), effect_name.value, generation, attempt_id),
         ).fetchone()
         if row is None:
             return None
-        return EffectAttemptRecord(effect_name, generation, attempt_id, EffectSenderBinding.from_json(row[0]), EffectReceipt.from_json(row[1]), row[2], row[3])
+        return EffectAttemptRecord(effect_name, generation, attempt_id, EffectSenderBinding.from_json(row[0]), EffectReceipt.from_json(row[1]), row[2], row[3], row[4])
 
     def get_attempt(
         self,
@@ -629,6 +633,7 @@ class MergeOperationStore:
         sender_binding: EffectSenderBinding | None,
         *,
         now: float | None = None,
+        attempt_scope: str = "",
         expected_generation: int | None = None,
         expected_head_sha: str | None = None,
         require_approval_complete: bool = False,
@@ -640,6 +645,7 @@ class MergeOperationStore:
             now=now,
             sender_binding=sender_binding,
             require_sender_binding=True,
+            attempt_scope=attempt_scope,
             expected_generation=expected_generation,
             expected_head_sha=expected_head_sha,
             require_approval_complete=require_approval_complete,
@@ -653,6 +659,7 @@ class MergeOperationStore:
         now: float | None = None,
         sender_binding: EffectSenderBinding | None = None,
         require_sender_binding: bool = False,
+        attempt_scope: str = "",
         expected_generation: int | None = None,
         expected_head_sha: str | None = None,
         require_approval_complete: bool = False,
@@ -664,6 +671,8 @@ class MergeOperationStore:
         (``DELIVERY_UNKNOWN`` awaiting reconciliation, ``CONFIRMED_REJECTED``,
         or the operation is operationally blocked/superseded/merge-confirmed).
         """
+        if not isinstance(attempt_scope, str) or attempt_scope and (effect_name is not EffectName.MERGE or not re.fullmatch(r"(?:implementation|specification):[^\s]+", attempt_scope)):
+            raise ValueError("A scoped native merge attempt requires its workflow role and binding")
         current_time = time.time() if now is None else now
         try:
             with _LOCK, self._connect() as connection:
@@ -724,7 +733,7 @@ class MergeOperationStore:
                 self._save_attempt(
                     connection,
                     identity.key(),
-                    EffectAttemptRecord(effect_name, operation.generation, attempt_id, authoritative_binding, None, "reserved", operation.expected_head_sha),
+                    EffectAttemptRecord(effect_name, operation.generation, attempt_id, authoritative_binding, None, "reserved", operation.expected_head_sha, attempt_scope),
                     current_time,
                 )
                 self._append_history(connection, identity.key(), effect_name, operation.generation, attempt_id, "reserved", "", current_time)

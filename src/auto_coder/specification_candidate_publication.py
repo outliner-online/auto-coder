@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable, Mapping
@@ -75,7 +76,7 @@ def _native_pr(github: GitHubClient, binding: WorkflowPrBinding, number: int) ->
     return _sha(head["sha"]), _sha(base["sha"])
 
 
-def _checkout_objects(checkout: Path, repository: str, *commits: str) -> None:
+def _checkout_objects(checkout: Path, repository: str, *commits: str, github: GitHubClient | None = None) -> None:
     origin = parse_github_repo_from_url(_git(checkout, "remote", "get-url", "origin").decode().strip())
     if origin is None or origin.casefold() != repository.casefold():
         raise ValueError("Specification checkout origin does not match the recorded repository")
@@ -84,7 +85,20 @@ def _checkout_objects(checkout: Path, repository: str, *commits: str) -> None:
         try:
             _git(checkout, "cat-file", "-e", sha + "^{commit}")
         except subprocess.CalledProcessError:
-            _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "origin", sha)
+            if isinstance(github, GitHubClient) and getattr(github, "_auth_provider", None) is not None:
+                credential = github._credential_for(repository, {"contents": "read"})
+                if credential.repository.casefold() != repository.casefold() or credential.api_origin != "https://api.github.com" or not credential.token:
+                    raise ValueError("No matching repository credential for the requested Git object")
+                remote = f"https://github.com/{repository}.git"
+                auth = base64.b64encode(("x-access-token:" + credential.token).encode()).decode("ascii")
+                # The read credential applies only to this fetch and this repository URL.
+                env = {**os.environ, "AUTO_CODER_GIT_READ_HEADER": "Authorization: Basic " + auth, "GIT_TERMINAL_PROMPT": "0"}
+                result = subprocess.run(["git", "--no-replace-objects", "--config-env=http." + remote + ".extraHeader=AUTO_CODER_GIT_READ_HEADER", "-c", "http.followRedirects=false", "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, sha], cwd=checkout, capture_output=True, env=env)
+                if result.returncode:
+                    raise RuntimeError(f"Could not fetch the recorded Git object from {repository}")
+            else:
+                _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "origin", sha)
+            _git(checkout, "cat-file", "-e", sha + "^{commit}")
 
 
 def _changed_paths(binding: WorkflowPrBinding, checkout: Path, base: str, head: str) -> tuple[str, ...]:
@@ -345,7 +359,7 @@ class SpecificationCandidatePublisher:
                 raise
             head = _sha(ref["object"]["sha"])
             target = _sha(api.git.get_ref(owner, repo, "heads/" + spec.target_branch)["object"]["sha"])
-            _checkout_objects(checkout, binding.repository, head, target)
+            _checkout_objects(checkout, binding.repository, head, target, github=self.github)
             _changed_paths(binding, checkout, target, head)
             commits = _git(checkout, "rev-list", "--first-parent", "--reverse", target + ".." + head).decode().splitlines()
             if not commits:
@@ -372,12 +386,12 @@ class SpecificationCandidatePublisher:
     def previous_documents(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> dict[int, str]:
         """Read first-parent documents verbatim, including contracts needing repair."""
         self._current(binding, expected_head)
-        _checkout_objects(checkout, binding.repository, expected_head)
+        _checkout_objects(checkout, binding.repository, expected_head, github=self.github)
         parents = _git(checkout, "show", "-s", "--format=%P", expected_head).decode().split()
         if not parents:
             raise RuntimeError("Specification candidate does not have a predecessor")
         parent = _sha(parents[0])
-        _checkout_objects(checkout, binding.repository, parent)
+        _checkout_objects(checkout, binding.repository, parent, github=self.github)
         documents = _documents_at(binding, checkout, parent)
         self._current(binding, expected_head)
         return documents
@@ -396,7 +410,7 @@ class SpecificationCandidatePublisher:
     def snapshot(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> CandidateSnapshot:
         """Read the complete diff and every declared artifact from the two exact S commits."""
         _, base = self._current(binding, expected_head)
-        _checkout_objects(checkout, binding.repository, base, expected_head)
+        _checkout_objects(checkout, binding.repository, base, expected_head, github=self.github)
         changes = _changed_paths(binding, checkout, base, expected_head)
         artifacts = {}
         invalid: dict[int, str] = {}

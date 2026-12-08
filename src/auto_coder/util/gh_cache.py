@@ -282,6 +282,18 @@ class ReviewThread:
 
 
 @dataclass(frozen=True)
+class PullRequestMergeRoutes:
+    """Native closing and asynchronous merge routes on one observed product or planning PR."""
+
+    repository: str
+    pr_number: int
+    head_sha: str
+    closing_issues: tuple[tuple[str, int], ...]
+    auto_merge: bool
+    queued: bool
+
+
+@dataclass(frozen=True)
 class PullRequestRepairMetadata:
     """Authoritative live branch metadata needed to repair an existing PR."""
 
@@ -1205,7 +1217,7 @@ class GitHubClient:
         """
         try:
             owner, repo = repo_name.split("/")
-            api = get_ghapi_client(self.token)
+            api = self.api_for(repo_name, required_permissions={"metadata": "read"}, extra_headers={"Cache-Control": "no-cache"}) if self._auth_provider is not None else get_ghapi_client(self.token)
             return api.repos.get(owner, repo)
         except Exception as e:
             logger.error(f"Failed to get repository {repo_name}: {e}")
@@ -1215,7 +1227,8 @@ class GitHubClient:
         """Read branch metadata from the named repository without guessing."""
         try:
             owner, repo = repo_name.split("/", 1)
-            return get_ghapi_client(self.token).repos.get_branch(owner, repo, branch_name)
+            api = self.api_for(repo_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"}) if self._auth_provider is not None else get_ghapi_client(self.token)
+            return api.repos.get_branch(owner, repo, branch_name)
         except Exception as e:
             logger.error(f"Failed to get branch {repo_name}:{branch_name}: {e}")
             raise
@@ -2400,19 +2413,101 @@ class GitHubClient:
         repo_name = f"{variables['owner']}/{variables['name']}"
         if not strict:
             return self.graphql_query(self._CONNECTED_PRS_QUERY, variables, repo_name=repo_name, required_permissions={"issues": "read", "pull_requests": "read"})
+        return self._issue_pr_graphql_request_strict(repo_name, self._CONNECTED_PRS_QUERY, variables)
+
+    def _issue_pr_graphql_request_strict(self, repo_name: str, query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
         credential = self._credential_for(repo_name, {"issues": "read", "pull_requests": "read"})
         headers = {
             "Authorization": f"bearer {credential.token}",
             "Content-Type": "application/json",
         }
-        payload = {"query": self._CONNECTED_PRS_QUERY, "variables": variables}
+        payload = {"query": query, "variables": variables}
         with github_http_client(subsystem="controller-strict") as client:
             response = client.post("https://api.github.com/graphql", headers=headers, json=payload, timeout=30)
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict):
-            raise RuntimeError("Connected-PR lookup returned a non-object GraphQL response")
+            raise RuntimeError("Expected a complete GraphQL response object")
         return data
+
+    _PR_MERGE_ROUTES_QUERY = """
+    query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+      repository(owner: $owner, name: $name) {
+        nameWithOwner
+        pullRequest(number: $number) {
+          number repository { nameWithOwner } headRefOid updatedAt
+          autoMergeRequest(includeStack: true) { __typename }
+          mergeQueueEntry { __typename }
+          closingIssuesReferences(first: 100, after: $cursor) {
+            totalCount pageInfo { hasNextPage endCursor }
+            nodes { number repository { nameWithOwner } }
+          }
+        }
+      }
+    }
+    """
+
+    def get_pr_merge_routes_strict(self, repo_name: str, pr_number: int) -> PullRequestMergeRoutes:
+        """Read all repository-qualified closers and pending merge routes from fresh native PR pages."""
+        repo_pattern = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+        if not re.fullmatch(repo_pattern, repo_name) or type(pr_number) is not int or pr_number <= 0:
+            raise ValueError("Invalid repository or pull request identity for merge routes")
+        owner, name = repo_name.split("/")
+        cursor = None
+        cursors: set[str] = set()
+        issues: dict[tuple[str, int], tuple[str, int]] = {}
+        snapshot: tuple[str, str, str, bool, bool, int] | None = None
+        for _ in range(TIMELINE_MAX_PAGES):
+            variables = {"owner": owner, "name": name, "number": pr_number, "cursor": cursor}
+            page = self._issue_pr_graphql_request_strict(repo_name, self._PR_MERGE_ROUTES_QUERY, variables)
+            if page.get("errors") or not isinstance(page.get("data"), dict):
+                raise RuntimeError("GitHub returned incomplete PR merge routes")
+            repository = page["data"].get("repository")
+            pr = repository.get("pullRequest") if isinstance(repository, dict) else None
+            if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] != pr_number:
+                raise RuntimeError("GitHub returned a different or unavailable PR for merge routes")
+            native_repo = repository.get("nameWithOwner")
+            pr_repo = pr.get("repository")
+            if not isinstance(native_repo, str) or native_repo.casefold() != repo_name.casefold() or not isinstance(pr_repo, dict) or pr_repo.get("nameWithOwner") != native_repo:
+                raise RuntimeError("GitHub returned a different repository for PR merge routes")
+            head, updated = pr.get("headRefOid"), pr.get("updatedAt")
+            if not isinstance(head, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", head) or not isinstance(updated, str) or not updated:
+                raise RuntimeError("GitHub returned an invalid PR merge route revision")
+            if "autoMergeRequest" not in pr or "mergeQueueEntry" not in pr:
+                raise RuntimeError("GitHub omitted asynchronous merge routes")
+            auto_merge, queued = pr["autoMergeRequest"], pr["mergeQueueEntry"]
+            if auto_merge not in (None, {"__typename": "AutoMergeRequest"}) or queued not in (None, {"__typename": "MergeQueueEntry"}):
+                raise RuntimeError("GitHub returned ambiguous asynchronous merge routes")
+            connection = pr.get("closingIssuesReferences")
+            if not isinstance(connection, dict):
+                raise RuntimeError("GitHub omitted the closing issue connection")
+            total, nodes, page_info = connection.get("totalCount"), connection.get("nodes"), connection.get("pageInfo")
+            if type(total) is not int or total < 0 or not isinstance(nodes, list) or not isinstance(page_info, dict) or type(page_info.get("hasNextPage")) is not bool:
+                raise RuntimeError("GitHub returned incomplete closing issue pagination")
+            current = (native_repo, head, updated, auto_merge is not None, queued is not None, total)
+            if snapshot is not None and snapshot != current:
+                raise RuntimeError("PR merge routes changed during pagination")
+            snapshot = current
+            for node in nodes:
+                if not isinstance(node, dict) or not isinstance(node.get("repository"), dict):
+                    raise RuntimeError("GitHub omitted the repository-qualified closing issue")
+                number = node.get("number")
+                issue_repo = node["repository"].get("nameWithOwner")
+                if type(number) is not int or number <= 0 or not isinstance(issue_repo, str) or not re.fullmatch(repo_pattern, issue_repo):
+                    raise RuntimeError("GitHub returned an invalid closing issue identity")
+                key = (issue_repo.casefold(), number)
+                if key in issues:
+                    raise RuntimeError("GitHub returned overlapping closing issue pages")
+                issues[key] = (issue_repo, number)
+            if not page_info["hasNextPage"]:
+                if len(issues) != total:
+                    raise RuntimeError("GitHub returned an incomplete closing issue set")
+                return PullRequestMergeRoutes(native_repo, pr_number, head, tuple(issues[key] for key in sorted(issues)), auto_merge is not None, queued is not None)
+            cursor = page_info.get("endCursor")
+            if not nodes or not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise RuntimeError("GitHub returned a missing or repeated closing issue cursor")
+            cursors.add(cursor)
+        raise RuntimeError("GitHub closing issue pagination exceeded its limit")
 
     def get_pr_closing_issues(self, repo_name: str, pr_number: int) -> List[int]:
         """Get issues that will be closed by this PR via GraphQL.
@@ -3476,7 +3571,16 @@ class GitHubClient:
 
         return _paginate_pr_changed_files(pr_number, _fetch_page)
 
-    def get_pr_automation_history_strict(self, repo_name: str, pr_number: int):
+    def get_pr_commit_messages_strict(self, repo_name: str, pr_number: int, expected_head: str, expected_count: int) -> tuple[str, ...]:
+        """Read complete immutable messages of the exact PR for merge-time closing directives."""
+        if type(expected_count) is not int or not 1 <= expected_count <= 250 or not isinstance(expected_head, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", expected_head):
+            raise ValueError("Expected a full product head and a natively enumerable PR commit count")
+        history = self.get_pr_automation_history_strict(repo_name, pr_number, require_repository=True)
+        if not history.complete or history.head_sha != expected_head or history.commit_count != expected_count:
+            raise ValueError("The exact PR commit messages could not be confirmed")
+        return tuple(commit.message for commit in history.commits)
+
+    def get_pr_automation_history_strict(self, repo_name: str, pr_number: int, *, require_repository: bool = False):
         """Read stable, uncached PR history for the automation stop boundary.
 
         GitHub's PR commit endpoint exposes at most 250 commits. The total
@@ -3485,7 +3589,15 @@ class GitHubClient:
         """
         from ..pr_automation_guard import PRCommit, PRCommitHistory, has_pending_pr_label
 
-        before = self.get_pull_request_metadata_strict(repo_name, pr_number)
+        def current_pr() -> Any:
+            pr = self.get_pull_request_metadata_strict(repo_name, pr_number)
+            if require_repository:
+                native = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
+                if not isinstance(native, str) or native.casefold() != repo_name.casefold():
+                    raise ValueError("PR commit history belongs to a different or unavailable repository")
+            return pr
+
+        before = current_pr()
         head = (before.get("head") or {}).get("sha")
         count = before.get("commits")
         if not isinstance(head, str) or not head or type(count) is not int or count < 0:
@@ -3513,7 +3625,7 @@ class GitHubClient:
                 commits.append(PRCommit(item["sha"], item["commit"]["message"]))
             if len(payload) < 100:
                 break
-        after = self.get_pull_request_metadata_strict(repo_name, pr_number)
+        after = current_pr()
         if ((after.get("head") or {}).get("sha"), after.get("commits"), (after.get("base") or {}).get("sha")) != (head, count, base):
             raise ValueError("PR history changed during observation")
         history = PRCommitHistory(head, count, tuple(commits), complete=len(commits) == count, pending=has_pending_pr_label(after.get("labels")))
