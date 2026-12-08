@@ -136,7 +136,9 @@ from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
 from .pr_blocker_closure import _BLOCKER_ID_RE, _GAP_ID_RE
 from .pr_processing_evidence import FinalGateEvidence
 from .pr_progress_policy import CIEvidenceState, ProgressPhase, ProgressRoute, PRProgressInputs, PRProgressScope, select_pr_progress
-from .pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt, resolve_existing_pr_repair_target
+from .pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
+from .pr_repair import controller_feedback_client as _controller_feedback_client
+from .pr_repair import resolve_existing_pr_repair_target
 from .pr_repair_dispatch import (
     PRRepairRequest,
     PRRepairResult,
@@ -2815,7 +2817,6 @@ def _retire_closed_cloud_checkpoint(repository: str, pr_number: int) -> None:
 
 
 _controller_feedback_state_path: ContextVar[Optional[Path]] = ContextVar("controller_feedback_state_path", default=None)
-_controller_feedback_client: ContextVar[Any] = ContextVar("controller_feedback_client", default=None)
 
 
 @contextmanager
@@ -11454,7 +11455,7 @@ def _checkpoint_cloud_review_repair(repo_name: str, pr_data: Dict[str, Any], git
 
     def send(logical_identity: str, bounded_target: ExistingPrRepairTarget) -> bool:
         details = render_prompt("pr.no_commit_checkpoint")
-        message = build_existing_pr_repair_prompt(bounded_target, details)
+        message = build_existing_pr_repair_prompt(bounded_target, details, github_client=github_client)
         try:
             with _pr_automation_client_scope(github_client):
                 accepted = _send_followup_with_quota_admission(
@@ -11626,7 +11627,7 @@ def _delegate_cloud_review_thread_repair(
             managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
             contract = managed.render() if managed is not None else get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
             details = render_prompt("pr.local_review_correction", actionable_feedback=feedback, linked_issue_contract=contract)
-            prompt = build_existing_pr_repair_prompt(target, details)
+            prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
             request = LocalReviewRepairRequest(
                 repository=repo_name,
                 pr_number=pr_number,
@@ -11934,11 +11935,11 @@ def _deliver_cloud_review_thread_feedback(
             rendered_bundle += "\n\n" + external_feedback
         ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered_bundle)
         details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=rendered_bundle)
-        prompt = build_existing_pr_repair_prompt(target, details, bundle=bundle_to_bind)
+        prompt = build_existing_pr_repair_prompt(target, details, bundle=bundle_to_bind, github_client=github_client)
     else:
         feedback = "\n\n".join(f"Thread `{thread.id}`:\n{comment.body}" for thread, comment, _identity in pending)
         details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=feedback)
-        prompt = build_existing_pr_repair_prompt(target, details)
+        prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
     if provider == "codex-cloud":
         # An admission failure before entering the native sender must not consume
         # a one-use receipt left by an earlier invocation of the same request.
@@ -12294,13 +12295,14 @@ def _apply_review_adjudication_effects(repo_name: str, pr_number: int, pr_data: 
                     return "delivery_unknown"
 
                 if target is not None and origin is not None:
-                    status = deliver_scoped_followup(
-                        _cloud_review_repair_state_path(repo_name),
-                        target,
-                        upheld,
-                        current_source,
-                        send_scoped,
-                    )
+                    with _pr_automation_client_scope(github_client):
+                        status = deliver_scoped_followup(
+                            _cloud_review_repair_state_path(repo_name),
+                            target,
+                            upheld,
+                            current_source,
+                            send_scoped,
+                        )
             except Exception as exc:
                 logger.warning(f"Scoped adjudicated correction remains fenced for PR #{pr_number}: {exc}")
                 status = "delivery_unknown"
@@ -12336,7 +12338,7 @@ def _apply_review_adjudication_effects(repo_name: str, pr_number: int, pr_data: 
                         status = "pending"
                     else:
                         details = Template(get_prompt_template("codex_cloud.adjudication_upheld_repair_details")).safe_substitute(rationale=upheld.rationale, raw_finding=upheld.raw_finding)
-                        prompt = build_existing_pr_repair_prompt(target, details)
+                        prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
                         attribution_error = _revalidate_cloud_origin(repo_name, pr_number, resolution.origin, github_client=github_client)
                         if attribution_error:
                             actions.append(f"Adjudicated repair for PR #{pr_number} was not delivered: {attribution_error}")
@@ -12578,7 +12580,7 @@ def _delegate_cloud_merge_conflict_repair_locked(
             return CloudConflictDelegationResult(reason=f"a durable repair delivery receipt could not be reserved: {exc}")
 
     details = Template(get_prompt_template("pr.cloud_merge_conflict_repair_details")).safe_substitute(base_branch=target.base_branch)
-    message = build_existing_pr_repair_prompt(target, details)
+    message = build_existing_pr_repair_prompt(target, details, github_client=github_client)
     failure_reason: Optional[str] = None
     try:
         final_origin = _resolve_cloud_task_origin(repo_name, pr_data, github_client)
@@ -12759,7 +12761,7 @@ def _send_codex_cloud_error_feedback(
             actions.append(f"Deferred Codex Cloud continuation for PR #{pr_number}: graceful shutdown is draining")
             return CodexCloudFeedbackResult(retryable=True, actions=tuple(actions), deferred=True)
         expected_head = str(pr_data.get("head", {}).get("sha") or "")
-        with current_ci_failure_authority(github_client, repo_name, pr_number, expected_head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())) as authority:
+        with _pr_automation_client_scope(github_client), current_ci_failure_authority(github_client, repo_name, pr_number, expected_head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())) as authority:
             if not authority.allowed:
                 actions.append(f"Deferred Codex Cloud continuation for PR #{pr_number}: {authority.reason}")
                 return CodexCloudFeedbackResult(retryable=True, actions=tuple(actions), deferred=True)
@@ -12772,7 +12774,7 @@ def _send_codex_cloud_error_feedback(
             # current immutable observation supplies request identity and evidence.
             feedback = build_ci_repair_feedback(authority)
             details = render_prompt("codex_cloud.ci_review_repair_details", include_header=target is None, current_ci_evidence=feedback.evidence_json)
-            prompt = build_existing_pr_repair_prompt(target, details) if target else details
+            prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client) if target else details
             kwargs: dict[str, Any] = {"prompt": prompt, "logical_identities": (feedback.logical_identity,)}
             if callable(getattr(type(client), "send_existing_pr_followup", None)):
                 kwargs["new_effect_authorizer"] = lambda: _pr_automation_decision(github_client, repo_name, pr_number).allowed
@@ -13345,7 +13347,7 @@ def _deliver_adversarial_cloud_feedback(
             head_sha=head_sha,
             validation_report=delivery_report,
         )
-        prompt = build_existing_pr_repair_prompt(target, details, bundle=repair_bundle)
+        prompt = build_existing_pr_repair_prompt(target, details, bundle=repair_bundle, github_client=github_client)
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
         return [f"Could not check prior {provider} actionable feedback for PR #{pr_number}: {exc}"]
 

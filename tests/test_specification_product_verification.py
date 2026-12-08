@@ -238,6 +238,30 @@ def test_registered_pr_pass_is_bound_to_real_diff_and_current_ordinary_and_indep
     assert env.verifier().current_pass(accepted.verification_id) is None
 
 
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        pytest.param(REQUIREMENTS.replace("\n", "\r\n"), "failed", id="crlf-copy"),
+        pytest.param("Archived change:\r" + REQUIREMENTS.replace("\n", "\r") + "End of archive.\r", "failed", id="wrapped-cr-copy"),
+        pytest.param("# Product behavior\r\n\r\nRecord every accepted input.\r\n", "pass", id="lasting-crlf-documentation"),
+    ],
+)
+def test_product_documentation_distinguishes_full_specification_across_line_endings(tmp_path, contents, expected):
+    env = ProductScenario(tmp_path)
+    git(env.p, "config", "core.autocrlf", "false")
+    path = "docs/change-notes.md"
+    contract = env.published({path: contents})
+    product_blob = git(env.p, "rev-parse", "HEAD:" + path)
+    assert product_blob != git(env.s, "rev-parse", env.commit + ":" + contract.adoption.path)
+    assert base64.b64decode(env.github.blob(*PRODUCT.split("/"), product_blob)["content"]) == contents.encode()
+    ctx, result = env.reviewed(contract)
+    outcome = env.verifier().record_pr(contract, 31, ctx, result)
+    assert outcome.status == expected, outcome.reason
+    if expected == "failed":
+        assert "embeds the temporary specification in " + path in outcome.reason
+        assert env.verifier().current_pass(outcome.verification_id) is None
+
+
 @pytest.mark.parametrize("fault", ["wrong-navigation", "closes-neighbor", "closes-foreign", "product-contract", "contract-copy", "embedded-contract", "partial-diff", "unbound-result", "changed-adoption"])
 def test_wrong_product_integration_shape_missing_or_stale_evidence_cannot_pass(tmp_path, fault):
     env = ProductScenario(tmp_path)

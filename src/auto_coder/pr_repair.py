@@ -11,10 +11,13 @@ cannot recreate weaker, provider-specific wording that omits it.
 """
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from .prompt_loader import render_prompt
+
+controller_feedback_client: ContextVar[Any] = ContextVar("controller_feedback_client", default=None)
 
 
 @dataclass
@@ -81,6 +84,7 @@ def build_existing_pr_repair_prompt(
     details: str,
     *,
     bundle: Optional[Any] = None,
+    github_client: Any = None,
 ) -> str:
     """Render a PR-repair follow-up prompt that enforces the same-PR invariant.
 
@@ -109,7 +113,9 @@ def build_existing_pr_repair_prompt(
     from .issue_context import IssueOracleResolution
     from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
-    contract = ManagedImplementationContracts().resolve_pr(target.repo_name, target.pr_number, require_managed=bool(target.adopted_specification_id))
+    if github_client is None:
+        github_client = controller_feedback_client.get()
+    contract = ManagedImplementationContracts(github_client).resolve_pr(target.repo_name, target.pr_number, require_managed=bool(target.adopted_specification_id))
     if target.adopted_specification_id and (contract is None or contract.adoption.adoption_id != target.adopted_specification_id):
         raise ManagedContractUnavailable("The adopted specification changed after the repair was requested")
     if contract is not None and bundle is not None and bundle.requirement_manifest_revision and bundle.requirement_manifest_revision != IssueOracleResolution(managed_contract=contract).adopted_identity:

@@ -105,6 +105,10 @@ def check_product_navigation(contract: ManagedImplementationContract, pr: Mappin
             raise ProductShapeError(f"Product PR needs navigation to {source_url} and {pr_url}")
 
 
+def _normalize_line_endings(content: bytes) -> bytes:
+    return content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
 def check_product_diff(github: GitHubClient, contract: ManagedImplementationContract, target: ProductRevision, pr: Mapping) -> None:
     """Inspect all changed files including old rename paths and immutable content of changed blobs."""
     assert target.pr_number is not None
@@ -115,7 +119,7 @@ def check_product_diff(github: GitHubClient, contract: ManagedImplementationCont
     api = github.api_for(target.repository, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
     seen = set()
     specification = contract.artifact.text.encode()
-    spec_body = specification.strip()
+    spec_body = _normalize_line_endings(specification).strip()
     spec_object = b"blob " + str(len(specification)).encode() + b"\0" + specification
     for item in changes:
         path, status = item.get("filename"), item.get("status")
@@ -144,7 +148,7 @@ def check_product_diff(github: GitHubClient, contract: ManagedImplementationCont
         canonical = b"blob " + str(len(content)).encode() + b"\0" + content
         if hashlib.new("sha1" if len(sha) == 40 else "sha256", canonical).hexdigest() != sha:
             raise ValueError("Product blob does not match its recorded digest")
-        if spec_body and spec_body in content:
+        if spec_body and spec_body in _normalize_line_endings(content):
             raise ProductShapeError(f"Product PR embeds the temporary specification in {path}")
 
 
