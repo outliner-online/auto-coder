@@ -275,3 +275,9 @@ success. `tests/test_objective_scope_workflow.py::test_requested_preflight_and_a
 exercises both producers and the mounted detail. The preflight, expiry, selected
 revision and predecessor are durable, while these trace events retain the existing
 process-local retention. The generic renderer and schema remain sufficient.
+
+Managed families emit `issue.sibling-dependency-gate` for a child's admission
+and `issue.container-parent-completion` for the tracking parent's closure.
+`test_managed_family_wait_reaches_mounted_detail` exercises each decision in
+the real worker and renders its outcome in the mounted Issue detail view. The
+record includes the native decision's reason and the family plan ID when known.

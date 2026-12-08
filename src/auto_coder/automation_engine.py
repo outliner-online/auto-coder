@@ -7350,14 +7350,27 @@ class AutomationEngine:
 
         family_admission = managed_family_gate(self.github, repo_name, item_number) if candidate.type == "issue" else None
         if family_admission is not None:
+            facts = {"admission": family_admission.status, "plan_id": family_admission.plan_id}
             if family_admission.status == "tracking":
                 result.success, result.target_reason = complete_managed_family(self.github, repo_name, item_number)
                 result.target_outcome = ExplicitTargetOutcome.SUCCESS if result.success else ExplicitTargetOutcome.DEFERRED
+                _record_issue_stage_result(
+                    item_number,
+                    "issue.container-parent-completion",
+                    f"issue#{item_number} container-parent completion",
+                    Outcome.COMPLETED if result.success else Outcome.DEFERRED,
+                    {**facts, "parent_number": item_number, "reason": result.target_reason},
+                )
                 result.actions = [result.target_reason]
                 return result
             dispatch_snapshot = self._managed_dispatch_snapshot(repo_name, item_number, family_admission)
+            reason = family_admission.reason
+            if dispatch_snapshot is None and family_admission.eligible:
+                reason = "Managed Issue is no longer open, identified, and author-allowed"
+            gate_outcome = Outcome.COMPLETED if dispatch_snapshot is not None else {"blocked": Outcome.BLOCKED, "terminal": Outcome.SKIPPED}.get(family_admission.status, Outcome.DEFERRED)
+            _record_issue_stage_result(item_number, "issue.sibling-dependency-gate", f"issue#{item_number} sibling dependency gate", gate_outcome, {**facts, "reason": reason})
             if dispatch_snapshot is None:
-                result.target_reason = family_admission.reason if not family_admission.eligible else "Managed Issue is no longer open, identified, and author-allowed"
+                result.target_reason = reason
                 result.target_outcome = ExplicitTargetOutcome.BLOCKED if family_admission.status == "blocked" else ExplicitTargetOutcome.DEFERRED
                 result.actions = [result.target_reason]
                 return result
