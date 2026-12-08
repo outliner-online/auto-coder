@@ -31,7 +31,10 @@ from auto_coder.ci_observation import (
 from auto_coder.ci_repair_authority import CIRepairAuthority
 from auto_coder.claude_usage_checker import ClaudeStrictUsageObservation
 from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
+from auto_coder.cloud_run import CloudRunRepository
+from auto_coder.codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository, resolve_codex_pr_origin
 from auto_coder.github_controller_auth import ControllerIdentity
+from auto_coder.issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
 from auto_coder.issue_processor import (
     _process_issue_claude_routine_mode,
     _process_issue_codex_cloud_mode,
@@ -47,9 +50,10 @@ from auto_coder.pr_processor import (
 )
 from auto_coder.pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
 from auto_coder.prompt_loader import render_prompt
-from auto_coder.util.gh_cache import PullRequestRepairMetadata, ReviewThread, ReviewThreadComment
+from auto_coder.specification_work_state import WorkStateStore
+from auto_coder.util.gh_cache import GitHubClient, PullRequestRepairMetadata, ReviewThread, ReviewThreadComment
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
-from tests.issue_execution_support import invoke_adopted
+from tests.issue_execution_support import adopt_issue, invoke_adopted
 from tests.pr_automation_fakes import install_pr_history
 
 SHORT_OBJECTIVE_MARKER = "ISSUE AUTHORING AND REVIEW-RESPONSE POLICY:"
@@ -106,6 +110,40 @@ def _feedback_github_client(head="head-1", *, native_pr=None) -> MagicMock:
             "head": {**native_pr["head"], "repo": {"full_name": "owner/repo"}},
         }
     return client
+
+
+def _published_product_pr(monkeypatch, issue, number, body, *, codex=False):
+    repo = "owner/repo"
+    revision = WorkStateStore().work(repo, issue).adopted
+    assert revision is not None
+    native = adopt_issue(repo, issue, pair=revision.pair).github
+    ledger = WorkflowPrBindingRepository(repo)
+    reserved = ledger.get_active(issue, WorkflowPrPurpose.IMPLEMENTATION).binding
+    assert reserved is not None and reserved.state == "reserved"
+    head_sha = f"{number:040x}"
+    product = {"id": revision.pair.implementation.repository_id, "full_name": repo}
+    pr = {
+        "number": number,
+        "state": "open",
+        "body": body,
+        "head": {"ref": reserved.head_ref, "sha": head_sha, "repo": product},
+        "base": {"ref": reserved.target_branch, "sha": "b" * 40, "repo": product},
+    }
+    github = _feedback_github_client(head_sha)
+    github.get_pull_request_metadata_strict.return_value = pr
+    github.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(reserved.head_ref, head_sha, reserved.target_branch)
+    github.get_pr_comments.return_value = []
+    for method in ("api_for", "get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
+        getattr(github, method).side_effect = getattr(native, method)
+    monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(lambda: github))
+    if codex:
+        runs = CloudRunRepository(repo)
+        (run,) = runs.list_for_issue(issue)
+        assert run.submission_outcome == "accepted" and run.publication_head_ref == reserved.head_ref
+        attribution = resolve_codex_pr_origin(repo, github.get_pull_request_metadata_strict(repo, number), runs, CodexPrAttributionRepository(repo))
+        assert attribution.disposition is AttributionDisposition.VERIFIED, attribution.boundary
+        assert attribution.origin.task_id == run.task_id
+    return pr, github
 
 
 def test_pending_native_publication_stays_blocked_at_the_scoped_repair_send(cloud_home):
@@ -266,7 +304,7 @@ def _codex_issue(number: int = 1865) -> dict:
     }
 
 
-def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_policies(cloud_home):
+def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_policies(cloud_home, monkeypatch):
     """AS-001 + AS-002: drive the real Issue dispatch, then the real repair path for
     every supported existing-session repair origin (review, conflict, CI, adversarial),
     using the production association (the Codex task URL embedded in the PR body).
@@ -324,22 +362,7 @@ def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_po
     resolved_binding = CloudManager("owner/repo").get_binding(issue["number"])
     assert resolved_binding == CloudTaskBinding("codex-cloud", task_id, backend_name)
 
-    # This is exactly how production records/recovers the association for a
-    # Codex-created PR: the task URL from the dispatch above, embedded in the
-    # PR body (see pr_processor._resolve_codex_cloud_task_id).
-    pr_data = {
-        "number": 5000,
-        "body": (f"Fixes #{issue['number']}\n\n" f"https://chatgpt.com/codex/tasks/{task_id}"),
-        "head": {"ref": "codex/issue-1865", "sha": "head-1"},
-        "base": {"ref": "main"},
-    }
-    github_client = _feedback_github_client(native_pr=pr_data)
-    github_client.get_pr_comments.return_value = []
-    github_client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(
-        head_ref="codex/issue-1865",
-        head_sha="head-1",
-        base_ref="main",
-    )
+    pr_data, github_client = _published_product_pr(monkeypatch, issue["number"], 5000, f"Fixes #{issue['number']}\n\nhttps://chatgpt.com/codex/tasks/{task_id}", codex=True)
 
     # --- Review-thread repair -------------------------------------------------
     thread = ReviewThread(
@@ -351,12 +374,13 @@ def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_po
         patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "review.json"),
         patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=True) as send_followup,
     ):
-        _delegate_cloud_review_thread_repair("owner/repo", pr_data, github_client, (thread,))
+        delivered = _delegate_cloud_review_thread_repair("owner/repo", pr_data, github_client, (thread,))
+        assert delivered.delivered, delivered
     review_prompt = send_followup.call_args.args[1]
     for marker in ALL_MARKERS:
         assert marker not in review_prompt
     assert "Please handle empty input" in review_prompt
-    assert "codex/issue-1865" in review_prompt
+    assert pr_data["head"]["ref"] in review_prompt
     assert "Do not create a new pull request." in review_prompt
 
     # --- Merge-conflict repair -------------------------------------------------
@@ -382,25 +406,24 @@ def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_po
     ci_prompt = continuation.call_args.kwargs["prompt"]
     for marker in ALL_MARKERS:
         assert marker not in ci_prompt
-    assert "codex/issue-1865" in ci_prompt
+    assert pr_data["head"]["ref"] in ci_prompt
 
     # --- Adversarial-validation corrective feedback -----------------------------
     finding = "### Auto-Coder adversarial finding\n\nConcrete counterexample about empty input"
-    review_client = _feedback_github_client(native_pr=pr_data)
-    review_client.get_pr_comments.return_value = []
+    review_client = github_client
     review_client.get_pr_review_threads_strict.return_value = [ReviewThread(id="PRRT_adv", comments=[ReviewThreadComment(database_id=2, body=finding)])]
     with (
         patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "adversarial.json"),
         patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=True) as send_followup,
     ):
-        _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head-1", finding, review_client, [finding])
+        _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, pr_data["head"]["sha"], finding, review_client, [finding])
     adversarial_prompt = send_followup.call_args.args[1]
     for marker in ALL_MARKERS:
         assert marker not in adversarial_prompt
     assert "Concrete counterexample about empty input" in adversarial_prompt
 
 
-def test_claude_routine_named_backend_dispatch_then_conflict_repair_omits_replayed_policies(cloud_home):
+def test_claude_routine_named_backend_dispatch_then_conflict_repair_omits_replayed_policies(cloud_home, monkeypatch):
     """AS-001/AS-002 for Claude Routine with a *named* backend: real dispatch
     persists the session via the production `CloudManager` write inside
     `_process_issue_claude_routine_mode()`; the merge-conflict repair path
@@ -420,22 +443,23 @@ def test_claude_routine_named_backend_dispatch_then_conflict_repair_omits_replay
     llm_config.get_backend_config.return_value = backend
     github = MagicMock()
     issue = {"number": 1903, "title": "Fix race condition", "body": "Details", "labels": [], "state": "open"}
-    pull_request = {
-        "number": 6001,
-        "body": "Fixes #1903",
-        "head": {"ref": "cloud/repair-1903", "sha": "head-1"},
-        "base": {"ref": "main", "sha": "base-1"},
-    }
-    pull_request["user"] = {"login": "claude[bot]"}
-    install_pr_history(github, pull_request["head"]["sha"])
+    accepted = []
 
     with (
         patch("auto_coder.claude_routine_client.get_llm_config", return_value=llm_config),
         patch("auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine", return_value=("session-named", None)) as fire_routine,
         patch("auto_coder.issue_processor.get_commit_log", return_value="initial"),
     ):
-        invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, AutomationConfig(), github, backend_name=backend_name)
+        invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, AutomationConfig(), github, backend_name=backend_name, acceptance_observer=accepted.append)
 
+    assert len(accepted) == 1
+    guard = IssueDispatchGuard()
+    claim = guard.inspect(IssueAttemptIdentity("owner", "repo", issue["number"], "direct-provider"), import_legacy=False)
+    assert claim is not None
+    receipt = guard.finalize(claim, accepted[0])
+    assert receipt.outcome is DispatchOutcome.REMOTE_ACCEPTED and receipt.provider_reference == "session-named"
+    pull_request, github = _published_product_pr(monkeypatch, issue["number"], 6001, "Fixes #1903")
+    pull_request["user"] = {"login": "claude[bot]"}
     initial_prompt = fire_routine.call_args.args[0]
     for marker in ALL_MARKERS:
         assert initial_prompt.count(marker) == 1
@@ -461,7 +485,7 @@ def test_claude_routine_named_backend_dispatch_then_conflict_repair_omits_replay
     conflict_prompt = args[0][3]
     for marker in ALL_MARKERS:
         assert marker not in conflict_prompt
-    assert "cloud/repair-1903" in conflict_prompt
+    assert pull_request["head"]["ref"] in conflict_prompt
     assert kwargs["env"]["CLAUDE_CODE_ROUTINE_TOKEN"] == "token-named"
     assert kwargs["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-named"
 
@@ -525,7 +549,7 @@ def test_distinctive_configured_policy_content_without_default_headings_is_omitt
 # ---------------------------------------------------------------------------
 
 
-def test_restart_with_new_effective_policy_config_does_not_refresh_existing_session(cloud_home):
+def test_restart_with_new_effective_policy_config_does_not_refresh_existing_session(cloud_home, monkeypatch):
     """Dispatch under policy config A, "restart" into config B (a fresh
     `DEFAULT_PROMPTS_PATH` plus a cleared cache, exactly what a process
     restart after a config change looks like from `prompt_loader`'s
@@ -586,25 +610,14 @@ def test_restart_with_new_effective_policy_config_does_not_refresh_existing_sess
         # and not anything carried over in memory from the dispatch above.
         resolved_binding = CloudManager("owner/repo").get_binding(1910)
         assert resolved_binding.task_id == "task_e_restarta"
-        pr_data = {
-            "number": 6100,
-            "body": "Fixes #1910\n\nhttps://chatgpt.com/codex/tasks/task_e_restarta",
-            "head": {"ref": "codex/issue-1910", "sha": "head-1"},
-            "base": {"ref": "main"},
-        }
+        pr_data, github_client = _published_product_pr(monkeypatch, 1910, 6100, "Fixes #1910\n\nhttps://chatgpt.com/codex/tasks/task_e_restarta", codex=True)
         thread = ReviewThread(id="PRRT_restart", comments=[ReviewThreadComment(database_id=1, body="Newer repair detail", author_login="reviewer")])
-        github_client = _feedback_github_client(native_pr=pr_data)
-        github_client.get_pr_comments.return_value = []
-        github_client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(
-            head_ref="codex/issue-1910",
-            head_sha="head-1",
-            base_ref="main",
-        )
         with (
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "review.json"),
             patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=True) as send_followup,
         ):
-            _delegate_cloud_review_thread_repair("owner/repo", pr_data, github_client, (thread,))
+            delivered = _delegate_cloud_review_thread_repair("owner/repo", pr_data, github_client, (thread,))
+            assert delivered.delivered, delivered
         repair_prompt = send_followup.call_args.args[1]
 
         # Neither the old (A) nor the new (B) bootstrap is injected into the
@@ -612,7 +625,7 @@ def test_restart_with_new_effective_policy_config_does_not_refresh_existing_sess
         for sentinel in ("SENTINEL-A-SHORT-1111", "SENTINEL-A-BOUNDARY-2222", "SENTINEL-A-PARENT-3333", "SENTINEL-B-SHORT-4444", "SENTINEL-B-BOUNDARY-5555", "SENTINEL-B-PARENT-6666"):
             assert sentinel not in repair_prompt
         assert "Newer repair detail" in repair_prompt
-        assert "codex/issue-1910" in repair_prompt
+        assert pr_data["head"]["ref"] in repair_prompt
 
         # --- A brand-new task dispatched after the reload receives config B.
         initial_prompt_b = dispatch(1911, "task_e_restartb")
@@ -622,17 +635,14 @@ def test_restart_with_new_effective_policy_config_does_not_refresh_existing_sess
     assert "SENTINEL-A-SHORT-1111" not in initial_prompt_b
 
 
-def test_pre_upgrade_session_without_process_local_prompt_history_is_still_a_continuation(cloud_home):
-    """A resolved session created "before this change" (i.e. with no
-    process-local record of what its initial prompt was — the repair path
-    never consults one) remains a plain continuation: no transcript lookup,
-    synthetic bootstrap, or new policy receipt is required or performed.
-    """
+@pytest.mark.parametrize("binding_number", [1920, 6101], ids=["issue-projection", "direct-pr-binding"])
+def test_pre_upgrade_session_requires_a_pr_association_before_continuation(cloud_home, binding_number):
+    """An independently bound PR can continue across restart using only its durable task association."""
     tmp_path = cloud_home
     # Persist the association directly, exactly as it would already exist on
     # disk for a session dispatched in a prior process, without replaying any
     # dispatch call in this test.
-    CloudManager("owner/repo").ensure_binding(1920, CloudTaskBinding("codex-cloud", "task_e_preupgrade", "codex-legacy"))
+    assert CloudManager("owner/repo").ensure_binding(binding_number, CloudTaskBinding("codex-cloud", "task_e_preupgrade", "codex-legacy"))
 
     pr_data = {
         "number": 6101,
@@ -650,11 +660,16 @@ def test_pre_upgrade_session_without_process_local_prompt_history_is_still_a_con
     ):
         result = _delegate_cloud_review_thread_repair("owner/repo", pr_data, github_client, (thread,))
 
-    assert result.delivered is True
-    repair_prompt = send_followup.call_args.args[1]
-    for marker in ALL_MARKERS:
-        assert marker not in repair_prompt
-    assert "Legacy session repair detail" in repair_prompt
+    if binding_number == 6101:
+        assert result.delivered, result
+        send_followup.assert_called_once()
+        repair_prompt = send_followup.call_args.args[1]
+        assert all(marker not in repair_prompt for marker in ALL_MARKERS)
+        assert "Legacy session repair detail" in repair_prompt
+    else:
+        assert not result.delivered
+        assert "no provider-owned cloud task association was found" in result[0]
+        send_followup.assert_not_called()
 
 
 def test_second_repair_round_on_a_new_head_still_omits_replayed_policies(tmp_path):
