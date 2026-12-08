@@ -3807,6 +3807,14 @@ def _pr_automation_decision(github_client: Any, repo_name: str, pr_number: int):
     from .pr_automation_guard import assess_pr_automation
 
     decision = assess_pr_automation(github_client, repo_name, pr_number)
+    if decision.allowed:
+        from .managed_implementation_contract import ManagedImplementationContracts
+        from .pr_automation_guard import PRGuardDecision
+
+        try:
+            ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
+        except Exception as exc:
+            decision = PRGuardDecision("deferred", f"Managed product PR authority is unavailable: {exc}", decision.head_sha, decision.observed_commits)
     if not decision.allowed:
         _record_pr_stage(
             pr_number,

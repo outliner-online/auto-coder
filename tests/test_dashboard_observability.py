@@ -58,6 +58,20 @@ def _mounted_detail(mock_ui, item_type: str, item_number: int, repository: str =
     return mock_ui.mermaid.call_args[0][0] if mock_ui.mermaid.called else ""
 
 
+def _adopted_dashboard_engine(number, directory):
+    from auto_coder.automation_config import CandidateProcessingResult
+    from auto_coder.implementation_slots import ImplementationSlotRepository
+    from tests.issue_execution_support import adopt_issue
+
+    native = adopt_issue("owner/repo", number).github
+    config = AutomationConfig(repo_name="owner/repo")
+    config.ISSUE_ALLOWLIST = [7001]
+    engine = AutomationEngine(native, config)
+    engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, directory / "slots.json")
+    engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult("issue", number, "Title", True, ["dispatched"]))
+    return engine, Candidate("issue", dict(native.issues[number]), 0)
+
+
 def _assert_required_stage_visible(diagram: str, display_text: str) -> None:
     assert display_text in diagram, f"required production stage {display_text!r} did not reach the mounted detail view"
 
@@ -107,32 +121,6 @@ def test_pending_label_worker_pause_reaches_mounted_detail(mock_ui, tmp_path, mo
     _assert_required_stage_visible(_mounted_detail(mock_ui, "pr", number), "Paused by user")
 
 
-@patch("auto_coder.dashboard.ui")
-def test_daemon_parent_child_handoff_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch):
-    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
-    parent = {"number": 5540, "title": "Tracking", "body": "## Objective\nCoordinate child work.", "state": "open", "labels": [{"name": "implementation-ready"}], "created_at": "2020-01-01T00:00:00Z"}
-    child = {"number": 5542, "title": "Projection", "body": "## Objective\n\nPreserve the tested issue behavior.\n\nParent-Issue: #5540\nBlocked-By:\n## Requirements\nREQ-001: Project the query result.", "state": "open", "labels": [], "created_at": "2020-01-01T00:00:00Z"}
-    github = MagicMock()
-    github.get_direct_sub_issues_strict.side_effect = lambda _repo, number: [child] if number == 5540 else []
-    github.get_parent_issue_details_strict.return_value = None
-    github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: dict(parent if number == 5540 else child)
-    config = AutomationConfig()
-    config.issue_specification_validation = False
-    config.issue_decomposition_validation = False
-    engine = AutomationEngine(github, config)
-    record_owner_submission("owner/repo", parent, child, store=engine._get_specification_validator("owner/repo").objective_store)
-    with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
-        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", parent, 0), config, origin="durable-invalidation-worker")
-        dispatch.assert_not_called()
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.error is None
-    assert engine.invalidations.claim("owner/repo").identity == EntityIdentity("owner/repo", "issue", 5542)
-    snapshot = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=5540)
-    event = next(event for event in snapshot.events if event.stage_id == "issue.hierarchy-admission")
-    assert event.outcome == Outcome.DEFERRED.value
-    assert event.facts["child_issue_numbers"] == [5542]
-    assert event.facts["authorizes_execution"] is False
-    _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 5540), "hierarchy admission")
 
 
 @patch("auto_coder.dashboard.ui")
@@ -176,33 +164,6 @@ def test_interrupted_local_repair_recovery_reaches_mounted_detail(mock_ui, tmp_p
             process.join()
 
 
-@patch("auto_coder.dashboard.ui")
-@pytest.mark.parametrize("classification,delivery,status", [("transport_failure", "indeterminate_after_possible_send", None), ("primary_throttled", "http_response_received", 403)])
-def test_parent_transport_failure_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch, classification, delivery, status):
-    from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome
-    from tests.test_pending_work_resumption import _admitted_issue_engine, _github_error
-
-    issue = {"id": 70, "number": 7, "title": "T", "body": "Parent-Issue: #6", "labels": [], "state": "open", "user": {"id": 1}}
-    engine, _store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    error = _github_error(GitHubApiOutcome(classification), delivery=DeliveryCertainty(delivery), status=status)
-    engine.github.get_parent_issue_details_strict = MagicMock(side_effect=error)
-    engine._reconcile_parent_issue = AutomationEngine._reconcile_parent_issue.__get__(engine)
-    with patch.object(engine, "_process_single_candidate_reserved") as implementation:
-        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", issue, 0), engine.config, origin="capacity-refill")
-    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert result.success is False
-    implementation.assert_not_called()
-    events = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=7).events
-    started = next(event for event in events if event.kind == EventKind.EXECUTION_STARTED.value)
-    stage = next(event for event in events if event.stage_id == "issue.parent-reconciliation")
-    finished = next(event for event in events if event.kind == EventKind.EXECUTION_FINISHED.value)
-    assert started.origin == "capacity-refill"
-    assert stage.execution_id == finished.execution_id == started.execution_id
-    assert stage.outcome == finished.outcome == Outcome.DEFERRED.value
-    assert stage.facts == {"reason": f"GitHub request failed: {classification}", "delivery": delivery}
-    diagram = _mounted_detail(mock_ui, "issue", 7)
-    _assert_required_stage_visible(diagram, "parent reconciliation")
-    assert "outcome: deferred" in diagram
 
 
 @patch("auto_coder.dashboard.ui")
@@ -271,9 +232,7 @@ def test_ambiguous_review_split_reaches_mounted_detail(mock_ui, tmp_path):
 @patch("auto_coder.dashboard.ui")
 def test_owner_lock_timeout_defers_and_retries_with_mounted_evidence(mock_ui, origin, tmp_path, monkeypatch):
     from auto_coder.implementation_slots import ImplementationOwner
-    from tests.test_specification_validation_lifecycle import GitHubFlow, engine_with_gate, lifecycle, snapshot
-
-    engine, candidate = engine_with_gate(tmp_path, GitHubFlow([snapshot()]), lifecycle(tmp_path, "READY"))
+    engine, candidate = _adopted_dashboard_engine(1728, tmp_path)
     slots = engine.implementation_slots
     owner = ImplementationOwner("issue", candidate.data["number"])
     serialize = slots.serialize
@@ -525,72 +484,8 @@ def test_family_discovery_scope_reaches_mounted_detail(mock_ui):
     _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 100), "family discovery")
 
 
-@patch("auto_coder.dashboard.ui")
-def test_cached_terminal_refusal_reaches_mounted_detail_without_github(mock_ui):
-    config = AutomationConfig(repo_name="owner/repo")
-    github = MagicMock()
-    engine = AutomationEngine(github, config)
-    store = ReissueRequiredStore("owner/repo")
-    store.path.parent.mkdir(parents=True, exist_ok=True)
-    store.mark(2000)
-    result = engine._process_single_candidate_unified("owner/repo", Candidate(type="issue", data={"number": 2000}, priority=0), config)
-    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED
-    assert result.success is False
-    assert github.mock_calls == []
-    assert engine.implementation_slots is None
-    snapshot = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=2000)
-    stages = [event for event in snapshot.events if event.kind == EventKind.STAGE_RESULT.value]
-    assert [event.stage_id for event in stages] == ["issue.cached-blocked-admission"]
-    assert stages[0].outcome == Outcome.BLOCKED.value
-    _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 2000), "cached blocked admission")
 
 
-@patch("auto_coder.dashboard.ui")
-@pytest.mark.parametrize("webhook_while_queued", [False, True])
-def test_cached_dependency_wait_reaches_mounted_detail(mock_ui, tmp_path, webhook_while_queued):
-    engine = AutomationEngine(MagicMock(), AutomationConfig(repo_name="owner/repo"))
-    engine.github.get_issue_dispatch_snapshot_strict.return_value = {
-        "number": 2019,
-        "body": "Parent-Issue: #2016\nBlocked-By: #2018",
-        "state": "open",
-    }
-    engine._route_issue_stages_authoritatively = MagicMock()
-    engine.invalidations = DurableInvalidationQueue(tmp_path / "invalidations.sqlite3")
-    engine.invalidations.invalidate(EntityIdentity("owner/repo", "issue", 2019))
-    claim = engine.invalidations.claim("owner/repo")
-    assert engine.invalidations.begin_processing(claim)
-    for number in ((2019,) if webhook_while_queued else (2019, 2018)):
-        engine.dependency_observations.observe("owner/repo", {"number": number, "body": "Parent-Issue: #2016\nBlocked-By: #2018", "state": "open", "updated_at": "2026-09-12T10:00:00Z"})
-    sends = []
-    if webhook_while_queued:
-        governor = engine.github_request_governor
-        assert governor.admit(GitHubRequestContext("held", "held", "test", "https://api.github.com", "GET", "read", "/held"))
-
-        def deliver(_seconds):
-            payload = {"action": "opened", "issue": {"number": 2018, "title": "Dependency", "body": "", "state": "open", "updated_at": "2026-09-12T10:00:00Z"}}
-            asyncio.run(process_github_payload("issues", payload, engine, "owner/repo", "queued-dependency"))
-
-        governor._waiter = deliver
-        routing_snapshot = engine.github.get_issue_dispatch_snapshot_strict.return_value
-
-        def read(repository, number):
-            if number == 2019:
-                return routing_snapshot
-            with github_http_client(subsystem="test", admission_hook=governor.admit_blocking, observation_hook=governor.observe, transport=httpx.MockTransport(lambda request: sends.append(request.url.path) or httpx.Response(200))) as client:
-                return client.get(f"https://api.github.com/repos/{repository}/issues/{number}").json()
-
-        engine.github.get_issue_dispatch_snapshot_strict.side_effect = read
-    assert engine._defer_observed_dependency_wait("owner/repo", 2019, claim)
-    snapshot = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=2019)
-    stages = [event for event in snapshot.events if event.kind == EventKind.STAGE_RESULT.value]
-    assert [event.stage_id for event in stages] == ["issue.cached-dependency-wait"]
-    assert stages[0].outcome == Outcome.DEFERRED.value
-    expected_reads = [("owner/repo", 2018), ("owner/repo", 2019)] if webhook_while_queued else [("owner/repo", 2019)]
-    assert [call.args for call in engine.github.get_issue_dispatch_snapshot_strict.call_args_list] == expected_reads
-    assert sends == []
-    engine._route_issue_stages_authoritatively.assert_called_once()
-    assert engine.implementation_slots is None
-    _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 2019), "cached dependency wait")
 
 
 def _run_admission_to_view(mock_ui, item_type: str, item_number: int) -> None:
@@ -611,11 +506,15 @@ def _run_admission_to_view(mock_ui, item_type: str, item_number: int) -> None:
         install_pr_history(github, candidate.data["head"]["sha"])
     result = AutomationEngine(github, config)._process_single_candidate_unified("owner/repo", candidate, config)
 
-    assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
+    if item_type == "issue":
+        expected, stage, label = ExplicitTargetOutcome.DEFERRED, "issue.specification-intake", "specification intake"
+    else:
+        expected, stage, label = ExplicitTargetOutcome.SKIPPED, "pr.author-admission", "author admission"
+    assert result.target_outcome is expected
     snapshot = get_trace_collector().get_snapshot(repository="owner/repo", item_type=item_type, item_number=item_number)
-    assert any(event.kind == EventKind.STAGE_RESULT.value and event.stage_id == f"{item_type}.author-admission" for event in snapshot.events)
+    assert any(event.kind == EventKind.STAGE_RESULT.value and event.stage_id == stage for event in snapshot.events)
     diagram = _mounted_detail(mock_ui, item_type, item_number)
-    _assert_required_stage_visible(diagram, "author admission")
+    _assert_required_stage_visible(diagram, label)
     assert f"{item_type}.ci-" not in diagram
     assert f"{item_type}.merge-" not in diagram
     assert f"{item_type}.dispatch" not in diagram
@@ -640,7 +539,7 @@ def test_missing_producer_emission_is_rejected_by_joined_oracle(mock_ui, monkeyp
     real_record = collector.record_event
 
     def suppress_required(kind, stage_id, origin, **kwargs):
-        if stage_id == "issue.author-admission":
+        if stage_id == "issue.specification-intake":
             return None
         return real_record(kind, stage_id, origin, **kwargs)
 
@@ -649,12 +548,12 @@ def test_missing_producer_emission_is_rejected_by_joined_oracle(mock_ui, monkeyp
 
     result = AutomationEngine(MagicMock(), config)._process_single_candidate_unified("owner/repo", candidate, config)
 
-    assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
     snapshot = collector.get_snapshot(repository="owner/repo", item_type="issue", item_number=194805)
-    assert not any(event.kind == EventKind.STAGE_RESULT.value and event.stage_id == "issue.author-admission" for event in snapshot.events)
+    assert not any(event.kind == EventKind.STAGE_RESULT.value and event.stage_id == "issue.specification-intake" for event in snapshot.events)
     diagram = _mounted_detail(mock_ui, "issue", 194805)
     with pytest.raises(AssertionError, match="did not reach the mounted detail view"):
-        _assert_required_stage_visible(diagram, "author admission")
+        _assert_required_stage_visible(diagram, "specification intake")
 
 
 def _skip_all_issues_config() -> AutomationConfig:
@@ -772,45 +671,6 @@ class TestNewOriginCoverage:
         assert len(started) == 1
         assert started[0].origin == "explicit-single-target"
 
-    def test_validation_publication_resumption_origin_is_recorded(self):
-        """The inventory's prior citation (test_validation_publication_resumption.py)
-        verifies durable-effect behavior but never touches TraceCollector; this
-        drives the same production handler and reads its diagnostic trace back."""
-        github = MagicMock()
-        github.get_issue_dispatch_snapshot_strict.return_value = {"number": 2601, "title": "T", "body": "B"}
-        # A generic MagicMock parent-lookup call returns a non-dict, so
-        # ``_get_authoritative_parent_number`` resolves this as standalone.
-        engine = AutomationEngine(github, AutomationConfig())
-
-        fake_identity = MagicMock()
-        fake_identity.key = "rev-1"
-        fake_decision = MagicMock(identity=fake_identity, verdict="BLOCKED")
-        fake_validator = MagicMock()
-        fake_validator.identity.return_value = fake_identity
-        fake_validator.store.get.return_value = fake_decision
-        fake_validator.apply_blocked.return_value = None
-        engine._get_specification_validator = Mock(return_value=fake_validator)  # type: ignore[method-assign]
-
-        handler = _ValidationPublicationStageHandler(engine, "owner/repo")
-        obligation = PendingObligation(
-            WorkIdentity("owner/repo", "issue:2601", "validation-publication", "rev-1"),
-            PendingReason.THROTTLED,
-            0.0,
-            ("blocked-comment",),
-        )
-
-        with patch("auto_coder.automation_engine.get_pending_work_store") as mock_store_factory:
-            mock_store_factory.return_value = MagicMock(get=Mock(return_value=None))
-            outcome = handler.dispatch(obligation)
-
-        assert outcome.completed_effects == ("blocked-comment",)
-        snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=2601)
-        started = [e for e in snapshot.events if e.kind == EventKind.EXECUTION_STARTED.value]
-        assert len(started) == 1
-        assert started[0].origin == "validation-publication-resumption"
-        finished = [e for e in snapshot.events if e.kind == EventKind.EXECUTION_FINISHED.value]
-        assert len(finished) == 1
-        assert finished[0].outcome == Outcome.COMPLETED.value
 
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -831,6 +691,7 @@ class TestNewOriginCoverage:
         mock_mergeable,
         mock_exit_in_progress,
         tmp_path,
+        monkeypatch,
     ):
         """The inventory's prior citation
         (test_take_pr_actions_preserves_structured_adversarial_failure) mocks
@@ -862,6 +723,8 @@ class TestNewOriginCoverage:
         config.ENABLE_ADVERSARIAL_VALIDATION = True
         pr_data = {"number": 2701, "body": "Fixes #99", "labels": [], "head": {"ref": "feature-branch", "sha": "abc123456789"}}
         client = MagicMock()
+        from tests.fixtures.review_specification import ReviewSpecifications
+        ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 2701, 99, "## Requirements\nREQ-001: Preserve idempotency.")
         install_pr_history(client, pr_data["head"]["sha"])
         client.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=20)
         client.get_pr_review_threads_strict.return_value = []
@@ -987,11 +850,15 @@ class TestOutcomeMatrixCoverage:
         mock_github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
         mock_github.get_all_sub_issues.return_value = []
 
-        config = AutomationConfig()
-        engine = AutomationEngine(mock_github, config)
+        from tests.issue_execution_support import adopt_issue
+
         issue_number = 2901 if backend_type == "claude-routine" else 2902
-        candidate = Candidate(type="issue", priority=100, data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": issue_number, "title": "Simple bug", "labels": [{"name": "bug"}]})
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        native = adopt_issue("owner/repo", issue_number, delegate=mock_github).github
+        config = AutomationConfig()
+        config.ISSUE_ALLOWLIST = [7001]
+        engine = AutomationEngine(native, config)
+        native.issues[issue_number]["labels"] = [{"name": "bug"}]
+        candidate = Candidate(type="issue", priority=100, data=dict(native.issues[issue_number]))
 
         with (
             patch(dispatch_target, return_value=[f"{backend_type} handoff accepted"]) as mock_dispatch,
@@ -1002,7 +869,8 @@ class TestOutcomeMatrixCoverage:
         ):
             result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=True)
 
-        assert result.success is True
+        # A selected provider without a verified acceptance receipt cannot own an implementation.
+        assert result.success is False
         mock_dispatch.assert_called_once()
         snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=issue_number)
         selection_events = [e for e in snapshot.events if e.stage_id == "issue.dispatch.selection"]
@@ -1079,7 +947,7 @@ class TestAdditionalNegativeAndMutationControls:
         for t in threads:
             t.join(timeout=5)
 
-        assert results == {3301: ExplicitTargetOutcome.SKIPPED, 3302: ExplicitTargetOutcome.SKIPPED}
+        assert results == {3301: ExplicitTargetOutcome.DEFERRED, 3302: ExplicitTargetOutcome.DEFERRED}
         snap_a = get_trace_collector().get_snapshot(item_type="issue", item_number=3301)
         snap_b = get_trace_collector().get_snapshot(item_type="issue", item_number=3302)
         exec_a = {e.execution_id for e in snap_a.events}
@@ -1135,8 +1003,10 @@ def test_codex_app_server_failure_remains_deferred_in_detail_view(mock_ui, tmp_p
         patch("auto_coder.codex_cloud_client.CommandExecutor.run_command") as submit,
         collector.start_execution("owner/repo", "issue", 3501, origin="worker"),
     ):
+        from tests.issue_execution_support import invoke_adopted
+
         with pytest.raises(AutoCoderUsageLimitError):
-            _process_issue_codex_cloud_mode(
+            invoke_adopted(_process_issue_codex_cloud_mode,
                 "owner/repo", {"specification_repository": "owner/spec", "specification_branch": "planning", "number": 3501, "title": "Fix", "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": []}, AutomationConfig(), github, "codex-cloud"
             )
         assert CloudRunRepository("owner/repo").get(3501, 0) is None
@@ -1189,11 +1059,15 @@ def test_cloud_submission_slot_cleanup_reaches_detail_view(mock_ui, tmp_path, mo
     github.try_add_labels.return_value = True
     github.get_issue_details.return_value = dict(issue)
     config = AutomationConfig()
-    engine = AutomationEngine(github, config)
+    from tests.issue_execution_support import adopt_issue
+
+    native = adopt_issue("owner/repo", 1982, delegate=github).github
+    native.issues[1982]["labels"] = labels
+    issue = native.issues[1982]
+    config.ISSUE_ALLOWLIST = [7001]
+    engine = AutomationEngine(native, config)
     slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
     engine.implementation_slots = slots
-    engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "test", tmp_path / "spec.json", lambda *_: SpecificationAnalysisResult("READY"))
-    record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
     backend_config = LLMBackendConfiguration(
         backends={"codex-cloud": BackendConfig(name="codex-cloud", backend_type="codex-cloud", environment_id="env-test")},
         backend_order=["codex-cloud"],
@@ -1245,114 +1119,13 @@ def test_cloud_submission_slot_cleanup_reaches_detail_view(mock_ui, tmp_path, mo
         assert len(cleanup) == 1
         assert cleanup[0].facts["slot_released"] is released
         assert cleanup[0].outcome == (Outcome.COMPLETED.value if released else Outcome.DEFERRED.value)
-        _mounted_detail(mock_ui, "issue", 1982)
-        # Validation owns a newer execution. Navigate to the worker evidence.
-        older = next(call.kwargs["on_click"] for call in mock_ui.button.call_args_list if call.kwargs.get("icon") == "arrow_downward")
-        older()
-        _assert_required_stage_visible(mock_ui.mermaid.return_value.classes.return_value.set_content.call_args[0][0], "Cloud submission slot cleanup")
+        _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 1982), "Cloud submission slot cleanup")
         assert (slots.start_execution(ImplementationOwner("issue", 1983)) is not None) is released
     else:
         assert slots.start_execution(ImplementationOwner("issue", 1983)) is None
         assert slots.has_provider_sessions(owner) is (submission == "accepted")
 
 
-@pytest.mark.parametrize("declaration, expected", [("Blocked-By:", Outcome.COMPLETED), ("Blocked-By: #205", Outcome.DEFERRED)])
-@patch("auto_coder.dashboard.ui")
-def test_standalone_dependency_gate_reaches_mounted_detail_view(mock_ui, tmp_path, declaration, expected):
-    from auto_coder.automation_config import CandidateProcessingResult
-    from auto_coder.implementation_slots import ImplementationSlotRepository
-    from auto_coder.specification_analyzer import SpecificationAnalysisResult
-    from auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
-    from auto_coder.util.gh_cache import GitHubClient
-
-    issue = {
-        "number": 1998,
-        "id": 199800,
-        "title": "Resume deferred work",
-        "body": declaration + "\n\n## Objective\n\nResume eligible work.\n\n## Requirements\nREQ-001: Resume eligible work.",
-        "state": "open",
-        "labels": [{"name": "implementation-ready"}],
-        "user": {"id": 1},
-        "created_at": "2020-01-01T00:00:00Z",
-    }
-    github = MagicMock(spec=GitHubClient)
-    github.token = "test-token"
-    github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_: dict(issue)
-    github.get_parent_issue_details_strict.return_value = None
-    github.get_direct_sub_issues_strict.return_value = []
-    github.get_open_sub_issues_strict.return_value = []
-    github.get_open_entities_strict.return_value = SimpleNamespace(issues=[SimpleNamespace(number=1998)])
-    github.get_open_issue_declarations.return_value = [dict(issue)]
-    github.get_issue_comments_strict.return_value = []
-    github.get_connected_prs.return_value = []
-    github.get_parent_issue_number_strict.return_value = None
-    github.get_issue_hierarchy_generation_strict.return_value = "standalone-generation"
-    config = AutomationConfig()
-    config.ISSUE_ALLOWLIST = [1]
-    engine = AutomationEngine(github, config)
-    engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-    analyzer = Mock(return_value=SpecificationAnalysisResult("READY"))
-    engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "test/model", tmp_path / "spec.json", analyzer)
-    record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
-    with patch.object(engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult("issue", 1998, issue["title"], True, ["implementation reached"])) as dispatch:
-        result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), config)
-
-    analyzer.assert_called_once()
-    if expected is Outcome.COMPLETED:
-        assert result.success is True, result.error
-        dispatch.assert_called_once()
-        assert result.actions == ["implementation reached"]
-    else:
-        dispatch.assert_not_called()
-        assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
-        assert result.actions == ["Deferred - unresolved sibling dependency reconciliation"]
-    github.add_sub_issue_strict.assert_not_called()
-    github.add_comment_to_issue.assert_not_called()
-    github.remove_labels.assert_not_called()
-    snapshot = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=1998)
-    events = [event for event in snapshot.events if event.stage_id == "issue.sibling-dependency-gate"]
-    assert len(events) == 1
-    assert events[0].outcome == expected.value
-    diagram = _mounted_detail(mock_ui, "issue", 1998)
-    # The validation producer is a later, independently navigable execution
-    # for this Issue. Follow-latest therefore displays its real READY result;
-    # the worker's dependency-gate evidence remains available as the older
-    # execution rather than being copied into the producer's scope.
-    _assert_required_stage_visible(diagram, "individual validation job")
-    assert "outcome: completed" in diagram
-
-    if expected is Outcome.COMPLETED:
-        # Re-enter the real worker path with the same authoritative input. The
-        # lifecycle must reuse the durable decision without another analyzer
-        # call, and the producer evidence must say so explicitly.
-        from auto_coder.issue_stage_routing import IssueStageRoutingStore
-
-        repeated_engine = AutomationEngine(github, config)
-        repeated_engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "repeated-slots.json")
-        # A fully independent runtime (not this same process's durable
-        # production-ownership state, #2061) is what this re-entry is
-        # simulating; it must not inherit the first engine's routing tombstone.
-        repeated_engine.issue_stage_routing = IssueStageRoutingStore(tmp_path / "repeated-routing.sqlite3")
-        repeated_engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "test/model", tmp_path / "spec.json", analyzer)
-        with patch.object(
-            repeated_engine,
-            "_process_single_candidate_reserved",
-            return_value=CandidateProcessingResult("issue", 1998, issue["title"], True, ["implementation reached"]),
-        ):
-            repeated = repeated_engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), config)
-        assert repeated.success is True
-        analyzer.assert_called_once()
-
-        issue["body"] = issue["body"].replace("Resume eligible work.", "Change the established purpose.", 1)
-        local_engine = AutomationEngine(github, config)
-        local_engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "local-slots.json")
-        local_engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle("owner/repo", "test/model", tmp_path / "spec.json", analyzer)
-        local_only = local_engine._process_single_candidate_unified("owner/repo", Candidate("issue", dict(issue), 0), config)
-        assert local_only.target_outcome is ExplicitTargetOutcome.BLOCKED
-        analyzer.assert_called_once()
-        repeated_snapshot = get_trace_collector().get_snapshot(repository="owner/repo", item_type="issue", item_number=1998)
-        producer_results = [event for event in repeated_snapshot.events if event.stage_id == "issue.individual-validation-job" and event.kind == EventKind.STAGE_RESULT.value]
-        assert [event.facts["evaluation_source"] for event in producer_results] == ["model", "stored-decision-reuse", "local-only"]
 
 
 @pytest.mark.parametrize("known_session", [True, False])
@@ -1416,16 +1189,14 @@ def test_claude_pr_slot_admission_reaches_detail_view(mock_ui, tmp_path, known_s
 @patch("auto_coder.dashboard.ui")
 def test_manual_retry_authorization_reaches_mounted_detail(mock_ui, tmp_path):
     from auto_coder.implementation_slots import ImplementationOwner
-    from tests.test_specification_validation_lifecycle import GitHubFlow, engine_with_gate, lifecycle, snapshot
-
-    engine, candidate = engine_with_gate(tmp_path, GitHubFlow([snapshot()]), lifecycle(tmp_path, "READY"))
+    engine, candidate = _adopted_dashboard_engine(1728, tmp_path)
     slots = engine.implementation_slots
     owner = ImplementationOwner("issue", 1728)
     # Seed retained evidence the way a real prior admission would have bound
     # it (#2061), so this manual retry is recognized as a continuation of
     # the same Implementation generation rather than failing closed on an
     # unrecognized (legacy-shaped) binding.
-    generation = engine._compute_implementation_generation("owner/repo", snapshot(), None)
+    generation = engine.observe_managed_issue("owner/repo", 1728).generation
     execution = slots.start_execution(owner, generation=generation)
     assert slots.record_provider_session(owner, "old-session")
     slots.finish_execution(owner, execution)
@@ -1455,29 +1226,9 @@ def test_manual_retry_authorization_reaches_mounted_detail(mock_ui, tmp_path):
     assert event.facts["request_id"] == authority.request_id
     assert event.facts["attempt_id"] == authority.attempt_id
     assert event.facts["generation"] == generation
-    _mounted_detail(mock_ui, "issue", 1728)
-    older = next(call.kwargs["on_click"] for call in mock_ui.button.call_args_list if call.kwargs.get("icon") == "arrow_downward")
-    older()
-    _assert_required_stage_visible(mock_ui.mermaid.return_value.classes.return_value.set_content.call_args[0][0], "manual retry authorized")
+    _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 1728), "manual retry authorized")
 
 
-@patch("auto_coder.dashboard.ui")
-def test_explicit_cached_discovery_reaches_mounted_detail(mock_ui):
-    github = MagicMock()
-    github.get_open_issue_declarations.return_value = [{"number": 900, "body": "Unrelated"}]
-    github.get_issue_dispatch_snapshot_strict.return_value = {"number": 100, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "state": "open"}
-    github.get_parent_issue_details_strict.return_value = None
-    github.get_direct_sub_issues_strict.return_value = []
-    engine = AutomationEngine(github, AutomationConfig(repo_name="owner/repo"))
-    collector = get_trace_collector()
-    with collector.start_execution("owner/repo", "issue", 100, origin="explicit-single-target"):
-        engine._preflight_explicit_issue_relationships("owner/repo", 100, refresh_all=True)
-    assert [call.args for call in github.get_issue_dispatch_snapshot_strict.call_args_list] == [("owner/repo", 100), ("owner/repo", 100)]
-    github.get_open_entities_strict.assert_not_called()
-    events = [event for event in collector.get_snapshot(repository="owner/repo", item_type="issue", item_number=100).events if event.stage_id == "issue.explicit-relationship-discovery"]
-    assert len(events) == 1
-    assert events[0].facts == {"discovery_source": "cache-aware-open-issue-list", "discovery_payload": "issue-bodies", "relationship_reads": "http-cache-freshness", "live_scope": "target-and-related-family", "authorizes_execution": False}
-    _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 100), "explicit relationship discovery")
 
 
 @patch("auto_coder.dashboard.ui")
@@ -1560,3 +1311,33 @@ def test_managed_family_wait_reaches_mounted_detail(mock_ui, tmp_path, monkeypat
     diagram = _mounted_detail(mock_ui, "issue", number, PRODUCT)
     _assert_required_stage_visible(diagram, label)
     assert "outcome: deferred" in diagram
+
+
+@pytest.mark.parametrize("prior_stage", ["review-ready", "implementation-ready"])
+@patch("auto_coder.dashboard.ui")
+def test_old_issue_wait_is_visible_without_replaying_publication(mock_ui, tmp_path, prior_stage):
+    from datetime import datetime, timezone
+
+    from auto_coder.managed_issue_intake import ManagedIssueIntake
+    from tests.test_managed_family import FamilyNative
+    from tests.test_specification_candidate_publication import PAIR, PRODUCT
+
+    native = FamilyNative(PAIR, 73)
+    issue = native.issues[73]
+    issue.update(created_at=issue["updated_at"], labels=[{"name": prior_stage}])
+    issue["body"] += "\n## Requirements\nREQ-001: Historical.\n"
+    original = dict(issue)
+    native.get_issue_timeline_strict = lambda *_: [{"id": 37, "event": "labeled", "actor": {"id": 7001}, "label": {"name": prior_stage}, "created_at": issue["updated_at"]}]
+    config = AutomationConfig(repo_name=PRODUCT)
+    config.ISSUE_ALLOWLIST = [7001]
+    engine = AutomationEngine(native, config)
+    ManagedIssueIntake().activate(PRODUCT, since=datetime(2026, 11, 4, tzinfo=timezone.utc))
+    engine._process_single_candidate_reserved = Mock(side_effect=AssertionError("Legacy dispatch"))
+    result = engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(issue), 0), config, origin="worker")
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED and issue == original
+    events = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=73).events
+    stage, = [e for e in events if e.stage_id == "issue.specification-intake"]
+    assert stage.outcome == Outcome.DEFERRED.value and stage.facts["reason"] == result.target_reason
+    assert not [e for e in events if e.stage_id in {"issue.dispatch.selection", "issue.individual-validation-job"}]
+    engine._process_single_candidate_reserved.assert_not_called()
+    _assert_required_stage_visible(_mounted_detail(mock_ui, "issue", 73, PRODUCT), "specification intake")

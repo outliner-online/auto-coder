@@ -22,7 +22,7 @@ def test_adversarial_initial_review_retains_broad_falsification_policy():
     prompt = get_prompt_template("pr.adversarial_validation_initial_review")
 
     assert "Your mission: Falsify the implementation" in prompt
-    assert "against every Issue requirement" in prompt
+    assert "against each applicable adopted requirement" in prompt
 
 
 def test_adversarial_initial_review_rejects_synthetic_selector_oracles():
@@ -40,11 +40,7 @@ def test_adversarial_initial_review_rejects_synthetic_selector_oracles():
 @pytest.mark.parametrize(
     "prompt_key",
     [
-        "issue.action",
-        "issue.breaking_change",
-        "issue.urgent",
-        "issue.bug",
-        "issue.enhancement",
+        "issue.adopted_implementation",
         "pr.adversarial_validation_fix",
     ],
 )
@@ -71,7 +67,7 @@ def test_adversarial_rereview_uses_material_convergence_policy():
     assert "reject workaround-only or symptom-masking" in prompt
     assert "Do NOT restart unrestricted broad adversarial exploration" in prompt
     assert "both demonstrated/reachable" in prompt
-    assert "material to an explicit Issue Requirement" in prompt
+    assert "material to an explicit adopted requirement" in prompt
     assert "count never excuses a material violation" in prompt
     assert "allow the rereview to PASS" in prompt
     assert "Your mission: Falsify the implementation" not in prompt

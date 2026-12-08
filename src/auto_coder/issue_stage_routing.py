@@ -723,6 +723,14 @@ class IssueStageRoutingStore:
         with self._lock, self._connection:
             self._connection.execute("UPDATE issue_lane_arrivals SET state='pending' WHERE repository=? AND state IN ('starting','deferred')", (repository,))
 
+    def recover_implementation(self, repository: str, number: int, generation: str) -> None:
+        """Recover only a retained arrival for the exact admitted specification."""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE issue_lane_arrivals SET state='pending' WHERE repository=? AND stage=? AND target_number=? AND generation=? AND state IN ('starting','deferred')",
+                (repository, IMPLEMENTATION_STAGE, number, generation),
+            )
+
     def is_implementation_owned(self, repository: str, target_number: int, generation: str) -> bool:
         with self._lock:
             return self._is_owned_locked(repository, target_number, generation)

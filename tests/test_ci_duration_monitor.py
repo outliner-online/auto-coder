@@ -162,8 +162,9 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(self.github.issues), 1)
         self.assertEqual([call[1] for call in self.github.mutations], ["issues", "issues/1/comments", "issues/1/labels"])
         self.assertEqual(self.github.mutations[0][2]["labels"], [monitor.MANAGED_LABEL])
-        self.assertIn("REQ-001:", self.github.issues[0]["body"])
-        self.assertIn("## Initial Implementation Prompt", self.github.issues[0]["body"])
+        self.assertIn("<!-- ci-duration-intent:v1 -->", self.github.issues[0]["body"])
+        self.assertNotIn("REQ-001:", self.github.issues[0]["body"])
+        self.assertNotIn("## Initial Implementation Prompt", self.github.issues[0]["body"])
         self.assertIn("400 / 650 (3 jobs)", self.github.issues[0]["body"])
         self.assertIn("ci-duration-monitor:v1:", self.github.comments[1][0]["body"])
         self.assertEqual(self.run_cli(), 0)
@@ -420,7 +421,19 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.run_cli(), 0)
         self.assertEqual(self.github.mutations, [])
         self.assertEqual(self.github.issues[0]["body"], "Draft: requirements being revised.")
-        self.assertEqual(self.report()["actions"][0]["action"], "awaiting-complete-specification")
+        self.assertEqual(self.report()["actions"][0]["action"], "awaiting-owner-intent")
+
+    def test_retained_complete_legacy_contract_is_never_submitted(self) -> None:
+        self.github.reject_before = "issues/1/labels"
+        self.assertEqual(self.run_cli(), 1)
+        original = self.github.issues[0]["body"].replace("<!-- ci-duration-intent:v1 -->", "")
+        original += "\n## Requirements\nREQ-001: Reduce latency.\n## Acceptance Scenarios\n## Initial Implementation Prompt\n"
+        self.github.issues[0]["body"] = original
+        self.github.calls.clear()
+        for now in (NOW, NOW + timedelta(days=8)):
+            self.assertEqual(self.run_cli(now=now), 0)
+            self.assertEqual(self.github.issues[0]["body"], original)
+            self.assertEqual(self.github.mutations, [])
 
     def test_transient_get_status_and_transport_errors_are_retried(self) -> None:
         for failure in (Result(502, None), Result(503, None), Result(504, None), ConnectionError("transport unavailable")):
@@ -513,8 +526,8 @@ class MonitorTests(unittest.TestCase):
                 for path in family.source_paths:
                     self.assertTrue((root / path).is_file(), path)
         template = (root / ".github" / "ci-duration-issue.md").read_text(encoding="utf-8")
-        self.assertIn("## Initial Implementation Prompt", template)
-        self.assertIn("assigned to exactly one shard", template)
+        self.assertNotIn("## Initial Implementation Prompt", template)
+        self.assertIn("${source_links}", template)
 
 
 if __name__ == "__main__":

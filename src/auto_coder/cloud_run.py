@@ -73,6 +73,9 @@ class CloudRun:
     publication_head_ref: str = ""
     specification_repository: str = ""
     specification_branch: str = ""
+    adoption_id: str = ""
+    implementation_attempt: str = ""
+    implementation_incarnation: str = ""
 
     def add_pull_request(self, pr_number: int) -> None:
         """Associate a pull request with this run, preserving prior associations."""
@@ -97,6 +100,9 @@ class CloudRun:
             "publication_head_ref": self.publication_head_ref,
             "specification_repository": self.specification_repository,
             "specification_branch": self.specification_branch,
+            "adoption_id": self.adoption_id,
+            "implementation_attempt": self.implementation_attempt,
+            "implementation_incarnation": self.implementation_incarnation,
         }
 
     @staticmethod
@@ -118,6 +124,9 @@ class CloudRun:
             publication_head_ref=str(data.get("publication_head_ref", "")),
             specification_repository=str(data.get("specification_repository", "")),
             specification_branch=str(data.get("specification_branch", "")),
+            adoption_id=str(data.get("adoption_id", "")),
+            implementation_attempt=str(data.get("implementation_attempt", "")),
+            implementation_incarnation=str(data.get("implementation_incarnation", "")),
         )
 
 
@@ -227,6 +236,8 @@ class CloudRunRepository:
                 if current_raw is None:
                     raise ValueError("Submission claim disappeared")
                 current = CloudRun.from_dict(current_raw)
+                if (current.adoption_id, current.implementation_attempt, current.implementation_incarnation) != (run.adoption_id, run.implementation_attempt, run.implementation_incarnation):
+                    raise ValueError("A cloud task cannot acquire or change its original specification receipt")
                 if current.provider != run.provider or (current.task_id and current.task_id != run.task_id):
                     raise ValueError("Contradictory cloud task binding")
                 data[key] = run.to_dict()
@@ -293,6 +304,8 @@ class CloudRunRepository:
                 old_raw = data.get(key)
                 if old_raw is not None:
                     old = CloudRun.from_dict(old_raw)
+                    if (old.adoption_id, old.implementation_attempt, old.implementation_incarnation) != (run.adoption_id, run.implementation_attempt, run.implementation_incarnation):
+                        raise ValueError("The retained cloud run has a different specification or execution")
                     if not old.task_id and old.submission_outcome == "indeterminate":
                         if (old.provider, old.backend_name, old.environment_id, old.base_branch) != (
                             run.provider,

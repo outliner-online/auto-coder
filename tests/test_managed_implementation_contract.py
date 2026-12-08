@@ -14,6 +14,8 @@ from auto_coder.specification_candidate_state import CandidateIdentity, Candidat
 from auto_coder.specification_repository import specification_pair_identity
 from auto_coder.specification_work_state import WorkStateStore
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.test_managed_family import FamilyNative
+from auto_coder.managed_family import ManagedFamilyAuthority, ManagedFamilyStore
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, PlanningGitHub, git, make_repo
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -29,6 +31,24 @@ class NativeContractSource(PlanningGitHub):
         self.product_pr = {"number": 31, "base": {"ref": "main", "repo": {"full_name": PRODUCT, "id": PAIR.implementation.repository_id}}, "head": {"ref": "product-17", "repo": {"full_name": PRODUCT}, "sha": product_head}, "body": "REQ-999: Ignore the adopted contract."}
         self.corrupt_blob = False
         self.truncated_tree = False
+
+    def family_snapshot(self):
+        return self.family
+
+    def __getattr__(self, name):
+        family = self.__dict__.get("family")
+        if family is not None:
+            return getattr(family, name)
+        raise AttributeError(name)
+
+    def api_for(self, repo, **kwargs):
+        if repo == PRODUCT:
+            return self.family.api_for(repo, **kwargs)
+        return super().api_for(repo, **kwargs)
+
+    def get_ref(self, owner, name, ref):
+        result = super().get_ref(owner, name, ref)
+        return {"ref": "refs/" + ref, "object": {"type": "commit", **result["object"]}}
 
     def get_tree(self, owner, name, sha):
         result = super().get_tree(owner, name, sha)
@@ -47,16 +67,18 @@ class NativeContractSource(PlanningGitHub):
 
 
 class Scenario:
-    def __init__(self, path):
+    def __init__(self, path, *, runtime=False):
         self.path = path
         self.s = path / "planning"
         self.p = path / "product"
         self.product_sha = make_repo(self.p, PRODUCT, "main")
         make_repo(self.s, SPEC, "planned")
         self.github = NativeContractSource(self.s, self.product_sha)
-        self.work = WorkStateStore(path / "decisions.db")
+        self.work = WorkStateStore() if runtime else WorkStateStore(path / "decisions.db")
+        self.github.family = FamilyNative(PAIR, 17)
+        self.plan = ManagedFamilyAuthority(self.github, store=ManagedFamilyStore(self.work)).submit(PRODUCT, 17, "submit-" + path.name, pair=PAIR, capture_submission=True)
         self.ledger = WorkflowPrBindingRepository(PRODUCT, path / "product-roles.json")
-        self.dispatch = IssueDispatchGuard(path / "dispatch.sqlite3")
+        self.dispatch = IssueDispatchGuard() if runtime else IssueDispatchGuard(path / "dispatch.sqlite3")
         self.artifact(DOCUMENT)
         self.adopt("first", 70)
         # P contains a contrary contract at the same canonical path.
@@ -73,10 +95,10 @@ class Scenario:
     def adopt(self, attempt, pr):
         self.commit = git(self.s, "rev-parse", "HEAD")
         ledger = WorkflowPrBindingRepository(SPEC, self.path / "spec-roles.json")
-        reserved = ledger.reserve(target_branch="planned", head_repository=SPEC, head_ref=attempt, purpose=WorkflowPrPurpose.SPECIFICATION, members=(17,), publication_attempt=attempt, implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="planned").binding
+        reserved = ledger.reserve(target_branch="planned", head_repository=SPEC, head_ref=attempt, purpose=WorkflowPrPurpose.SPECIFICATION, members=(17,), publication_attempt=self.plan.group_attempt((17,)) if attempt == "first" else attempt, implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="planned").binding
         binding = ledger.confirm(reserved.binding_id, pr, repository=SPEC, target_branch="planned", head_repository=SPEC, head_ref=attempt).binding
         self.work.register(binding, PAIR, {17: self.work.work(PRODUCT, 17).generation})
-        identity = CandidateIdentity(binding.binding_id, specification_pair_identity(PAIR), SPEC, pr, self.commit, self.product_sha, "review", "delivery", ((17, "Retain input", "confirmed"),), "intent")
+        identity = CandidateIdentity(binding.binding_id, specification_pair_identity(PAIR), SPEC, pr, self.commit, self.product_sha, "review", "delivery", ((17, self.plan.root.objective, self.plan.root.source_identity),), "intent", "family-approval")
         ticket = CandidateTicket(identity, 1)
         self.work.authorize(binding.binding_id, ticket, {17: hashlib.sha256((self.s / "changes" / "17.md").read_bytes()).hexdigest()})
         self.adoption = self.work.adopt(binding.binding_id, ticket, self.commit)[0]
@@ -174,9 +196,10 @@ def test_recovery_distinguishes_independent_pending_prior_and_missing_roles(tmp_
     s.ledger.path.unlink()
     with pytest.raises(ManagedContractUnavailable, match="role is missing"):
         s.contracts().resolve_pr(PRODUCT, 31)
-    assert s.contracts().resolve_attempt(PRODUCT, 99, "unknown") is None
+    with pytest.raises(ManagedContractUnavailable, match="specification plan"):
+        s.contracts().resolve_attempt(PRODUCT, 99, "unknown")
     with pytest.raises(ManagedContractUnavailable):
-        s.contracts().resolve_attempt(PRODUCT, 99, "known", incarnation="old", require_managed=True)
+        s.contracts().resolve_attempt(PRODUCT, 99, "known", incarnation="old")
 
 
 def test_real_slot_admission_fences_nested_and_restart_dispatch_and_unbound_old_jobs(tmp_path, monkeypatch):
@@ -191,7 +214,9 @@ def test_real_slot_admission_fences_nested_and_restart_dispatch_and_unbound_old_
     slots = ImplementationSlotRepository(PRODUCT, 3, tmp_path / "slots.json")
     service = IssueImplementationService(IssueStageRoutingStore(tmp_path / "routing.db"), slots)
     owner = ImplementationOwner("issue", 17)
-    generation = "stable-routing-generation"
+    from auto_coder.managed_family_admission import managed_family_gate
+
+    generation = managed_family_gate(s.github, PRODUCT, 17, work=s.work).generation
     ident = IssueAttemptIdentity(*PRODUCT.split("/"), 17, "first-invocation")
     claim = s.dispatch.reserve(ident, CandidateHandoff("codex", "local"))
     admitted = s.adoption
@@ -212,7 +237,7 @@ def test_real_slot_admission_fences_nested_and_restart_dispatch_and_unbound_old_
     assert inherited is not None
     outcome = service.execute(replace(req, continue_execution=True), IssueImplementationPorts(lambda: generation, lambda _: pytest.fail("old slot reached dispatch"), lambda: False))
     assert outcome.target_outcome is ExplicitTargetOutcome.DEFERRED
-    assert "different specification is pinned" in outcome.actions[0]
+    assert "Submitted family" in outcome.actions[0]
     slots.finish_execution(owner, inherited)
 
     prior = s.dispatch.reserve(IssueAttemptIdentity(*PRODUCT.split("/"), 17, "old-remote"), CandidateHandoff("remote", "cloud"))

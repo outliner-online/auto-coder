@@ -366,7 +366,7 @@ def test_near_miss_label_changes_still_invalidate(mock_init_dashboard, label_nam
 
 
 @patch("src.auto_coder.webhook_server.init_dashboard")
-def test_readiness_webhook_captures_submitted_revision_before_handoff(mock_init_dashboard):
+def test_readiness_webhook_wakes_current_native_intake_without_mutating_historical_evidence(mock_init_dashboard):
     engine = MockEngine()
     secret = "webhook-secret"
     app = create_app(engine, "owner/repo", github_secret=secret)
@@ -390,17 +390,8 @@ def test_readiness_webhook_captures_submitted_revision_before_handoff(mock_init_
     response = post_webhook(app, payload, "ready-a", secret)
 
     assert response.status_code == 200
-    assert engine.confirmed_objective == (
-        "owner/repo",
-        submitted,
-        "github-webhook:ready-a:issues:labeled:implementation-ready:issue-owner:7001:issue-owner",
-        {},
-    )
-    assert engine.pending_objective == (
-        "owner/repo",
-        submitted,
-        "github-webhook:ready-a:issues:labeled:implementation-ready",
-    )
+    assert not getattr(engine, "confirmed_objective", None)
+    assert not getattr(engine, "pending_objective", None)
     assert engine.invalidations == [("owner/repo", "dependency", 1, "ready-a", "issues", "labeled"), ("owner/repo", "issue", 43, "ready-a", "issues", "labeled")]
 
 
@@ -435,10 +426,7 @@ def test_readiness_webhook_without_owner_approval_never_confirms(mock_init_dashb
     assert response.status_code == 200
     store = engine._get_specification_validator("owner/repo").objective_store
     assert store.has_confirmed_submission(44) is False
-    assert store.has_pending_submission(44) is True
-    persisted = json.loads(store.path.read_text())["44"]
-    assert "objective_anchor" not in persisted
-    assert persisted["objective_submission_pending"] == ["github-webhook:ready-unapproved:issues:labeled:implementation-ready"]
+    assert not store.has_pending_submission(44)
     github.get_issue_dispatch_snapshot_strict = MagicMock(return_value=payload["issue"])
     github.get_direct_sub_issues_strict = MagicMock(return_value=[])
     github.get_parent_issue_details_strict = MagicMock(return_value=None)

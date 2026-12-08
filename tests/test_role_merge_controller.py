@@ -21,12 +21,13 @@ pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 
 class ProductController:
-    def __init__(self, path, monkeypatch):
-        self.env = ProductScenario(path)
+    def __init__(self, path, monkeypatch, *, env=None, changes=None):
+        self.env = env if env is not None else ProductScenario(path)
         self.client = self.env.github
-        self.contract = self.env.published({"docs/retention.md": "Product input retention is documented here."})
+        self.contract = self.env.published(changes if changes is not None else {"docs/retention.md": "Product input retention is documented here."})
         self.head = self.client.pr["head"]["sha"]
-        self.client.pr.update(user={"login": "implementation-author"}, title="Implement input retention")
+        self.client.pr.update(user={"login": "implementation-author"})
+        self.client.pr.setdefault("title", "Implement input retention")
         base = self.client.pr["base"]["sha"]
         commits = git(self.env.p, "rev-list", "--reverse", f"{base}..{self.head}").splitlines()
         self.client.pr["commits"] = len(commits)

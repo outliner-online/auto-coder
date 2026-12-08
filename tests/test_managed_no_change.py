@@ -31,6 +31,9 @@ class Scenario(ProductScenario):
     def __init__(self, path, monkeypatch):
         super().__init__(path)
         self.contract = self.contracts().current(PRODUCT, 17)
+        self.direct_incarnation = self.claim("attempt-17")
+        self.contracts().resolve_attempt(PRODUCT, 17, "attempt-17", incarnation=self.direct_incarnation)
+        monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts", lambda *_args, **_kw: self.contracts())
         monkeypatch.setattr("auto_coder.managed_no_change.product_verifier", lambda *_: self.verifier())
         monkeypatch.setattr("auto_coder.specification_product_verification.reviewer_policy", lambda: ("ordinary", False))
         self.responses = [self.evidence()]
@@ -39,7 +42,7 @@ class Scenario(ProductScenario):
         return ManagedNoChangeService(self.verifier())
 
     def begin(self):
-        return self.service().begin(PRODUCT, 17, self.adoption.adoption_id, specification_pair_identity(PAIR), self.target, ("direct", "attempt-17", "occurrence"))
+        return self.service().begin(PRODUCT, 17, self.adoption.adoption_id, specification_pair_identity(PAIR), self.target, ("direct", "attempt-17", self.direct_incarnation))
 
     def accept_job(self, monkeypatch):
         attempt = "job-attempt"
@@ -141,11 +144,11 @@ def test_sync_no_change_recovers_exact_pass_without_provider_reentry_after_reser
     with monkeypatch.context() as patch:
         patch.setattr(ProductFinalizationService, "reconcile", lambda *_: (_ for _ in ()).throw(Stopped()))
         with pytest.raises(Stopped):
-            _managed_no_change_action(s.github, s.contract, "attempt-17", "occurrence", source=s.target)
+            _managed_no_change_action(s.github, s.contract, "attempt-17", s.direct_incarnation, source=s.target)
     row = s.begin()
     held = s.work.final(row.request)
     assert held and held.state == "reserved" and s.work.work(PRODUCT, 17).terminal is None
-    actions = _apply_issue_actions_directly(PRODUCT, {"number": 17}, AutomationConfig(), s.github, implementation_attempt="attempt-17", implementation_incarnation="occurrence", managed_contract=s.contract)
+    actions = _apply_issue_actions_directly(PRODUCT, {"number": 17}, AutomationConfig(), s.github, implementation_attempt="attempt-17", implementation_incarnation=s.direct_incarnation, managed_contract=s.contract)
     assert any("Recorded verified no-change product delivery" in action for action in actions)
     assert s.work.work(PRODUCT, 17).terminal.result_sha == s.target
     assert s.responses == []
@@ -264,7 +267,7 @@ def test_direct_worker_authenticates_no_diff_against_product_branch_and_delivers
     monkeypatch.setattr(s.github, "get_all_sub_issues", lambda *_: [], raising=False)
     git(s.p, "branch", "issue-17_attempt-1", s.target)
     actions = _apply_issue_actions_directly(
-        PRODUCT, {"number": 17, "title": "Retain input"}, AutomationConfig(), s.github, backend_manager=SimpleNamespace(_run_llm_cli=provider), specification_pair=PAIR, managed_contract=s.contract, implementation_attempt="attempt-17", implementation_incarnation="occurrence"
+        PRODUCT, {"number": 17, "title": "Retain input"}, AutomationConfig(), s.github, backend_manager=SimpleNamespace(_run_llm_cli=provider), specification_pair=PAIR, managed_contract=s.contract, implementation_attempt="attempt-17", implementation_incarnation=s.direct_incarnation
     )
     assert any("Recorded verified no-change product delivery" in a for a in actions), actions
     assert len(calls) == 1 and s.work.work(PRODUCT, 17).terminal.result_sha == s.target

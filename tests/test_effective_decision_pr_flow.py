@@ -57,6 +57,7 @@ from auto_coder.pr_review_execution import FindingDisposition, ReviewExecutionRe
 from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.utils import CommandResult
+from tests.fixtures.review_specification import ReviewSpecifications
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_accepted_finding_bridge import (  # noqa: F401  (env is a shared fixture)
@@ -232,6 +233,8 @@ class Flow:
     production_thread_collection: bool = False
 
     def __post_init__(self) -> None:
+        self.specifications = ReviewSpecifications(self.monkeypatch, self.env.tmp)
+        self.specifications.adopt(REPO, self.pr, 2401, "## Requirements\nREQ-001: " + (self.requirement_text or "Preserve accepted findings.") + "\n")
         self.head = self.head or self.env.head
         self.current_base = self.current_base or self.env.base
         self.router = RouterClient(self.head)
@@ -383,19 +386,24 @@ class Flow:
         manager.continue_session.side_effect = next_response
 
         def current_validation_context(repo_name: str, pr_data: dict[str, Any], *_args: object, **_kwargs: object):
-            from auto_coder.adversarial_validator import IssueRequirement, _requirement_manifest_identity, _snapshot_digest
+            from auto_coder.adversarial_validator import _requirement_manifest_identity, _snapshot_digest, build_issue_requirement_manifest
             from tests.test_accepted_finding_bridge import _context
 
             context = _context()
             context.repo_name = repo_name
             context.pr_number = int(pr_data["number"])
             context.pr_body = str(pr_data.get("body") or "")
-            if self.requirement_text is not None:
-                context.issue_context = f"Issue #2401 REQ-001: {self.requirement_text}"
-                context.issue_requirements = [IssueRequirement("#2401/REQ-001", self.requirement_text)]
+            resolution = self.specifications.resolve(self.client, repo_name, pr_data)
+            manifest = build_issue_requirement_manifest(resolution)
+            context.adopted_specification_id = resolution.adopted_identity
+            context.product_head_sha = pr_data["head"]["sha"]
+            context.product_base_sha = pr_data["base"]["sha"]
+            context.issue_context = resolution.managed_contract.render()
+            context.issue_requirements = manifest.requirements
+            context.requirement_manifest_mode = manifest.mode
             files = [{"filename": path, "raw_diff_sha256": hashlib.sha256(context.pr_diff.encode()).hexdigest()} for path in context.all_changed_files]
-            context.validation_snapshot = _snapshot_digest(repo_name, pr_data, files, context.issue_requirements, context.pr_diff)
-            context.requirement_manifest_identity = _requirement_manifest_identity(context.issue_requirements)
+            context.validation_snapshot = _snapshot_digest(repo_name, pr_data, files, context.issue_requirements, context.pr_diff, resolution.adopted_identity)
+            context.requirement_manifest_identity = _requirement_manifest_identity(context.issue_requirements, resolution.adopted_identity)
             return context
 
         def real_validation(*args: Any, **kwargs: Any):
@@ -633,7 +641,6 @@ def test_experimental_ordinary_finding_reaches_its_implementer_once(flow_env: En
     context = _context()
     context.requirement_manifest_mode = "explicit-contract"
     monkeypatch.setattr("tests.test_accepted_finding_bridge._context", lambda: replace(context))
-    flow.client.get_issue.return_value = {"number": 2401, "title": "Preserve state", "body": "## Requirements\nREQ-001: Preserve accepted findings."}
     finding = {**_demonstrated_finding_with_anchor(40), "requirement_id": "#2401/REQ-001"}
     flow.model_responses = [json.dumps({"result": "NEEDS_FIX", "summary": "The admitted head drops state.", "findings": [finding], "requirement_coverage": [{"requirement_id": "#2401/REQ-001", "status": "VIOLATED", "evidence": finding["counterexample"]}]})]
 

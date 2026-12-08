@@ -157,16 +157,24 @@ class ManagedImplementationContracts:
         from .managed_family_admission import managed_family_gate
 
         gate = managed_family_gate(self._github, repository, number, work=self.work)
-        if gate is not None and (not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption):
+        if gate is None:
+            raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
+        if (not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption):
             raise ManagedContractUnavailable(f"Submitted family does not authorize this implementation: {gate.reason}")
 
     @_checked()
-    def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision | None:
+    def admitted_baseline(self, repository: str, number: int) -> AdoptedRevision:
+        state = self.work.work(repository, number)
+        if not state.adopted or state.terminal:
+            raise ManagedContractUnavailable("The Issue has no active adopted specification for implementation")
+        self._require_family(repository, number, adoption=state.adopted.adoption_id)
+        return state.adopted
+
+    @_checked()
+    def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision:
         """Pin a controller-owned slot before nested provider selection or a direct fallback can run."""
         state = self.work.work(repository, issue_number)
         self._require_family(repository, issue_number, generation=generation, adoption=state.adopted.adoption_id if state.adopted else None)
-        if not state.generation and not self.work.retained_implementation_work(repository, issue_number):
-            return None
         if not state.adopted or state.terminal:
             raise ManagedContractUnavailable("The work has no active adopted specification for implementation")
         owner = ImplementationOwner("issue", issue_number)
@@ -193,8 +201,8 @@ class ManagedImplementationContracts:
 
     @_checked()
     def resolve_attempt(
-        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, require_managed: bool = False, slots: ImplementationSlotRepository | None = None
-    ) -> ManagedImplementationContract | None:
+        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None
+    ) -> ManagedImplementationContract:
         """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
         self._require_family(repository, issue_number, adoption=expected_adoption_id)
         admitted = _execution_adoption.get()
@@ -202,9 +210,6 @@ class ManagedImplementationContracts:
             if (admitted.repository.casefold(), admitted.issue_number) != (repository.casefold(), issue_number) or expected_adoption_id not in (None, admitted.adoption_id):
                 raise ManagedContractUnavailable("The provider attempt does not match the enclosing work's admitted specification")
             expected_adoption_id = admitted.adoption_id
-        state = self.work.work(repository, issue_number)
-        if not state.generation and not require_managed and expected_adoption_id is None and not self.work.retained_implementation_work(repository, issue_number):
-            return None
         if not isinstance(attempt_id, str) or not attempt_id.strip() or not isinstance(incarnation, str) or not incarnation.strip():
             raise ManagedContractUnavailable("An admitted implementation attempt and its execution incarnation are required")
         owner = ImplementationOwner("issue", issue_number)
@@ -245,6 +250,13 @@ class ManagedImplementationContracts:
         if result.disposition is WorkflowBindingDisposition.NOT_FOUND:
             if require_managed or self.work.retained_implementation_binding(repository, pr_number):
                 raise ManagedContractUnavailable("The recorded implementation PR role is missing")
+            from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
+
+            origin = CodexPrAttributionRepository(repository).get(pr_number)
+            if origin.disposition in {AttributionDisposition.UNAVAILABLE, AttributionDisposition.CONFLICT}:
+                raise ManagedContractUnavailable("Cannot resolve the recorded cloud publication origin")
+            if origin.disposition is AttributionDisposition.VERIFIED:
+                raise ManagedContractUnavailable("An Issue-origin cloud PR is missing its confirmed product role")
             pending = ledger.pending_publication_bindings()
             if pending:
                 pr = self.github.get_pull_request_metadata_strict(repository, pr_number)

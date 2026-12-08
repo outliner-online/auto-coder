@@ -27,7 +27,34 @@ from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowP
 from .test_issue_job_workspace import claim, git, repository
 
 
+def admitted_job(repository, number, delegate=None):
+    from tests.issue_execution_support import adopt_issue
+
+    pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(repository, 1, "main"), ResolvedRepositoryIdentity("owner/spec", 2, "planning"), "owner/spec")
+    return adopt_issue(repository, number, pair=pair, delegate=delegate)
+
+
+def publish_job(record, issue, summary, github, config):
+    from auto_coder.managed_implementation_handoff import current_job_contract
+
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    native = admitted_job(record.repository, record.target_number).github
+    with ExitStack() as scope:
+        original_api = github.api_for
+        scope.enter_context(patch.object(github, "api_for", side_effect=lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else original_api(repo, **kw)))
+        for method in ("get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
+            scope.enter_context(patch.object(github, method, side_effect=getattr(native, method)))
+        return _create_pr_for_issue(record.repository, issue, record.work_branch, record.implementation_target_branch, summary, github, config, return_publication_evidence=True, publication_attempt=record.job_id, managed_contract=current_job_contract(github, record), implementation_attempt=record.upstream_attempt, implementation_incarnation=record.upstream_incarnation)
+
+
 def _finalizer(store, slots, lookup_pr, create_pr):
+    from tests.issue_execution_support import AdmittedIssueNative
+
+    jobs = store.discover_unsettled()
+    number = jobs[0].target_number if jobs else getattr(store, "test_target", 41)
+    pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/repo", 1, "main"), ResolvedRepositoryIdentity("owner/spec", 2, "planning"), "owner/spec")
     return IssueJobFinalizer(
         store,
         slots,
@@ -35,6 +62,7 @@ def _finalizer(store, slots, lookup_pr, create_pr):
         create_pr,
         specification_repository="owner/spec",
         specification_branch="planning",
+        github=AdmittedIssueNative(pair, number),
     )
 
 
@@ -63,11 +91,17 @@ def _completed_job(
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    from tests.issue_execution_support import adopt_issue
+
+    pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/repo", 1, "main"), ResolvedRepositoryIdentity("owner/spec", 2, "planning"), "owner/spec")
+    admitted = adopt_issue("owner/repo", number, pair=pair) if specification_pair else None
+    store.test_target = number
     acquired = claim(
         store,
         number,
         specification_repository="owner/spec" if specification_pair else "",
         specification_branch="planning" if specification_pair else "",
+        admitted_issue=admitted,
     )
     if specification_pair:
         SpecificationPairStore().bind(
@@ -143,7 +177,7 @@ def test_accepted_pr_create_receipt_is_reconciled_without_duplicate(tmp_path: Pa
         observed[record.work_branch] = _pr_snapshot(91, record.work_branch, record.target_number)
         return PrCreationEvidence("accepted", "provider accepted create", 91)
 
-    finalizer = IssueJobFinalizer(store, slots, lookup, create)
+    finalizer = _finalizer(store, slots, lookup, create)
     result = finalizer.finalize(checkpoint.job_id)
 
     assert result.disposition == "published"
@@ -216,7 +250,7 @@ def test_missing_specification_pair_blocks_before_pr_publication(tmp_path: Path,
     result = IssueJobFinalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
 
     assert result.disposition == "pending"
-    assert "recorded specification repository pair is missing" in result.diagnostic
+    assert "no admitted specification and repository pair" in result.diagnostic
     assert lookups == creates == 0
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_binding") is None
     owner = next(item for item in slots.snapshot().owners if item.owner == ImplementationOwner("issue", 54))
@@ -303,58 +337,23 @@ def test_unfinished_publication_reopens_stores_without_repeating_push(tmp_path: 
     assert reopened_store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr").evidence == "94"  # type: ignore[union-attr]
 
 
-def test_settled_no_change_replays_after_workspace_disposal(tmp_path: Path, _use_real_commands) -> None:
+def test_no_diff_without_product_verification_stays_pending_after_disposal(tmp_path: Path, _use_real_commands) -> None:
     _source, remote, store, slots, checkpoint = _completed_job(tmp_path, 47, change=False)
 
     def unexpected_publication(*_args):
         raise AssertionError("No-change jobs must not publish")
 
     finalizer = _finalizer(store, slots, unexpected_publication, unexpected_publication)
-    assert finalizer.finalize(checkpoint.job_id).disposition == "no_change"
+    assert finalizer.finalize(checkpoint.job_id).disposition == "pending"
     shutil.rmtree(checkpoint.workspace)
-    assert finalizer.finalize(checkpoint.job_id).disposition == "no_change"
+    assert finalizer.finalize(checkpoint.job_id).disposition == "pending"
     assert git(remote, "branch", "--list", "issue-47") == ""
     assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "push") is None
 
 
-def test_no_change_receipt_write_failure_does_not_settle_success(tmp_path: Path, monkeypatch, _use_real_commands) -> None:
-    _source, remote, store, slots, checkpoint = _completed_job(tmp_path, 49, change=False)
-    original_record_effect = store.record_effect
-    failed = False
-
-    def fail_first_commit_receipt(claim, name: str, state: str, evidence: str) -> bool:
-        nonlocal failed
-        if name == "commit" and not failed:
-            failed = True
-            return False
-        return original_record_effect(claim, name, state, evidence)
-
-    monkeypatch.setattr(store, "record_effect", fail_first_commit_receipt)
-
-    def unexpected_publication(*_args):
-        raise AssertionError("No-change jobs must not publish")
-
-    first = _finalizer(store, slots, unexpected_publication, unexpected_publication).finalize(checkpoint.job_id)
-
-    assert first.disposition == "pending"
-    assert first.diagnostic == "no-change commit checkpoint failed"
-    assert store.get(checkpoint.job_id).state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING  # type: ignore[union-attr]
-    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit") is None
-    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "publication") is None
-
-    reopened = LocalJobStore(store.path)
-    replay = _finalizer(reopened, slots, unexpected_publication, unexpected_publication).finalize(checkpoint.job_id)
-
-    assert replay.disposition == "no_change"
-    assert reopened.get(checkpoint.job_id).state is LocalJobState.SETTLED  # type: ignore[union-attr]
-    assert reopened.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "commit").state == "skipped"  # type: ignore[union-attr]
-    assert reopened.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "publication").state == "skipped"  # type: ignore[union-attr]
-    assert git(remote, "branch", "--list", "issue-49") == ""
-
-
 def test_settled_completed_job_without_publication_receipts_is_not_success(tmp_path: Path) -> None:
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, 48)
+    acquired = claim(store, 48, specification_repository="owner/spec", specification_branch="planning", admitted_issue=admitted_job("owner/repo", 48))
     artifact = store.persist_result_artifact(acquired, InvocationOutcome.COMPLETED, "ACTION_SUMMARY: implemented")
     assert artifact is not None
     assert store.record_result(acquired, InvocationOutcome.COMPLETED, artifact.artifact_id)
@@ -396,7 +395,8 @@ def test_unconfirmed_push_stays_pending_and_replay_does_not_create_pr(tmp_path: 
 
 def test_cannot_fix_never_touches_git_or_publication(tmp_path: Path) -> None:
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    acquired = claim(store, 43)
+    admitted = admitted_job("owner/repo", 43)
+    acquired = claim(store, 43, specification_repository="owner/spec", specification_branch="planning", admitted_issue=admitted)
     artifact = store.persist_result_artifact(acquired, InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
     assert artifact is not None
     assert store.record_result(acquired, InvocationOutcome.CANNOT_FIX, artifact.artifact_id)
@@ -420,7 +420,10 @@ def test_failed_preparation_releases_only_transferred_execution(tmp_path: Path, 
     identity = IssueAttemptIdentity("owner", "repo", 49, "0")
     guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
     assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
-    offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 49, "0", "codex", "implement", execution), identity, guard)
+    admitted = admitted_job("owner/repo", 49)
+    from auto_coder.specification_repository import specification_pair_identity
+
+    offered = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 49, "0", "codex", "implement", execution, specification_repository="owner/spec", specification_branch="planning", specification_pair_identity=specification_pair_identity(admitted.pair), adopted_specification_id=admitted.adoption.adoption_id), identity, guard)
     assert offered is not None
     acquired = store.claim(offered.job_id)
     assert acquired is not None
@@ -657,17 +660,7 @@ def test_production_publisher_lost_receipt_reconciles_attempt_marked_pr(
     monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
 
     def publisher(record, summary):
-        return _create_pr_for_issue(
-            record.repository,
-            {"number": record.target_number, "title": "Issue", "body": ""},
-            record.work_branch,
-            "main",
-            summary,
-            github,
-            AutomationConfig(),
-            return_publication_evidence=True,
-            publication_attempt=record.job_id,
-        )
+        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig())
 
     result = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
     replay = _finalizer(LocalJobStore(store.path), slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
@@ -712,17 +705,7 @@ def test_production_publisher_lookup_failure_blocks_create_and_remains_retryable
     api.pulls.create.side_effect = accepted
 
     def publisher(record, summary):
-        return _create_pr_for_issue(
-            record.repository,
-            {"number": record.target_number, "title": "Issue", "body": ""},
-            record.work_branch,
-            "main",
-            summary,
-            github,
-            AutomationConfig(),
-            return_publication_evidence=True,
-            publication_attempt=record.job_id,
-        )
+        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig())
 
     first = _finalizer(store, slots, lambda *_: observed, publisher).finalize(checkpoint.job_id)
 
@@ -793,16 +776,7 @@ def test_publisher_precreate_candidate_remains_unbound_after_restart(tmp_path: P
         return None if lookups == 1 else candidate
 
     def publisher(record, summary):
-        return _create_pr_for_issue(
-            record.repository,
-            {"number": record.target_number, "title": "Issue", "body": ""},
-            record.work_branch,
-            "main",
-            summary,
-            github,
-            AutomationConfig(),
-            return_publication_evidence=True,
-        )
+        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig())
 
     first = _finalizer(store, slots, lookup, publisher).finalize(checkpoint.job_id)
     second = _finalizer(LocalJobStore(store.path), slots, lambda *_: candidate, publisher).finalize(checkpoint.job_id)
@@ -834,16 +808,7 @@ def test_publisher_failure_before_create_cannot_authorize_later_candidate(
     monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_args: None)
 
     def publisher(record, summary):
-        return _create_pr_for_issue(
-            record.repository,
-            {"number": record.target_number, "title": "Issue", "body": ""},
-            record.work_branch,
-            "main",
-            summary,
-            github,
-            AutomationConfig(),
-            return_publication_evidence=True,
-        )
+        return publish_job(record, {'number': record.target_number, 'title': 'Issue', 'body': ''}, summary, github, AutomationConfig())
 
     first = _finalizer(store, slots, lambda *_: None, publisher).finalize(checkpoint.job_id)
     second = _finalizer(

@@ -361,7 +361,7 @@ class IssueDispatchGuard:
         ).fetchone()
         return self._result_from_row(identity, row)
 
-    def inspect(self, identity: IssueAttemptIdentity) -> Optional[DispatchResult]:
+    def inspect(self, identity: IssueAttemptIdentity, *, import_legacy: bool = True) -> Optional[DispatchResult]:
         """Return current ownership, importing legacy evidence before reporting empty."""
         try:
             with self._process_lock, self._connect() as connection:
@@ -370,7 +370,7 @@ class IssueDispatchGuard:
                     "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=?",
                     self._key(identity),
                 ).fetchone()
-                result = self._result_from_row(identity, row) if row is not None else self._materialize_legacy(connection, identity)
+                result = self._result_from_row(identity, row) if row is not None else self._materialize_legacy(connection, identity) if import_legacy else None
                 connection.execute("COMMIT")
                 return result
         except Exception as exc:

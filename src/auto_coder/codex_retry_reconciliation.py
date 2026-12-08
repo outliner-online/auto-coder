@@ -57,6 +57,9 @@ class CodexRetryReconciler:
                 return ExplicitTargetOutcome.DEFERRED, f"retry request {request_id} has no durable dispatch receipt and matching accepted CloudRun provenance is unavailable or contradictory"
             recovered_run = matching_runs[0]
             try:
+                from .managed_implementation_handoff import require_cloud_issue_receipt
+
+                require_cloud_issue_receipt(recovered_run)
                 handoff = dispatch.recover_accepted_receipt(
                     authority,
                     numeric_attempt=recovered_run.attempt,
@@ -100,6 +103,51 @@ class CodexRetryReconciler:
             return ExplicitTargetOutcome.FAILED, f"{identity} has an invalid durable retry disposition"
         task_identity = f"{identity} T=codex-cloud/{handoff.external_id}/{handoff.backend_name}"
 
+        run_repository = CloudRunRepository(self.repository)
+        try:
+            run = run_repository.get(handoff.issue_number, handoff.numeric_attempt)
+            if run is None or (run.submission_outcome == "indeterminate" and not run.task_id):
+                retained_config = json.loads(handoff.route_config)
+                if not isinstance(retained_config, dict):
+                    raise ValueError("retained launch provenance is not an object")
+                base_branch = retained_config.get("base_branch")
+                if not isinstance(base_branch, str) or not base_branch or not handoff.environment_id:
+                    raise ValueError("retained environment/base provenance is incomplete")
+                restored = CloudRun(
+                        repo_name=self.repository,
+                        issue_number=handoff.issue_number,
+                        attempt=handoff.numeric_attempt,
+                        provider="codex-cloud",
+                        task_id=handoff.external_id,
+                        backend_name=handoff.backend_name,
+                        environment_id=handoff.environment_id,
+                        base_branch=base_branch,
+                        submission_outcome="accepted",
+                        task_url=canonical_codex_cloud_task_url(handoff.external_id) or handoff.external_url or "",
+                        launch_identity=handoff.request_id,
+                        publication_head_repository=str(retained_config.get("publication_head_repository", "")),
+                        publication_head_ref=str(retained_config.get("publication_head_ref", "")),
+                        specification_repository=str(retained_config.get("specification_repository", "")),
+                        specification_branch=str(retained_config.get("specification_branch", "")),
+                        adoption_id=str(retained_config.get("adoption_id", "")),
+                        implementation_attempt=str(retained_config.get("implementation_attempt", "")),
+                        implementation_incarnation=str(retained_config.get("implementation_incarnation", "")),
+                    )
+                from .managed_implementation_handoff import require_cloud_issue_receipt
+
+                require_cloud_issue_receipt(restored)
+                run = run_repository.repair_accepted(restored)
+            from .managed_implementation_handoff import require_cloud_issue_receipt
+
+            require_cloud_issue_receipt(run)
+            if (run.provider, run.task_id, run.backend_name, run.submission_outcome) != ("codex-cloud", handoff.external_id, handoff.backend_name, "accepted"):
+                raise ValueError("matching accepted CloudRun is contradictory")
+        except Exception as exc:
+            reason = f"{task_identity} phase=accepted-tracking-incomplete boundary=cloud-run; {exc}"
+            dispatch.mark_tracking_incomplete(request_id, reason)
+            self._defer(request_id, handoff.issue_number)
+            return ExplicitTargetOutcome.DEFERRED, reason
+
         # Logical ownership is recovered before provider projection.  This is
         # accounting for an already accepted responsibility, not permission to
         # execute again, so capacity and provider quota are intentionally not
@@ -132,41 +180,6 @@ class CodexRetryReconciler:
                     return ExplicitTargetOutcome.SKIPPED, f"{task_identity} phase=accepted-historical; {historical_reason}"
         except Exception as exc:
             reason = f"{task_identity} phase=accepted-tracking-incomplete boundary=owner-reconstruction; {exc}"
-            dispatch.mark_tracking_incomplete(request_id, reason)
-            self._defer(request_id, handoff.issue_number)
-            return ExplicitTargetOutcome.DEFERRED, reason
-
-        run_repository = CloudRunRepository(self.repository)
-        try:
-            run = run_repository.get(handoff.issue_number, handoff.numeric_attempt)
-            if run is None or (run.submission_outcome == "indeterminate" and not run.task_id):
-                retained_config = json.loads(handoff.route_config)
-                if not isinstance(retained_config, dict):
-                    raise ValueError("retained launch provenance is not an object")
-                base_branch = retained_config.get("base_branch")
-                if not isinstance(base_branch, str) or not base_branch or not handoff.environment_id:
-                    raise ValueError("retained environment/base provenance is incomplete")
-                run = run_repository.repair_accepted(
-                    CloudRun(
-                        repo_name=self.repository,
-                        issue_number=handoff.issue_number,
-                        attempt=handoff.numeric_attempt,
-                        provider="codex-cloud",
-                        task_id=handoff.external_id,
-                        backend_name=handoff.backend_name,
-                        environment_id=handoff.environment_id,
-                        base_branch=base_branch,
-                        submission_outcome="accepted",
-                        task_url=canonical_codex_cloud_task_url(handoff.external_id) or handoff.external_url or "",
-                        launch_identity=handoff.request_id,
-                        publication_head_repository=str(retained_config.get("publication_head_repository", "")),
-                        publication_head_ref=str(retained_config.get("publication_head_ref", "")),
-                    )
-                )
-            if (run.provider, run.task_id, run.backend_name, run.submission_outcome) != ("codex-cloud", handoff.external_id, handoff.backend_name, "accepted"):
-                raise ValueError("matching accepted CloudRun is contradictory")
-        except Exception as exc:
-            reason = f"{task_identity} phase=accepted-tracking-incomplete boundary=cloud-run; {exc}"
             dispatch.mark_tracking_incomplete(request_id, reason)
             self._defer(request_id, handoff.issue_number)
             return ExplicitTargetOutcome.DEFERRED, reason

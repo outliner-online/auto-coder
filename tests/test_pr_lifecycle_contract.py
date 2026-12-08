@@ -980,8 +980,11 @@ def test_head_change_crosses_observable_final_boundary_before_merge():
 
 
 @pytest.mark.parametrize("register_newer", [True, False], ids=["newer-attempt", "current-attempt"])
-def test_final_attempt_admission_serializes_newer_and_current_work(tmp_path, register_newer):
+def test_final_attempt_admission_serializes_newer_and_current_work(tmp_path, monkeypatch, register_newer):
     """REQ-004: the final serialized attempt gate fences only stale work."""
+    from tests.fixtures.review_specification import ReviewSpecifications
+
+    ReviewSpecifications(monkeypatch, tmp_path).adopt(REPOSITORY, PR_NUMBER, 99, "## Requirements\nREQ-001: Preserve final-attempt ordering.")
     repository = AdversarialValidationAttemptRepository(REPOSITORY, tmp_path / "attempts.json")
     reached_checkpoint = Event()
     release_checkpoint = Event()
@@ -1209,17 +1212,26 @@ def test_controller_reentry_carries_cloud_repair_to_new_head_and_final_merge(tmp
 
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     pr_data = {
+        "state": "open",
         "number": PR_NUMBER,
         "title": "Cloud implementation",
         "body": "Closes #2501\nhttps://chatgpt.com/codex/tasks/task_joined_lifecycle",
         "labels": [],
         "user": {"login": "chatgpt-codex-connector[bot]"},
         "head": {"repo": {"full_name": REPOSITORY}, "ref": "issue-2501", "sha": H1},
-        "base": {"ref": "main", "sha": "base-1"},
+        "base": {"ref": "main", "sha": "b" * 40},
         "created_at": "2026-01-01T00:00:00Z",
         "mergeable": True,
     }
-    CloudRunRepository(REPOSITORY).save(
+
+    github = MagicMock(token="controlled-token")
+    from tests.issue_execution_support import admitted_cloud_publication
+
+    pr_data["base"].setdefault("repo", {"id": 3, "full_name": "owner/repo"})
+    admitted_cloud_publication(
+        monkeypatch,
+        github,
+        pr_data,
         CloudRun(
             REPOSITORY,
             2501,
@@ -1231,10 +1243,14 @@ def test_controller_reentry_carries_cloud_repair_to_new_head_and_final_merge(tmp
             launch_identity="joined-lifecycle-launch",
             publication_head_repository=REPOSITORY,
             publication_head_ref="issue-2501",
-        )
+        ),
     )
-    github = MagicMock(token="controlled-token")
+
     install_mock_pr_history(github, H1)
+    github.get_pull_request_metadata_strict.side_effect = lambda *_: pr_data
+    github.get_pr_diff.return_value = "diff --git a/product.py b/product.py\n--- a/product.py\n+++ b/product.py\n@@ -1 +1 @@\n-previous\n+corrected\n"
+    github.get_pr_changed_file_count.return_value = 1
+    github.get_pr_changed_files.return_value = ["product.py"]
     github.get_open_prs_json.side_effect = lambda _repo: [dict(pr_data, head=dict(pr_data["head"]))]
     github.get_open_issues_json.return_value = []
     github.get_issue.return_value = {"number": 2501}
@@ -1304,7 +1320,18 @@ def test_controller_reentry_carries_cloud_repair_to_new_head_and_final_merge(tmp
                 return_value=SimpleNamespace(lookup_error=None, is_applicable=True, issue_numbers=(2501,)),
             )
         )
-        strong_review = stack.enter_context(patch("auto_coder.pr_processor.run_adversarial_validation", return_value=AdversarialValidationResult(result="PASS", summary="independent strong pass")))
+        from auto_coder.adversarial_validator import RequirementCoverageEntry, build_adversarial_validation_context, validation_input_identity
+
+        def review(*_args, **_kwargs):
+            ctx = build_adversarial_validation_context(REPOSITORY, pr_data, config, github, bypass_cache=True)
+            assert ctx.adopted_specification_id and ctx.product_head_sha == H2
+            assert [req.requirement_id for req in ctx.issue_requirements] == ["#2501/REQ-001"]
+            return AdversarialValidationResult(result="PASS", summary="The repaired revision passed checks", requirement_coverage=[RequirementCoverageEntry("#2501/REQ-001", "VERIFIED", "The scoped repair passes on the new head")], review_input_context_identity=validation_input_identity(ctx))
+
+        verifier = stack.enter_context(patch("auto_coder.specification_product_verification.product_verifier")).return_value
+        verifier.ordinary_verdict.return_value = None
+        verifier.record_pr.return_value = SimpleNamespace(status="pass")
+        strong_review = stack.enter_context(patch("auto_coder.pr_processor.run_adversarial_validation", side_effect=review))
         stack.enter_context(patch("auto_coder.pr_processor.publish_adversarial_review", return_value=ReviewPublicationResult(True, "APPROVE", "")))
         stack.enter_context(patch("auto_coder.pr_processor.ci_observation_merge_authority", return_value=nullcontext(True)))
         stack.enter_context(patch("auto_coder.pr_processor.isolated_pr_head_worktree", return_value=_simulated_pr_review_worktree(tmp_path / "review-worktree", H2)))

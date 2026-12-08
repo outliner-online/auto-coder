@@ -330,7 +330,7 @@ def test_issue_processing_resumes_automatically_without_new_webhook(tmp_path):
 
     revision = _issue_content_revision(fresh_issue)
     identity = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, revision)
-    store.defer(identity, _github_error(GitHubApiOutcome.PRIMARY_THROTTLED), ("authoritative-refresh", "issue-processing"), governor_deadline=time.time())
+    store.defer(identity, _github_error(GitHubApiOutcome.PRIMARY_THROTTLED), ("authoritative-refresh", ISSUE_PROCESSING_STAGE), governor_deadline=time.time())
 
     async def scenario():
         shutdown = asyncio.Event()
@@ -367,10 +367,8 @@ def test_production_binding_isolates_equal_issue_due_and_overlapping_recovery(tm
         assert set(engine.pending_work_scheduler._handlers) == {
             "startup-reconciliation",
             "pr-processing",
-            "issue-processing",
+            ISSUE_PROCESSING_STAGE,
             "codex-retry-handoff",
-            "validation-publication",
-            "decomposition-validation-publication",
         }
 
     def retain_through_production(repo):
@@ -448,7 +446,7 @@ def test_interrupted_issue_recovery_does_not_block_other_work_or_shutdown(tmp_pa
     scheduler.register_handler(ISSUE_PROCESSING_STAGE, _IssueProcessingStageHandler(engine, "owner/repo"))
     interrupted = WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, _issue_content_revision(issue))
     error = _github_error(GitHubApiOutcome.REFUSED, delivery=DeliveryCertainty.DEFINITELY_NOT_SENT)
-    effects = ("authoritative-refresh", "issue-processing")
+    effects = ("authoritative-refresh", ISSUE_PROCESSING_STAGE)
 
     async def scenario():
         shutdown = asyncio.Event()
@@ -537,7 +535,7 @@ def test_issue_stage_handler_supersedes_when_body_changed_while_waiting():
     engine._process_single_candidate = _fail_if_called
     handler = _IssueProcessingStageHandler(engine, "owner/repo")
     stale_revision = _issue_content_revision({"title": "Title", "body": "Original body"})
-    obligation = PendingObligation(WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, stale_revision), PendingReason.ADMISSION_DEFERRED, 0.0, ("authoritative-refresh", "issue-processing"))
+    obligation = PendingObligation(WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, stale_revision), PendingReason.ADMISSION_DEFERRED, 0.0, ("authoritative-refresh", ISSUE_PROCESSING_STAGE))
 
     outcome = handler.dispatch(obligation)
 
@@ -569,7 +567,7 @@ def test_issue_stage_handler_redefers_on_second_operational_failure():
     github = _FakeIssueGithub({7: [second_failure]})
     engine = AutomationEngine(github, AutomationConfig())
     handler = _IssueProcessingStageHandler(engine, "owner/repo")
-    obligation = PendingObligation(WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, "rev"), PendingReason.ADMISSION_DEFERRED, 0.0, ("authoritative-refresh", "issue-processing"))
+    obligation = PendingObligation(WorkIdentity("owner/repo", "issue:7", ISSUE_PROCESSING_STAGE, "rev"), PendingReason.ADMISSION_DEFERRED, 0.0, ("authoritative-refresh", ISSUE_PROCESSING_STAGE))
 
     outcome = handler.dispatch(obligation)
 

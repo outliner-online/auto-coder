@@ -150,10 +150,10 @@ def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tm
 
     consumed = payload["input"]
     assert consumed["pr_body"]["sha256"] == _sha(scenario.pr_data["body"]) and consumed["pr_body"]["byte_length"] == len(scenario.pr_data["body"].encode())
-    assert [(issue["repository"], issue["number"]) for issue in consumed["resolved_issues"]] == [(REPO_NAME, 99)]
-    assert consumed["resolved_issues"][0]["body"] == {"state": "present", "sha256": _sha(body), "byte_length": len(body.encode())}
-    assert consumed["resolved_issues"][0]["source_updated_at"] is None  # not supplied by the retrieval: unknown, not guessed
-    assert consumed["resolved_issues"][0]["retrieval_mode"] == "default"
+    assert consumed["resolved_issues"] == []
+    source = consumed["adopted_specification"]
+    assert source["repository"] == "owner/planning" and source["path"]["sha256"] == _sha("changes/99.md") and source["commit"]
+    assert source["document"] == {"state": "present", "sha256": _sha(body), "byte_length": len(body.encode())}
     assert consumed["capture_time_is_not_freshness"] is True
     assert consumed["linked_issue_context"]["sha256"]
 
@@ -267,7 +267,8 @@ def test_overlapping_attempts_keep_their_own_consumed_inputs(tmp_path, monkeypat
     first.start()
     assert first_reviewer.entered.wait(timeout=60)
     # The Issue changes after the first attempt consumed it, before the second starts.
-    client.get_issue.return_value = {"number": 99, "title": "Add greet()", "body": second_body, "state": "open"}
+    from tests import test_pr_adversarial_review_audit as audit
+    audit._audit_specifications.adopt(REPO_NAME, PR_NUMBER, 99, second_body)
     second = threading.Thread(target=_run)
     second.start()
     assert second_reviewer.entered.wait(timeout=60)
@@ -291,8 +292,8 @@ def test_overlapping_attempts_keep_their_own_consumed_inputs(tmp_path, monkeypat
     assert first_payload["identity"]["attempt_id"] != second_payload["identity"]["attempt_id"]
     assert first_payload["identity"]["attempt_sequence"] != second_payload["identity"]["attempt_sequence"]
     assert first_payload["identity"]["review_id"] != second_payload["identity"]["review_id"]
-    assert first_payload["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(first_body)
-    assert second_payload["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(second_body)
+    assert first_payload["input"]["adopted_specification"]["document"]["sha256"] == _sha(first_body)
+    assert second_payload["input"]["adopted_specification"]["document"]["sha256"] == _sha(second_body)
     assert first_payload["responses"][0]["prompt"]["sha256"] == _sha(first_reviewer.prompts[0])
     assert second_payload["responses"][0]["prompt"]["sha256"] == _sha(second_reviewer.prompts[0])
     assert first_payload["responses"][0]["response"]["sha256"] != second_payload["responses"][0]["response"]["sha256"]
@@ -409,14 +410,10 @@ def test_local_refusal_before_invocation_has_no_response(tmp_path, monkeypatch, 
     scenario.manager.get_current_backend_identity.side_effect = AssertionError("no backend before the manifest gate")
     _wire_backend(monkeypatch, scenario.manager)
 
-    scenario.run()
-
-    record, payload = scenario.evidence()
-    assert record.interactions == []
-    assert payload["responses"] == [] and payload["coverage_checks"] == []
-    assert payload["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(duplicate)
-    assert payload["final"]["kind"] == "local_without_semantic_response" and payload["final"]["verdict"] == "BLOCKED"
-    assert payload["final"]["source_response_id"] is None
+    actions = scenario.run()
+    assert any("eligibility" in action and "REQ-001" in action for action in actions), actions
+    assert audit_store.get_recent_history(REPO_NAME, limit=10).records == []
+    scenario.manager.get_current_backend_identity.assert_not_called()
 
 
 def test_backend_fallback_attributes_the_response_to_the_producing_backend(tmp_path, monkeypatch, audit_store):
@@ -470,7 +467,7 @@ def test_input_capture_is_partial_until_the_response_completes(tmp_path, monkeyp
         partial = found.producer.payload
         assert found.producer.review_id == running.review_id and found.producer.completeness == "partial"
         assert partial["completeness"] == "partial" and {"response", "final_result"} <= set(partial["unrecorded"])
-        assert partial["input"]["resolved_issues"][0]["body"]["sha256"] == _sha(_issue_body(1))
+        assert partial["input"]["adopted_specification"]["document"]["sha256"] == _sha(_issue_body(1))
         assert partial["responses"][0]["prompt"]["sha256"] == _sha(reviewer.prompts[0])
         assert partial["responses"][0]["response_state"] == "pending" and partial["responses"][0]["response"]["state"] == "unavailable"
         assert "final" not in partial
@@ -622,7 +619,7 @@ def _scenario_outcome(tmp_path, monkeypatch, store, *, kind: str):
         scenario.manager.get_current_backend_identity.side_effect = AssertionError("no backend")
         _wire_backend(monkeypatch, scenario.manager)
     actions = scenario.run()
-    evaluation = scenario.evaluation()
+    evaluation = None if kind == "refusal" else scenario.evaluation()
     github_calls = [call[0] for call in scenario.client.method_calls]
     # Normalize presentation-only invocation IDs; retain all context fingerprints.
     normalized_actions = [action.replace(scenario.head_sha[:8], "<head>") for action in actions]
@@ -634,7 +631,7 @@ def _scenario_outcome(tmp_path, monkeypatch, store, *, kind: str):
         )
         for prompt in scenario.reviewer.prompts
     ]
-    return scenario, (normalized_actions, prompts, list(scenario.reviewer.calls), evaluation.native_verdict, evaluation.native_report["diagnostic_category"], evaluation.execution_mode, github_calls)
+    return scenario, (normalized_actions, prompts, list(scenario.reviewer.calls), evaluation.native_verdict if evaluation else None, evaluation.native_report["diagnostic_category"] if evaluation else None, evaluation.execution_mode if evaluation else None, github_calls)
 
 
 @pytest.mark.parametrize("kind", ["pass", "unknown", "exception", "refusal"])
@@ -650,6 +647,8 @@ def test_recorder_health_never_changes_validation_behavior(tmp_path, monkeypatch
             # Each mode is an independent recorder-health experiment. A
             # pending semantic decision from the preceding mode would turn
             # the next run into a durable resumption test instead.
+            from tests.fixtures.review_specification import ReviewSpecifications
+            mp.setattr("tests.test_pr_adversarial_review_audit._audit_specifications", ReviewSpecifications(mp, tmp_path / mode))
             EffectiveDecisionStore(REPO_NAME).storage_path.unlink(missing_ok=True)
             store = ReviewAuditStore(audit_root=tmp_path / mode / "audit")
             mp.setattr("auto_coder.review_capture.recorder._global_audit_store", store)
@@ -663,7 +662,9 @@ def test_recorder_health_never_changes_validation_behavior(tmp_path, monkeypatch
             scenario, outcome = _scenario_outcome(tmp_path / mode, mp, store, kind=kind)
             outcomes[mode] = outcome
             heads.add(scenario.head_sha)
-            if mode in ("healthy", "size_limited"):
+            if kind == "refusal":
+                assert store.get_recent_history(REPO_NAME, limit=10).records == []
+            elif mode in ("healthy", "size_limited"):
                 record = scenario.evaluation()
                 found = ReviewAuditStore(audit_root=store._audit_root).get_validation_evidence(REPO_NAME, str(PR_NUMBER), attempt_id=record.native_report["attempt_id"])
                 payload = found.producer.payload

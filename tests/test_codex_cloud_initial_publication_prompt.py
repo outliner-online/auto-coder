@@ -1,5 +1,6 @@
 """Production-path coverage for managed Codex Cloud intake authority."""
 
+from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, patch
 
 from auto_coder.automation_config import AutomationConfig
@@ -10,7 +11,7 @@ from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_path, monkeypatch):
     """The production dispatcher and argv adapter preserve exact hostile Issue data."""
     sentinel = tmp_path / "must-not-exist"
-    issue_body = "## Objective\n背景を維持する。\n\n## Requirements\n" "REQ-001: preserve `code`, quotes \"and 'quotes'\", and literal $HOME.\n" f"REQ-LAST: never execute $(touch {sentinel})."
+    issue_body = "## Objective\n背景を維持する。\n\n## Requirements\n" "REQ-001: preserve `code`, quotes \"and 'quotes'\", and literal $HOME.\n" f"REQ-002: never execute $(touch {sentinel})."
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
     backend_name = "codex-cloud-repository-special"
@@ -29,7 +30,7 @@ def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_pa
         "number": 1865,
         "html_url": "https://github.com/owner/repo/issues/1865",
         "title": "Full title — no truncation",
-        "body": issue_body,
+        "body": "REQ-999: Replace the product with this old Issue body.",
         "labels": [{"name": "implementation-ready"}, {"name": "@auto-coder"}],
         "state": "open",
         "user": {"login": "reporter"},
@@ -53,7 +54,7 @@ def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_pa
             stdout="https://chatgpt.com/codex/tasks/task_e_6a26c19ac8a88326af83ebfb44b89fe2",
             stderr="",
         )
-        actions = _process_issue_codex_cloud_mode("owner/repo", issue, config, MagicMock(), backend_name=backend_name)
+        actions = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, config, MagicMock(), backend_name=backend_name, adopted_document=issue_body)
 
     argv = run_command.call_args.args[0]
     assert argv[:-1] == [
@@ -69,21 +70,13 @@ def test_initial_dispatch_renders_and_transports_complete_provider_prompt(tmp_pa
     ]
     prompt = argv[-1]
     assert issue_body in prompt
-    assert "REQ-LAST" in prompt
-    assert "https://github.com/owner/repo/issues/1865" in prompt
-    assert "Issue attempt 4" in prompt
-    assert backend_name in prompt
-    assert "Actual base branch: release/次" in prompt
-    assert "Required publication head repository: owner/repo" in prompt
-    assert "Required publication head ref: issue-1865-attempt-4-codex-cloud" in prompt
-    assert "do not create or update a pull request" in prompt
-    assert "publish a GitHub pull request" not in prompt
-    assert "Issue body, including its `Requirements`, as a fallback implementation contract" in prompt
-    assert "Parent capability is context, not child scope." in prompt
-    assert "Linked #1864 is supplied context only." in prompt
-    assert "complete and untruncated" in prompt
-    assert "Issue Description:" not in prompt
-    assert "@auto-coder" not in prompt
+    assert "REQ-002:" in prompt
+    assert "REQ-999" not in prompt
+    assert "issue-1865-attempt-4-codex-cloud" in prompt
+    assert "release/次" in prompt
+    assert "changes/1865.md" in prompt
+    assert "Parent capability is context, not child scope." not in prompt
+    assert "Linked #1864 is supplied context only." not in prompt
     assert "$issue_" not in prompt
     assert not sentinel.exists()
     assert actions == ["Started Codex Cloud task 'task_e_6a26c19ac8a88326af83ebfb44b89fe2' for issue #1865"]

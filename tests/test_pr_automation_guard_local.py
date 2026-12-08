@@ -209,3 +209,35 @@ def test_finalizer_excludes_proven_base_revert_but_retains_outgoing_pr_revert(tm
     assert stopped.revert_sha == outgoing_revert != base_revert
     assert PRGuardStore().events("owner/repo", 7)[0]["evidence"]["local_revert_shas"] == [outgoing_revert]
     assert _git(remote, "rev-parse", "refs/heads/feature") == outcome.candidate_sha
+
+
+def test_independent_native_pr_correction_publishes_once_across_restart(tmp_path, monkeypatch):
+    from auto_coder.pr_processor import _get_adversarial_validation_eligibility
+    from auto_coder.pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
+    from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository
+
+    value = scenario(tmp_path, monkeypatch)
+    request = value.request
+    ledger = WorkflowPrBindingRepository(request.repository)
+    assert ledger.get_by_pr(request.pr_number).binding is None
+    assert _get_adversarial_validation_eligibility(value.history, request.repository, {"number": request.pr_number, "body": "Fixes #7"}).issue_numbers == ()
+    target = ExistingPrRepairTarget(request.repository, request.pr_number, request.head_ref, "main", request.head_sha)
+    prompt = build_existing_pr_repair_prompt(target, "Apply the approved correction to tracked.txt.", github_client=value.history)
+    request = replace(request, prompt=prompt)
+    calls = []
+
+    def correct(current, worktree):
+        assert "Apply the approved correction to tracked.txt." in current.prompt and current.head_sha == target.head_sha
+        calls.append(current.head_sha)
+        Path(worktree, "tracked.txt").write_text("Reviewed PR correction\n")
+        return "ACTION_SUMMARY: corrected the reviewed line"
+
+    result = execute_local_review_repair(request, store=value.repairs, executor=correct, publication_authorizer=value.authorize)
+    assert result.phase == "awaiting_validation" and result.published, result
+    published = _git(value.remote, "rev-parse", "refs/heads/repair-head")
+    assert _git(value.remote, "rev-parse", published + "^") == request.head_sha
+    assert _git(value.remote, "show", published + ":tracked.txt") == "Reviewed PR correction"
+    recovered = execute_local_review_repair(request, store=LocalReviewRepairStore(value.repairs.path), executor=correct, publication_authorizer=value.authorize)
+    assert recovered.phase == "awaiting_validation" and _git(value.remote, "rev-parse", "refs/heads/repair-head") == published
+    assert calls == [request.head_sha]
+    assert ledger.get_by_pr(request.pr_number).binding is None

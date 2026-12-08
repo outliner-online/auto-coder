@@ -27,8 +27,9 @@ pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 
 class TerminalPlanning(CleanupGitHub):
-    def __init__(self, env):
+    def __init__(self, env, *, pr_number=61):
         super().__init__(env.s)
+        self.next_pr_number = pr_number
         self.api.repos.get = lambda *_: {"full_name": SPEC, "id": PAIR.specification.repository_id, "allow_squash_merge": True}
         self.api.repos.get_branch = lambda owner, repo, branch: {"name": branch, "protected": False}
         self.sends = []

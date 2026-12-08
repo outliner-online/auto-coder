@@ -324,7 +324,7 @@ async def process_github_payload(
                 changed_label = payload.get("label")
                 dependency_reevaluation = action in {"opened", "closed", "reopened", "deleted", "transferred"}
                 dependency_reevaluation = dependency_reevaluation or (action == "edited" and isinstance(payload.get("changes"), Mapping) and "body" in payload["changes"])
-                dependency_reevaluation = dependency_reevaluation or (action in _LABEL_CHANGE_ACTIONS and isinstance(changed_label, Mapping) and changed_label.get("name") == "implementation-ready")
+                dependency_reevaluation = dependency_reevaluation or (action in _LABEL_CHANGE_ACTIONS and isinstance(changed_label, Mapping) and changed_label.get("name") in {"implementation-ready", "review-ready"})
             if event_type == "pull_request" and action == "closed":
                 engine.notify_pr_merged_or_closed()
                 # Issue #2148 REQ-001: a PR-closed webhook is an authoritative
@@ -350,29 +350,9 @@ async def process_github_payload(
         # so removed edges and downtime cannot erase reverse discovery.
         identities.add(("dependency", 1))
 
-    changed_label = payload.get("label")
-    readiness_submission = event_type == "issues" and action == "labeled" and isinstance(changed_label, Mapping) and changed_label.get("name") == "implementation-ready"
-    submitted_issue = payload.get("issue")
-    submitter_identity = _objective_submitter_identity(engine, payload) if readiness_submission and authenticated_delivery else None
-    if readiness_submission and isinstance(submitted_issue, dict):
-        pending_identity = f"github-webhook:{delivery_id}:issues:labeled:implementation-ready"
-        try:
-            await asyncio.to_thread(engine.mark_issue_objective_submission_pending, repo_name, submitted_issue, pending_identity)
-        except (OSError, ValueError) as exc:
-            logger.error("Failed pending Objective intake repository={} delivery={}: {}", repo_name, delivery_id, exc)
-            raise HTTPException(status_code=503, detail="Pending Objective submission persistence failed") from exc
-    if readiness_submission and isinstance(submitted_issue, dict) and submitter_identity is not None:
-        try:
-            await asyncio.to_thread(
-                engine.capture_confirmed_issue_objective,
-                repo_name,
-                submitted_issue,
-                f"github-webhook:{delivery_id}:issues:labeled:implementation-ready:{submitter_identity}",
-            )
-        except (OSError, ValueError) as exc:
-            logger.error("Failed confirmed Objective intake repository={} delivery={}: {}", repo_name, delivery_id, exc)
-            raise HTTPException(status_code=503, detail="Confirmed Objective submission persistence failed") from exc
-
+    # Webhooks wake normal intake. Native event identity, actor, revision, and
+    # the persistent activation boundary are verified identically after a
+    # delivery, an ordinary scan, and a restart.
     # Positively identified source Issue references for this delivery's
     # dependency-triggering evidence (Issue #2001, REQ-003): every "issue"
     # identity discovered above, whether from an Issue-lifecycle event or a

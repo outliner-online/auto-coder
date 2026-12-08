@@ -31,6 +31,9 @@ class ProductGit:
         self.native_reads = []
         self.request_changes = False
 
+    def __getattr__(self, name):
+        return getattr(self.planning, name)
+
     def api_for(self, repo, **kwargs):
         if repo == SPEC:
             return self.planning.api_for(repo, **kwargs)

@@ -29,9 +29,7 @@ the original mandatory profile so it cannot silently drop that work.
 modern management staging. Accepted-source Release worker deployment additionally
 requires its catalog/acceptance and lifecycle fences. Neither is the historical,
 operator-owned installation of this fixed legacy branch. No fixed legacy stage/
-install adapter was found in this checkout. `release-maintenance-startup.md`
-assumes an independently verified staged runtime; activation is not source
-qualification or installation. The pre-switch handoff below remains external.
+install adapter was found in this checkout. The retired Issue-guidance worker cannot be launched from a qualified artifact. The pre-switch handoff below remains external.
 
 ## Trusted launch before candidate execution
 

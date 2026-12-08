@@ -12,6 +12,7 @@ _process_issue_codex_cloud_mode -- did not have a regression proving the
 GitHub-API-shaped label dicts.
 """
 
+from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -47,7 +48,7 @@ class TestClaudeRoutineDispatchIgnoresLegacyAutoCoderLabel:
         github_client = MagicMock()
         github_client.get_parent_issue_details.return_value = None
 
-        _process_issue_claude_routine_mode(
+        invoke_adopted(_process_issue_claude_routine_mode,
             "owner/repo",
             _issue_data(issue_number, raw_labels),
             AutomationConfig(),
@@ -81,7 +82,7 @@ class TestCodexCloudDispatchIgnoresLegacyAutoCoderLabel:
 
         github_client = MagicMock()
 
-        _process_issue_codex_cloud_mode(
+        invoke_adopted(_process_issue_codex_cloud_mode,
             "owner/repo",
             _issue_data(issue_number, raw_labels),
             AutomationConfig(),

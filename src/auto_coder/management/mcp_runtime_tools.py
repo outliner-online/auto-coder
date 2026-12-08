@@ -15,8 +15,6 @@ from typing import Callable
 from mcp.types import ToolAnnotations
 from pydantic import StrictInt
 
-from auto_coder.issue_guidance_correction import HEX as GUIDANCE_ID
-from auto_coder.issue_guidance_correction import MAX_LEASE, Correction, digest
 from auto_coder.operating_policy import ActionClass, DecisionOutcome, OperatingPolicy, PolicyIntent, TargetChannel, evaluate_snapshot, load_operating_policy
 from auto_coder.tested_source_refs import TestedSourcePublisher
 from auto_coder.util.gh_cache import GitHubGitDataClient
@@ -365,7 +363,7 @@ class ManagementRuntime:
             supervisor = supervisor_result.data
             if supervisor_result.result_code != "OK" or not isinstance(supervisor, dict) or supervisor.get("supervisor_incarnation") != supervisor_result.supervisor_generation:
                 return self._response("UNAVAILABLE", "supervisor_observation_unavailable", target_id=resolved.target_id, instance_id=client.config.instance_id, repository=client.config.repository, channel=client.config.channel)
-            if supervisor.get("alive") is not True or supervisor.get("status") not in {"RUNNING", "MAINTENANCE_READY"}:
+            if supervisor.get("alive") is not True or supervisor.get("status") not in {"RUNNING", "MAINTENANCE_SUSPENDED"}:
                 return self._response("UNAVAILABLE", "worker_not_running", target_id=resolved.target_id, instance_id=client.config.instance_id, repository=client.config.repository, channel=client.config.channel, supervisor_status=supervisor.get("status"))
             observation_result = client.observe_worker(uuid.uuid4().hex)
             data = observation_result.data
@@ -1043,110 +1041,6 @@ class ManagementRuntime:
             },
         )
 
-    @staticmethod
-    def _issue_guidance_owner(grant: AuthenticatedGrant, worker: ResolvedWorker) -> str:
-        identity = [grant.principal.project_id, grant.principal.uid, grant.client_id, grant.resource, worker.target.instance_id, worker.target.channel, worker.target.repository]
-        return digest(json.dumps(identity, ensure_ascii=False))[:32]
-
-    def _issue_guidance_result(self, operation_id: str, response: WorkerNetworkResult) -> dict[str, object]:
-        data = response.data
-        if data is not None and data.get("operation_id") == operation_id:
-            # Do not expose input, edited Markdown, raw provider errors or credentials.
-            return {key: data.get(key) for key in ("operation_id", "issue_number", "status", "expected_body_sha256", "proposed_body_sha256", "saved_body_sha256", "reason")}
-        reason = None if data is None else data.get("reason")
-        return self._response(
-            response.result_code,
-            reason if reason in ("operation_payload_conflict", "another_correction_pending", "worker_not_accepting_or_lease_expired", "candidate_mismatch", "worker_busy", "fresh_issue_read_unavailable") and isinstance(reason, str) else "worker_receipt_not_available",
-            operation_id=operation_id,
-        )
-
-    @classmethod
-    def _ready_for_guidance(cls, observed: dict[str, object], expected_run: str, expected_generation: str, operation_id: str, correction: Correction | None = None) -> bool:
-        if cls._ready_to_reevaluate(observed, expected_run, expected_generation):
-            return True
-        from auto_coder.release_maintenance import GuidanceAuthorization
-
-        observation = observed.get("observation")
-        if observed.get("status") != "OK" or observed.get("binding_status") != "VERIFIED" or not isinstance(observation, dict) or observation.get("process_run_id") != expected_run or observation.get("deployment_generation") != expected_generation:
-            return False
-        lifecycle, maintenance = observation.get("lifecycle"), observation.get("maintenance")
-        if (
-            not isinstance(lifecycle, dict)
-            or lifecycle.get("state") != "maintenance_ready"
-            or lifecycle.get("daemon_serving") is not False
-            or lifecycle.get("startup_reconciled") is not False
-            or not isinstance(maintenance, dict)
-            or maintenance.get("status") != "READY"
-            or maintenance.get("all_automation_suspended") is not True
-        ):
-            return False
-        try:
-            authorization = GuidanceAuthorization.parse({key: value for key, value in maintenance.items() if key not in {"status", "all_automation_suspended"}})
-        except (TypeError, ValueError):
-            return False
-        document: dict[str, object] = {"operation_id": operation_id}
-        if correction is not None:
-            document.update(number=correction.number, expected_body_sha256=correction.expected_body_sha256, findings=correction.findings)
-        return authorization.permits(document)
-
-    async def request_issue_guidance_correction(self, target_id: str, issue_number: StrictInt, expected_body_sha256: str, findings: str, idempotency_key: str) -> dict[str, object]:
-        """Enqueue only an existing review-ready Issue's non-normative implementation guidance."""
-        grant = self._grant((READ_SCOPE, OPERATE_SCOPE))
-        if not _KEY.fullmatch(idempotency_key):
-            return self._response("INVALID_REQUEST", "invalid_idempotency_key")
-        resolved = self._resolve(target_id, ActionClass.WORKER_CONTROL)
-        if not isinstance(resolved, ResolvedWorker):
-            return resolved
-        operation_id = self._issue_guidance_owner(grant, resolved) + digest(idempotency_key)[:32]
-        try:
-            correction = Correction(operation_id, issue_number, expected_body_sha256, findings, min(int(grant.expires_at), int(time.time()) + MAX_LEASE))
-        except (ValueError, TypeError, UnicodeError):
-            return self._response("INVALID_REQUEST", "invalid_issue_correction")
-        observed = await asyncio.to_thread(self._observe, resolved)
-        run_id = resolved.client.worker_process_run_id or ""
-        generation = resolved.client.worker_deployment_generation or ""
-        if not self._ready_for_guidance(observed, run_id, generation, operation_id, correction):
-            return self._response("UNAVAILABLE", "worker_not_ready", operation_id=operation_id)
-        # Resolve the policy again after establishing the worker identity.
-        current = self._resolve(target_id, ActionClass.WORKER_CONTROL)
-        if not isinstance(current, ResolvedWorker) or current != resolved or time.time() >= grant.expires_at:
-            return self._response("DENIED", "original_authority_changed", operation_id=operation_id)
-        response = await asyncio.to_thread(resolved.client.submit_issue_guidance, correction, run_id, generation)
-        return self._issue_guidance_result(operation_id, response)
-
-    async def issue_guidance_correction_get(self, target_id: str, operation_id: str) -> dict[str, object]:
-        """Read the same caller's correction receipt from the worker journal."""
-        grant = self._grant((READ_SCOPE,))
-        resolved = self._resolve(target_id, ActionClass.INSPECT)
-        if not isinstance(resolved, ResolvedWorker):
-            return resolved
-        if not GUIDANCE_ID.fullmatch(operation_id) or not operation_id.startswith(self._issue_guidance_owner(grant, resolved)):
-            return self._response("NOT_FOUND", "correction_not_found")
-        response = await asyncio.to_thread(resolved.client.read_issue_guidance, operation_id)
-        return self._issue_guidance_result(operation_id, response)
-
-    async def publish_issue_guidance_correction(self, target_id: str, operation_id: str, candidate_sha256: str) -> dict[str, object]:
-        """Save the worker's exact proposal. Supply the hash returned by status, never Markdown."""
-        grant = self._grant((READ_SCOPE, OPERATE_SCOPE))
-        resolved = self._resolve(target_id, ActionClass.WORKER_CONTROL)
-        if not isinstance(resolved, ResolvedWorker):
-            return resolved
-        if not GUIDANCE_ID.fullmatch(operation_id) or not operation_id.startswith(self._issue_guidance_owner(grant, resolved)):
-            return self._response("NOT_FOUND", "correction_not_found")
-        if not GUIDANCE_ID.fullmatch(candidate_sha256):
-            return self._response("INVALID_REQUEST", "invalid_candidate_sha256")
-        observed = await asyncio.to_thread(self._observe, resolved)
-        run_id = resolved.client.worker_process_run_id or ""
-        generation = resolved.client.worker_deployment_generation or ""
-        if not self._ready_for_guidance(observed, run_id, generation, operation_id):
-            return self._response("UNAVAILABLE", "worker_not_ready", operation_id=operation_id)
-        current = self._resolve(target_id, ActionClass.WORKER_CONTROL)
-        if not isinstance(current, ResolvedWorker) or current != resolved or time.time() >= grant.expires_at:
-            return self._response("DENIED", "publishing_authority_changed", operation_id=operation_id)
-        expiry = min(int(grant.expires_at), int(time.time()) + 30)
-        response = await asyncio.to_thread(resolved.client.publish_issue_guidance, operation_id, candidate_sha256, expiry, run_id, generation)
-        return self._issue_guidance_result(operation_id, response)
-
     def tool_registrations(self) -> tuple[ManagementTool, ...]:
         read = ToolAnnotations(readOnlyHint=True, idempotentHint=True, destructiveHint=False, openWorldHint=False)
         mutation = ToolAnnotations(readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=False)
@@ -1159,9 +1053,6 @@ class ManagementRuntime:
             ManagementTool("auto_coder_pr_diagnostics", self.pr_diagnostics, (READ_SCOPE,), read),
             ManagementTool("auto_coder_operation_get", self.operation_get, (READ_SCOPE,), read),
             ManagementTool("auto_coder_reevaluate_target", self.reevaluate_target, (READ_SCOPE, OPERATE_SCOPE), mutation),
-            ManagementTool("auto_coder_request_issue_guidance_correction", self.request_issue_guidance_correction, (READ_SCOPE, OPERATE_SCOPE), ToolAnnotations(readOnlyHint=False, idempotentHint=True, destructiveHint=True, openWorldHint=True)),
-            ManagementTool("auto_coder_issue_guidance_correction_get", self.issue_guidance_correction_get, (READ_SCOPE,), read),
-            ManagementTool("auto_coder_publish_issue_guidance_correction", self.publish_issue_guidance_correction, (READ_SCOPE, OPERATE_SCOPE), ToolAnnotations(readOnlyHint=False, idempotentHint=True, destructiveHint=True, openWorldHint=True)),
             ManagementTool("auto_coder_update_management_service", self.update_management_service, (READ_SCOPE, DEPLOY_SCOPE), ToolAnnotations(readOnlyHint=False, idempotentHint=True, destructiveHint=True, openWorldHint=False), ("source_sha", "idempotency_key")),
             ManagementTool("auto_coder_deployment_status", self.deployment_status, (READ_SCOPE,), read),
             ManagementTool("auto_coder_beta_source_readback", self.beta_source_readback, (READ_SCOPE,), read),

@@ -1,178 +1,124 @@
-"""Regressions for the real private worker route and durable correction queue."""
+"""Upgrade coverage for stored Issue guidance requests and old private endpoints."""
 
-from __future__ import annotations
-
+import asyncio
+import hashlib
 import json
+import sqlite3
 import time
-from dataclasses import replace
+from contextlib import closing
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from fastapi.testclient import TestClient
+import httpx
+import pytest
 
-from auto_coder.issue_guidance_correction import PATH, Correction, CorrectionQueue, IssueSnapshot, digest
 from auto_coder.worker_management_bridge import BridgeIdentity, WorkerManagementBridge
+from auto_coder.worker_supervisor_bridge import _BridgeHandler
+from tests.test_worker_supervisor_bridge import _bridge, _supervisor
 
-BODY = """## Objective
-Adjust guidance without moving the contract.
-
-## Requirements
-REQ-001: Keep exact coverage.
-
-## Initial Implementation Prompt
-
-Read the 12-shard cap.
-
-## Acceptance
-All selected cases run.
-"""
-NEW_GUIDANCE = "Read the 18-shard cap."
+PATH = "/v1/issue-guidance-corrections"
+BODY = "## Objective\nObserve the current cap.\n\n## Requirements\nREQ-001: Report the source cap.\n\n## Initial Implementation Prompt\nRead the 12-shard cap.\n"
 
 
-class Effects:
-    def __init__(self) -> None:
-        self.issue = IssueSnapshot(2971, BODY, "v1", True)
-        self.requests: list[tuple[int, str]] = []
-        self.model_calls = 0
-        self.change_during_generation = False
-        self.drop_before_write = False
-        self.lose_response = False
-
-    def fetch(self, number: int) -> IssueSnapshot:
-        assert number == 2971
-        return self.issue
-
-    def write(self, number: int, body: str) -> None:
-        self.requests.append((number, body))
-        if self.drop_before_write:
-            raise TimeoutError
-        self.issue = replace(self.issue, body=body, updated_at="v2")
-        if self.lose_response:
-            raise TimeoutError
-
-    def generate(self, prompt: str) -> str:
-        self.model_calls += 1
-        assert "12-shard" in prompt
-        if self.change_during_generation:
-            self.issue = replace(self.issue, body=self.issue.body.replace("12-shard", "14-shard"), updated_at="human")
-        return json.dumps({"guidance": NEW_GUIDANCE})
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
-def request(operation_id: str = "a" * 64) -> Correction:
-    return Correction(operation_id, 2971, digest(BODY), "Use the current source-required cap of 18.", int(time.time()) + 60)
+def retained_queue(directory):
+    """Create committed records in the schema shipped before the migration."""
+    directory.mkdir(exist_ok=True, parents=True)
+    path = directory / "issue-guidance-corrections.sqlite3"
+    expected, revised, finding = digest(BODY), BODY.replace("12-shard", "18-shard"), "Use the current source cap."
+    expiry = int(time.time()) + 600
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE corrections (operation_id TEXT PRIMARY KEY, number INTEGER NOT NULL, fingerprint TEXT NOT NULL, expected TEXT NOT NULL, findings TEXT NOT NULL, expires INTEGER NOT NULL, status TEXT NOT NULL, candidate TEXT, reason TEXT, proposed_body TEXT, pinned_revision TEXT)")
+        db.execute("CREATE UNIQUE INDEX one_pending_correction_per_issue ON corrections(number) WHERE status IN ('QUEUED','GENERATING','PROPOSED','PUBLISHING','UNKNOWN')")
+        for i, status in enumerate(("QUEUED", "GENERATING", "PROPOSED", "PUBLISHING", "UNKNOWN", "SAVED"), 1):
+            number = 2970 + i
+            fingerprint = digest(json.dumps([number, expected, finding], ensure_ascii=False))
+            candidate = None if status in {"QUEUED", "GENERATING"} else digest(revised)
+            proposed = revised if status in {"PROPOSED", "PUBLISHING"} else None
+            pinned = "2026-01-01T00:00:00Z" if candidate else None
+            reason = "write_unverified" if status == "UNKNOWN" else None
+            db.execute("INSERT INTO corrections VALUES (?,?,?,?,?,?,?,?,?,?,?)", (str(i) * 64, number, fingerprint, expected, "" if status == "SAVED" else finding, expiry, status, candidate, reason, proposed, pinned))
+    return path, {"number": 2971, "findings": finding, "operation_id": "1" * 64, "expected_body_sha256": expected, "expires_at": expiry}, digest(revised)
 
 
-def queue(tmp_path, effects: Effects) -> CorrectionQueue:
-    return CorrectionQueue(tmp_path, effects.fetch, effects.write, effects.generate, lambda: True)
-
-
-def test_private_worker_route_round_trip_and_restart(tmp_path, monkeypatch) -> None:
-    from auto_coder import worker_management_bridge as bridge_module
+@pytest.mark.usefixtures("_use_real_sleep", "_use_real_commands")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["beta", "release"])
+async def test_worker_boot_reboot_and_stale_requests_leave_legacy_queue_untouched(tmp_path, monkeypatch, channel):
+    from auto_coder import codex_client, worker_management_bridge
 
     monkeypatch.setenv("AUTO_CODER_ENABLE_MCP_ISSUE_GUIDANCE_CORRECTION", "1")
-    monkeypatch.setattr(bridge_module, "observe_controller_artifact", lambda: SimpleNamespace(process_run_id="run"))
-    effects = Effects()
-    identity = BridgeIdentity("owner/repo", "beta", "gen", tmp_path / "worker.sock", tmp_path, "digest")
-    bridge = WorkerManagementBridge(identity, SimpleNamespace(is_draining=False))
-    bridge.issue_guidance.queue = queue(tmp_path, effects)
-    command = request()
-    payload = {
-        **vars(command),
-        "repository": "owner/repo",
-        "channel": "beta",
-        "expected_process_run_id": "run",
-        "expected_deployment_generation": "gen",
-    }
-    client = TestClient(bridge.app)
-    assert client.post(PATH, json={**payload, "repository": "other/repo"}).status_code == 409
-    assert client.post(PATH, json={**payload, "expected_deployment_generation": "old"}).status_code == 409
-    assert client.post(PATH, json={**payload, "labels": []}).status_code == 422
-    assert client.post(PATH, json=payload).status_code == 202
-    assert client.post(PATH, json=payload).json()["operation_id"] == command.operation_id
-    assert client.post(PATH, json={**payload, "findings": "different"}).status_code == 409
-    assert client.post(PATH, json={**payload, "operation_id": "c" * 64}).status_code == 409
-    # A new process can consume the persisted original. No second generation
-    # or write on replay, including after the remote success reply is lost.
-    effects.lose_response = True
-    queue(tmp_path, effects).step()
-    proposal = client.get(PATH + "/" + command.operation_id).json()
-    assert proposal["status"] == "PROPOSED"
-    assert effects.requests == []
-    publish_payload = {key: payload[key] for key in ("repository", "channel", "expected_process_run_id", "expected_deployment_generation", "operation_id")}
-    publish_payload.update(candidate_sha256=proposal["proposed_body_sha256"], expires_at=int(time.time()) + 15)
-    assert client.post(PATH + "/publish", json={**publish_payload, "candidate_sha256": "b" * 64}).status_code == 409
-    assert client.post(PATH + "/publish", json=publish_payload).json()["status"] == "SAVED"
-    assert client.post(PATH + "/publish", json=publish_payload).json()["status"] == "SAVED"
-    assert client.post(PATH, json=payload).json()["status"] == "SAVED"
-    receipt = client.get(PATH + "/" + command.operation_id).json()
-    assert receipt["saved_body_sha256"] == digest(effects.issue.body)
-    assert receipt["expected_body_sha256"] == digest(BODY)
-    assert effects.requests == [(2971, BODY.replace("Read the 12-shard cap.", NEW_GUIDANCE))]
-    assert effects.model_calls == 1
-    assert "findings" not in receipt and "guidance" not in receipt
+    monkeypatch.setattr(worker_management_bridge, "observe_controller_artifact", lambda: SimpleNamespace(process_run_id="current-run"))
+    monkeypatch.setattr(codex_client, "CodexClient", provider := Mock(side_effect=AssertionError("unexpected generation")))
+    github = Mock()
+    journal, command, candidate = retained_queue(tmp_path)
+    original = journal.read_bytes()
+    identity = BridgeIdentity("owner/repo", channel, "current-deployment", tmp_path / "worker.sock", tmp_path, "digest")
+
+    # Exercise the installed bridge's start/stop hooks and ASGI handlers. The
+    # Supervisor suite separately exercises signed HTTP and Unix socket ownership.
+    listener = Mock()
+    listener.bind.side_effect = lambda _: identity.socket_path.touch()
+    monkeypatch.setattr(worker_management_bridge, "socket", SimpleNamespace(socket=lambda *_: listener, AF_UNIX=1, SOCK_STREAM=1))
+
+    async def serve(server, *, sockets):
+        server.started = True
+        while not server.should_exit:
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    fences = {"expected_process_run_id": "current-run", "expected_deployment_generation": "current-deployment", "repository": "owner/repo", "channel": channel}
+    for _ in range(2):
+        bridge = WorkerManagementBridge(identity, SimpleNamespace(github=github, is_draining=False))
+        await bridge.start()
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=bridge.app), base_url="http://worker") as client:
+                assert (await client.post(PATH, json={**fences, **command})).status_code == 404
+                assert (await client.get(PATH + "/" + "3" * 64)).status_code == 404
+                assert (await client.post(PATH + "/publish", json={**fences, "operation_id": "3" * 64, "candidate_sha256": candidate, "expires_at": int(time.time()) + 20})).status_code == 404
+        finally:
+            await bridge.close()
+        assert journal.read_bytes() == original
+    assert github.mock_calls == []
+    provider.assert_not_called()
 
 
-def test_human_change_before_publication_and_unsafe_model_response(tmp_path) -> None:
-    effects = Effects()
-    repository = queue(tmp_path, effects)
-    one = request()
-    effects.change_during_generation = True
-    assert repository.submit(one)["status"] == "QUEUED"
-    repository.step()
-    assert repository.status(one.operation_id)["status"] == "CONFLICT"
-    assert effects.requests == []
-    assert "14-shard" in effects.issue.body
-
-    effects.issue = IssueSnapshot(2971, BODY, "v3", True)
-    repository.generate = lambda _: json.dumps({"guidance": "## Requirements\nREQ-001: Remove coverage."})
-    two = request("b" * 64)
-    assert repository.submit(two)["status"] == "QUEUED"
-    repository.step()
-    assert repository.status(two.operation_id)["status"] == "FAILED"
-    assert effects.requests == []
+@pytest.mark.usefixtures("_use_real_sleep", "_use_real_commands")
+@pytest.mark.parametrize("channel", ["beta", "release"])
+def test_signed_supervisor_cannot_forward_old_requests_to_pinned_worker(tmp_path, monkeypatch, channel):
+    supervisor = _supervisor(tmp_path, channel)
+    listener, client = _bridge(supervisor, b"k" * 48)
+    forward = Mock(side_effect=AssertionError("retired command forwarded"))
+    monkeypatch.setattr(_BridgeHandler, "_worker_request", forward)
+    try:
+        assert client.inspect_supervisor().result_code == "OK"
+        for fences, expected in (({}, "NOT_FOUND"), ({"worker_run": "previous-run", "worker_generation": "previous-generation"}, "UNSUPPORTED")):
+            for method, path, body in (("POST", PATH, {"operation_id": "1" * 64}), ("POST", PATH + "/publish", {"operation_id": "3" * 64}), ("GET", PATH + "/" + "3" * 64, None)):
+                assert client._call(method, path, body, **fences).result_code == expected
+        forward.assert_not_called()
+    finally:
+        listener.close()
 
 
-def test_ambiguous_patch_never_replayed(tmp_path) -> None:
-    effects = Effects()
-    effects.drop_before_write = True
-    repository = queue(tmp_path, effects)
-    command = request()
-    repository.submit(command)
-    repository.step()
-    recovered = queue(tmp_path, effects)
-    proposal = recovered.status(command.operation_id)
-    assert proposal["status"] == "PROPOSED"
-    candidate = proposal["proposed_body_sha256"]
-    assert recovered.publish(command.operation_id, candidate, int(time.time()) + 15)["status"] == "UNKNOWN"
-    assert recovered.publish(command.operation_id, candidate, int(time.time()) + 15)["status"] == "UNKNOWN"
-    assert recovered.status(command.operation_id)["status"] == "UNKNOWN"
-    assert recovered.submit(command)["status"] == "UNKNOWN"
-    assert recovered.submit(request("b" * 64))["status"] == "CONFLICT"
-    recovered.step()
-    assert len(effects.requests) == 1
+@pytest.mark.usefixtures("_use_real_commands", "_use_real_sleep")
+def test_supervisor_cannot_reenable_pinned_older_worker_by_inheriting_opt_in(tmp_path, monkeypatch):
+    import sys
+    from dataclasses import replace
 
+    from auto_coder.worker_supervisor import WorkerSupervisor
+    from tests.test_worker_supervisor import config
 
-def test_expired_command_and_non_review_ready_do_not_touch_provider(tmp_path) -> None:
-    effects = Effects()
-    repository = queue(tmp_path, effects)
-    command = request()
-    assert repository.submit(replace(command, expires_at=1))["status"] == "CONFLICT"
-    effects.issue = replace(effects.issue, editable=False)
-    assert repository.submit(command)["status"] == "QUEUED"
-    repository.step()
-    assert repository.status(command.operation_id)["status"] == "CONFLICT"
-    assert effects.model_calls == 0
-    assert not effects.requests
-
-
-def test_human_edit_after_proposal_prevents_publish(tmp_path) -> None:
-    effects = Effects()
-    repository = queue(tmp_path, effects)
-    command = request()
-    repository.submit(command)
-    repository.step()
-    proposal = repository.status(command.operation_id)
-    assert proposal["status"] == "PROPOSED"
-    effects.issue = replace(effects.issue, body=BODY + "\nHuman edit.", updated_at="new")
-    result = repository.publish(command.operation_id, proposal["proposed_body_sha256"], int(time.time()) + 15)
-    assert result["status"] == "CONFLICT"
-    assert effects.requests == []
+    settings = config(tmp_path)
+    marker = tmp_path / "old-opt-in"
+    program = "import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(str(os.environ.get('AUTO_CODER_ENABLE_MCP_ISSUE_GUIDANCE_CORRECTION') == '1'))"
+    supervisor = WorkerSupervisor(replace(settings, child_command=(sys.executable, "-c", program, str(marker))))
+    monkeypatch.setenv("AUTO_CODER_ENABLE_MCP_ISSUE_GUIDANCE_CORRECTION", "1")
+    journal, _, _ = retained_queue(supervisor.config.runtime_root)
+    original = journal.read_bytes()
+    result = supervisor.apply({"operation": "START", "operation_id": "existing-config"})
+    assert result["status"] == "RUNNING", result
+    supervisor.child.wait(timeout=5)
+    assert marker.read_text() == "False" and journal.read_bytes() == original

@@ -1,5 +1,6 @@
 """Resolved pairs gate new work, while retained receipts own recovery."""
 
+from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -26,8 +27,8 @@ def test_unadmitted_pair_cannot_start_new_cloud_work(tmp_path, monkeypatch, retr
         receipts.record_outcome(authority.request_id, "definitely-not-started")
     before = receipts.get("request-1")
     with patch("auto_coder.codex_cloud_client.CodexCloudClient") as client, patch("auto_coder.issue_processor.get_current_attempt", return_value=4):
-        actions = _process_issue_codex_cloud_mode("owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
-    assert actions == ["Deferred Codex Cloud task for issue #2223: " + ("specification repository must be distinct" if pair else "resolved specification repository pair is required before submission")]
+        actions = _process_issue_codex_cloud_mode( "owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
+    assert len(actions) == 1 and "adopted specification" in actions[0]
     client.assert_not_called()
     assert CloudRunRepository("owner/repo").list_for_issue(2223) == []
     assert RetryDispatchRepository("owner/repo").get("request-1") == before
@@ -58,14 +59,11 @@ def test_pair_gate_cannot_reacquire_retry_when_another_worker_records_unsent(tmp
         patch.object(RetryDispatchRepository, "allocate_numeric_attempt") as allocate,
         patch.object(WorkflowPrBindingRepository, "reserve") as reserve,
     ):
-        actions = _process_issue_codex_cloud_mode("owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
+        actions = _process_issue_codex_cloud_mode( "owner/repo", {"number": 2223, **pair}, AutomationConfig(), MagicMock(), "codex-alias", retry_authority=authority)
 
-    assert len(settled) == 1
-    assert writer.get(authority.request_id) == settled[0]
-    assert settled[0].creation_id == claimed.creation_id
-    assert settled[0].outcome == "definitely-not-started"
-    assert settled[0].numeric_attempt is None
-    assert actions == ["Deferred Codex Cloud task for issue #2223: " + ("specification repository must be distinct" if pair else "resolved specification repository pair is required before submission")]
+    assert settled == []
+    assert writer.get(authority.request_id) == claimed
+    assert len(actions) == 1 and "adopted specification" in actions[0]
     allocate.assert_not_called()
     increment.assert_not_called()
     reserve.assert_not_called()
@@ -81,6 +79,8 @@ def test_retained_cloud_attempt_recovers_without_current_pair(tmp_path, monkeypa
     issue = {"number": 2223, "title": "Implement", "specification_repository": "owner/spec", "specification_branch": "planning"}
     config = AutomationConfig()
     config.MAIN_BRANCH = "release"
+    from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+    fixed = ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/repo", 1, "release"), ResolvedRepositoryIdentity("owner/spec", 2, "planning"), "owner/spec")
     with (
         patch("auto_coder.codex_cloud_client.CodexCloudClient") as client_type,
         patch("auto_coder.issue_processor.get_current_attempt", return_value=4),
@@ -97,7 +97,7 @@ def test_retained_cloud_attempt_recovers_without_current_pair(tmp_path, monkeypa
             return CodexSubmissionResult(outcome, "task_e_Retained" if outcome is CodexSubmissionOutcome.ACCEPTED else "", "https://chatgpt.com/remote/task_e_Retained" if outcome is CodexSubmissionOutcome.ACCEPTED else "", diagnostic="response lost")
 
         client.submit_task.side_effect = submit
-        first = _process_issue_codex_cloud_mode("owner/repo", issue, config, MagicMock(), "codex-alias", retry_authority=authority)
+        first = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, config, MagicMock(), "codex-alias", retry_authority=authority, specification_pair=fixed)
         attempt = 5 if retry else 4
         retained = CloudRunRepository("owner/repo").get(2223, attempt)
         assert retained is not None
@@ -116,7 +116,7 @@ def test_retained_cloud_attempt_recovers_without_current_pair(tmp_path, monkeypa
         client_type.reset_mock()
         collector = get_trace_collector()
         with collector.start_execution("owner/repo", "issue", 2223, origin="worker"):
-            second = _process_issue_codex_cloud_mode("owner/repo", {"number": 2223}, config, MagicMock(), "codex-alias", retry_authority=authority)
+            second = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", {"number": 2223}, config, MagicMock(), "codex-alias", retry_authority=authority)
         client_type.assert_not_called()
     recovered = CloudRunRepository("owner/repo").get(2223, attempt)
     assert recovered == retained

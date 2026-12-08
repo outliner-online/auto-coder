@@ -1043,8 +1043,8 @@ class ImplementationSlotRepository:
                 self._write(owners)
             return removed
 
-    def finish_execution(self, owner: ImplementationOwner, execution_id: str) -> None:
-        """Remove only the named execution, preserving its owner and siblings."""
+    def finish_execution(self, owner: ImplementationOwner, execution_id: str, *, release_unused_reservation: bool = False) -> None:
+        """Finish this execution and optionally drop its unused admission reservation."""
         with self._state_lock():
             owners = self._read()
             record = owners.get(owner.key)
@@ -1059,6 +1059,8 @@ class ImplementationSlotRepository:
                 self._increment_activity_revision(record)
                 if record.get("admission_pending", False):
                     record["admission_established"] = True
+                if release_unused_reservation and not remaining and record.get("provider_sessions") == [] and record.get("implementation_prs") == []:
+                    owners.pop(owner.key)
                 self._write(owners)
         active = getattr(self._execution_context, "owners", {})
         if active.get(owner.key) == execution_id:

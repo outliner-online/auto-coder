@@ -111,7 +111,7 @@ def test_real_strong_scope_birth_and_ordinary_mixed_dispatch(tmp_path, monkeypat
     incarnation = slots.establish_incarnation(owner)
     CodexWorkAccounting(slots).initialize_fresh(owner, incarnation)
     assert slots.record_implementation_pr(owner, PR)
-    CloudRunRepository(REPO).save(CloudRun(REPO, 9, 1, "codex-cloud", task_id=TASK, backend_name="codex-cloud", base_branch="main", launch_identity="launch-strong", publication_head_repository=REPO, publication_head_ref="work-branch", pull_request_numbers=[PR]))
+
     worktree = tmp_path / "worktree"
     worktree.mkdir()
     env = Env(tmp_path, worktree, BASE, HEAD, PrReviewCycleRepository(REPO), CanonicalPRBlockerLedger(), ReviewerSessionRegistry(tmp_path / "sessions.json"))
@@ -131,6 +131,9 @@ def test_real_strong_scope_birth_and_ordinary_mixed_dispatch(tmp_path, monkeypat
     def data():
         return {"number": PR, "state": "open", "body": "Fixes #9", "head": {"ref": "work-branch", "sha": state["head"], "repo": {"id": 3, "full_name": REPO}}, "base": {"ref": "main", "sha": BASE, "repo": {"id": 3, "full_name": REPO}}, "labels": [], "user": {"login": "maintainer"}}
 
+    from tests.issue_execution_support import admitted_cloud_publication
+
+    admitted_cloud_publication(monkeypatch, github, data(), CloudRun(REPO, 9, 1, "codex-cloud", task_id=TASK, backend_name="codex-cloud", base_branch="main", launch_identity="launch-strong", publication_head_repository=REPO, publication_head_ref="work-branch", pull_request_numbers=[PR]))
     github.get_pull_request_metadata_strict.side_effect = lambda *_args: data()
     github.get_pull_request_repair_metadata_strict.side_effect = lambda *_args: PullRequestRepairMetadata("work-branch", state["head"], "main")
     github.get_pr_review_threads_strict.side_effect = lambda *_args: state["threads"]

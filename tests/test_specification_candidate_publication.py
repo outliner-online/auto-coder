@@ -41,6 +41,8 @@ class MissingRef(Exception):
 
 
 class PlanningGitHub:
+    next_pr_number = 61
+
     """A controlled GitHub boundary with the same atomic ref operations as the remote."""
 
     def __init__(self, path):
@@ -112,7 +114,7 @@ class PlanningGitHub:
     def open_pr(self, owner, repo, *, title, body, head, base):
         assert f"{owner}/{repo}" == SPEC and base == "planned"
         assert self.pr is None
-        self.pr = {"number": 61, "body": body, "state": "open", "base": {"repo": {"full_name": SPEC}, "ref": base}, "head": {"repo": {"full_name": SPEC}, "ref": head}}
+        self.pr = {"number": self.next_pr_number, "body": body, "state": "open", "base": {"repo": {"full_name": SPEC}, "ref": base}, "head": {"repo": {"full_name": SPEC}, "ref": head}}
         self.creations += 1
         if self.lose_create_response:
             self.lose_create_response = False

@@ -397,7 +397,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         if retry:
             expected_kwargs["retry_request_id"] = ANY
         engine._process_single_candidate_unified.assert_called_once_with("owner/repo", candidate, engine.config, False, **expected_kwargs)
-        engine._preflight_explicit_issue_relationships.assert_called_once_with("owner/repo", 100, refresh_all=True)
+        engine._preflight_explicit_issue_relationships.assert_not_called()
         assert result["issues_processed"][0]["actions_taken"] == ["started"]
         assert result["target_outcome"] == "success"
         assert result["target_type"] == "issue"
@@ -491,6 +491,9 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         """A pull request presented as an Issue candidate must never reach Issue dispatch."""
 
         class GitHubStub:
+            def invalidate_issue_reads_for_adjudication(self, repo):
+                pass
+
             def get_issue_dispatch_snapshot_strict(self, repo_name, item_number):
                 assert (repo_name, item_number) == ("owner/repo", 5266)
                 return {"number": item_number, "body": "## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "pull_request": {}}
@@ -516,22 +519,28 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
 
         assert result.success is False
-        assert result.actions == []
-        assert result.error == "Refusing Issue dispatch for owner/repo#5266: GitHub identifies the target as pr"
+        assert result.target_outcome == ExplicitTargetOutcome.BLOCKED
+        assert "pull request" in result.target_reason
         label_manager.assert_not_called()
         implementation_backend.assert_not_called()
         increment.assert_not_called()
         cloud_runs.assert_not_called()
 
-    @pytest.mark.usefixtures("admitted_specification_repository_pair")
-    def test_codex_transport_outage_defers_issue_without_consuming_attempt(self):
+    @pytest.mark.usefixtures("_use_real_commands")
+    def test_codex_transport_outage_defers_issue_without_consuming_attempt(self, tmp_path, monkeypatch):
         """A subprocess-originated outage remains retryable across the Issue boundary."""
         from auto_coder.codex_client import CodexClient
         from auto_coder.utils import CommandResult
 
-        github = MagicMock()
-        engine = AutomationEngine(github, config=AutomationConfig())
-        candidate = Candidate(type="issue", data={"number": 1673, "title": "Transport", "labels": []}, priority=0)
+        from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
+        from types import SimpleNamespace
+
+        env = FamilyScenario(tmp_path, monkeypatch, (), {})
+        adopt_standalone(env)
+        engine = env.engine
+        candidate = Candidate(type="issue", data=dict(env.github.issues[7]), priority=0)
+        engine.implementation_slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+        assert engine.implementation_slots.start_execution(ImplementationOwner("issue", 7))
         event_stream = "\n".join(
             [
                 '{"type":"thread.started","thread_id":"session-1673"}',
@@ -545,23 +554,27 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         label_context.__exit__.return_value = None
         backend_manager = MagicMock()
         backend_manager._run_llm_cli.side_effect = lambda _prompt: CodexClient()._run_llm_cli("implement issue 1673")
-        successful_command = MagicMock(returncode=0, stdout="", stderr="", success=True)
+        def successful_command(args, *unused, **options):
+            output = f"https://github.com/{PRODUCT}.git" if args == ["git", "remote", "get-url", "origin"] else ""
+            return CommandResult(True, output, "", 0)
         with (
             patch.object(engine, "_get_authoritative_item_type", return_value="issue"),
             patch("auto_coder.automation_engine.LabelManager", return_value=label_context),
             patch("auto_coder.issue_processor.LabelManager", return_value=label_context),
             patch("auto_coder.issue_processor.BranchManager", return_value=label_context),
             patch("auto_coder.issue_processor.get_llm_backend_manager", return_value=backend_manager),
+            patch("auto_coder.cli_helpers.build_backend_manager", return_value=backend_manager),
+            patch("auto_coder.issue_processor._ordinary_issue_candidates", return_value=["codex"]),
+            patch("auto_coder.codex_usage_checker.get_codex_weekly_usage", return_value=None),
             patch("auto_coder.issue_processor.get_current_attempt", return_value=0),
             patch("auto_coder.issue_processor.get_current_branch", return_value="main"),
             patch("auto_coder.issue_processor.get_commit_log", return_value=""),
             patch("auto_coder.issue_processor.cmd.run_command", successful_command),
-            patch("auto_coder.codex_client.subprocess.run") as version_check,
+            patch("auto_coder.codex_client.subprocess", SimpleNamespace(run=Mock(return_value=SimpleNamespace(returncode=0)))),
             patch("auto_coder.codex_client.CommandExecutor.run_command", return_value=CommandResult(False, event_stream, "", 1)) as execution,
             patch("auto_coder.issue_processor.increment_attempt") as increment,
         ):
-            version_check.return_value.returncode = 0
-            result = engine._process_single_candidate_reserved("owner/repo", candidate, engine.config)
+            result = engine._process_single_candidate_reserved(PRODUCT, candidate, engine.config)
 
         assert result.outcome == PRProcessingOutcome.DEFERRED
         assert result.success is False
@@ -570,7 +583,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         assert "404 Not Found" in (result.error or "")
         assert "/backend-api/codex/responses" in result.actions[0]
         assert execution.call_count == 1
-        backend_manager._run_llm_cli.assert_not_called()
+        backend_manager._run_llm_cli.assert_called_once()
         increment.assert_not_called()
 
     def test_ineligible_issue_does_not_reserve_implementation_slot(self, tmp_path):
@@ -578,6 +591,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         github = MagicMock()
         config = AutomationConfig()
         config.ISSUE_ALLOWLIST = [123]
+        github.get_issue_dispatch_snapshot_strict.return_value = {"id": 942, "number": 42, "url": "https://api.github.com/repos/owner/repo/issues/42", "state": "open", "user": {"id": 999, "login": "other"}}
         engine = AutomationEngine(github, config=config)
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine.implementation_slots = slots
@@ -590,7 +604,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
 
         assert result.success is False
-        assert result.actions == []
+        assert "allowed owner" in result.target_reason
         assert result.error is None
         assert slots.active_owners() == ()
         assert slots.reserve(ImplementationOwner("issue", 200)) is True
@@ -608,7 +622,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         """Cached labels, cloud routing, --only, and --force cannot bypass readiness."""
         github = MagicMock()
         github.get_issue_dispatch_snapshot_strict.return_value = {
-            "number": 1699,
+            "number": 1699, "id": 101699, "url": "https://api.github.com/repos/owner/repo/issues/1699", "state": "open", "created_at": "2020-01-01T00:00:00Z", "updated_at": "2020-01-01T00:00:00Z", "user": {"id": 7, "login": "owner"},
             "body": "## Requirements\n- REQ-001: Implement the feature.",
             "labels": [],
         }
@@ -633,379 +647,73 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
 
         assert result.success is False
         assert result.error is None
-        assert result.actions == ["Skipped - missing implementation-ready label"]
+        assert "submit-work" in result.target_reason
         assert slots.active_owners() == ()
         assert not (tmp_path / "slots.json").exists()
         engine._process_single_candidate_reserved.assert_not_called()
         github.try_add_labels.assert_not_called()
 
-    def test_authoritative_readiness_transition_controls_existing_dispatch_path(self, tmp_path):
-        """Each processing attempt observes the current REST label state."""
-        snapshot = {
-            "number": 1699,
-            "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Implement the feature.",
-            "labels": [],
-        }
+
+
+
+
+
+
+
+    @pytest.mark.parametrize("body", [
+        "## Objective\nRetain intent.\n",
+        "## Objective\nRetain intent.\n## Requirements\nREQ-001: Old contract.\n",
+        "## Objective\nRetain intent.\n## Requirements\nREQ-001: Duplicate.\nREQ-001: Again.\n",
+        "## Objective\nRetain intent.\n## Requirements\n### 1. Noncanonical old body\n",
+    ])
+    def test_mutable_historic_body_never_authorizes_diagnostics_or_coding(self, body, tmp_path):
         github = MagicMock()
-        github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_args: dict(snapshot)
-        engine = AutomationEngine(github, config=AutomationConfig())
-        engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        dispatched = CandidateProcessingResult(type="issue", number=1699, title="Ready gate", success=True, actions=["dispatched"])
-        engine._process_single_candidate_reserved = Mock(return_value=dispatched)
-        candidate = Candidate(type="issue", data={"number": 1699, "title": "Ready gate", "labels": []}, priority=0)
-        record_owner_submission("owner/repo", snapshot)
-
-        blocked = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-        snapshot["labels"] = [{"name": "implementation-ready"}]
-        accepted = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-        snapshot["labels"] = []
-        blocked_again = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-
-        assert blocked.actions == blocked_again.actions == ["Skipped - missing implementation-ready label"]
-        assert accepted.actions == ["dispatched"]
-        engine._process_single_candidate_reserved.assert_called_once()
-
-    @pytest.mark.parametrize(
-        "body, reason",
-        [
-            ("## Requirements\n\n### 1. First requirement\n...", "no valid REQ-NNN entries"),
-            ("## Requirements\n- Must do something", "malformed entries"),
-            ("## Requirements\nREQ-001: Valid.\n```\nexample\n```", "malformed entries"),
-            ("## Requirements\nREQ-001: Valid.\n  continuation text", "malformed entries"),
-            ("## Requirements\nREQ-001: One.\nREQ-001: Again.", "duplicate IDs"),
-        ],
-    )
-    def test_invalid_requirement_contract_is_diagnosed_before_slot_reservation(self, tmp_path, body, reason):
-        """Fetched Issue data reaches the contract gate before lifecycle ownership."""
-
-        body = "## Objective\n\nPreserve the tested issue behavior.\n\n" + body
-
-        class GitHubStub:
-            def __init__(self):
-                self.comments = []
-
-            def get_issue_dispatch_snapshot_strict(self, _repo_name, number):
-                return {"number": number, "body": body, "labels": [{"name": "implementation-ready"}]}
-
-            def get_issue_comments_strict(self, _repo_name, _number):
-                return list(self.comments)
-
-            def add_comment_to_issue(self, _repo_name, _number, comment):
-                self.comments.append({"body": comment})
-
-        github = GitHubStub()
+        raw = {"number": 1684, "id": 1001684, "url": "https://api.github.com/repos/owner/repo/issues/1684", "body": body, "user": {"id": 7, "login": "author"}, "created_at": "2020-01-01T00:00:00Z", "updated_at": "2020-01-02T00:00:00Z", "state": "open", "labels": [{"name": "implementation-ready"}]}
+        github.get_issue_dispatch_snapshot_strict.return_value = raw
+        github.get_issue_timeline_strict.return_value = []
         engine = AutomationEngine(github, config=AutomationConfig())
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         engine.implementation_slots = slots
         engine._process_single_candidate_reserved = Mock()
-        candidate = Candidate(type="issue", data={"number": 1684, "title": "Invalid contract", "body": body, "labels": []}, priority=0)
-        record_owner_submission("owner/repo", candidate.data)
-
-        first = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
-        second = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
-
-        assert first.success is False
-        assert second.success is False
-        assert reason in (first.error or "")
-        assert first.actions == [f"Rejected - invalid requirement contract: {first.error}"]
-        assert len(github.comments) == 1
-        assert "Implementation has not started" in github.comments[0]["body"]
-        assert "REQ-NNN:" in github.comments[0]["body"]
-        assert slots.active_owners() == ()
-        assert not (tmp_path / "slots.json").exists()
+        candidate = Candidate("issue", {**raw, "body": "expired cached body"}, 0)
+        for forced in (False, True):
+            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, force=forced, explicit_only=forced)
+            assert not result.success and "submit-work" in result.target_reason
+        github.add_comment_to_issue.assert_not_called()
+        github.remove_labels.assert_not_called()
+        github.update_issue.assert_not_called()
         engine._process_single_candidate_reserved.assert_not_called()
+        assert not slots.active_owners()
 
-    def test_invalid_contract_comment_read_failure_defers_without_duplicate(self, tmp_path):
-        """An ambiguous comment read must never be treated as an empty listing."""
+    @pytest.mark.usefixtures("_use_real_commands")
+    @pytest.mark.parametrize("withdrawn", [False, True])
+    def test_adopted_urgent_issue_rechecks_current_label_before_emergency_admission(self, tmp_path, monkeypatch, withdrawn):
+        from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
 
-        class GitHubStub:
-            def __init__(self):
-                self.comments = []
-                self.lookup_error = False
-
-            def get_issue_dispatch_snapshot_strict(self, _repo_name, number):
-                return {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n### 1. Invalid", "labels": [{"name": "implementation-ready"}]}
-
-            def get_issue_comments_strict(self, _repo_name, _number):
-                if self.lookup_error:
-                    raise RuntimeError("transient comment API failure")
-                return list(self.comments)
-
-            def add_comment_to_issue(self, _repo_name, _number, comment):
-                self.comments.append({"body": comment})
-
-        github = GitHubStub()
-        engine = AutomationEngine(github, config=AutomationConfig())
-        slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
+        env = FamilyScenario(tmp_path, monkeypatch, (), {})
+        adopt_standalone(env)
+        env.github.issues[7]["labels"] = [{"name": "urgent"}]
+        engine = env.engine
+        slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+        assert slots.start_execution(ImplementationOwner("issue", 1))
         engine.implementation_slots = slots
-        engine._process_single_candidate_reserved = Mock()
-        candidate = Candidate(
-            type="issue",
-            data={"number": 1684, "title": "Invalid", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n### 1. Invalid", "labels": []},
-            priority=0,
-        )
-        record_owner_submission("owner/repo", candidate.data)
+        monkeypatch.setattr(slots, "reconcile", lambda *_a, **_kw: None)
+        current = engine._managed_dispatch_snapshot
 
-        first = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-        github.lookup_error = True
-        second = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
+        def withdraw_after_read(*args):
+            result = current(*args)
+            if withdrawn:
+                env.github.issues[7]["labels"] = []
+            return result
 
-        assert "no valid REQ-NNN entries" in (first.error or "")
-        assert second.error == "Cannot safely check requirement contract diagnostics: transient comment API failure"
-        assert len(github.comments) == 1
-        assert slots.active_owners() == ()
-        assert not (tmp_path / "slots.json").exists()
-        engine._process_single_candidate_reserved.assert_not_called()
-
-    def test_rest_issue_candidate_preserves_body_through_intake_rejection(self, tmp_path):
-        """The supported REST collection path carries the contract to the gate."""
-        github = MagicMock()
-        issue_body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n### 1. Numbered prose is not a contract"
-        github.get_open_prs_json.return_value = []
-        github.get_open_issues_json.return_value = [
-            {
-                "number": 1684,
-                "title": "REST candidate",
-                "body": issue_body,
-                "labels": [],
-                "state": "open",
-                "created_at": "2024-01-01T00:00:00Z",
-                "has_open_sub_issues": False,
-                "open_sub_issue_numbers": [],
-                "parent_issue_number": None,
-                "linked_pr_numbers": [],
-            }
-        ]
-        github.get_item_type_strict.return_value = "issue"
-        github.get_issue_dispatch_snapshot_strict.return_value = {"number": 1684, "body": issue_body, "labels": [{"name": "implementation-ready"}]}
-        github.get_issue_comments_strict.return_value = []
-        engine = AutomationEngine(github, config=AutomationConfig())
-        record_owner_submission("owner/repo", {"number": 1684, "body": issue_body})
-        slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        engine.implementation_slots = slots
-        engine._process_single_candidate_reserved = Mock()
-        label_context = MagicMock()
-        label_context.__enter__.return_value = True
-
-        with patch("auto_coder.automation_engine.LabelManager", return_value=label_context):
-            candidates = engine._get_candidates("owner/repo")
-        assert len(candidates) == 1
-        assert candidates[0].data["body"] == issue_body
-
-        result = engine._process_single_candidate_unified("owner/repo", candidates[0], engine.config)
-
-        assert "no valid REQ-NNN entries" in (result.error or "")
-        github.add_comment_to_issue.assert_called_once()
-        assert slots.active_owners() == ()
-        engine._process_single_candidate_reserved.assert_not_called()
-
-    @pytest.mark.parametrize(
-        "cached_body,current_body,first_rejected,second_rejected",
-        [
-            ("## Requirements\n### 1. Invalid", "## Requirements\n- REQ-001: Repaired.", True, False),
-            ("## Requirements\n- REQ-001: Initially valid.", "## Requirements\nREQ-1: Broken.", False, True),
-        ],
-    )
-    def test_cached_rest_scan_validates_current_issue_body_before_dispatch(self, tmp_path, cached_body, current_body, first_rejected, second_rejected):
-        """Ordinary cached scans cannot stale either contract transition."""
-        objective = "## Objective\n\nPreserve the tested issue behavior.\n\n"
-        cached_body = objective + cached_body
-        current_body = objective + current_body
-        authoritative = {"body": cached_body}
-        raw_issue = {
-            "number": 1684,
-            "title": "Editable contract",
-            "body": cached_body,
-            "state": "open",
-            "labels": [],
-            "assignees": [],
-            "created_at": "2024-01-01T00:00:00Z",
-            "updated_at": "2024-01-01T00:00:00Z",
-            "html_url": "https://github.com/owner/repo/issues/1684",
-            "user": {"login": "author", "id": 1},
-            "comments": 0,
-            "sub_issues_summary": {"total": 0},
-        }
-        api = MagicMock()
-        api.issues.list_for_repo.return_value = [raw_issue]
-
-        class Response:
-            def raise_for_status(self):
-                return None
-
-            def json(self):
-                return {
-                    "number": 1684,
-                    "body": authoritative["body"],
-                    "state": "open",
-                    "labels": [{"name": "implementation-ready"}],
-                    "created_at": "2024-01-01T00:00:00Z",
-                    "updated_at": "2024-01-01T00:00:00Z",
-                }
-
-        class MembershipResponse(Response):
-            def json(self):
-                return []
-
-        class NoParentResponse(Response):
-            status_code = 404
-
-        client_context = MagicMock()
-        client_context.side_effect = lambda _client, _method, url, **_kwargs: (MembershipResponse() if url.endswith("/sub_issues") else NoParentResponse() if url.endswith("/parent") else Response())
-        GitHubClient.reset_singleton()
-        github = GitHubClient.get_instance(token="test-token")
-        github.get_open_prs_json = Mock(return_value=[])
-        github.get_connected_prs = Mock(return_value=[])
-        github.get_open_sub_issues_strict = Mock(return_value=[])
-        github.get_open_entities_strict = Mock(return_value=SimpleNamespace(issues=[SimpleNamespace(number=1684)]))
-        github.get_parent_issue_number_strict = Mock(return_value=None)
-        github.get_issue_comments_strict = Mock(return_value=[])
-        github.add_comment_to_issue = Mock()
-        engine = AutomationEngine(github, config=AutomationConfig())
-        record_owner_submission("owner/repo", raw_issue)
-        engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=1684, title="Editable contract", success=True, actions=["dispatched"]))
-        label_context = MagicMock()
-        label_context.__enter__.return_value = True
-
-        with (
-            patch("auto_coder.util.gh_cache.get_ghapi_client", return_value=api),
-            patch("auto_coder.util.gh_cache._caching_request", client_context),
-            patch("auto_coder.automation_engine.LabelManager", return_value=label_context),
-        ):
-            first_candidates = engine._get_candidates("owner/repo")
-            first = engine._process_single_candidate_unified("owner/repo", first_candidates[0], engine.config)
-            authoritative["body"] = current_body
-            second_candidates = engine._get_candidates("owner/repo")
-            second = engine._process_single_candidate_unified("owner/repo", second_candidates[0], engine.config)
-
-        assert second_candidates[0].data["body"] == (cached_body if second_rejected else current_body)
-        assert (first.error is not None) is first_rejected
-        assert (second.error is not None) is second_rejected
-        assert engine._process_single_candidate_reserved.call_count == int(not first_rejected) + int(not second_rejected)
-        assert github.add_comment_to_issue.call_count == int(first_rejected) + int(second_rejected)
-        GitHubClient.reset_singleton()
-
-    def test_edited_valid_requirement_contract_enters_normal_dispatch(self, tmp_path):
-        """A body repair is re-evaluated without stale intake ownership cleanup."""
-
-        class GitHubStub:
-            def __init__(self):
-                self.comments = []
-                self.body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n### 1. Invalid"
-
-            def get_issue_dispatch_snapshot_strict(self, _repo_name, number):
-                return {"number": number, "body": self.body, "labels": [{"name": "implementation-ready"}]}
-
-            def get_issue_comments_strict(self, _repo_name, _number):
-                return list(self.comments)
-
-            def add_comment_to_issue(self, _repo_name, _number, comment):
-                self.comments.append({"body": comment})
-
-        github = GitHubStub()
-        engine = AutomationEngine(github, config=AutomationConfig())
-        slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        engine.implementation_slots = slots
-        candidate = Candidate(type="issue", data={"number": 1684, "title": "Repairable", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n### 1. Invalid", "labels": []}, priority=0)
-        record_owner_submission("owner/repo", candidate.data)
-
-        rejected = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-        github.body = "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\n- REQ-001: Enter normal dispatch."
-        engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=1684, title="Repairable", success=True, actions=["dispatched"]))
-        accepted = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-
-        assert rejected.success is False
-        assert accepted.success is True
-        assert accepted.actions == ["dispatched"]
-        engine._process_single_candidate_reserved.assert_called_once()
-        assert slots.active_execution_ids(ImplementationOwner("issue", 1684)) == ()
-
-    def test_issue_with_requirements_section_enters_normal_dispatch(self, tmp_path):
-        github = MagicMock()
-        github.get_item_type_strict.return_value = "issue"
-        github.get_issue_dispatch_snapshot_strict.return_value = {"number": 1685, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Implement observable behavior.", "labels": [{"name": "implementation-ready"}]}
-        engine = AutomationEngine(github, config=AutomationConfig())
-        engine.implementation_slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=1685, title="Legacy", success=True, actions=["dispatched"]))
-        candidate = Candidate(type="issue", data={"number": 1685, "title": "Legacy", "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Implement observable behavior.", "labels": []}, priority=0)
-        record_owner_submission("owner/repo", candidate.data)
-
-        result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-
-        assert result.success is True
-        engine._process_single_candidate_reserved.assert_called_once()
-        github.get_issue_comments_strict.assert_not_called()
-
-    def test_urgent_label_reaches_durable_emergency_admission_boundary(self, tmp_path):
-        """Fetched Issue labels must preserve urgency through engine admission."""
-
-        class GitHubStub:
-            def get_issue_dispatch_snapshot_strict(self, _repo_name, number):
-                return {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}, {"name": "urgent"}]}
-
-            def get_issue(self, _repo_name, number):
-                return {"number": number, "state": "open"}
-
-            def get_issue_details(self, issue):
-                return issue
-
-        engine = AutomationEngine(GitHubStub(), config=AutomationConfig())
-        slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        assert slots.start_execution(ImplementationOwner("issue", 1)) is not None
-        engine.implementation_slots = slots
-        candidate = Candidate(type="issue", data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 2, "title": "Emergency", "labels": ["urgent"]}, priority=3)
-        record_owner_submission("owner/repo", candidate.data)
-        engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=2, title="Emergency", success=True))
-
-        result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
-
-        assert result.success is True
-        engine._process_single_candidate_reserved.assert_called_once()
-        state = json.loads((tmp_path / "slots.json").read_text(encoding="utf-8"))
-        assert state["issue:2"]["emergency"] is True
-        assert slots.start_execution(ImplementationOwner("issue", 3), allow_urgent_emergency=True) is None
-
-    def test_removed_urgent_label_cannot_authorize_stale_emergency_admission(self, tmp_path):
-        class GitHubStub:
-            def __init__(self):
-                self.reads = 0
-
-            def get_issue_dispatch_snapshot_strict(self, _repo_name, number):
-                self.reads += 1
-                labels = [{"name": "implementation-ready"}, {"name": "urgent"}]
-                # The urgent label is removed after validation and dispatch
-                # refresh plus the model-start eligibility check (reads 1-4)
-                # but before ownership admission (read 5):
-                # the stale emergency must be denied. The Review lane's
-                # handoff reevaluation is read 2.
-                if self.reads >= 5:
-                    labels.pop()
-                return {"number": number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": labels}
-
-            def get_issue(self, _repo_name, number):
-                return {"number": number, "state": "open"}
-
-            def get_issue_details(self, issue):
-                return issue
-
-        github = GitHubStub()
-        engine = AutomationEngine(github, config=AutomationConfig())
-        record_owner_submission("owner/repo", {"number": 2, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior."})
-        slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
-        assert slots.start_execution(ImplementationOwner("issue", 1)) is not None
-        engine.implementation_slots = slots
-        engine._process_single_candidate_reserved = Mock()
-
-        result = engine._process_single_candidate_unified(
-            "owner/repo",
-            Candidate(type="issue", data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 2, "title": "Stale urgent", "labels": ["urgent"]}, priority=3),
-            engine.config,
-        )
-
-        assert result.actions == ["Skipped - validated Issue generation changed before ownership admission"]
-        assert ImplementationOwner("issue", 2) not in slots.active_owners()
-        engine._process_single_candidate_reserved.assert_not_called()
+        monkeypatch.setattr(engine, "_managed_dispatch_snapshot", withdraw_after_read)
+        engine._process_single_candidate_reserved = Mock(return_value=CandidateProcessingResult(type="issue", number=7, success=True))
+        result = engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(env.github.issues[7]), 3), engine.config)
+        assert result.success == (not withdrawn), result
+        assert engine._process_single_candidate_reserved.call_count == int(not withdrawn)
+        assert (ImplementationOwner("issue", 7) in slots.active_owners()) == (not withdrawn)
+        if not withdrawn:
+            assert json.loads((tmp_path / "slots.json").read_text())["issue:7"]["emergency"]
 
     def test_existing_issue_execution_remains_tracked_until_it_finishes(self, tmp_path):
         """Revalidation cannot delete the capacity record of live implementation."""
@@ -1037,7 +745,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
 
         result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
 
-        assert result.actions == ["Deferred - implementation ownership already exists (issue:1680)"]
+        assert result.target_outcome == ExplicitTargetOutcome.DEFERRED and result.target_reason
         engine._process_single_candidate_reserved.assert_not_called()
         assert slots.active_execution_ids(owner) == (execution_id,)
 
@@ -1207,8 +915,8 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config)
 
         assert result.success is False
-        assert result.actions == []
-        assert result.error == "GitHub unavailable"
+        assert result.target_outcome == ExplicitTargetOutcome.DEFERRED and result.target_reason
+        assert "GitHub unavailable" in result.target_reason
         label_manager.assert_not_called()
         implementation_backend.assert_not_called()
 
@@ -1242,7 +950,7 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
 
         assert result.success is False
-        assert result.actions == []
+        assert result.target_outcome == ExplicitTargetOutcome.DEFERRED and result.target_reason
         label_manager.assert_not_called()
         implementation_backend.assert_not_called()
         increment.assert_not_called()
@@ -1273,6 +981,9 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         """
 
         class GitHubStub:
+            def invalidate_issue_reads_for_adjudication(self, repo):
+                pass
+
             def get_issue_strict(self, repo_name, item_number):
                 # Stale cached response: still looks like an ordinary open Issue.
                 return {"number": 5266, "title": "Cloud-created PR", "state": "open"}
@@ -1303,63 +1014,27 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=True)
 
         assert result.success is False
-        assert result.actions == []
-        assert result.error == "Refusing Issue dispatch for owner/repo#5266: GitHub identifies the target as pr"
+        assert result.target_outcome == ExplicitTargetOutcome.BLOCKED
+        assert "pull request" in result.target_reason
         label_manager.assert_not_called()
         implementation_backend.assert_not_called()
         increment.assert_not_called()
         cloud_runs.assert_not_called()
 
-    def test_genuine_issue_candidate_still_dispatches(self):
-        """A genuine Issue must retain normal single-candidate dispatch behavior."""
-
-        class GitHubStub:
-            def get_issue_dispatch_snapshot_strict(self, repo_name, item_number):
-                return {"number": item_number, "body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "labels": [{"name": "implementation-ready"}]}
-
-            def get_item_type_strict(self, repo_name, item_number):
-                return "issue"
-
-            def get_all_sub_issues(self, repo_name, item_number):
-                return []
-
-        engine = AutomationEngine(GitHubStub(), config=AutomationConfig())
-        candidate = Candidate(
-            type="issue",
-            data={"body": "## Objective\n\nPreserve the tested issue behavior.\n\n## Requirements\nREQ-001: Preserve the tested dispatch behavior.", "number": 300, "title": "Genuine issue", "labels": []},
-            priority=0,
-            issue_number=300,
-        )
-        record_owner_submission("owner/repo", candidate.data)
-
-        mock_ctx = MagicMock()
-        mock_ctx.__bool__.return_value = True
-
+    @pytest.mark.usefixtures("_use_real_commands")
+    def test_adopted_issue_dispatches_and_returns_the_typed_provider_receipt(self, tmp_path, monkeypatch):
         from auto_coder.issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity
-        from auto_coder.issue_processor import IssueDispatchExecution
+        from tests.test_managed_specification_workflow import FamilyScenario, PRODUCT, adopt_standalone
 
-        dispatch_result = DispatchResult(
-            IssueAttemptIdentity("owner", "repo", 300, "0"),
-            DispatchOutcome.LOCAL_COMPLETED,
-            "codex",
-            "codex",
-        )
-
-        with (
-            patch("auto_coder.automation_engine.LabelManager") as label_manager,
-            patch("auto_coder.issue_processor._ordinary_issue_candidates", return_value=["codex"]),
-            patch(
-                "auto_coder.issue_processor._dispatch_issue_candidates",
-                return_value=IssueDispatchExecution(dispatch_result, ["did work"]),
-            ) as implementation_backend,
-        ):
-            label_manager.return_value.__enter__.return_value = mock_ctx
-            result = engine._process_single_candidate_unified("owner/repo", candidate, engine.config, jules_mode=False)
-
-        assert result.success is True
-        assert result.actions == ["did work"]
-        implementation_backend.assert_called_once()
-        assert result.dispatch_result == dispatch_result
+        env = FamilyScenario(tmp_path, monkeypatch, (), {})
+        adopt_standalone(env)
+        receipt = DispatchResult(IssueAttemptIdentity(*PRODUCT.split("/"), 7, "owned"), DispatchOutcome.LOCAL_ACCEPTED, "codex", "codex")
+        downstream = Mock(return_value=CandidateProcessingResult(type="issue", number=7, success=True, actions=["accepted"], dispatch_result=receipt))
+        env.engine._process_single_candidate_reserved = downstream
+        result = env.engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(env.github.issues[7]), 0), env.config)
+        assert result.success and result.actions == ["accepted"], result
+        assert result.dispatch_result == receipt
+        downstream.assert_called_once()
 
     @pytest.mark.parametrize(
         ("outcome", "expected_error_count"),
@@ -1581,10 +1256,13 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             }
         ]
 
-    def test_process_single_propagates_codex_review_state_failure_from_pr_processor(self, mock_github_client):
+    def test_process_single_propagates_codex_review_state_failure_from_pr_processor(self, tmp_path, monkeypatch, mock_github_client):
         """The real PR-processing chain must classify a failed Codex-state lookup as failed."""
         from auto_coder.pr_processor import ClaimedReviewThreadGateState, CodexReviewState
 
+        from tests.fixtures.review_specification import ReviewSpecifications
+
+        ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 90, 99, "## Requirements\nREQ-001: Preserve the visible review outcome.")
         config = AutomationConfig()
         config.AUTO_MERGE = True
         config.ENABLE_ADVERSARIAL_VALIDATION = True
@@ -1841,6 +1519,9 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         from auto_coder.execution_trace import TraceCollector, get_trace_collector
         from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
 
+        from tests.fixtures.review_specification import ReviewSpecifications
+
+        ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 94, 99, "## Requirements\nREQ-001: Preserve the gate.")
         monkeypatch.setattr(TraceCollector, "_instance", None)
         database = tmp_path / "invalidations.sqlite3"
         monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(database))
@@ -2292,15 +1973,11 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         result = engine._format_feature_issue_body(sample_feature_suggestion)
 
         # Assert
-        assert "## Feature Request" in result
-        assert sample_feature_suggestion["description"] in result
-        assert sample_feature_suggestion["rationale"] in result
+        assert "## Objective" in result and sample_feature_suggestion["description"] in result
+        assert "## Context" in result and sample_feature_suggestion["rationale"] in result
         assert sample_feature_suggestion["priority"] in result
-        assert "This feature request was generated automatically" in result
-
-        # Check acceptance criteria formatting
-        for criteria in sample_feature_suggestion["acceptance_criteria"]:
-            assert f"- [ ] {criteria}" in result
+        assert "## Requirements" not in result
+        assert "- [ ]" not in result
 
     @patch("os.fdopen")
     @patch("os.chmod")
@@ -4169,7 +3846,7 @@ class TestGetCandidates:
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
     @patch("auto_coder.issue_context.extract_linked_issues_from_pr_body")
-    def test_get_candidates_skips_issues_with_sub_issues_or_open_linked_prs(
+    def test_get_candidates_includes_tracking_parents_and_issues_mentioned_by_open_prs(
         self,
         mock_extract_issues,
         mock_check_actions,
@@ -4177,10 +3854,7 @@ class TestGetCandidates:
         mock_gemini_client,
         test_repo_name,
     ):
-        """Issues with sub-issues, or with a linked PR that is still open, are skipped.
-
-        A closed PR stays in the issue timeline forever, so it must not hide the issue.
-        """
+        """Native family intake must see parents and independently mentioned Issues."""
         # Setup
         engine = AutomationEngine(mock_github_client)
 
@@ -4245,11 +3919,8 @@ class TestGetCandidates:
         with patch("auto_coder.util.github_action.check_github_actions_and_exit_if_in_progress", return_value=False):
             candidates = engine._get_candidates(test_repo_name, max_items=10)
 
-        # Assert - of the issues only #10 is collected
         issue_numbers = [c.data["number"] for c in candidates if c.type == "issue"]
-        assert issue_numbers == [10]
-        assert 11 not in issue_numbers  # has open sub-issues
-        assert 12 not in issue_numbers  # linked PR #999 is open
+        assert issue_numbers == [10, 11, 12]
         assert candidates[0].type == "issue"
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
@@ -4302,8 +3973,7 @@ class TestGetCandidates:
         assert candidates[0].related_issues == [10, 20]
         assert candidates[0].branch_name == "pr-1"
 
-        assert mock_extract_issues.call_count == 2
-        assert all(call.args == (pr_details["body"],) for call in mock_extract_issues.call_args_list)
+        mock_extract_issues.assert_called_once_with(pr_details["body"])
 
     @patch("auto_coder.util.github_action._check_github_actions_status")
     @patch("auto_coder.issue_context.extract_linked_issues_from_pr_body")
@@ -5050,7 +4720,9 @@ class TestUrgentLabelPropagation:
 
         # Execute
         config = AutomationConfig()
-        result = _create_pr_for_issue(
+        from tests.issue_execution_support import invoke_adopted
+
+        result = invoke_adopted(_create_pr_for_issue,
             repo_name="test/repo",
             issue_data=issue_data,
             work_branch="issue-123",
@@ -5111,7 +4783,9 @@ class TestUrgentLabelPropagation:
 
         # Execute
         config = AutomationConfig()
-        result = _create_pr_for_issue(
+        from tests.issue_execution_support import invoke_adopted
+
+        result = invoke_adopted(_create_pr_for_issue,
             repo_name="test/repo",
             issue_data=issue_data,
             work_branch="issue-123",

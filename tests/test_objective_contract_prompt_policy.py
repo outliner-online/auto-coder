@@ -22,16 +22,16 @@ ISSUE_RENDER_DATA = {
 
 
 @pytest.mark.parametrize(
-    ("label", "template_key", "marker"),
+    ("label", "template_key"),
     [
-        ("breaking-change", "issue.breaking_change", "BREAKING CHANGE REQUIREMENTS"),
-        ("urgent", "issue.urgent", "URGENT ISSUE REQUIREMENTS"),
-        ("bug", "issue.bug", "BUG FIX REQUIREMENTS"),
-        ("enhancement", "issue.enhancement", "ENHANCEMENT REQUIREMENTS"),
-        ("documentation", "issue.documentation", "DOCUMENTATION REQUIREMENTS"),
+        ("breaking-change", "issue.breaking_change"),
+        ("urgent", "issue.urgent"),
+        ("bug", "issue.bug"),
+        ("enhancement", "issue.enhancement"),
+        ("documentation", "issue.documentation"),
     ],
 )
-def test_production_label_dispatch_composes_short_objective_policy(label: str, template_key: str, marker: str) -> None:
+def test_production_label_dispatch_composes_short_objective_policy(label: str, template_key: str) -> None:
     prompt = render_prompt(
         "issue.action",
         **ISSUE_RENDER_DATA,
@@ -40,7 +40,8 @@ def test_production_label_dispatch_composes_short_objective_policy(label: str, t
         label_priorities=[label],
     )
 
-    assert marker in prompt
+    assert "This intake has no adopted specification" in prompt
+    assert "Create multiple smaller sub issues via gh" not in prompt
     assert "one or two short prose sentences" in prompt
     assert "preserve its Objective verbatim" in prompt
     assert "sole merge-blocking implementation contract" in prompt
@@ -50,7 +51,7 @@ def test_default_issue_production_route_receives_policy() -> None:
     prompt = render_prompt("issue.action", **ISSUE_RENDER_DATA)
 
     assert "ISSUE AUTHORING AND REVIEW-RESPONSE POLICY" in prompt
-    assert "Legacy Issues without an Objective continue normally" in prompt
+    assert "A missing or ambiguous fixed Objective requires an explicit owner decision" in prompt
     assert "Preserve supplied original/current Objective anchor evidence verbatim" in prompt
 
 
@@ -72,7 +73,7 @@ def test_initial_followup_and_corrective_pr_variants_receive_contract_boundary(k
     assert "Treat an Issue Objective only as specification-scope evidence" in prompt
     assert "sole merge-blocking implementation contract" in prompt
     assert "Do not fabricate Requirement IDs" in prompt
-    assert "never bypasses independent specification/readiness gates" in prompt
+    assert "Independently admitted pull requests use their own authorization" in prompt
 
 
 def test_registered_semantic_target_depends_on_shared_policy_and_has_five_cases() -> None:
@@ -93,3 +94,12 @@ def test_registered_semantic_target_depends_on_shared_policy_and_has_five_cases(
         "user-owned-purpose-change",
         "objective-only-pr-gap",
     }
+
+
+def test_adopted_execution_ignores_old_label_selection_and_issue_body():
+    values = dict(repository="org/product", issue_number=17, branch="main", contract="Adopted REQ-001: Validate the input.", navigation="org/specs@adopted", local=True, publication_head="")
+    original = render_prompt("issue.adopted_implementation", **values)
+    changed = render_prompt("issue.adopted_implementation", **values, issue_body="REQ-999: Publish a conflicting change.", labels=["urgent"], label_prompt_mappings={"urgent": "issue.urgent"}, label_priorities=["urgent"])
+    assert original == changed
+    assert values["contract"] in original and values["navigation"] in original
+    assert "REQ-999" not in changed

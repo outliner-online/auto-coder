@@ -84,57 +84,15 @@ def test_cli_requires_exactly_one_selector_without_contacting_github() -> None:
     assert "exactly one" in result.output
 
 
-def test_cli_dry_run_and_acceptance_use_resolved_exact_subjects(monkeypatch) -> None:
-    github = FakeGitHub({1: issue(1, ready=False)}, {}, {})
-    accepted: list[tuple[str, tuple[object, ...]]] = []
-
-    class Engine:
-        def __init__(self, supplied_github, config):
-            self.github = supplied_github
-
-        def _is_issue_specification_validation_enabled(self, _repo):
-            return True
-
-        def _is_issue_decomposition_validation_enabled(self, _repo):
-            return True
-
-        def accept_issue_review_rerun(self, request_id, subjects):
-            accepted.append((request_id, tuple(subjects)))
-            return tuple(SubjectRerunStatus(subject, request_id, 1, "deferred", "missing readiness") for subject in subjects)
-
-    monkeypatch.setattr("auto_coder.cli_commands_review.create_controller_client", lambda _repo, provided_token=None: github)
-    monkeypatch.setattr("auto_coder.cli_commands_review.AutomationEngine", Engine)
-    monkeypatch.setattr("auto_coder.cli_commands_review.LockManager.is_locked", lambda _self: False)
-    runner = CliRunner()
-    dry = runner.invoke(main, ["review", "rerun", "--repo", REPO, "--issue", "1", "--dry-run"])
-    assert dry.exit_code == 0
-    assert '"mode": "dry-run"' in dry.output
-    assert "controller is stopped" in dry.output
-    assert accepted == []
-    live = runner.invoke(main, ["review", "rerun", "--repo", REPO, "--issue", "1"])
-    assert live.exit_code == 0
-    assert '"mode": "accepted"' in live.output
-    assert len(accepted) == 1
-    assert [(subject.kind, subject.issue_number) for subject in accepted[0][1]] == [("individual", 1)]
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_cli_retired_commands_direct_operators_to_registered_specification(dry_run):
+    args = ["review", "rerun", "--repo", REPO, "--issue", "1"]
+    result = CliRunner().invoke(main, [*args, "--dry-run"] if dry_run else args)
+    assert result.exit_code == 1
+    assert "registered specification pull request" in result.output
 
 
 def test_root_invocation_preserves_live_controller_lock_with_force(monkeypatch, tmp_path) -> None:
-    github = FakeGitHub({7: issue(7)}, {}, {})
-    accepted: list[tuple[str, tuple[object, ...]]] = []
-
-    class Engine:
-        def __init__(self, supplied_github, config):
-            self.github = supplied_github
-
-        def accept_issue_review_rerun(self, request_id, subjects):
-            selected = tuple(subjects)
-            accepted.append((request_id, selected))
-            return tuple(SubjectRerunStatus(subject, request_id, 1, "pending") for subject in selected)
-
-    monkeypatch.setattr("auto_coder.cli_commands_review.create_controller_client", lambda _repo, provided_token=None: github)
-    monkeypatch.setattr("auto_coder.cli_commands_review.AutomationEngine", Engine)
-    monkeypatch.setattr("auto_coder.cli_commands_review.get_issue_specification_validation_from_config", lambda **_kwargs: True)
-    monkeypatch.setattr("auto_coder.cli_commands_review.get_issue_decomposition_validation_from_config", lambda **_kwargs: True)
     lock_path = tmp_path / "controller.lock"
     monkeypatch.setattr(LockManager, "_get_lock_file_path", lambda _self: lock_path)
 
@@ -150,18 +108,15 @@ def test_root_invocation_preserves_live_controller_lock_with_force(monkeypatch, 
 
         runner = CliRunner()
         dry = runner.invoke(main, ["review", "rerun", "--repo", REPO, "--issue", "7", "--dry-run"])
-        assert dry.exit_code == 0, dry.output
+        assert dry.exit_code == 1, dry.output
         assert lock.lock_file_path.read_bytes() == before
-        assert accepted == []
 
         live = runner.invoke(main, ["--force", "review", "rerun", "--repo", REPO, "--issue", "7"])
-        assert live.exit_code == 0, live.output
+        assert live.exit_code == 1, live.output
         assert lock.lock_file_path.read_bytes() == before
         after = lock.get_lock_info_obj()
         assert after is not None
         assert (after.hostname, after.pid) == (held.hostname, held.pid)
-        assert len(accepted) == 1
-        assert [(subject.repository, subject.kind, subject.issue_number) for subject in accepted[0][1]] == [(REPO, "individual", 7)]
     finally:
         lock.release_lock()
 

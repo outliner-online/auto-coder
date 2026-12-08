@@ -49,6 +49,7 @@ from auto_coder.pr_repair import ExistingPrRepairTarget, build_existing_pr_repai
 from auto_coder.prompt_loader import render_prompt
 from auto_coder.util.gh_cache import PullRequestRepairMetadata, ReviewThread, ReviewThreadComment
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.issue_execution_support import invoke_adopted
 from tests.pr_automation_fakes import install_pr_history
 
 SHORT_OBJECTIVE_MARKER = "ISSUE AUTHORING AND REVIEW-RESPONSE POLICY:"
@@ -128,45 +129,12 @@ def _minimal_prompts_yaml(directory, *, short_sentinel: str, boundary_sentinel: 
     """
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "prompts.yaml"
-    path.write_text(
-        f"""
-header: "Read AGENTS.md."
-jules_header: "Read AGENTS.md."
+    import yaml
 
-policies:
-  short_objective_authoring: |-
-    {short_sentinel}
-    Distinctive configured body text about objective authoring.
-  objective_requirements_boundary: |-
-    {boundary_sentinel}
-    Distinctive configured body text about the requirements boundary.
-  parent_child_contract_boundary: |-
-    {parent_sentinel}
-    Distinctive configured body text about parent/child contract scope.
-
-issue:
-  action: |-
-    Issue #$issue_number: $issue_title
-    $issue_body
-
-codex_cloud:
-  initial_issue_implementation: |-
-    Implement issue #$issue_number ($issue_title) in $repo_name on branch $base_branch.
-    $issue_body
-  review_thread_repair_details: |-
-    $actionable_feedback
-  ci_review_repair_details: |-
-    Investigate and fix the CI failures.
-
-pr:
-  existing_pr_repair: |-
-    You are repairing pull request #$pr_number in $repo_name.
-    Work only on `$head_branch` (base `$base_branch`, sha $head_sha).
-    Do not create a new branch. Do not create a new pull request.
-    $details
-""",
-        encoding="utf-8",
-    )
+    data = yaml.safe_load(prompt_loader.DEFAULT_PROMPTS_PATH.read_text())
+    for name, text in (("short_objective_authoring", short_sentinel), ("objective_requirements_boundary", boundary_sentinel), ("parent_child_contract_boundary", parent_sentinel)):
+        data["policies"][name] = text
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return path
 
 
@@ -335,7 +303,7 @@ def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_po
             stdout=f"https://chatgpt.com/codex/tasks/{task_id}",
             stderr="",
         )
-        dispatch_actions = _process_issue_codex_cloud_mode("owner/repo", issue, config, MagicMock(), backend_name=backend_name)
+        dispatch_actions = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, config, MagicMock(), backend_name=backend_name)
 
     # The dispatch itself reports success, which for Codex Cloud only happens
     # after `CloudManager.ensure_binding()` succeeded (see issue_processor.py):
@@ -466,7 +434,7 @@ def test_claude_routine_named_backend_dispatch_then_conflict_repair_omits_replay
         patch("auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine", return_value=("session-named", None)) as fire_routine,
         patch("auto_coder.issue_processor.get_commit_log", return_value="initial"),
     ):
-        _process_issue_claude_routine_mode("owner/repo", issue, AutomationConfig(), github, backend_name=backend_name)
+        invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, AutomationConfig(), github, backend_name=backend_name)
 
     initial_prompt = fire_routine.call_args.args[0]
     for marker in ALL_MARKERS:
@@ -596,7 +564,7 @@ def test_restart_with_new_effective_policy_config_does_not_refresh_existing_sess
             patch("auto_coder.codex_cloud_client.CommandExecutor.run_command") as run_command,
         ):
             run_command.return_value = MagicMock(returncode=0, stdout=f"https://chatgpt.com/codex/tasks/{task_id}", stderr="")
-            _process_issue_codex_cloud_mode("owner/repo", issue, config, MagicMock(), backend_name=backend_name)
+            invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", issue, config, MagicMock(), backend_name=backend_name)
         return run_command.call_args.args[0][-1]
 
     # --- Effective config A: initial dispatch for the session we will later repair.

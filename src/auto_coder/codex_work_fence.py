@@ -242,6 +242,9 @@ def production_codex_fence(repository: str, task_id: str, kind: str, source_requ
     if len(matches) != 1:
         raise ImplementationSlotUnavailable("Codex task has no unique durable Issue ownership")
     run = matches[0]
+    from .managed_implementation_handoff import require_cloud_issue_receipt
+
+    require_cloud_issue_receipt(run)
     slots = ImplementationSlotRepository(repository, 1)
     owner = ImplementationOwner("issue", run.issue_number)
     incarnation = slots.owner_incarnation(owner)

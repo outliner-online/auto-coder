@@ -61,7 +61,7 @@ class TestPromptsRequireAddressWithoutResolve:
         assert "adversarial" in lowered
 
     def test_issue_action_prompt(self):
-        self._assert_protocol_present(get_prompt_template("issue.action"))
+        assert "Do not post review-addressed claims from intake" in get_prompt_template("issue.action")
 
     def test_adversarial_validation_fix_prompt(self):
         self._assert_protocol_present(get_prompt_template("pr.adversarial_validation_fix"))
@@ -77,7 +77,8 @@ class TestPromptsRequireAddressWithoutResolve:
 
     def test_effective_rendered_issue_dispatch_prompt(self):
         rendered = render_prompt("issue.action", **ISSUE_ACTION_RENDER_KWARGS)
-        self._assert_protocol_present(rendered)
+        assert "Do not post review-addressed claims from intake" in rendered
+        assert "This intake has no adopted specification" in rendered
 
 
 @pytest.mark.parametrize(

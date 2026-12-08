@@ -120,6 +120,8 @@ class IssueJobFinalizer:
 
     def finalize(self, job_id: str) -> IssuePublicationResult:
         record = self._store.get(job_id)
+        if record is not None and record.kind is LocalJobKind.ISSUE_IMPLEMENTATION and (not record.adopted_specification_id or not record.specification_pair_identity):
+            return IssuePublicationResult(job_id, "pending", diagnostic="Historical Issue job has no admitted specification and repository pair")
         if record is not None and record.workspace_path:
             from .local_job_workspace_cleanup import workspace_reclamation_lock
             from .runtime_locks import ensure_lock_directory, file_lock

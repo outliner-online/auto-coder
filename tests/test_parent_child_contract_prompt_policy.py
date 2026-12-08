@@ -22,16 +22,16 @@ ISSUE_RENDER_DATA = {
 
 
 @pytest.mark.parametrize(
-    ("label", "template_key", "marker"),
+    ("label", "template_key"),
     [
-        ("breaking-change", "issue.breaking_change", "BREAKING CHANGE REQUIREMENTS"),
-        ("urgent", "issue.urgent", "URGENT ISSUE REQUIREMENTS"),
-        ("bug", "issue.bug", "BUG FIX REQUIREMENTS"),
-        ("enhancement", "issue.enhancement", "ENHANCEMENT REQUIREMENTS"),
-        ("documentation", "issue.documentation", "DOCUMENTATION REQUIREMENTS"),
+        ("breaking-change", "issue.breaking_change"),
+        ("urgent", "issue.urgent"),
+        ("bug", "issue.bug"),
+        ("enhancement", "issue.enhancement"),
+        ("documentation", "issue.documentation"),
     ],
 )
-def test_production_label_dispatch_composes_parent_child_boundary_policy(label: str, template_key: str, marker: str) -> None:
+def test_production_label_dispatch_composes_parent_child_boundary_policy(label: str, template_key: str) -> None:
     prompt = render_prompt(
         "issue.action",
         **ISSUE_RENDER_DATA,
@@ -40,10 +40,11 @@ def test_production_label_dispatch_composes_parent_child_boundary_policy(label: 
         label_priorities=[label],
     )
 
-    assert marker in prompt
+    assert "This intake has no adopted specification" in prompt
+    assert "Create multiple smaller sub issues via gh" not in prompt
     assert "PARENT/CHILD ISSUE CONTRACT BOUNDARY POLICY" in prompt
-    assert "must never carry a `## Requirements` section" in prompt
-    assert "explicit single-line `REQ-NNN:` Requirements" in prompt
+    assert "It owns no implementation Requirements and no product PR" in prompt
+    assert "own stable single-line REQ-NNN entries" in prompt
 
 
 def test_default_and_cloud_issue_production_routes_receive_parent_child_policy() -> None:
@@ -67,17 +68,17 @@ def test_default_and_cloud_issue_production_routes_receive_parent_child_policy()
 
     for prompt in (default, cloud):
         assert "PARENT/CHILD ISSUE CONTRACT BOUNDARY POLICY" in prompt
-        assert "never grandfathered or silently stripped" in prompt
-        assert "distinct from hard runtime structural enforcement" in prompt
+        assert "Preserve old content for audit" in prompt
+        assert "changes/<child number>.md on its registered specification PR" in prompt
 
 
 def test_issue_action_decomposition_instructions_forbid_parent_requirements_and_require_child_ownership() -> None:
     prompt = render_prompt("issue.action", **ISSUE_RENDER_DATA)
 
-    assert "This issue itself becomes a contract-free tracking parent" in prompt
-    assert "do not add a\n  `## Requirements` section or any REQ-NNN declaration to it." in prompt
-    assert "Create every\n  prerequisite sibling first so its real Issue number is already known" in prompt
-    assert "never publish a dependent first and repair `Blocked-By:` afterward" in prompt
+    assert "no implementation Requirements and no product PR" in prompt
+    assert "Establish matching native GitHub sub-Issue and blocked-by edges" in prompt
+    assert "changes/<child number>.md on its registered specification PR" in prompt
+    assert "A join needs each predecessor's verified product result" in prompt
 
 
 @pytest.mark.parametrize(
@@ -96,7 +97,7 @@ def test_initial_followup_and_corrective_pr_variants_receive_parent_child_bounda
     prompt = render_prompt(key)
 
     assert "PARENT/CHILD ISSUE CONTRACT BOUNDARY POLICY" in prompt
-    assert "treat the parent as coordination/scope evidence with no implementation Requirements" in prompt
+    assert "Treat the parent as coordination/scope evidence with no implementation Requirements" in prompt
     assert "fabricated parent REQ ID" in prompt
     assert "never authorizes implementing the parent itself" in prompt
 

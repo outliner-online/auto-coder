@@ -30,8 +30,16 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     git(tmp_path, "config", "--global", "user.email", "test@example.com")
     git(tmp_path, "config", "--global", "user.name", "Test")
     snapshot = {"number": 61, "title": "Retained implementation", "state": "open", "body": "## Objective\nUpdate the value.\n\n## Requirements\nREQ-001: Update value.txt.", "labels": []}
+    from tests.issue_execution_support import adopt_issue
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+
+    admitted = adopt_issue("owner/repo", 61)
     github = MagicMock()
-    github.get_issue_dispatch_snapshot_strict.return_value = snapshot
+    snapshot.update(admitted.github.issues[61])
+    admitted.github.issues[61] = snapshot
+    for method in ("api_for", "get_issue_dispatch_snapshot_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_parent_issue_details_strict"):
+        getattr(github, method).side_effect = getattr(admitted.github, method)
+
     github.find_pr_by_head_branch_strict.side_effect = lambda _repo, branch: {
         "number": 77,
         "head": {"ref": branch, "repo": {"full_name": "owner/repo"}},
@@ -53,8 +61,10 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
     store = LocalJobStore()
     engine.local_job_store = store
     identity = IssueAttemptIdentity("owner", "repo", 61, "attempt-61")
-    guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
-    assert guard.reserve(identity, CandidateHandoff("codex", "local")).admitted
+    guard = IssueDispatchGuard()
+    claim = guard.reserve(identity, CandidateHandoff("codex", "local"))
+    assert claim.admitted
+    contract = ManagedImplementationContracts(github).resolve_attempt("owner/repo", 61, "attempt-61", incarnation=claim.claim_incarnation)
     pair = ResolvedSpecificationPair(
         ResolvedRepositoryIdentity("owner/repo", 1, "main"),
         ResolvedRepositoryIdentity("owner/specifications", 2, "main"),
@@ -68,11 +78,12 @@ def retained_result(tmp_path: Path, monkeypatch, _use_real_commands):
             61,
             "attempt-61",
             "codex",
-            "implement",
+            contract.render(),
             execution,
             "owner/specifications",
             "main",
             specification_pair_identity=specification_pair_identity(pair),
+            adopted_specification_id=contract.adoption.adoption_id,
         ),
         identity,
         guard,

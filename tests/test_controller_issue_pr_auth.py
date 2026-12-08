@@ -566,7 +566,8 @@ def test_issue_pr_publication_retains_server_author_observation():
         patch("auto_coder.util.gh_cache.get_caching_client", return_value=transport),
         get_trace_collector().start_execution("owner/repo", "issue", 42, origin="worker"),
     ):
-        result = _create_pr_for_issue(
+        from tests.issue_execution_support import invoke_adopted
+        result = invoke_adopted(_create_pr_for_issue,
             "owner/repo",
             {"number": 42, "title": "Route controller auth", "body": "Body", "labels": []},
             "issue-42",
@@ -580,12 +581,10 @@ def test_issue_pr_publication_retains_server_author_observation():
     strict_lookup.assert_called_once_with("owner/repo", "issue-42")
     sent = transport.request.call_args
     assert sent.kwargs["headers"]["Authorization"] == "Bearer installation-one"
-    assert sent.kwargs["json"] == {
-        "title": "Controller PR",
-        "body": "<!-- auto-coder:local-llm -->\n\nCloses #42\n\nPublication body",
-        "head": "issue-42",
-        "base": "main",
-    }
+    payload = sent.kwargs["json"]
+    assert (payload["title"], payload["head"], payload["base"]) == ("Controller PR", "issue-42", "main")
+    assert "Closes #42" in payload["body"] and "Publication body" in payload["body"]
+    assert "/changes/42.md" in payload["body"] and "/pull/10042" in payload["body"]
     snapshot = get_trace_collector().get_snapshot(item_type="issue", item_number=42)
     publication = [event for event in snapshot.events if event.stage_id == "issue.pr-publication"]
     assert len(publication) == 1
@@ -626,7 +625,8 @@ def test_controller_pr_creation_refuses_same_reviewer_app_before_send(
         patch.object(client, "find_pr_by_head_branch_strict", return_value=None) as strict_lookup,
         patch.object(client, "api_for") as api_for,
     ):
-        result = _create_pr_for_issue(
+        from tests.issue_execution_support import invoke_adopted
+        result = invoke_adopted(_create_pr_for_issue,
             "owner/repo",
             {"number": 42, "title": "Route controller auth", "body": "Body"},
             "issue-42",

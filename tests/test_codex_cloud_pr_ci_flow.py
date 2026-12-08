@@ -412,7 +412,26 @@ class TestCodexCloudPRCIFlow:
 
         config.CHECK_LABELS = False
         monkeypatch.setenv("HOME", str(tmp_path))
-        CloudRunRepository("owner/repo").save(
+
+        pr_data = {
+            "number": 202,
+            "title": "Implement cloud feature",
+            "body": "Closes #202\nhttps://chatgpt.com/codex/tasks/task_e_pr202",
+            "state": "open",
+            "user": {"login": "octocat"},
+            "head": {"ref": "feature-branch", "sha": "a" * 40, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main"},
+            "mergeable": True,
+            "draft": False,
+        }
+        from tests.issue_execution_support import admitted_cloud_publication
+
+        pr_data["base"].setdefault("repo", {"id": 3, "full_name": "owner/repo"})
+        mock_github_client.get_pull_request_metadata_strict.return_value = pr_data
+        admitted_cloud_publication(
+            monkeypatch,
+            mock_github_client,
+            pr_data,
             CloudRun(
                 "owner/repo",
                 202,
@@ -424,25 +443,15 @@ class TestCodexCloudPRCIFlow:
                 launch_identity="request-202-0",
                 publication_head_repository="owner/repo",
                 publication_head_ref="feature-branch",
-            )
+            ),
         )
-        pr_data = {
-            "number": 202,
-            "title": "Implement cloud feature",
-            "body": "Closes #202\nhttps://chatgpt.com/codex/tasks/task_e_pr202",
-            "state": "open",
-            "user": {"login": "octocat"},
-            "head": {"ref": "feature-branch", "sha": "abcdef123456", "repo": {"full_name": "owner/repo"}},
-            "base": {"ref": "main"},
-            "mergeable": True,
-            "draft": False,
-        }
+
         install_pr_history(mock_github_client, pr_data.get("head", {}).get("sha") or f"controlled-pr-{pr_data['number']}")
         mock_checks = GitHubActionsStatusResult(
             success=False,
             ids=[1003],
             in_progress=False,
-            observation=_failed_observation(202, "abcdef123456"),
+            observation=_failed_observation(202, "a" * 40),
         )
         mock_detailed = DetailedChecksResult(
             success=False,
@@ -468,7 +477,7 @@ class TestCodexCloudPRCIFlow:
                 pr_data=pr_data,
             )
 
-        continuation.assert_called_once()
+        assert continuation.call_count == 1, (result.actions_taken, result.error)
         assert any("could not be resumed" in action for action in result.actions_taken)
         assert any("retry is required and local fixes remain disabled" in action for action in result.actions_taken)
         assert not any("Codex Cloud will handle fixing" in action for action in result.actions_taken)

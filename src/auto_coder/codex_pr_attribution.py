@@ -230,22 +230,23 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
     # publication coordinates and must reconcile their pre-send reservation.
     # Historical runs lacking those coordinates retain legacy attribution but
     # cannot thereby acquire a workflow role.
-    if run.base_branch and run.publication_head_repository and run.publication_head_ref and run.specification_repository and run.specification_branch:
-        workflow_binding = WorkflowPrBindingRepository(repository).reserve(
-            target_branch=run.base_branch,
-            head_repository=run.publication_head_repository,
-            head_ref=run.publication_head_ref,
-            purpose=WorkflowPrPurpose.IMPLEMENTATION,
-            members=(run.issue_number,),
-            publication_attempt=f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
-            implementation_repository=run.repo_name,
-            specification_repository=run.specification_repository,
-            specification_branch=run.specification_branch,
-        )
-        if workflow_binding.disposition is WorkflowBindingDisposition.UNAVAILABLE:
-            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic)
-        if workflow_binding.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED} or workflow_binding.binding is None:
-            return AttributionResult(AttributionDisposition.CONFLICT, boundary=workflow_binding.diagnostic or "workflow PR role conflicts with an active binding")
+    if run.adoption_id and run.base_branch and run.publication_head_repository and run.publication_head_ref and run.specification_repository and run.specification_branch:
+        from .managed_implementation_handoff import require_cloud_issue_receipt
+
+        try:
+            require_cloud_issue_receipt(run)
+        except Exception as exc:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Managed publication authority is unavailable: {exc}")
+        ledger = WorkflowPrBindingRepository(repository)
+        workflow_binding = ledger.get_active(run.issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repository)
+        role = workflow_binding.binding
+        if workflow_binding.disposition in {WorkflowBindingDisposition.UNAVAILABLE, WorkflowBindingDisposition.NOT_FOUND}:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic or "The recorded product publication role is missing")
+        if role is None or (role.publication_attempt, role.members, role.target_branch, role.head_repository, role.head_ref, role.specification_repository, role.specification_branch) != (
+            f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}", (run.issue_number,), run.base_branch,
+            run.publication_head_repository, run.publication_head_ref, run.specification_repository, run.specification_branch,
+        ):
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary="The accepted cloud task does not own this product publication role")
         base = pr.get("base")
         raw_base_repo = base.get("repo") if isinstance(base, dict) else None
         graph_base_repo = pr.get("baseRepository")
@@ -258,8 +259,8 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
         observed_base_ref = base.get("ref") if isinstance(base, dict) else pr.get("baseRefName")
         if not isinstance(observed_base_repository, str) or not observed_base_repository or not isinstance(observed_base_ref, str) or not observed_base_ref or not isinstance(head_repo, str) or not head_repo or not isinstance(head_ref, str) or not head_ref:
             return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary="authoritative PR base/head coordinates are unavailable")
-        confirmed_role = WorkflowPrBindingRepository(repository).confirm(
-            workflow_binding.binding.binding_id,
+        confirmed_role = ledger.confirm(
+            role.binding_id,
             number,
             repository=observed_base_repository,
             target_branch=observed_base_ref,

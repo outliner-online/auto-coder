@@ -4827,41 +4827,9 @@ Run `bash scripts/test.sh --ci-tests-only tests/test_legacy_release_recovery.py`
 for local command and production lifecycle hold checks; these are not evidence
 of an activated recovery or new processing origin.
 
-Release maintenance adds explicit management-only local ownership and process
-receipts: local predecessor retirement leaves old UNKNOWN labels unchanged, and
-maintenance process startup logs its new generation with automation suspended.
-Supervisor observation distinguishes MAINTENANCE_AUTHORIZED, STARTING, READY,
-SUSPENDED and STOPPED from normal RUNNING; the worker always reports
-`daemon_serving=false`, `startup_reconciled=false` and unresolved suspended legacy
-work. No Issue/PR processing origin, ordinary provider dispatch or successful
-legacy stop/recovery trace is emitted. The existing dashboard's Issue/PR event
-schema is unchanged because that automation never starts; these are private
-management observations rather than fabricated dashboard job completions.
-`bash scripts/test.sh --ci-tests-only tests/test_release_maintenance.py` exercises
-production observations, native version binding, local lifecycle receipts and the
-ordinary admission hold. The ASGI guidance test checks one authorized job and
-UNKNOWN publication across reconstructed storage; the real local-control test
-checks warm startup and fresh maintenance generations. The owning behavior and
-operator procedure are in
-[`release-maintenance-startup.md`](client-features/release-maintenance-startup.md).
+Historical Release maintenance remains visible through private supervisor inspection and operation readback. A retained process may be suspended, draining, or stopped. An unresolved launch remains pending investigation. The old guidance opt-in and backend setting have no effect. Management startup, worker restart, and stale client requests preserve existing correction journals and their UNKNOWN outcomes. The management service exposes no guidance correction or publication operation.
 
-Management Issue guidance generation can select its own single local adapter via
-`backend_issue_guidance_correction.backend`. The existing backend manager emits
-the selected backend in its `Running LLM` Loguru diagnostic; the private queue
-retains PROPOSED/FAILED/SAVED/UNKNOWN receipts and the management journal retains
-its existing authenticated operation identity. This route does not enter the
-ordinary Issue/PR implementation queue or emit dashboard job completion events.
-No new trace stage or renderer is needed: model success is still only a proposal,
-and only guarded publication readback is SAVED. Missing/invalid explicit adapter
-selection cannot fabricate successful dashboard work or enable suspended
-automation. Run `bash scripts/test.sh --ci-tests-only
-tests/test_issue_guidance_backend.py tests/test_issue_guidance_correction.py
-tests/test_release_maintenance.py tests/test_management_runtime_mcp.py` to verify
-both private worker modes, real repository config loading, provider failure,
-unchanged ordinary selectors and authenticated publication fences with doubles.
-Live provider enforcement/availability is not established by these tests. See
-[`management-issue-guidance-correction.md`](client-features/management-issue-guidance-correction.md)
-for configuration and activation prerequisites.
+The normal Issue and PR diagnostics, worker reevaluation, and operation timelines remain available. The current product Issue's terminal comment provides links to the adopted specification and product evidence. See [management Issue guidance retirement](client-features/management-issue-guidance-correction.md) and [retained Release maintenance](client-features/release-maintenance-startup.md).
 
 ### Confirmed Objective intake and owner scope decisions (#3012)
 

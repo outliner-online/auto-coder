@@ -133,90 +133,6 @@ class _FakeGitHub:
 # ---------------------------------------------------------------------------
 
 
-def test_comment_succeeds_label_removal_deferred_completes_independently(tmp_path, monkeypatch):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.specification_validation_lifecycle.get_pending_work_store", lambda repository: store)
-
-    gate = _blocked_gate(tmp_path)
-    decision = _blocked_decision(gate)
-    github = _FakeGitHub()
-    github.label_error = _github_error(GitHubApiOutcome.REFUSED, delivery=DeliveryCertainty.DEFINITELY_NOT_SENT)
-
-    identity = validation_publication_identity("owner/repo", 1728, decision.identity.key)
-
-    try:
-        gate.apply_blocked(github, decision)
-        raised = None
-    except GitHubRequestError as exc:
-        raised = exc
-    assert raised is not None
-
-    # The comment is durably confirmed and must never be sent again.
-    assert len(github.comments) == 1
-    saved = gate.store.get(decision.identity)
-    assert saved is not None and saved.findings_published is True and saved.readiness_removed is False
-
-    # complete_effect() was actually called in production code (the gap this
-    # Issue closes): the diagnostic effect is already durably confirmed, so
-    # the retained obligation -- as computed by the production
-    # _defer_validation_publication call site from the durable decision
-    # state -- only ever names the still-missing sibling.
-    obligation = store.defer(identity, raised, (READINESS_WITHDRAWAL_EFFECT,))
-    assert obligation.unfinished_effects == (READINESS_WITHDRAWAL_EFFECT,)
-
-    # Governed resumption (no restart): the label is removed without a
-    # duplicate comment.
-    github.label_error = None
-    engine = AutomationEngine(github, AutomationConfig())
-    engine._specification_validators["owner/repo"] = gate
-    handler = _ValidationPublicationStageHandler(engine, "owner/repo")
-    resumed = store.get(identity)
-    outcome = handler.dispatch(resumed)
-    assert outcome.error is None
-    assert outcome.superseded is False
-    assert len(github.comments) == 1
-    assert github.removals == 1
-    assert store.get(identity) is None
-
-
-def test_comment_succeeds_label_removal_deferred_survives_restart(tmp_path, monkeypatch):
-    """Same as above but with a fresh PendingWorkStore/engine instance standing in for a controller restart."""
-    db_path = tmp_path / "pending.db"
-    decisions_path = tmp_path / "decisions.json"
-    store = PendingWorkStore(db_path)
-    monkeypatch.setattr("auto_coder.specification_validation_lifecycle.get_pending_work_store", lambda repository: store)
-
-    gate = SpecificationValidationLifecycle("owner/repo", "policy-a", decisions_path, lambda *_a: SpecificationAnalysisResult("BLOCKED", (FINDING,)))
-    decision = _blocked_decision(gate)
-    github = _FakeGitHub()
-    github.label_error = _github_error(GitHubApiOutcome.SECONDARY_THROTTLED)
-    identity = validation_publication_identity("owner/repo", 1728, decision.identity.key)
-
-    try:
-        gate.apply_blocked(github, decision)
-    except GitHubRequestError as exc:
-        store.defer(identity, exc, (READINESS_WITHDRAWAL_EFFECT,))
-
-    # "Restart": brand-new store/gate/engine instances backed by the same files.
-    restarted_store = PendingWorkStore(db_path)
-    monkeypatch.setattr("auto_coder.specification_validation_lifecycle.get_pending_work_store", lambda repository: restarted_store)
-    restarted_gate = SpecificationValidationLifecycle("owner/repo", "policy-a", decisions_path)
-    github.label_error = None
-    engine = AutomationEngine(github, AutomationConfig())
-    engine._specification_validators["owner/repo"] = restarted_gate
-    handler = _ValidationPublicationStageHandler(engine, "owner/repo")
-
-    obligation = restarted_store.interrupted() or restarted_store.due(now=time.time() + 1)
-    # Simulate scheduler recovery picking the retained obligation up.
-    resumed = restarted_store.get(identity)
-    assert resumed is not None
-    outcome = handler.recover(resumed)
-    assert outcome.error is None
-    assert len(github.comments) == 1
-    assert github.removals == 1
-    assert restarted_store.get(identity) is None
-
-
 # ---------------------------------------------------------------------------
 # AS-002: readiness withdrawal already confirmed before the diagnostic is
 # delivered. The diagnostic must not be hidden behind the (now absent) label.
@@ -247,108 +163,10 @@ def test_readiness_withdrawn_before_diagnostic_still_delivers_diagnostic(tmp_pat
     assert saved.findings_published is True and saved.readiness_removed is True
 
 
-def test_validation_publication_stage_handler_resumes_after_restart_without_readiness_label(tmp_path, monkeypatch):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.specification_validation_lifecycle.get_pending_work_store", lambda repository: store)
-    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: store)
-
-    gate = _blocked_gate(tmp_path)
-    decision = _blocked_decision(gate)
-    from dataclasses import replace
-
-    gate.store.save(replace(gate.store.get(decision.identity), readiness_removed=True))
-    github = _FakeGitHub(ready=False)
-    identity = validation_publication_identity("owner/repo", 1728, decision.identity.key)
-    store.defer(identity, _github_error(GitHubApiOutcome.PRIMARY_THROTTLED), (DIAGNOSTIC_EFFECT,), now=time.time() - 1)
-
-    engine = AutomationEngine(github, AutomationConfig())
-    engine._specification_validators["owner/repo"] = gate
-    engine.pending_work_scheduler = PendingWorkScheduler(store, repository="owner/repo", poll_interval=0.02)
-    engine.pending_work_scheduler.register_handler(VALIDATION_PUBLICATION_STAGE, _ValidationPublicationStageHandler(engine, "owner/repo"))
-
-    async def scenario():
-        shutdown = asyncio.Event()
-        task = asyncio.create_task(engine.pending_work_scheduler.run(shutdown))
-        try:
-            for _ in range(300):
-                if store.get(identity) is None:
-                    break
-                await asyncio.sleep(0.01)
-        finally:
-            shutdown.set()
-            await asyncio.wait_for(task, timeout=2)
-
-    asyncio.run(scenario())
-
-    assert store.get(identity) is None, "retained diagnostic obligation was not automatically discovered/completed"
-    assert len(github.comments) == 1
-    assert github.removals == 0
-
-
 # ---------------------------------------------------------------------------
 # AS-003: a stale (superseded) obligation must never authorize a new
 # submission's effects.
 # ---------------------------------------------------------------------------
-
-
-def test_stage_handler_supersedes_when_issue_body_changed_while_waiting(tmp_path, monkeypatch):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.specification_validation_lifecycle.get_pending_work_store", lambda repository: store)
-
-    gate = _blocked_gate(tmp_path)
-    decision = _blocked_decision(gate)
-    identity = validation_publication_identity("owner/repo", 1728, decision.identity.key)
-    obligation = PendingObligation(identity, PendingReason.THROTTLED, 0.0, (DIAGNOSTIC_EFFECT, READINESS_WITHDRAWAL_EFFECT))
-
-    class _EditedGithub(_FakeGitHub):
-        def get_issue_dispatch_snapshot_strict(self, _repo, _number):
-            return {"number": 1728, "title": "Title", "body": BODY + "\nCorrected", "labels": [{"name": "implementation-ready"}]}
-
-    github = _EditedGithub()
-    engine = AutomationEngine(github, AutomationConfig())
-    engine._specification_validators["owner/repo"] = gate
-    handler = _ValidationPublicationStageHandler(engine, "owner/repo")
-
-    outcome = handler.dispatch(obligation)
-
-    assert outcome == StageOutcome(superseded=True)
-    assert github.comments == []
-    assert github.removals == 0
-
-
-def test_closed_subject_supersedes_undelivered_effects_and_preserves_confirmed_receipt(tmp_path, monkeypatch):
-    store = PendingWorkStore(tmp_path / "pending.db")
-    monkeypatch.setattr("auto_coder.specification_validation_lifecycle.get_pending_work_store", lambda repository: store)
-    gate = _blocked_gate(tmp_path)
-    decision = _blocked_decision(gate)
-    identity = validation_publication_identity("owner/repo", 1728, decision.identity.key)
-    github = _FakeGitHub(state="closed")
-    engine = AutomationEngine(github, AutomationConfig())
-    engine._specification_validators["owner/repo"] = gate
-    handler = _ValidationPublicationStageHandler(engine, "owner/repo")
-
-    undelivered = PendingObligation(identity, PendingReason.THROTTLED, 0.0, (DIAGNOSTIC_EFFECT, READINESS_WITHDRAWAL_EFFECT))
-    assert handler.dispatch(undelivered) == StageOutcome(superseded=True)
-    assert github.comments == []
-    assert github.removals == 0
-
-    receipt = {"comment_id": 42, "publisher_login": REVIEWER_LOGIN, "publisher_app_id": REVIEWER_APP_ID}
-    confirmed = replace(decision, findings_published=True, publication_schema_version=1, publication_receipt=receipt)
-    gate.store.save(confirmed)
-    delivered = PendingObligation(identity, PendingReason.THROTTLED, 0.0, (READINESS_WITHDRAWAL_EFFECT,))
-    assert handler.dispatch(delivered) == StageOutcome(superseded=True)
-    retained = gate.store.get(decision.identity)
-    assert retained is not None and retained.publication_receipt == receipt
-    assert github.comments == []
-    assert github.removals == 0
-
-
-def test_stage_handler_supersedes_malformed_entity():
-    engine = AutomationEngine(_FakeGitHub(), AutomationConfig())
-    handler = _ValidationPublicationStageHandler(engine, "owner/repo")
-    obligation = PendingObligation(WorkIdentity("owner/repo", "not-an-issue", VALIDATION_PUBLICATION_STAGE, "rev"), PendingReason.THROTTLED, 0.0, (DIAGNOSTIC_EFFECT,))
-
-    assert handler.dispatch(obligation) == StageOutcome(superseded=True)
 
 
 # ---------------------------------------------------------------------------
@@ -401,3 +219,31 @@ def test_apply_blocked_completes_both_effects_via_production_pending_work_store(
     assert error is None
     # Production code -- not a test fixture -- consumed the durable queue.
     assert store.get(identity) is None
+
+
+def test_pre_cutover_confirmed_comment_and_queued_label_survive_default_recovery_without_writes(tmp_path, monkeypatch):
+    store = PendingWorkStore(tmp_path / "pending.db")
+    monkeypatch.setattr("auto_coder.specification_validation_lifecycle.get_pending_work_store", lambda repository: store)
+    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: store)
+    gate = _blocked_gate(tmp_path)
+    decision = _blocked_decision(gate)
+    github = _FakeGitHub()
+    github.label_error = _github_error(GitHubApiOutcome.REFUSED, delivery=DeliveryCertainty.DEFINITELY_NOT_SENT)
+    try:
+        gate.apply_blocked(github, decision)
+    except GitHubRequestError as exc:
+        identity = validation_publication_identity("owner/repo", 1728, decision.identity.key)
+        obligation = store.defer(identity, exc, (READINESS_WITHDRAWAL_EFFECT,))
+    before = gate.store.get(decision.identity)
+    assert before.findings_published and not before.readiness_removed
+    github.label_error = None
+    previous_comments = tuple(github.comments)
+    previous_removals = github.removals
+    engine = AutomationEngine(github, AutomationConfig())
+    engine._bind_pending_work_scheduler("owner/repo")
+    assert engine.pending_work_scheduler.snapshot()[0]["blocked"] == "no registered stage handler"
+    for call in ("dispatch", "recover"):
+        historical = _ValidationPublicationStageHandler(engine, "owner/repo")
+        assert getattr(historical, call)(obligation).blocked_reason == PendingReason.EVALUATION_FAILED
+    assert store.get(identity) == obligation and gate.store.get(decision.identity) == before
+    assert tuple(github.comments) == previous_comments and github.removals == previous_removals

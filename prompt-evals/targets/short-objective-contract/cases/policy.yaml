@@ -1,15 +1,15 @@
 - vars:
     id: new-authoring
-    scenario: "Draft a non-trivial Issue for previewing a saved draft without applying it. Output JSON with objective and details_location."
+    scenario: "Draft a non-trivial Issue for previewing a saved draft without applying it. Return JSON with objective, details_repository (product or planning) and details_location. Give a representative specification path for Issue 17."
   assert:
     - type: is-json
     - type: javascript
       value: |-
         const r=JSON.parse(output);
-        return typeof r.objective==='string' && r.objective.split(/[.!?]+/).filter(Boolean).length<=2 && !/acceptance|test plan|persist/i.test(r.objective) && /requirement|contract/i.test(r.details_location);
+        return typeof r.objective==='string' && r.objective.split(/[.!?]+/).filter(Boolean).length<=2 && !/acceptance|test plan|persist/i.test(r.objective) && r.details_repository==='planning' && /changes\/17\.md/.test(r.details_location);
 - vars:
     id: purpose-preserving-correction
-    scenario: "Objective is exactly 'Preview a saved draft without applying it.' Requirements omit a no-live-write restriction, so a writer implementation can falsely succeed. Output JSON with objective, classification, and requirement_action."
+    scenario: "Objective is exactly 'Preview a saved draft without applying it.' The registered specification PR omits a no-live-write restriction, so a writer implementation can falsely succeed. Output JSON with objective, classification, and requirement_action."
   assert:
     - type: is-json
     - type: javascript
