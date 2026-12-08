@@ -188,7 +188,7 @@ class CodexObservationService:
         ambiguous = False
         for number in sorted(candidates):
             pr = self.github.get_pull_request_metadata_strict(binding.repository, number)
-            attribution = resolve_codex_pr_origin(binding.repository, pr, self.runs, CodexPrAttributionRepository(binding.repository))
+            attribution = resolve_codex_pr_origin(binding.repository, pr, self.runs, CodexPrAttributionRepository(binding.repository), github_client=self.github)
             if attribution.disposition is AttributionDisposition.VERIFIED and attribution.origin is not None:
                 if attribution.origin.task_id == binding.task_id:
                     state = str(pr.get("state", "")).lower()
