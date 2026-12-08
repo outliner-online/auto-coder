@@ -21,6 +21,7 @@ from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, 
 
 if TYPE_CHECKING:
     from .automation_engine import AutomationEngine
+    from .specification_work_state import SpecOperation, WorkStateStore
 
 
 def _digest(value: object) -> str:
@@ -139,7 +140,51 @@ class SpecificationCandidateService:
         base_sha = self._branch_sha(self.planning, target.canonical_name, target.target_branch)
         return _Draft(work, sha, base_sha, _digest((asdict(work), sha, base_sha)))
 
-    def author(self, numbers: tuple[int, ...], attempt: str) -> CandidateResult:
+    def register_formal_change(self, state: WorkStateStore, numbers: tuple[int, ...], attempt: str, expected: dict[int, int]) -> SpecOperation:
+        """Register an explicit controller/owner change request before publication.
+
+        A native PR, label or branch update does not invoke this operation.
+        The returned operation is durable even if no S branch exists yet.
+        """
+        work = self._work(numbers, attempt)
+        return state.register_intent(
+            work.pair,
+            numbers,
+            attempt,
+            expected,
+            lambda: self.publisher.reserve(work.pair, work.members, attempt, preview=True),
+            lambda binding_id: self.publisher.reserve(work.pair, work.members, attempt, binding_id=binding_id),
+        )
+
+    def author_registered(self, state: WorkStateStore, binding_id: str) -> CandidateResult:
+        """Resume only an explicitly ordered creation intent, using its recorded attempt."""
+        operation = state.specification(binding_id)
+        if operation is None or operation.binding.implementation_repository != self.repository:
+            return CandidateResult("deferred", "Unknown specification work registration")
+        if operation.state == "preparing":
+            return CandidateResult("deferred", "Finish the durable specification registration before publishing its candidate")
+        binding = operation.binding
+
+        def active_generations() -> dict[int, int]:
+            from .specification_work_state import WorkConflict
+
+            generations = {}
+            for number in binding.members:
+                member = state.work(self.repository, number)
+                if member.hold != binding_id or member.terminal is not None:
+                    raise WorkConflict("The registered specification request is no longer active")
+                generations[number] = member.generation
+            return generations
+
+        generations = active_generations()
+        result = self.author(binding.members, binding.publication_attempt, authorize_publication=active_generations)
+        if result.status == "submitted" and result.binding is not None:
+            if result.binding.binding_id != binding_id:
+                raise ValueError("Native specification publication belongs to another registered change")
+            state.register(result.binding, operation.pair, generations)
+        return result
+
+    def author(self, numbers: tuple[int, ...], attempt: str, *, authorize_publication: Callable[[], object] | None = None) -> CandidateResult:
         """Draft against the confirmed intent and pinned P source, then publish in S."""
         try:
             draft = self._draft_inputs(numbers, attempt)
@@ -154,6 +199,8 @@ class SpecificationCandidateService:
             binding = active.binding
             if binding.members != numbers or binding.publication_attempt != attempt:
                 return CandidateResult("deferred", "A different specification publication already owns this work")
+            if authorize_publication is not None:
+                authorize_publication()
             recovered = self.publisher.reconcile(binding, work.pair, draft.product_sha, self.specification_checkout)
             if recovered:
                 return CandidateResult("submitted", binding=recovered)
@@ -196,6 +243,8 @@ class SpecificationCandidateService:
             return CandidateResult("decision_required", details, options=options, request_id=request)
         if assessment.status != "written":
             raise ValueError("Draft assessment did not supply reviewed member documents")
+        if authorize_publication is not None:
+            authorize_publication()
         bound = self.publisher.publish(work.pair, work.members, attempt, draft.product_sha, assessment.documents, draft.base_sha)
         return CandidateResult("submitted", binding=bound)
 

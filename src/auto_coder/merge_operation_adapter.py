@@ -36,7 +36,7 @@ from .merge_operation_state import (
     MergeOperationStore,
 )
 from .util.gh_cache import get_ghapi_client
-from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, GitHubRequestRefused
+from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestError, GitHubRequestRefused
 
 logger = get_logger(__name__)
 
@@ -251,7 +251,7 @@ def _record_refusal(store: MergeOperationStore, identity: MergeOperationIdentity
     """A local admission refusal: definitely not sent (REQ-001/REQ-006)."""
     reason = getattr(exc, "reason", "") or (exc.outcome.message or "refused")
     retry_at = getattr(exc, "retry_at", None)
-    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, retry_after_seconds=0.0, governor_deadline=retry_at, detail=reason)
+    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, definitely_not_sent=True, retry_after_seconds=0.0, governor_deadline=retry_at, detail=reason)
     resolved = operation or _resolve(store, identity, fallback)
     return AdapterResult(AdapterOutcomeKind.DEFERRED, resolved, delivery="definitely_not_sent", reason=reason, retry_at=resolved.not_before)
 
@@ -305,7 +305,7 @@ def _record_classified_error(store: MergeOperationStore, identity: MergeOperatio
     # Any residual classification (e.g. REFUSED reaching this branch through
     # a non-governor admission hook) is treated conservatively as a
     # definitely-not-sent local deferral rather than guessed as delivered.
-    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, retry_after_seconds=0.0, detail=detail)
+    operation = store.defer_local(identity, effect_name, attempt_id, generation, is_real_throttle=False, definitely_not_sent=outcome.delivery is DeliveryCertainty.DEFINITELY_NOT_SENT, retry_after_seconds=0.0, detail=detail)
     resolved = operation or _resolve(store, identity, fallback)
     return AdapterResult(AdapterOutcomeKind.DEFERRED, resolved, http_status=status, reason=classification.value, retry_at=resolved.not_before)
 

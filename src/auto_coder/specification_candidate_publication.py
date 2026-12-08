@@ -165,6 +165,54 @@ class SpecificationCandidatePublisher:
         self.ledger_for = ledger_for
         self.reviewer_for = reviewer_for
 
+    def reserve(self, pair: ResolvedSpecificationPair, members: tuple[WorkflowPrMemberIdentity, ...], publication_attempt: str, *, preview: bool = False, binding_id: str | None = None) -> WorkflowPrBinding:
+        """Reserve the qualified creation intent without sending a GitHub mutation."""
+        product, spec = pair.implementation, pair.specification
+        numbers = tuple(sorted(m.issue_number for m in members))
+        if (
+            not numbers
+            or not publication_attempt.strip()
+            or len(set(numbers)) != len(numbers)
+            or any(m.implementation_repository != product.canonical_name for m in members)
+            or product.canonical_name.casefold() == spec.canonical_name.casefold()
+            or (product.repository_id is not None and product.repository_id == spec.repository_id)
+        ):
+            raise ValueError("Distinct repository pair and exact owned specification member set are required")
+        branch = "auto-coder/specification/" + hashlib.sha256(publication_attempt.encode()).hexdigest()
+        if branch == spec.target_branch:
+            raise ValueError("Specification candidate branch must differ from the target branch")
+        ledger = self.ledger_for(spec.canonical_name)
+        if len(numbers) > 1:
+            reservation = ledger.reserve_grouped_specification(
+                target_branch=spec.target_branch,
+                head_repository=spec.canonical_name,
+                head_ref=branch,
+                selected_members=members,
+                publication_attempt=publication_attempt,
+                specification_repository=spec.canonical_name,
+                specification_branch=spec.target_branch,
+                preview=preview,
+                binding_id=binding_id,
+            )
+        else:
+            reservation = ledger.reserve(
+                target_branch=spec.target_branch,
+                head_repository=spec.canonical_name,
+                head_ref=branch,
+                purpose=WorkflowPrPurpose.SPECIFICATION,
+                members=numbers,
+                publication_attempt=publication_attempt,
+                implementation_repository=product.canonical_name,
+                specification_repository=spec.canonical_name,
+                specification_branch=spec.target_branch,
+                preview=preview,
+                binding_id=binding_id,
+            )
+        binding = reservation.binding
+        if binding is None or reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+            raise RuntimeError(reservation.diagnostic or "Could not reserve the specification PR")
+        return binding
+
     def publish(
         self,
         pair: ResolvedSpecificationPair,
@@ -182,48 +230,12 @@ class SpecificationCandidatePublisher:
         """
         _sha(source_sha)
         _sha(expected_head)
-        product, spec = pair.implementation, pair.specification
-        numbers = tuple(sorted(m.issue_number for m in members))
-        if (
-            not numbers
-            or not publication_attempt.strip()
-            or len(set(numbers)) != len(numbers)
-            or set(numbers) != set(documents)
-            or any(m.implementation_repository != product.canonical_name for m in members)
-            or product.canonical_name.casefold() == spec.canonical_name.casefold()
-            or (product.repository_id is not None and product.repository_id == spec.repository_id)
-        ):
+        if {member.issue_number for member in members} != set(documents):
             raise ValueError("Distinct repository pair and exact owned specification member set are required")
         additions = _additions(documents)
-        branch = "auto-coder/specification/" + hashlib.sha256(publication_attempt.encode()).hexdigest()
-        if branch == spec.target_branch:
-            raise ValueError("Specification candidate branch must differ from the target branch")
-        ledger = self.ledger_for(spec.canonical_name)
-        if len(numbers) > 1:
-            reservation = ledger.reserve_grouped_specification(
-                target_branch=spec.target_branch,
-                head_repository=spec.canonical_name,
-                head_ref=branch,
-                selected_members=members,
-                publication_attempt=publication_attempt,
-                specification_repository=spec.canonical_name,
-                specification_branch=spec.target_branch,
-            )
-        else:
-            reservation = ledger.reserve(
-                target_branch=spec.target_branch,
-                head_repository=spec.canonical_name,
-                head_ref=branch,
-                purpose=WorkflowPrPurpose.SPECIFICATION,
-                members=numbers,
-                publication_attempt=publication_attempt,
-                implementation_repository=product.canonical_name,
-                specification_repository=spec.canonical_name,
-                specification_branch=spec.target_branch,
-            )
-        binding = reservation.binding
-        if binding is None or reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
-            raise RuntimeError(reservation.diagnostic or "Could not reserve the specification PR")
+        binding = self.reserve(pair, members, publication_attempt)
+        spec = pair.specification
+        ledger = self.ledger_for(binding.repository)
         lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)
         with file_lock(lock):

@@ -466,14 +466,18 @@ class MergeOperationStore:
         outcome: str,
         detail: str,
         now: float,
+        *,
+        delivery: EffectState | None = None,
     ) -> None:
         connection.execute(
             "INSERT INTO merge_operation_attempt_history " "(op_key, effect_name, generation, attempt_id, outcome, detail, recorded_at) VALUES (?,?,?,?,?,?,?)",
             (op_key, effect_name.value, generation, attempt_id, outcome, detail, now),
         )
+        # Retry scheduling and delivery certainty describe different facts. A pre-send
+        # refusal or HTTP rejection remains attributable after its execution slot is freed.
         connection.execute(
-            "UPDATE merge_operation_effect_attempts SET outcome=?, updated_at=? " "WHERE op_key=? AND effect_name=? AND generation=? AND attempt_id=? AND receipt_json=''",
-            (outcome, now, op_key, effect_name.value, generation, attempt_id),
+            "UPDATE merge_operation_effect_attempts SET outcome=?, updated_at=? " "WHERE op_key=? AND effect_name=? AND generation=? AND attempt_id=? AND receipt_json='' AND outcome NOT IN ('confirmed_unsent','confirmed_rejected','stale_confirmed_unsent','stale_confirmed_rejected')",
+            (delivery.value if delivery else outcome, now, op_key, effect_name.value, generation, attempt_id),
         )
 
     # -- public API ---------------------------------------------------------
@@ -883,6 +887,7 @@ class MergeOperationStore:
         generation: int,
         *,
         is_real_throttle: bool,
+        definitely_not_sent: bool = False,
         throttle_attempt_id: str = "",
         retry_after_seconds: float = 0.0,
         governor_deadline: float | None = None,
@@ -907,8 +912,9 @@ class MergeOperationStore:
                 operation = self._load_operation(connection, identity)
                 if operation is None:
                     raise MergeOperationPersistenceError(f"No merge operation exists for {identity.key()}")
+                delivery = EffectState.CONFIRMED_REJECTED if is_real_throttle else EffectState.CONFIRMED_UNSENT if definitely_not_sent else None
                 if not self._owns_attempt(operation, effect_name, attempt_id, generation):
-                    self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "stale_deferred", detail, current_time)
+                    self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "stale_deferred", detail, current_time, delivery=delivery)
                     return None
                 prior_effect = operation.effect(effect_name)
                 if prior_effect.state in (EffectState.CONFIRMED_COMPLETE, EffectState.NOT_NEEDED):
@@ -953,7 +959,7 @@ class MergeOperationStore:
                     effects=new_effects,
                 )
                 self._save_operation(connection, operation, current_time)
-                self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "deferred", detail, current_time)
+                self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "deferred", detail, current_time, delivery=delivery)
                 return operation
         except MergeOperationPersistenceError:
             raise
@@ -979,8 +985,9 @@ class MergeOperationStore:
                 operation = self._load_operation(connection, identity)
                 if operation is None:
                     raise MergeOperationPersistenceError(f"No merge operation exists for {identity.key()}")
+                delivery = EffectState.CONFIRMED_REJECTED if reason in {BlockReason.AUTHENTICATION, BlockReason.FORBIDDEN} else None
                 if not self._owns_attempt(operation, effect_name, attempt_id, generation):
-                    self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "stale_blocked", detail, current_time)
+                    self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "stale_blocked", detail, current_time, delivery=delivery)
                     return False
                 prior_effect = operation.effect(effect_name)
                 if prior_effect.state in (EffectState.CONFIRMED_COMPLETE, EffectState.NOT_NEEDED):
@@ -1011,7 +1018,7 @@ class MergeOperationStore:
                     effects=new_effects,
                 )
                 self._save_operation(connection, operation, current_time)
-                self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "operationally_blocked", detail, current_time)
+                self._append_history(connection, identity.key(), effect_name, generation, attempt_id, "operationally_blocked", detail, current_time, delivery=delivery)
                 return True
         except MergeOperationPersistenceError:
             raise
