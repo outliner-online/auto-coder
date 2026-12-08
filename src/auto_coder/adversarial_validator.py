@@ -1136,6 +1136,9 @@ class AdversarialValidationContext:
     all_changed_files: List[str] = field(default_factory=list)
     changed_tests: List[str] = field(default_factory=list)
     issue_context: str = ""
+    adopted_specification_id: str = ""
+    product_head_sha: str = ""
+    product_base_sha: str = ""
     is_diff_truncated: bool = False
     unverified_files: List[str] = field(default_factory=list)
     issue_requirements: List[IssueRequirement] = field(default_factory=list)
@@ -1174,7 +1177,7 @@ class FileDiffEvidence:
     is_complete: bool = False
 
 
-def _snapshot_digest(repo_name: str, pr_data: Dict[str, Any], changed_files: Sequence[Dict[str, Any]], requirements: Sequence[IssueRequirement], raw_diff: str = "") -> str:
+def _snapshot_digest(repo_name: str, pr_data: Dict[str, Any], changed_files: Sequence[Dict[str, Any]], requirements: Sequence[IssueRequirement], raw_diff: str = "", adopted_identity: str = "") -> str:
     """Bind adjudication inputs to one deterministic PR/contract snapshot.
 
     ``raw_diff`` is hashed in directly (not just the authoritative REST
@@ -1194,6 +1197,8 @@ def _snapshot_digest(repo_name: str, pr_data: Dict[str, Any], changed_files: Seq
         "requirements": [(item.requirement_id, item.text) for item in requirements],
         "raw_diff_sha256": hashlib.sha256(raw_diff.encode()).hexdigest(),
     }
+    if adopted_identity:
+        identity["adopted_specification"] = adopted_identity
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -1202,8 +1207,9 @@ def _stable_digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
-def _requirement_manifest_identity(requirements: Sequence[IssueRequirement]) -> str:
-    return _stable_digest([(item.requirement_id, item.text) for item in requirements])
+def _requirement_manifest_identity(requirements: Sequence[IssueRequirement], adopted_identity: str = "") -> str:
+    entries = [(item.requirement_id, item.text) for item in requirements]
+    return _stable_digest([adopted_identity, entries] if adopted_identity else entries)
 
 
 def _complete_file_change_identity(record: Dict[str, Any]) -> str:
@@ -1748,6 +1754,11 @@ def _explicit_requirements_section(issue: VerifiedIssueOracle) -> tuple[bool, Li
 
 def build_issue_requirement_manifest(resolution: IssueOracleResolution) -> IssueRequirementManifest:
     """Build a contract from direct Issue bodies, using legacy extraction only when needed."""
+    if resolution.error:
+        return IssueRequirementManifest(error=resolution.error)
+    if resolution.managed_contract is not None:
+        artifact = resolution.managed_contract.artifact
+        return IssueRequirementManifest([IssueRequirement(f"#{artifact.reference.issue_number}/{entry.requirement_id}", entry.text) for entry in artifact.manifest.requirements], "explicit-contract")
     parsed: List[tuple[VerifiedIssueOracle, bool, List[tuple[str, str]]]] = []
     modes: set[str] = set()
     for issue in resolution.issues:
@@ -1947,9 +1958,9 @@ def build_adversarial_validation_context(
 
     # Extract linked issues context (from body, title, branch name, session)
     resolution = resolve_issue_oracles(client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=bypass_cache)
-    issue_context = get_linked_issues_context(client, repo_name, pr_body=pr_body, pr_data=pr_data, resolution=resolution, strict=strict_issue_context)
+    issue_context = "" if resolution.managed_unavailable else get_linked_issues_context(client, repo_name, pr_body=pr_body, pr_data=pr_data, resolution=resolution, strict=strict_issue_context)
     manifest = build_issue_requirement_manifest(resolution)
-    if not bypass_cache:
+    if not bypass_cache and resolution.managed_contract is None:
         # A cache-bypassing call only reconfirms a snapshot; the first construction is what the reviewer consumes.
         validation_evidence.observe_context_inputs(repo_name, pr_body, resolution, issue_context, pr_data.get("updated_at"))
 
@@ -1965,6 +1976,9 @@ def build_adversarial_validation_context(
         all_changed_files=all_changed_files,
         changed_tests=changed_tests,
         issue_context=issue_context,
+        adopted_specification_id=resolution.managed_contract.adoption.adoption_id if resolution.managed_contract else "",
+        product_head_sha=str((pr_data.get("head") or {}).get("sha") or pr_data.get("head_sha") or ""),
+        product_base_sha=str((pr_data.get("base") or {}).get("sha") or pr_data.get("base_sha") or ""),
         is_diff_truncated=is_diff_truncated,
         unverified_files=unverified_files,
         issue_requirements=manifest.requirements,
@@ -1972,11 +1986,11 @@ def build_adversarial_validation_context(
         requirement_manifest_error=manifest.error,
         evidence_retrieval_error=evidence_retrieval_error,
         requires_human_review=requires_human_review,
-        validation_snapshot=_snapshot_digest(repo_name, pr_data, changed_file_records, manifest.requirements, raw_diff),
+        validation_snapshot=_snapshot_digest(repo_name, pr_data, changed_file_records, manifest.requirements, raw_diff, resolution.adopted_identity),
         controller_file_evidence=controller_file_evidence,
         unresolvable_file_count=unresolvable_file_count,
         file_change_identities={str(record.get("filename", "")): identity for record in changed_file_records if str(record.get("filename", "")) and (identity := _complete_file_change_identity(record))},
-        requirement_manifest_identity=_requirement_manifest_identity(manifest.requirements),
+        requirement_manifest_identity=_requirement_manifest_identity(manifest.requirements, resolution.adopted_identity),
     )
 
 
@@ -4350,7 +4364,7 @@ def _ordinary_input_head_blockers(
         )
     if not blockers:
         return None, "No current demonstrated Requirement violation or material test-oracle gap was established against the reviewed head", None
-    manifest_identity = context.validation_snapshot or context.requirement_manifest_identity or hashlib.sha256(json.dumps(sorted(requirements.items()), separators=(",", ":")).encode()).hexdigest()
+    manifest_identity = context.requirement_manifest_identity if context.adopted_specification_id else context.validation_snapshot or context.requirement_manifest_identity or hashlib.sha256(json.dumps(sorted(requirements.items()), separators=(",", ":")).encode()).hexdigest()
     basis = ReviewCorrectionBasis(head_sha, manifest_identity, raw_verdict, tuple(blockers))
     refusal = validate_review_correction_basis_json(basis.to_json(), head_sha)
     if refusal:
@@ -4908,7 +4922,7 @@ def run_adversarial_validation(
         return retain_evidence(
             AdversarialValidationResult(
                 result="BLOCKED",
-                summary=f"Oracle acquisition failed for PR #{pr_number}: no linked issue specification found to falsify against",
+                summary=context.requirement_manifest_error or f"Oracle acquisition failed for PR #{pr_number}: no linked issue specification found to falsify against",
             )
         )
 
@@ -5018,6 +5032,8 @@ def run_adversarial_validation(
 
     backend_name, backend_type, model_name = manager_identity()
     stored_session = registry.get(repo_name, pr_number, backend_name, backend_type, model_name) if backend_name else None
+    if stored_session is not None and stored_session.adopted_specification_id != context.adopted_specification_id:
+        stored_session = None
     # A local session can be resumed only while this manager still owns the
     # exact private worktree in which the provider created it.
     stored_session_retained_local = bool(stored_session is not None and backend_type.lower() not in CLOUD_BACKEND_TYPES and backend_manager.has_retained_local_session(stored_session.session_id))
@@ -6046,6 +6062,12 @@ def run_adversarial_validation(
             if prevented_pass and result.diagnostic_category is None:
                 result.diagnostic_category = "unfinished_requirement_observations"
                 result.diagnostic_reason = "Accepted current-target observations remain unfinished for: " + ", ".join(sorted(unfinished_requirement_ids))
+    conflict = next((gap for gap in result.specification_gaps if gap.question.casefold().startswith("specification conflict:")), None)
+    if context.adopted_specification_id and conflict is not None:
+        result.result = "BLOCKED"
+        result.diagnostic_category = "specification_conflict"
+        result.diagnostic_reason = f"{conflict.question} {conflict.observed_case} {conflict.why_existing_issue_is_insufficient}"
+        result.summary = result.diagnostic_reason
     result.review_input_context_identity = validation_input_identity(context)
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
@@ -6092,6 +6114,7 @@ def run_adversarial_validation(
             test_oracle_gaps=persisted_gaps,
             evidence_head_sha=head_sha,
             evidence_validation_snapshot=context.validation_snapshot,
+            adopted_specification_id=context.adopted_specification_id,
             recovered_file_evidence=_build_recovery_ledger(result, effective_stored_session, context, head_sha),
             requirement_observations=_merge_requirement_observations(retained_observations, accepted_observations),
         )

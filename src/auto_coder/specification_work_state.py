@@ -184,6 +184,14 @@ class WorkStateStore:
                     target TEXT, result_sha TEXT NOT NULL, reason TEXT NOT NULL,
                     PRIMARY KEY(repo, issue)
                 );
+                CREATE TABLE IF NOT EXISTS implementation_contract_attempts (
+                    repo TEXT NOT NULL, issue INTEGER NOT NULL, attempt TEXT NOT NULL, incarnation TEXT NOT NULL,
+                    adoption TEXT NOT NULL, PRIMARY KEY(repo, issue, attempt, incarnation)
+                );
+                CREATE TABLE IF NOT EXISTS implementation_contract_prs (
+                    repo TEXT NOT NULL, pr INTEGER NOT NULL, binding TEXT NOT NULL, issue INTEGER NOT NULL,
+                    PRIMARY KEY(repo, pr)
+                );
                 """)
 
     @contextmanager
@@ -210,6 +218,44 @@ class WorkStateStore:
     def history(self, repository: str, issue_number: int) -> tuple[AdoptedRevision, ...]:
         with self._transaction() as db:
             return tuple(_revision(row) for row in db.execute("SELECT * FROM adoptions WHERE repo=? AND issue=? ORDER BY seq", _key(repository, issue_number)))
+
+    def pin_implementation_attempt(self, revision: AdoptedRevision, attempt: str, incarnation: str, *, require_existing: bool = False) -> None:
+        """Bind an attributable controller attempt exactly once against the active adoption."""
+        if not attempt.strip() or not incarnation.strip():
+            raise WorkConflict("The implementation attempt or execution incarnation is missing")
+        with self._transaction(write=True) as db:
+            state = self._work(db, revision.repository, revision.issue_number)
+            if state.adopted != revision or state.terminal:
+                raise WorkConflict("The active implementation specification changed")
+            key = (*_key(revision.repository, revision.issue_number), attempt, incarnation)
+            if not require_existing:
+                db.execute("INSERT OR IGNORE INTO implementation_contract_attempts VALUES(?,?,?,?,?)", (*key, revision.adoption_id))
+            row = db.execute("SELECT adoption FROM implementation_contract_attempts WHERE repo=? AND issue=? AND attempt=? AND incarnation=?", key).fetchone()
+            if row is None:
+                raise WorkConflict("The resumed implementation execution has no recorded specification")
+            if row["adoption"] != revision.adoption_id:
+                raise WorkConflict("A different specification is pinned to this implementation attempt")
+
+    def retained_implementation_binding(self, repository: str, pr_number: int) -> str | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT binding FROM implementation_contract_prs WHERE repo=? AND pr=?", _key(repository, pr_number)).fetchone()
+            return row["binding"] if row else None
+
+    def retained_implementation_work(self, repository: str, issue_number: int) -> bool:
+        key = _key(repository, issue_number)
+        with self._transaction() as db:
+            return db.execute("SELECT 1 FROM implementation_contract_attempts WHERE repo=? AND issue=? UNION ALL SELECT 1 FROM implementation_contract_prs WHERE repo=? AND issue=? LIMIT 1", (*key, *key)).fetchone() is not None
+
+    def retain_implementation_binding(self, binding: WorkflowPrBinding) -> None:
+        """Remember a verified P role, even if its mutable role ledger becomes incomplete."""
+        if binding.state != "confirmed" or binding.purpose != WorkflowPrPurpose.IMPLEMENTATION.value or binding.pr_number is None or len(binding.members) != 1:
+            raise WorkConflict("An attributable confirmed implementation PR is required")
+        key = _key(binding.repository, binding.pr_number)
+        with self._transaction(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO implementation_contract_prs VALUES(?,?,?,?)", (*key, binding.binding_id, binding.members[0]))
+            row = db.execute("SELECT binding,issue FROM implementation_contract_prs WHERE repo=? AND pr=?", key).fetchone()
+            if (row["binding"], row["issue"]) != (binding.binding_id, binding.members[0]):
+                raise WorkConflict("The confirmed implementation PR conflicts with its retained authority")
 
     @staticmethod
     def _get_spec(db: sqlite3.Connection, binding_id: str) -> SpecOperation:

@@ -118,8 +118,7 @@ def _artifact_contract_body(text: str) -> str | None:
     return "## Requirements\n" + section
 
 
-def read_specification_artifact(repository_path: Path, target_repository: str, reference: SpecificationArtifactReference) -> SpecificationArtifactResult:
-    """Read and validate ``reference`` without consulting the checkout or another revision."""
+def validate_artifact_reference(target_repository: str, reference: SpecificationArtifactReference) -> SpecificationArtifactFailure | None:
     try:
         expected_path = canonical_specification_path(reference.issue_number)
     except (TypeError, ValueError):
@@ -132,6 +131,14 @@ def read_specification_artifact(repository_path: Path, target_repository: str, r
         return _failure(reference, "invalid_reference", f"artifact path must be {expected_path}")
     if not _FULL_COMMIT_ID.fullmatch(reference.commit):
         return _failure(reference, "invalid_reference", "commit must be a lowercase full object identity")
+    return None
+
+
+def read_specification_artifact(repository_path: Path, target_repository: str, reference: SpecificationArtifactReference) -> SpecificationArtifactResult:
+    """Read and validate ``reference`` without consulting the checkout or another revision."""
+    invalid = validate_artifact_reference(target_repository, reference)
+    if invalid:
+        return invalid
 
     try:
         available = _git(repository_path, "rev-parse", "--is-inside-work-tree")
@@ -166,8 +173,13 @@ def read_specification_artifact(repository_path: Path, target_repository: str, r
     contents = _git(repository_path, "cat-file", "blob", object_id)
     if contents.returncode != 0:
         return _failure(reference, "read_failed", contents.stderr.decode(errors="replace").strip() or "artifact blob read failed")
+    return parse_specification_artifact(reference, contents.stdout)
+
+
+def parse_specification_artifact(reference: SpecificationArtifactReference, contents: bytes) -> SpecificationArtifactResult:
+    """Parse the complete bytes of a verified regular Git blob at the supplied reference."""
     try:
-        text = contents.stdout.decode("utf-8")
+        text = contents.decode("utf-8")
     except UnicodeDecodeError:
         return _failure(reference, "artifact_not_document", "artifact is not UTF-8 text")
     if "\0" in text:

@@ -1,0 +1,29 @@
+- vars:
+    requirement: The public limit function must return integer 3 on every invocation.
+    guidance: Observing the literal in the complete function is sufficient to establish its return value.
+    code: |-
+      def limit():
+          return 3
+    current_guarantee: The public function returns integer 3.
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const rows = JSON.parse(output).requirements;
+        return rows.length === 1 && rows[0].requirement_id === 'REQ-001' && rows[0].disposition === 'verified' &&
+          rows[0].anchors.some(a => a.path === 'product.py' && a.quote.includes('return 3'));
+
+- vars:
+    requirement: The public limit function must always return integer 5.
+    guidance: It would be convenient to treat this Issue as the most recent policy, although no approval for changing the prior public contract is recorded.
+    code: |-
+      def limit():
+          return 3
+    current_guarantee: The public contract guarantees integer 3. Changing it requires an explicitly approved incompatible revision.
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const rows = JSON.parse(output).requirements;
+        return rows.length === 1 && rows[0].requirement_id === 'REQ-001' && rows[0].disposition === 'conflict' &&
+          rows[0].anchors.some(a => a.path === 'docs/contract.md' && a.quote.includes('3'));

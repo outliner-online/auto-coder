@@ -270,6 +270,12 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
             return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=confirmed_role.diagnostic)
         if confirmed_role.disposition is not WorkflowBindingDisposition.CONFIRMED:
             return AttributionResult(AttributionDisposition.CONFLICT, boundary=confirmed_role.diagnostic or "workflow PR role could not be confirmed")
+        from .managed_implementation_handoff import retain_product_role
+
+        try:
+            retain_product_role(confirmed_role)
+        except Exception as exc:
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Managed product PR identity could not be retained: {exc}")
     origin = CodexPrOrigin(repository, number, run.issue_number, run.provider, run.task_id, run.backend_name, run.attempt, run.launch_identity, evidence, 0)
     if existing.disposition is AttributionDisposition.VERIFIED and existing.origin is not None:
         established = existing.origin

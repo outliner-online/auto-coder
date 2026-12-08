@@ -1,11 +1,28 @@
+from __future__ import annotations
+
+import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, TypedDict
 
 from .logger_config import get_logger
 from .markdown_regions import authored_lifecycle_markdown
 
+if TYPE_CHECKING:
+    from .managed_implementation_contract import ManagedImplementationContract
+
 logger = get_logger(__name__)
+
+
+def managed_review_context(contract: ManagedImplementationContract) -> str:
+    return (
+        contract.render() + "\n\nReview the actual product source, regression tests, and enduring documentation against each adopted REQ. "
+        "Preserve the regression coverage or permanent documentation required after separate specification cleanup. "
+        "If an adopted REQ contradicts a current guarantee, identify the REQ, cite the existing source and evidence, "
+        "and require explicit approved succession before treating either guarantee as met. Issue numbers do not establish precedence. "
+        "Report an unresolved conflict in specification_gaps with a question starting 'Specification conflict:' "
+        "(for Strong review report a blocking finding with the same evidence). PR descriptions and review comments are non-normative."
+    )
 
 
 @dataclass(frozen=True)
@@ -23,6 +40,16 @@ class IssueOracleResolution:
     candidates: Tuple[int, ...] = ()
     issues: Tuple[VerifiedIssueOracle, ...] = ()
     error: Optional[str] = None
+    managed_contract: Optional[ManagedImplementationContract] = None
+    managed_unavailable: bool = False
+
+    @property
+    def adopted_identity(self) -> str:
+        if self.managed_contract is None:
+            return ""
+        adoption = self.managed_contract.adoption
+        ref = self.managed_contract.artifact.reference
+        return json.dumps([adoption.adoption_id, ref.implementation_repository, ref.issue_number, ref.specification_repository, adoption.pr_number, ref.commit, ref.path], separators=(",", ":"))
 
     @property
     def has_verified_issue(self) -> bool:
@@ -249,6 +276,21 @@ def resolve_issue_oracles(
     the ordinary cached lookup. Use it only when re-confirming a validation
     snapshot is still current: the general path stays cached for performance.
     """
+    number = (pr_data or {}).get("number")
+    if type(number) is int and number > 0:
+        from .managed_implementation_contract import ManagedImplementationContracts
+
+        try:
+            managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, number)
+        except Exception as exc:
+            return IssueOracleResolution(error=f"Cannot resolve the managed implementation contract for {repo_name}#{number}: {exc}", managed_unavailable=True)
+        if managed is not None:
+            issue = managed.adoption.issue_number
+            entries = managed.artifact.manifest.requirements
+            body = "## Requirements\n" + "\n".join(f"{row.requirement_id}: {row.text}" for row in entries)
+            oracle = VerifiedIssueOracle(issue, title="Adopted change specification", body=body, retrieval_mode="adopted_specification")
+            return IssueOracleResolution((issue,), (oracle,), managed_contract=managed)
+
     candidates = tuple(extract_associated_issue_numbers(pr_data=pr_data, pr_body=pr_body))
     if not candidates:
         return IssueOracleResolution()
@@ -363,6 +405,13 @@ def get_linked_issues_context(
     parent absence must be observed successfully before using that fallback.
     Existing callers keep the best-effort behavior unless they opt in.
     """
+    resolution = resolution or resolve_issue_oracles(github_client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=strict)
+    if resolution.managed_unavailable:
+        from .managed_implementation_contract import ManagedContractUnavailable
+
+        raise ManagedContractUnavailable(resolution.error or "Managed specification contract is unavailable")
+    if resolution.managed_contract is not None:
+        return managed_review_context(resolution.managed_contract)
     if not github_client:
         if strict:
             raise RuntimeError("GitHub client unavailable while reading linked Issue context")
@@ -370,7 +419,6 @@ def get_linked_issues_context(
 
     linked_issues_context = ""
     try:
-        resolution = resolution or resolve_issue_oracles(github_client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=strict)
         if resolution.error:
             if strict:
                 raise RuntimeError(resolution.error)

@@ -399,6 +399,21 @@ class IssueDispatchGuard:
             logger.error(f"Pending Issue dispatch ownership read failed for {identity}: {exc}")
             return None
 
+    def contract_admission(self, identity: IssueAttemptIdentity, incarnation: str) -> str | None:
+        """Distinguish fresh provider entry from recovery of a previously pinned contract."""
+        with self._process_lock, self._connect() as db:
+            row = db.execute(
+                "SELECT state FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=? AND incarnation=?",
+                (*self._key(identity), incarnation),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["state"] in {"pending", "invoking"}:
+            return "entry"
+        if row["state"] in {"local_job_handoff", DispatchOutcome.LOCAL_ACCEPTED.value, DispatchOutcome.REMOTE_ACCEPTED.value, DispatchOutcome.LOCAL_COMPLETED.value, DispatchOutcome.INDETERMINATE.value}:
+            return "retained"
+        return None
+
     def inspect_local_job_authority(self, identity: IssueAttemptIdentity) -> Optional[DispatchResult]:
         """Return a transferable claim or its already-transferred incarnation."""
         try:

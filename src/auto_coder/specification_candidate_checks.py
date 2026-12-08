@@ -35,8 +35,8 @@ def _required(checks: object, publisher_field: str) -> set[tuple[str, int | None
     return required
 
 
-def _pending_checks(github: GitHubClient, observation: PlanningPrObservation) -> tuple[str, ...]:
-    repo, branch, sha = observation.repository, observation.base_branch, observation.head_sha
+def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: str, runs_at_head: Sequence[Mapping], pr_number: int | None = None) -> tuple[str, ...]:
+    """Evaluate the effective target-branch checks against this commit and publisher identity."""
     owner, name = repo.split("/")
     api = github.api_for(repo, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
     metadata = api.repos.get_branch(owner, name, branch)
@@ -86,7 +86,9 @@ def _pending_checks(github: GitHubClient, observation: PlanningPrObservation) ->
         # A positive native merge state can prove those rules settled without
         # guessing workflow identity from a job display name. Scope the read
         # to the candidate before considering the result.
-        pr = github.get_pull_request_metadata_strict(repo, observation.pr_number)
+        if pr_number is None:
+            return tuple(sorted(f"Unverified target branch rule: {kind}" for kind in additional_rules))
+        pr = github.get_pull_request_metadata_strict(repo, pr_number)
         head, base = pr.get("head", {}), pr.get("base", {})
         if head.get("sha") != sha or base.get("ref") != branch or base.get("repo", {}).get("full_name") != repo:
             raise ValueError("Specification PR changed while checking applied rules")
@@ -120,7 +122,7 @@ def _pending_checks(github: GitHubClient, observation: PlanningPrObservation) ->
         page += 1
 
     for context, publisher in required:
-        runs = [run for run in observation.checks if run.get("name") == context and (publisher is None or isinstance(app := run.get("app"), Mapping) and type(app.get("id")) is int and app["id"] == publisher)]
+        runs = [run for run in runs_at_head if run.get("name") == context and (publisher is None or isinstance(app := run.get("app"), Mapping) and type(app.get("id")) is int and app["id"] == publisher)]
         status = statuses.get(context.casefold())
         # Combined statuses do not establish a GitHub App installation identity.
         # A legacy status alone cannot satisfy a publisher-qualified requirement.
@@ -132,7 +134,7 @@ def _pending_checks(github: GitHubClient, observation: PlanningPrObservation) ->
 
 
 def candidate_feedback(github: GitHubClient, observation: PlanningPrObservation) -> CandidateFeedback:
-    checks = _pending_checks(github, observation)
+    checks = pending_required_checks(github, observation.repository, observation.base_branch, observation.head_sha, observation.checks, observation.pr_number)
     blockers, comments = [], []
     latest = {}
     for review in observation.reviews:

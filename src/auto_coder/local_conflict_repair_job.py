@@ -11,6 +11,7 @@ from typing import Any, Callable
 from .conflict_resolver import ConflictInspection, inspect_conflicts
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobResultArtifact, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
+from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContract, ManagedImplementationContracts
 from .muse_background_observation import bind_muse_job_observation
 from .pr_repair_workspace import PRRepairSource, PRRepairWorkspaceError, PRRepairWorkspaceProducer
 from .prompt_loader import render_prompt
@@ -54,6 +55,7 @@ class LocalConflictRepairJobAdapter:
         editor_factory: EditorFactory,
         *,
         workspace_producer: PRRepairWorkspaceProducer | None = None,
+        github: Any = None,
     ) -> None:
         self._store = store
         self._source = source
@@ -61,6 +63,7 @@ class LocalConflictRepairJobAdapter:
         self._route_authority = route_authority
         self._remediation_authority = remediation_authority
         self._editor_factory = editor_factory
+        self._github = github
         self._workspaces = workspace_producer or PRRepairWorkspaceProducer(store)
 
     def _authorized(self, job: LocalJobRecord) -> tuple[bool, dict[str, Any]]:
@@ -85,6 +88,8 @@ class LocalConflictRepairJobAdapter:
 
     def authorize_provider_entry(self, job: LocalJobRecord) -> bool:
         allowed, _ = self._authorized(job)
+        if allowed:
+            ManagedImplementationContracts(self._github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
         return allowed
 
     @staticmethod
@@ -127,7 +132,7 @@ class LocalConflictRepairJobAdapter:
         return MergePreparation(conflicted, inspection)
 
     @staticmethod
-    def _prompt(job: LocalJobRecord, metadata: dict[str, Any], conflict_info: str) -> str:
+    def _prompt(job: LocalJobRecord, metadata: dict[str, Any], conflict_info: str, contract: ManagedImplementationContract | None = None) -> str:
         base = metadata.get("base") or {}
         return render_prompt(
             "pr.merge_conflict_resolution",
@@ -137,7 +142,7 @@ class LocalConflictRepairJobAdapter:
             pr_body=str(metadata.get("body") or "")[:500],
             conflict_info=conflict_info,
             commit_log="(Captured exact-head merge job)",
-            linked_issues_context="",
+            linked_issues_context=contract.render() if contract else "",
         )
 
     def invoke_at_provider_entry(self, job: LocalJobRecord, checkpoint: Callable[[], bool]) -> LocalJobExecutionResult:
@@ -148,6 +153,10 @@ class LocalConflictRepairJobAdapter:
         try:
             prepared = self._workspaces.prepare(claim, self._source)
             merge = self._prepare_merge(prepared.workspace, prepared.authority.base_identity)
+            try:
+                contract = ManagedImplementationContracts(self._github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
+            except ManagedContractUnavailable as exc:
+                raise LocalJobProviderEntryRefused(str(exc)) from exc
             if not merge.conflicted:
                 if merge.inspection.marker_paths:
                     manifest = self._workspaces.capture_result(
@@ -171,7 +180,7 @@ class LocalConflictRepairJobAdapter:
             if observed_job is None or observed_job.execution_incarnation != job.execution_incarnation or observed_job.runner_owner != job.runner_owner:
                 raise RuntimeError("conflict repair job changed before execution")
             with bind_muse_job_observation(self._store, observed_job, job.runner_owner):
-                response = editor(self._prompt(job, metadata, "\n".join(merge.inspection.marker_paths)), prepared.workspace)
+                response = editor(self._prompt(job, metadata, "\n".join(merge.inspection.marker_paths), contract), prepared.workspace)
             outcome = _classify_editor_output(response or "")
             if outcome is not InvocationOutcome.COMPLETED:
                 manifest = self._workspaces.capture_result(claim, prepared, outcome, response or "missing model output", editing_invocations=observed_invocations())

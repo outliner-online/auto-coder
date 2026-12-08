@@ -7,6 +7,7 @@ approval) consume its immutable output at a separate boundary.
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
@@ -149,12 +150,73 @@ def is_current_ci_observation(snapshot: CIObservationSnapshot) -> bool:
         return snapshot.invalidation_epoch == phase.epoch and any(cached is snapshot for cached in phase.cache.values())
 
 
+def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[CheckObservation | WorkflowObservation]:
+    """Read all native workflow and check facts for one immutable commit, including branch-only work."""
+    owner, repo = repository.split("/", 1)
+    facts: list[CheckObservation | WorkflowObservation] = []
+    # Fetch complete workflow provenance before admitting check-run facts.
+    # A diagnostic's associated job check is not an independent gate.
+    advisory_run_ids: set[int] = set()
+    deferred_checks: list[dict[str, Any]] = []
+    for source, operation, field_name in (
+        ("workflows", api.actions.list_workflow_runs_for_repo, "workflow_runs"),  # type: ignore[attr-defined]
+        ("checks", api.checks.list_for_ref, "check_runs"),  # type: ignore[attr-defined]
+    ):
+        page = 1
+        expected_count = None
+        observed_count = 0
+        while True:
+            kwargs = {"ref": head_sha} if source == "checks" else {"head_sha": head_sha}
+            payload = operation(owner, repo, per_page=_PAGE_SIZE, page=page, **kwargs)
+            if not isinstance(payload, dict) or not isinstance(payload.get(field_name), Sequence) or isinstance(payload[field_name], (str, bytes)):
+                raise ValueError(f"malformed {source} page {page}")
+            entries = payload[field_name]
+            count = payload.get("total_count")
+            if count is not None and (type(count) is not int or count < 0 or (expected_count is not None and count != expected_count)):
+                raise ValueError(f"Inconsistent native {source} count")
+            expected_count = count if count is not None else expected_count
+            observed_count += len(entries)
+            for item in entries:
+                if not isinstance(item, dict) or item.get("head_sha") != head_sha:
+                    raise ValueError(f"malformed or mismatched {source} identity")
+                if source == "workflows":
+                    workflow_path = str(item.get("path") or "").split("@", 1)[0]
+                    if is_advisory_ci_run(item):
+                        if isinstance(item.get("id"), int):
+                            advisory_run_ids.add(item["id"])
+                        continue
+                    run_id, workflow_id, attempt = item.get("id"), item.get("workflow_id"), item.get("run_attempt")
+                    if not run_id or not workflow_id or not isinstance(attempt, int) or attempt <= 0:
+                        raise ValueError("workflow run lacks id/workflow_id/run_attempt")
+                    explicit_targets = item.get("executed_test_targets")
+                    successful_targets = tuple(target for target in explicit_targets if isinstance(target, str)) if isinstance(explicit_targets, list) else ()
+                    facts.append(
+                        WorkflowObservation(WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or ""), str(item.get("status") or "").lower() == "waiting", workflow_path, successful_targets)
+                    )
+                else:
+                    deferred_checks.append(item)
+            if len(entries) < _PAGE_SIZE:
+                if expected_count is not None and observed_count != expected_count:
+                    raise ValueError(f"Incomplete native {source} listing")
+                break
+            page += 1
+    for item in deferred_checks:
+        if associated_actions_run_id(item, repository) in advisory_run_ids:
+            continue
+        check_id = item.get("id")
+        app = item.get("app")
+        app_id = app.get("id") if isinstance(app, dict) else None
+        if not check_id or not app_id:
+            raise ValueError("check run lacks check/app identity")
+        facts.append(CheckObservation(CheckExecutionIdentity(str(app_id), str(check_id)), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or "")))
+    return facts
+
+
 def observe_ci(api: Any, authority_key: str, repository: str, pr_number: int, head_sha: str, api_origin: str = "https://api.github.com") -> CIObservationSnapshot:
     """Read every targeted checks/runs page and return fail-closed facts."""
     if hasattr(api, "headers") and isinstance(api.headers, dict):
         api.headers.setdefault("Cache-Control", "no-cache")
     phase = getattr(_local, "phase", None) or _Phase()
-    owner, repo = repository.split("/", 1)
     credential = authority_key
     key = (api_origin, repository, pr_number, head_sha, credential)
     subject = ObservationSubject(api_origin, repository, pr_number, head_sha)
@@ -168,54 +230,7 @@ def observe_ci(api: Any, authority_key: str, repository: str, pr_number: int, he
         cycle = str(uuid4())
         facts: list[CheckObservation | WorkflowObservation] = []
         try:
-            # Fetch complete workflow provenance before admitting check-run facts.
-            # A diagnostic's associated job check is not an independent gate.
-            advisory_run_ids: set[int] = set()
-            deferred_checks: list[dict[str, Any]] = []
-            for source, operation, field_name in (
-                ("workflows", api.actions.list_workflow_runs_for_repo, "workflow_runs"),  # type: ignore[attr-defined]
-                ("checks", api.checks.list_for_ref, "check_runs"),  # type: ignore[attr-defined]
-            ):
-                page = 1
-                while True:
-                    kwargs = {"ref": head_sha} if source == "checks" else {"head_sha": head_sha}
-                    payload = operation(owner, repo, per_page=_PAGE_SIZE, page=page, **kwargs)
-                    if not isinstance(payload, dict) or not isinstance(payload.get(field_name), list):
-                        raise ValueError(f"malformed {source} page {page}")
-                    entries = payload[field_name]
-                    for item in entries:
-                        if not isinstance(item, dict) or item.get("head_sha") != head_sha:
-                            raise ValueError(f"malformed or mismatched {source} identity")
-                        if source == "workflows":
-                            workflow_path = str(item.get("path") or "").split("@", 1)[0]
-                            if is_advisory_ci_run(item):
-                                if isinstance(item.get("id"), int):
-                                    advisory_run_ids.add(item["id"])
-                                continue
-                            run_id, workflow_id, attempt = item.get("id"), item.get("workflow_id"), item.get("run_attempt")
-                            if not run_id or not workflow_id or not isinstance(attempt, int) or attempt <= 0:
-                                raise ValueError("workflow run lacks id/workflow_id/run_attempt")
-                            explicit_targets = item.get("executed_test_targets")
-                            successful_targets = tuple(target for target in explicit_targets if isinstance(target, str)) if isinstance(explicit_targets, list) else ()
-                            facts.append(
-                                WorkflowObservation(
-                                    WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or ""), str(item.get("status") or "").lower() == "waiting", workflow_path, successful_targets
-                                )
-                            )
-                        else:
-                            deferred_checks.append(item)
-                    if len(entries) < _PAGE_SIZE:
-                        break
-                    page += 1
-            for item in deferred_checks:
-                if associated_actions_run_id(item, repository) in advisory_run_ids:
-                    continue
-                check_id = item.get("id")
-                app = item.get("app")
-                app_id = app.get("id") if isinstance(app, dict) else None
-                if not check_id or not app_id:
-                    raise ValueError("check run lacks check/app identity")
-                facts.append(CheckObservation(CheckExecutionIdentity(str(app_id), str(check_id)), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or "")))
+            facts = read_revision_ci_facts(api, repository, head_sha)
             availability = ObservationAvailability.KNOWN if facts else ObservationAvailability.KNOWN_EMPTY
             snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, availability, tuple(facts))
         except GitHubRequestError as exc:

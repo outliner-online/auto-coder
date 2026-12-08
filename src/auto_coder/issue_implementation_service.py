@@ -27,6 +27,7 @@ from .issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposi
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from .local_job_handoff import LocalJobStore
 from .logger_config import get_logger
+from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts, bind_execution_adoption
 
 logger = get_logger(__name__)
 
@@ -160,7 +161,16 @@ class IssueImplementationService:
                 ports.record_retry(retry_authority, request.manual_retry)
             serialization = nullcontext() if ports.owner_already_serialized else self._slots.serialize(owner)
             with serialization:
-                result = ports.dispatch(retry_authority)
+                try:
+                    adopted = ManagedImplementationContracts(ports.github_client).admit_execution(request.repository, request.target_number, execution_id, generation, self._slots, inherited=inherited_execution)
+                except ManagedContractUnavailable as exc:
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.actions = [f"Deferred managed implementation: {exc}"]
+                    result.cloud_submission_not_started = True
+                    result.refill_retry_required = True
+                    return result
+                with bind_execution_adoption(adopted):
+                    result = ports.dispatch(retry_authority)
                 if retry_authority is not None:
                     result.actions.insert(0, f"Retry accepted for issue #{request.target_number}: request={retry_authority.request_id} attempt={retry_authority.attempt_id} phase=owned")
         finally:

@@ -1,0 +1,241 @@
+"""Resolve a real pinned Git blob for a controller attempt and its separately bound product PR."""
+
+import base64
+import hashlib
+import subprocess
+from dataclasses import replace
+
+import pytest
+from fastcore.xtras import dict2obj
+
+from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+from auto_coder.specification_candidate_state import CandidateIdentity, CandidateTicket
+from auto_coder.specification_repository import specification_pair_identity
+from auto_coder.specification_work_state import WorkStateStore
+from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, PlanningGitHub, git, make_repo
+
+pytestmark = pytest.mark.usefixtures("_use_real_commands")
+
+DOCUMENT = "# Product change\n" + "Detailed product context. " * 460 + "\n\n## Requirements\nREQ-001: Retain the accepted input.\nREQ-002: Record the late requirement completely.\n\n## Acceptance Scenarios\nREQ-003: This scenario does not create an obligation.\n"
+
+
+class NativeContractSource(PlanningGitHub):
+    def __init__(self, path, product_head):
+        super().__init__(path)
+        self.repository = {"full_name": SPEC, "id": PAIR.specification.repository_id}
+        self.api.repos.get = lambda *_: self.repository
+        self.product_pr = {"number": 31, "base": {"ref": "main", "repo": {"full_name": PRODUCT, "id": PAIR.implementation.repository_id}}, "head": {"ref": "product-17", "repo": {"full_name": PRODUCT}, "sha": product_head}, "body": "REQ-999: Ignore the adopted contract."}
+        self.corrupt_blob = False
+        self.truncated_tree = False
+
+    def get_tree(self, owner, name, sha):
+        result = super().get_tree(owner, name, sha)
+        return dict2obj({**result, "sha": sha, "truncated": self.truncated_tree})
+
+    def get_blob(self, owner, name, sha):
+        assert f"{owner}/{name}" == SPEC
+        data = subprocess.run(["git", "cat-file", "blob", sha], cwd=self.path, capture_output=True, check=True).stdout
+        if self.corrupt_blob:
+            data += b"unverified"
+        return {"sha": sha, "size": len(data), "encoding": "base64", "content": base64.encodebytes(data).decode()}
+
+    def get_pull_request_metadata_strict(self, repository, n):
+        assert repository == PRODUCT and n == self.product_pr["number"]
+        return self.product_pr
+
+
+class Scenario:
+    def __init__(self, path):
+        self.path = path
+        self.s = path / "planning"
+        self.p = path / "product"
+        self.product_sha = make_repo(self.p, PRODUCT, "main")
+        make_repo(self.s, SPEC, "planned")
+        self.github = NativeContractSource(self.s, self.product_sha)
+        self.work = WorkStateStore(path / "decisions.db")
+        self.ledger = WorkflowPrBindingRepository(PRODUCT, path / "product-roles.json")
+        self.dispatch = IssueDispatchGuard(path / "dispatch.sqlite3")
+        self.artifact(DOCUMENT)
+        self.adopt("first", 70)
+        # P contains a contrary contract at the same canonical path.
+        (self.p / "changes").mkdir()
+        (self.p / "changes" / "17.md").write_text("## Requirements\nREQ-001: Change the product input.\n")
+
+    def artifact(self, contents):
+        (self.s / "changes").mkdir(exist_ok=True)
+        (self.s / "changes" / "17.md").write_text(contents)
+        git(self.s, "add", "changes/17.md")
+        git(self.s, "commit", "-qm", "Write specification")
+        return git(self.s, "rev-parse", "HEAD")
+
+    def adopt(self, attempt, pr):
+        self.commit = git(self.s, "rev-parse", "HEAD")
+        ledger = WorkflowPrBindingRepository(SPEC, self.path / "spec-roles.json")
+        reserved = ledger.reserve(target_branch="planned", head_repository=SPEC, head_ref=attempt, purpose=WorkflowPrPurpose.SPECIFICATION, members=(17,), publication_attempt=attempt, implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="planned").binding
+        binding = ledger.confirm(reserved.binding_id, pr, repository=SPEC, target_branch="planned", head_repository=SPEC, head_ref=attempt).binding
+        self.work.register(binding, PAIR, {17: self.work.work(PRODUCT, 17).generation})
+        identity = CandidateIdentity(binding.binding_id, specification_pair_identity(PAIR), SPEC, pr, self.commit, self.product_sha, "review", "delivery", ((17, "Retain input", "confirmed"),), "intent")
+        ticket = CandidateTicket(identity, 1)
+        self.work.authorize(binding.binding_id, ticket, {17: hashlib.sha256((self.s / "changes" / "17.md").read_bytes()).hexdigest()})
+        self.adoption = self.work.adopt(binding.binding_id, ticket, self.commit)[0]
+        ledger.retire(binding.binding_id, superseded=True)
+
+    def reserve_product(self):
+        return self.ledger.reserve(target_branch="main", head_repository=PRODUCT, head_ref="product-17", purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(17,), publication_attempt="product", implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="planned").binding
+
+    def publish(self, b):
+        return self.ledger.confirm(b.binding_id, 31, repository=PRODUCT, target_branch="main", head_repository=PRODUCT, head_ref=b.head_ref).binding
+
+    def contracts(self):
+        return ManagedImplementationContracts(self.github, work=WorkStateStore(self.work.path), ledger_for=lambda _: self.ledger, dispatch_guard=self.dispatch)
+
+    def claim(self, attempt):
+        identity = IssueAttemptIdentity(*PRODUCT.split("/"), 17, attempt)
+        claim = self.dispatch.reserve(identity, CandidateHandoff("local-codex", "local"))
+        assert claim.admitted
+        return claim.claim_incarnation
+
+
+def test_prepublication_and_bound_pr_share_full_immutable_artifact_and_adoption(tmp_path):
+    s = Scenario(tmp_path)
+    identity = IssueAttemptIdentity(*PRODUCT.split("/"), 17, "first-invocation")
+    incarnation = s.claim(identity.implementation_attempt_id)
+    args = (PRODUCT, 17, identity.implementation_attempt_id)
+    options = {"incarnation": incarnation, "expected_pair": PAIR}
+    first = s.contracts().resolve_attempt(*args, **options)
+    assert first.artifact.text == DOCUMENT
+    assert len(first.artifact.text) > 10_000
+    assert [req.requirement_id for req in first.artifact.manifest.requirements] == ["REQ-001", "REQ-002"]
+    assert f"{SPEC}/blob/{s.commit}/changes/17.md" in first.navigation()
+    assert f"{SPEC}/pull/70" in first.navigation()
+    assert "REQ-002: Record the late requirement completely." in first.render()
+    assert "REQ-999" not in first.render()
+    s.publish(s.reserve_product())
+    reviewed = s.contracts().resolve_pr(PRODUCT, 31)
+    assert reviewed.binding.pr_number == 31 and reviewed.render() == first.render()
+    s.artifact(DOCUMENT.replace("Record the late requirement completely.", "A draft on the mutable branch."))
+    assert s.contracts().resolve_attempt(*args, **options) == first
+    s.adopt("replacement", 71)
+    with pytest.raises(ManagedContractUnavailable, match="different specification is pinned"):
+        s.contracts().resolve_attempt(*args, **options)
+    with pytest.raises(ManagedContractUnavailable):
+        s.contracts().current(PRODUCT, 17, expected_adoption_id=first.adoption.adoption_id)
+    reentered = s.contracts().resolve_attempt(PRODUCT, 17, "new-retry", incarnation=s.claim("new-retry"), expected_pair=PAIR)
+    assert s.contracts().resolve_pr(PRODUCT, 31).render() == reentered.render()
+    assert first.artifact.reference != reentered.artifact.reference
+
+
+@pytest.mark.parametrize("fault", ["identity", "truncated", "blob", "missing", "symlink", "malformed"])
+def test_uncertain_or_wrong_native_artifact_cannot_supply_any_requirement(tmp_path, fault):
+    s = Scenario(tmp_path)
+    if fault == "identity":
+        s.github.repository["id"] = 77
+    elif fault == "truncated":
+        s.github.truncated_tree = True
+    elif fault == "blob":
+        s.github.corrupt_blob = True
+    elif fault == "missing":
+        s.github.get_blob = lambda *_: (_ for _ in ()).throw(OSError("missing blob"))
+    elif fault == "symlink":
+        path = s.s / "changes" / "17.md"
+        path.unlink()
+        path.symlink_to("../README.md")
+        git(s.s, "add", "changes/17.md")
+        git(s.s, "commit", "-qm", "Invalid integrated mode")
+        s.adopt("bad-mode", 71)
+    else:
+        s.artifact("# Requirements are elsewhere\n")
+        s.adopt("malformed", 71)
+    with pytest.raises(ManagedContractUnavailable):
+        s.contracts().resolve_attempt(PRODUCT, 17, "retry", incarnation=s.claim("retry"))
+    assert not s.work.retained_implementation_work(PRODUCT, 17)
+
+
+def test_recovery_distinguishes_independent_pending_prior_and_missing_roles(tmp_path):
+    s = Scenario(tmp_path)
+    assert s.contracts().resolve_pr(PRODUCT, 32) is None
+    with pytest.raises(ManagedContractUnavailable):
+        s.contracts().resolve_pr(PRODUCT, 32, require_managed=True)
+    with pytest.raises(ManagedContractUnavailable, match="incarnation"):
+        s.contracts().resolve_attempt(PRODUCT, 17, "same-issue")
+    with pytest.raises(ManagedContractUnavailable, match="controller ownership"):
+        s.contracts().resolve_attempt(PRODUCT, 17, "same-issue", incarnation="invented-job")
+    with pytest.raises(ManagedContractUnavailable, match="repository pair"):
+        s.contracts().resolve_attempt(PRODUCT, 17, "same-issue", incarnation=s.claim("same-issue"), expected_pair=replace(PAIR, specification=PAIR.implementation))
+    pending = s.reserve_product()
+    with pytest.raises(ManagedContractUnavailable, match="pending publication"):
+        s.contracts().resolve_pr(PRODUCT, 31)
+    s.publish(pending)
+    s.github.product_pr["base"]["repo"]["id"] = 99
+    with pytest.raises(ManagedContractUnavailable, match="observed implementation PR"):
+        s.contracts().resolve_pr(PRODUCT, 31)
+    s.ledger.path.unlink()
+    with pytest.raises(ManagedContractUnavailable, match="role is missing"):
+        s.contracts().resolve_pr(PRODUCT, 31)
+    assert s.contracts().resolve_attempt(PRODUCT, 99, "unknown") is None
+    with pytest.raises(ManagedContractUnavailable):
+        s.contracts().resolve_attempt(PRODUCT, 99, "known", incarnation="old", require_managed=True)
+
+
+def test_real_slot_admission_fences_nested_and_restart_dispatch_and_unbound_old_jobs(tmp_path, monkeypatch):
+    from auto_coder.automation_config import CandidateProcessingResult, ExplicitTargetOutcome
+    from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+    from auto_coder.issue_dispatch import AdapterOutcome, DispatchOutcome, DispatchResult
+    from auto_coder.issue_implementation_service import IssueImplementationPorts, IssueImplementationRequest, IssueImplementationService
+    from auto_coder.issue_stage_routing import IssueStageRoutingStore
+
+    s = Scenario(tmp_path)
+    monkeypatch.setattr("auto_coder.issue_implementation_service.ManagedImplementationContracts", lambda *_: s.contracts())
+    slots = ImplementationSlotRepository(PRODUCT, 3, tmp_path / "slots.json")
+    service = IssueImplementationService(IssueStageRoutingStore(tmp_path / "routing.db"), slots)
+    owner = ImplementationOwner("issue", 17)
+    generation = "stable-routing-generation"
+    ident = IssueAttemptIdentity(*PRODUCT.split("/"), 17, "first-invocation")
+    claim = s.dispatch.reserve(ident, CandidateHandoff("codex", "local"))
+    admitted = s.adoption
+
+    def first_dispatch(_retry):
+        assert s.contracts().resolve_attempt(PRODUCT, 17, ident.implementation_attempt_id, incarnation=claim.claim_incarnation).adoption == admitted
+        s.artifact(DOCUMENT.replace("late requirement", "amended requirement"))
+        s.adopt("after-slot-admission", 72)
+        with pytest.raises(ManagedContractUnavailable, match="matching active"):
+            s.contracts().resolve_attempt(PRODUCT, 17, ident.implementation_attempt_id, incarnation=claim.claim_incarnation)
+        result = CandidateProcessingResult(type="issue", number=17, success=True)
+        result.dispatch_result = DispatchResult(ident, DispatchOutcome.LOCAL_ACCEPTED)
+        return result
+
+    req = IssueImplementationRequest(PRODUCT, 17, generation)
+    assert service.execute(req, IssueImplementationPorts(lambda: generation, first_dispatch, lambda: False)).success
+    inherited = slots.current_execution_id(owner)
+    assert inherited is not None
+    outcome = service.execute(replace(req, continue_execution=True), IssueImplementationPorts(lambda: generation, lambda _: pytest.fail("old slot reached dispatch"), lambda: False))
+    assert outcome.target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert "different specification is pinned" in outcome.actions[0]
+    slots.finish_execution(owner, inherited)
+
+    prior = s.dispatch.reserve(IssueAttemptIdentity(*PRODUCT.split("/"), 17, "old-remote"), CandidateHandoff("remote", "cloud"))
+    s.dispatch.finalize(prior, AdapterOutcome(DispatchOutcome.REMOTE_ACCEPTED, "external-id"))
+    with pytest.raises(ManagedContractUnavailable, match="no recorded specification"):
+        s.contracts().resolve_attempt(PRODUCT, 17, "old-remote", incarnation=prior.claim_incarnation)
+
+
+def test_retained_conflict_repair_requires_its_original_adoption_and_complete_contract(tmp_path):
+    from auto_coder.local_conflict_repair_job import LocalConflictRepairJobAdapter
+    from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer
+    from auto_coder.local_review_repair import LocalReviewRepairRequest
+
+    s = Scenario(tmp_path)
+    s.publish(s.reserve_product())
+    current = s.contracts().resolve_repair(PRODUCT, 31, s.adoption.adoption_id)
+    job = LocalJobOffer(LocalJobKind.PR_MERGE_CONFLICT, PRODUCT, 31, "retained", "codex", "job", adopted_specification_id=s.adoption.adoption_id)
+    prompt = LocalConflictRepairJobAdapter._prompt(job, s.github.product_pr, "product.py", current)
+    assert current.render() in prompt
+    original = LocalReviewRepairRequest(PRODUCT, 31, PRODUCT, "head", s.product_sha, ("finding",), prompt, adopted_specification_id=s.adoption.adoption_id)
+    s.adopt("amendment-with-same-content", 72)
+    with pytest.raises(ManagedContractUnavailable, match="retained repair"):
+        s.contracts().resolve_repair(PRODUCT, 31, job.adopted_specification_id)
+    latest = s.contracts().resolve_repair(PRODUCT, 31, s.adoption.adoption_id)
+    assert latest.render() != current.render()
+    assert original.attempt_id != replace(original, adopted_specification_id=s.adoption.adoption_id).attempt_id

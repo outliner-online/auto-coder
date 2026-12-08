@@ -71,6 +71,8 @@ class OrdinaryIssueAdapterComposition:
         from .execution_trace import EventKind, Outcome
         from .git_info import get_commit_log
         from .llm_backend_config import get_llm_config
+        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+        from .managed_implementation_handoff import implementation_prompt
         from .prompt_loader import render_prompt
         from .retry_dispatch import RetryDispatchRepository
         from .specification_repository import format_specification_repository_binding
@@ -95,6 +97,17 @@ class OrdinaryIssueAdapterComposition:
 
         def invoke(candidate: CandidateHandoff) -> AdapterOutcome:
             nonlocal actions
+            active = self._dispatch_guard.inspect(request.identity)
+            try:
+                managed_contract = ManagedImplementationContracts(request.github_client, dispatch_guard=self._dispatch_guard).resolve_attempt(
+                    request.repo_name,
+                    issue_number,
+                    request.identity.implementation_attempt_id,
+                    incarnation=active.claim_incarnation if active else "",
+                    expected_pair=pair,
+                )
+            except ManagedContractUnavailable as exc:
+                return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"Adopted implementation contract unavailable: {exc}")
             backend_type = candidate.provider.lower()
             observed_acceptance: List[AdapterOutcome] = []
 
@@ -156,6 +169,7 @@ class OrdinaryIssueAdapterComposition:
                         backend_name=candidate.backend_name,
                         label_context=request.label_context,
                         **({"specification_pair": pair} if pair is not None else {}),
+                        **({"managed_contract": managed_contract} if managed_contract is not None else {}),
                         **({"implementation_slots": request.implementation_slots} if request.implementation_slots is not None else {}),  # type: ignore[arg-type]
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
@@ -169,6 +183,7 @@ class OrdinaryIssueAdapterComposition:
                         label_context=request.label_context,
                         acceptance_observer=observed_acceptance.append,
                         **({"specification_pair": pair} if pair is not None else {}),
+                        **({"managed_contract": managed_contract} if managed_contract is not None else {}),
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),  # type: ignore[arg-type]
                     )
                 elif backend_type in self._LOCAL_TYPES:
@@ -183,20 +198,23 @@ class OrdinaryIssueAdapterComposition:
                         from .specification_repository import specification_pair_identity
 
                         issue_labels = filter_legacy_auto_coder_label(request.issue_data.get("labels", []))
-                        prompt = render_prompt(
-                            "issue.local_implementation",
-                            repo_name=request.repo_name,
-                            issue_number=issue_number,
-                            issue_title=request.issue_data.get("title", "Unknown"),
-                            issue_body=request.issue_data.get("body") or "",
-                            issue_labels=", ".join(issue_labels),
-                            issue_state=request.issue_data.get("state", "open"),
-                            issue_author=(request.issue_data.get("user") or {}).get("login", request.issue_data.get("author", "unknown")),
-                            commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
-                            parent_issue_body=request.issue_data.get("parent_issue_body", ""),
-                            main_branch=implementation_branch,
-                            specification_repository_binding=format_specification_repository_binding(pair),
-                        )
+                        if managed_contract is not None:
+                            prompt = implementation_prompt(managed_contract)
+                        else:
+                            prompt = render_prompt(
+                                "issue.local_implementation",
+                                repo_name=request.repo_name,
+                                issue_number=issue_number,
+                                issue_title=request.issue_data.get("title", "Unknown"),
+                                issue_body=request.issue_data.get("body") or "",
+                                issue_labels=", ".join(issue_labels),
+                                issue_state=request.issue_data.get("state", "open"),
+                                issue_author=(request.issue_data.get("user") or {}).get("login", request.issue_data.get("author", "unknown")),
+                                commit_log=get_commit_log(base_branch=implementation_branch) or "(No commit history)",
+                                parent_issue_body=request.issue_data.get("parent_issue_body", ""),
+                                main_branch=implementation_branch,
+                                specification_repository_binding=format_specification_repository_binding(pair),
+                            )
                         accepted = request.local_job_store.offer_issue(
                             LocalJobOffer(
                                 LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -210,6 +228,7 @@ class OrdinaryIssueAdapterComposition:
                                 pair.specification.target_branch if pair is not None else str(request.issue_data.get("specification_branch", "")),
                                 implementation_branch,
                                 specification_pair_identity(pair),
+                                managed_contract.adoption.adoption_id if managed_contract is not None else "",
                             ),
                             request.identity,
                             self._dispatch_guard,
@@ -237,6 +256,7 @@ class OrdinaryIssueAdapterComposition:
                         implementation_attempt=request.identity.implementation_attempt_id,
                         raise_on_failure=True,
                         **({"specification_pair": pair} if pair is not None else {}),
+                        **({"managed_contract": managed_contract} if managed_contract is not None else {}),
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),
                     )
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)

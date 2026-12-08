@@ -1899,6 +1899,23 @@ issue:
     $evidence_envelope
     ```
 
+  adopted_implementation: |-
+    Implement the adopted change for $repository Issue #$issue_number against the product target branch $branch.
+    Use the complete normative requirements in the adopted contract below. Objectives, scenarios, guidance and discussion provide context. Inspect the actual code and tests. If an adopted requirement conflicts with a known existing guarantee, report the specific conflict and its evidence unless an approved successor resolves it.
+
+    $contract
+
+    Change only the product code, tests and permanent documentation needed by those requirements. Keep lasting regressions in the product repository. Leave the transient specification in its planning repository. Verify the observable behavior of every requirement and report any missing evidence. If the product already satisfies all requirements, report the exact verification performed without creating an empty commit or a pull request.
+
+    $if(local)
+    The controller owns commits, pushes, pull requests and Issue settlement. Edit and test only in the provided product workspace. On verified success return ACTION_SUMMARY followed by a colon and a nonempty single-line summary. If you cannot implement or verify the requirements, return CANNOT_FIX.
+    $endif
+    $if(publication_head)
+    Use $publication_head for the authorized product pull request targeting $branch. Include both immutable specification links below in the PR body and associate only the product work Issue above.
+    $endif
+
+    $navigation
+
   local_implementation: |-
     Assess the managed GitHub Issue context in the provided private repository.
     This prompt does not include an adopted specification artifact, so do not
@@ -2916,4 +2933,12 @@ specification_candidate:
     Return exactly one JSON object with status, documents, findings, choices and source_evidence. Use status "ready" (review only, no findings), "repair" (review only, determined blocking findings), "written" (draft or repair only, complete documents keyed by decimal Issue number), or "decision" (findings and choices). Fields not applicable to a status are empty arrays or an empty documents object. A choice is {"label":"...", "consequence":"..."}. For every result, source_evidence must identify relevant evidence inspected in the exact product revision as [{"path":"tracked/path","excerpt":"verbatim source excerpt"}]. For a binary/empty file a git-blob:<full blob id> is supported. If the product Git tree is empty use [{"path":"","excerpt":"EMPTY TREE"}]. Do not cite a spec file in place of product-source evidence.
 
     Exact candidate input:
+    $evidence
+
+specification_product_verification:
+  no_change: |-
+    Inspect the detached product checkout at the exact target SHA. Decide whether the existing product already satisfies each adopted normative requirement with no product change. Use the actual production entry points, behavior, applicable regression tests, and permanent product documentation. The complete specification is supplied for context; the listed Requirements are the obligations. Guidance and acceptance scenarios cannot add requirements or waive them. Do not modify the checkout.
+    Compare any known current product guarantee (including existing regressions or permanent documentation) with the proposed behavior. If they conflict, require explicitly approved succession in the adopted specification. Otherwise return conflict with both requirements and the exact source of the existing guarantee. Issue numbers or recency alone do not establish succession.
+    Return a JSON object containing only a requirements array with one object per supplied requirement. Each object has requirement_id, disposition (verified, failed, pending, conflict), observed_behavior, anchors, and test_target (a configured, existing focused test selector, or null). Explain the behavior and why the evidence proves this requirement for this commit. Cite exact tracked product lines using anchors of the form {"path":"relative/path","start_line":1,"end_line":2,"quote":"exact complete lines joined by newline"}. The controller checks every quote against the immutable blob. Runtime claims that require executing a test need a test_target; the controller runs the requested target. Missing, incomplete or unverifiable evidence requires pending. A known counterexample requires failed. Retained tests/documentation must actually enforce the required guarantees and remain in the product after the specification is cleaned up.
+    Exact verification input:
     $evidence

@@ -117,6 +117,9 @@ class IssueLocalJobAdapter:
         if not job.implementation_execution_id or job.implementation_execution_id not in self._slots.active_execution_ids(owner):
             return False
         try:
+            from .managed_implementation_handoff import current_job_contract
+
+            current_job_contract(self._ports.github, job)
             snapshot = self._ports.github.get_issue_dispatch_snapshot_strict(job.repository, job.target_number)
             if not isinstance(snapshot, Mapping) or not self._ports.author_allowed(snapshot):
                 return False

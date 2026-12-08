@@ -46,10 +46,13 @@ class LocalReviewRepairRequest:
     prompt: str
     expected_push_url: str = ""
     review_correction_basis_json: str = ""
+    adopted_specification_id: str = ""
 
     @property
     def attempt_id(self) -> str:
         material = "\n".join((self.repository, str(self.pr_number), self.head_sha, *sorted(self.feedback_identities)))
+        if self.adopted_specification_id:
+            material += "\nAdoption: " + self.adopted_specification_id
         return hashlib.sha256(material.encode()).hexdigest()
 
 

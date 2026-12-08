@@ -108,6 +108,7 @@ def build_pr_local_job_adapters(
         conflict_authority,
         conflict_editor_factory,
         workspace_producer=conflict_workspace_producer,
+        github=github_client,
     )
     ci_ports = LocalCIRepairJobPorts(
         source=lambda _job: PRRepairSource(repository_path or Path.cwd()),
