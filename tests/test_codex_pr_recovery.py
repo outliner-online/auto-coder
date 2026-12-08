@@ -255,40 +255,70 @@ def test_rejected_post_spends_budget_and_needs_attention(tmp_path):
     assert len(wham.posts) == 1
 
 
-def test_production_recovery_registers_before_direct_wham_send(tmp_path, monkeypatch):
+@pytest.mark.parametrize("denied_check", [None, 1, 2], ids=["allowed", "pre-fence-denied", "retained-check-denied"])
+def test_production_recovery_registers_before_direct_wham_send(tmp_path, monkeypatch, denied_check):
     monkeypatch.setenv("HOME", str(tmp_path))
     repository = "owner/repo"
     owner = ImplementationOwner("issue", 1864)
     slots = ImplementationSlotRepository(repository, 1)
     assert slots.reserve(owner)
     run = CloudRun(repository, 1864, 3, "codex-cloud", TASK, "codex-prod", "env-prod", "main", launch_identity="attempt-3")
+    from auto_coder import managed_implementation_handoff
     from auto_coder.util.gh_cache import GitHubClient
     from tests.issue_execution_support import admitted_cloud_run
 
     github, run = admitted_cloud_run(run)
-    monkeypatch.setattr(GitHubClient, "get_instance", lambda: github)
+    monkeypatch.setattr(GitHubClient, "_instance", None)
+    require_receipt = managed_implementation_handoff.require_cloud_issue_receipt
+    receipt_checks = []
+
+    def check_receipt(candidate, client=None):
+        receipt_checks.append(client)
+        if len(receipt_checks) == denied_check:
+            github.issues[run.issue_number]["id"] += 1
+        require_receipt(candidate, client)
+
+    monkeypatch.setattr(managed_implementation_handoff, "require_cloud_issue_receipt", check_receipt)
     runs = CloudRunRepository(repository)
     runs.save(run)
     observations = Observations(run)
+    observations.github = github
     wham = Wham()
     clock = Clock()
 
     async def enqueue(number: int) -> bool:
         return True
 
-    monitor = CodexPRRecoveryMonitor(runs, observations, wham, CodexPRRecoveryStore(), enqueue, now=clock, grace_period=120)
+    store = CodexPRRecoveryStore()
+    monitor = CodexPRRecoveryMonitor(runs, observations, wham, store, enqueue, now=clock, grace_period=120)
     poll(monitor)
+    assert store.get(repository, TASK).state is RecoveryOutcome.COMPLETION_GRACE
+    assert receipt_checks == []
     clock.value += 120
-    monitor._next_due.clear()
     poll(monitor)
 
-    assert len(wham.posts) == 1
+    assert receipt_checks == [github] * (denied_check or 3)
+    if denied_check is not None:
+        assert wham.posts == []
+        assert store.get(repository, TASK).state is RecoveryOutcome.COMPLETION_GRACE
+        with slots._state_lock():
+            operations = slots._read()[owner.key].get("codex_work_accounting", {}).get("operations", {})
+        assert all(value["kind"] != "publication" for value in operations.values())
+        return
+
+    assert wham.posts == [(TASK, f"{TASK}~asst_1", "Create PR", False)]
+    assert store.get(repository, TASK).state is RecoveryOutcome.REMINDER_ACCEPTED
     with slots._state_lock():
         accounting = slots._read()[owner.key]["codex_work_accounting"]
     publications = [value for value in accounting["operations"].values() if value["kind"] == "publication"]
     assert len(publications) == 1
     assert publications[0]["task_id"] == TASK
     assert publications[0]["causal_baseline"] == f"{TASK}~asst_1"
+
+    restarted = CodexPRRecoveryMonitor(runs, observations, wham, CodexPRRecoveryStore(), enqueue, now=clock, grace_period=120)
+    poll(restarted)
+    assert wham.posts == [(TASK, f"{TASK}~asst_1", "Create PR", False)]
+    assert receipt_checks == [github] * 3
 
 
 def test_retired_task_blocks_reconstructed_followup_and_direct_recovery_posts(tmp_path, monkeypatch):
