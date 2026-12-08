@@ -8,13 +8,16 @@ from types import SimpleNamespace
 import pytest
 
 from auto_coder.automation_config import AutomationConfig
+from auto_coder.automation_engine import AutomationEngine
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
-from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity
+from auto_coder.issue_dispatch import CandidateHandoff, DispatchOutcome, IssueAttemptIdentity
 from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_job_workspace import IssueJobSource, IssueJobWorkspaceProducer
 from auto_coder.issue_processor import _apply_issue_actions_directly, _managed_no_change_action
+from auto_coder.llm_backend_config import LLMBackendConfiguration
 from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.managed_no_change import ManagedNoChangeService, recover_managed_no_change
+from auto_coder.ordinary_issue_adapter import OrdinaryIssueAdapterComposition, OrdinaryIssueAdapterEffects, OrdinaryIssueAdapterInput
 from auto_coder.specification_finalization import ProductFinalizationService
 from auto_coder.specification_repository import SpecificationPairStore, specification_pair_identity
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
@@ -283,3 +286,58 @@ def test_workspace_less_pr_repair_with_equal_issue_number_cannot_consume_no_chan
     result = s.finalizer().finalize(s.job.job_id)
     assert result.disposition == "rejected" and s.service().pending(PRODUCT) == ()
     assert s.work.work(PRODUCT, 17).terminal is None
+
+
+def test_synchronous_ordinary_adapter_hands_its_reserved_incarnation_to_no_change(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch)
+    config = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex"]}, "backends": {"codex": {"backend_type": "codex"}}})
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_: config)
+    monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **_: object())
+    monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts", lambda *_args, **_kw: s.contracts())
+    identity = IssueAttemptIdentity(*PRODUCT.split("/"), 17, "sync-adapter")
+    captured = []
+
+    def consume(_repo, _issue, _config, github, **kwargs):
+        claim = s.dispatch.inspect(identity)
+        assert kwargs["managed_contract"] == s.contract
+        assert claim.claim_incarnation and kwargs["implementation_attempt"] == identity.implementation_attempt_id
+        captured.append(kwargs.get("implementation_incarnation"))
+        message = _managed_no_change_action(github, kwargs["managed_contract"], kwargs["implementation_attempt"], kwargs.get("implementation_incarnation", ""), source=s.target)
+        return [message]
+
+    effects = OrdinaryIssueAdapterEffects(lambda *_a, **_k: pytest.fail("unexpected cloud provider"), lambda *_a, **_k: pytest.fail("unexpected cloud provider"), consume, lambda *_a, **_k: None)
+    request = OrdinaryIssueAdapterInput(PRODUCT, {"number": 17}, AutomationConfig(), s.github, ["codex"], identity, 1, effects, specification_pair=PAIR)
+    result = OrdinaryIssueAdapterComposition(s.dispatch).dispatch(request)
+    assert captured == [s.dispatch.inspect(identity).claim_incarnation]
+    assert result.result.outcome is DispatchOutcome.LOCAL_COMPLETED and "Recorded verified no-change" in result.actions[0]
+    assert s.work.work(PRODUCT, 17).terminal.result_sha == s.target
+
+
+def test_stale_jules_replacement_uses_its_owned_execution_for_the_exact_direct_handoff(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch)
+    owner = ImplementationOwner("issue", 17)
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json", tmp_path / "retired.json")
+    assert slots.reserve_new(owner)
+    execution = slots.start_execution(owner, generation="current")
+    assert execution
+    engine = AutomationEngine(s.github)
+    monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
+    monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_: None)
+    monkeypatch.setattr(engine, "_compute_implementation_generation", lambda *_: "current")
+    monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts", lambda *_args, **_kw: s.contracts())
+    monkeypatch.setattr("auto_coder.automation_engine.IssueImplementationService.execute", lambda _self, _request, ports: ports.dispatch(None))
+    monkeypatch.setattr("auto_coder.issue_processor.increment_attempt", lambda *_: 2)
+    monkeypatch.setattr("auto_coder.cli_helpers.create_high_score_backend_manager", lambda: object())
+    captured = []
+
+    def consume(_repo, _issue, _config, github, **kwargs):
+        assert kwargs["managed_contract"] == s.contract and kwargs["implementation_attempt"] == execution
+        captured.append(kwargs.get("implementation_incarnation"))
+        return [_managed_no_change_action(github, kwargs["managed_contract"], kwargs["implementation_attempt"], kwargs.get("implementation_incarnation", ""), source=s.target)]
+
+    monkeypatch.setattr("auto_coder.issue_processor._take_issue_actions", consume)
+    seen = {"number": 17, "state": "open"}
+    result = engine._dispatch_stale_jules_replacement(PRODUCT, 17, seen.copy(), seen, "previous")
+    assert captured == [execution]
+    assert any("Recorded verified no-change" in item for item in result.actions)
+    assert s.work.work(PRODUCT, 17).terminal.result_sha == s.target

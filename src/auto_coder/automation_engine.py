@@ -1522,7 +1522,7 @@ class AutomationEngine:
             if backend_manager is None:
                 logger.warning("backend_with_high_score is not configured; using the default backend for the Jules fallback")
             issue_data.update(current_snapshot)
-            contract_args: dict[str, Any] = {"managed_contract": managed, "specification_pair": managed.adoption.pair, "implementation_attempt": execution_id} if managed is not None else {}
+            contract_args: dict[str, Any] = {"managed_contract": managed, "specification_pair": managed.adoption.pair, "implementation_attempt": execution_id, "implementation_incarnation": execution_id} if managed is not None else {}
             result.actions.extend(
                 issue_processor._take_issue_actions(
                     repo_name,
