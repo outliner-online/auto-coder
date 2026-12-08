@@ -404,9 +404,13 @@ def test_stock_cleanup_refuses_replaced_mask_without_removing_it(tmp_path: Path,
     replacement = changed.lstat()
     with pytest.raises(AssertionError, match="externally replaced"):
         stock.cleanup()
-    assert changed.lstat() == replacement
+    after = changed.lstat()
+    # Diagnostic readlink() calls may advance atime without changing the link.
+    for attribute in ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns"):
+        assert getattr(after, attribute) == getattr(replacement, attribute), attribute
     assert changed.is_symlink()
-    assert not stock.mask_paths[1].is_symlink()
+    assert os.readlink(changed) == "/dev/null"
+    assert all(not os.path.lexists(path) for path in stock.mask_paths[1:])
 
 
 @pytest.mark.parametrize("omitted", (None, *fixture.STOCK_UNITS))
