@@ -156,11 +156,15 @@ class Harness:
         assert result is not None and result.disposition is RepairDisposition.DEFERRED
         return result.receipt
 
-    def offer_from_pr_handler(self) -> str:
+    def offer_from_pr_handler(self, *, participating_dependabot: bool = False) -> str:
         """Drive the supported PR-processing origin through durable admission."""
         from auto_coder import local_pr_repair_job
 
         pr = metadata(self.head, self.base)
+        if participating_dependabot:
+            pr["body"] = ""
+            pr["user"] = {"login": "dependabot[bot]"}
+            self.github.get_pull_request_metadata_strict.side_effect = lambda *_args: pr
         authority = CIRepairAuthority(True, "current exact-head CI failure", self.head, snapshot(self.head))
         self.github.get_pr_review_threads_strict.return_value = []
         with (
@@ -168,7 +172,7 @@ class Harness:
             patch.object(pr_processor, "current_ci_failure_authority", return_value=nullcontext(authority)),
             patch.object(pr_processor, "check_github_actions_and_exit_if_in_progress", return_value=True),
             patch.object(pr_processor, "_get_mergeable_state", return_value={"mergeable": True}),
-            patch.object(pr_processor, "_is_local_llm_pr", return_value=True),
+            patch.object(pr_processor, "_is_local_llm_pr", return_value=not participating_dependabot),
             patch.object(pr_processor, "_check_github_actions_status", side_effect=authoritative_ci_status(success=False, ids=[1])),
             patch.object(
                 pr_processor,

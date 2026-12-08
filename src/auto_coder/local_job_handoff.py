@@ -48,6 +48,22 @@ class LocalJobStoreUnavailable(RuntimeError):
     """Authoritative local-job enumeration could not be established."""
 
 
+@dataclass(frozen=True)
+class DependabotRepairParticipation:
+    """Controller-owned routing history for one adopted Dependabot PR."""
+
+    repository: str
+    pr_number: int
+    head_repository: str
+    head_ref: str
+    admitted_head_sha: str
+    base_repository: str
+    base_ref: str
+    admitted_base_identity: str
+    source_evidence_identity: str
+    created_at: float = 0.0
+
+
 class StartNotificationState(str, Enum):
     """Durable delivery knowledge for a local Issue start notification."""
 
@@ -378,6 +394,13 @@ class LocalJobStore:
             for name in ("head_repository", "head_ref", "base_repository", "base_ref"):
                 if name not in claim_columns:
                     connection.execute(f"ALTER TABLE local_pr_repair_claims ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")  # nosec B608: fixed names
+            connection.execute("""CREATE TABLE IF NOT EXISTS dependabot_repair_participation (
+                repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                head_repository TEXT NOT NULL, head_ref TEXT NOT NULL,
+                admitted_head_sha TEXT NOT NULL, base_repository TEXT NOT NULL,
+                base_ref TEXT NOT NULL, admitted_base_identity TEXT NOT NULL,
+                source_evidence_identity TEXT NOT NULL, created_at REAL NOT NULL,
+                PRIMARY KEY(repository, pr_number))""")
             connection.execute("""CREATE TABLE IF NOT EXISTS local_job_effects (
                 job_id TEXT NOT NULL, execution_incarnation TEXT NOT NULL,
                 name TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '',
@@ -518,6 +541,81 @@ class LocalJobStore:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=30000")
         return connection
+
+    @staticmethod
+    def _dependabot_participation(row: sqlite3.Row) -> DependabotRepairParticipation:
+        values = {name: row[name] for name in row.keys()}
+        required = (
+            "repository",
+            "pr_number",
+            "head_repository",
+            "head_ref",
+            "admitted_head_sha",
+            "base_repository",
+            "base_ref",
+            "admitted_base_identity",
+            "source_evidence_identity",
+            "created_at",
+        )
+        if any(values.get(name) is None for name in required) or any(not str(values[name]) for name in required if name not in {"pr_number", "created_at"}):
+            raise ValueError("malformed Dependabot repair participation")
+        return DependabotRepairParticipation(
+            repository=str(row["repository"]),
+            pr_number=int(row["pr_number"]),
+            head_repository=str(row["head_repository"]),
+            head_ref=str(row["head_ref"]),
+            admitted_head_sha=str(row["admitted_head_sha"]),
+            base_repository=str(row["base_repository"]),
+            base_ref=str(row["base_ref"]),
+            admitted_base_identity=str(row["admitted_base_identity"]),
+            source_evidence_identity=str(row["source_evidence_identity"]),
+            created_at=float(row["created_at"]),
+        )
+
+    def get_dependabot_repair_participation_strict(self, repository: str, pr_number: int) -> Optional[DependabotRepairParticipation]:
+        """Return proven participation absence separately from unavailable state."""
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT * FROM dependabot_repair_participation WHERE repository=? AND pr_number=?",
+                    (repository, pr_number),
+                ).fetchone()
+            return self._dependabot_participation(row) if row is not None else None
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            raise LocalJobStoreUnavailable("Dependabot repair participation is unavailable") from exc
+
+    def record_dependabot_repair_participation(self, participation: DependabotRepairParticipation) -> DependabotRepairParticipation:
+        """Atomically retain first-admission provenance without rewriting it."""
+        if participation.pr_number <= 0 or not all((participation.repository, participation.head_repository, participation.head_ref, participation.admitted_head_sha, participation.base_repository, participation.base_ref, participation.admitted_base_identity, participation.source_evidence_identity)):
+            raise ValueError("complete Dependabot repair participation is required")
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "INSERT OR IGNORE INTO dependabot_repair_participation " "(repository, pr_number, head_repository, head_ref, admitted_head_sha, base_repository, " "base_ref, admitted_base_identity, source_evidence_identity, created_at) " "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        participation.repository,
+                        participation.pr_number,
+                        participation.head_repository,
+                        participation.head_ref,
+                        participation.admitted_head_sha,
+                        participation.base_repository,
+                        participation.base_ref,
+                        participation.admitted_base_identity,
+                        participation.source_evidence_identity,
+                        participation.created_at or time.time(),
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM dependabot_repair_participation WHERE repository=? AND pr_number=?",
+                    (participation.repository, participation.pr_number),
+                ).fetchone()
+                connection.commit()
+            if row is None:
+                raise LocalJobStoreUnavailable("Dependabot repair participation was not persisted")
+            return self._dependabot_participation(row)
+        except (OSError, sqlite3.Error, TypeError) as exc:
+            raise LocalJobStoreUnavailable("Dependabot repair participation could not be persisted") from exc
 
     @staticmethod
     def _record(row: sqlite3.Row) -> LocalJobRecord:

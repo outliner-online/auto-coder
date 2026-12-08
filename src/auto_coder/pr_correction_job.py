@@ -188,8 +188,8 @@ class PRCorrectionJobAdapter:
             "body": metadata.body,
             "head": {"ref": metadata.head_ref, "sha": metadata.head_sha, "repo": {"full_name": metadata.head_repository}},
         }
-        route = _select_review_repair_route(request.repository, current_pr, self.github_client)
-        route = _revalidate_local_review_repair_route(route, request.repository, current_pr, self.github_client)
+        route = _select_review_repair_route(request.repository, current_pr, self.github_client, self.job_store)
+        route = _revalidate_local_review_repair_route(route, request.repository, current_pr, self.github_client, self.job_store)
         if route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED or route.evidence is None or route.evidence.head_sha != request.head_sha:
             return False
         threads = self.github_client.get_pr_review_threads_strict(request.repository, request.pr_number)  # type: ignore[attr-defined]

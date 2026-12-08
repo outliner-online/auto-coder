@@ -46,8 +46,8 @@ def flow(tmp_path, monkeypatch):
         "draft": False,
         "mergeable": True,
         "mergeStateStatus": "CLEAN",
-        "head": {"ref": "dependabot/npm_and_yarn/dependency-2", "sha": HEAD},
-        "base": {"ref": "main", "sha": "base"},
+        "head": {"ref": "dependabot/npm_and_yarn/dependency-2", "sha": HEAD, "repo": {"full_name": REPOSITORY}},
+        "base": {"ref": "main", "sha": "base", "repo": {"full_name": REPOSITORY}},
         "labels": [],
         "commits": 1,
         "changed_files": 2,
@@ -435,11 +435,11 @@ def test_slotless_admission_reaches_mounted_detail(mock_ui, flow):
     assert "completed" in diagram
 
 
-def test_red_dependabot_preserves_existing_no_repair_policy_when_auto_merge_disabled(flow):
+def test_red_dependabot_with_auto_merge_disabled_enters_ordinary_capacity(flow):
     flow.config.AUTO_MERGE_DEPENDABOT_PRS = False
     flow.ci = "failure"
     result = flow.run()
-    assert result.outcome is not PRProcessingOutcome.SUCCESS, (result.actions, result.error)
-    assert "dependabot" in " ".join(result.actions).lower()
-    assert flow.slots.storage_path.read_bytes() == flow.before
+    assert result.outcome is PRProcessingOutcome.DEFERRED, (result.actions, result.error)
+    assert result.capacity_deferred is True
+    assert flow.engine._get_local_job_store().get_dependabot_repair_participation_strict(REPOSITORY, NUMBER) is not None
     assert not any(request.method != "GET" for request in flow.requests)
