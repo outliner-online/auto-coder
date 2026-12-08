@@ -153,10 +153,18 @@ class ManagedImplementationContracts:
             self._github = GitHubClient.get_instance()
         return self._github
 
+    def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None) -> None:
+        from .managed_family_admission import managed_family_gate
+
+        gate = managed_family_gate(self._github, repository, number, work=self.work)
+        if gate is not None and (not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption):
+            raise ManagedContractUnavailable(f"Submitted family does not authorize this implementation: {gate.reason}")
+
     @_checked()
     def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision | None:
         """Pin a controller-owned slot before nested provider selection or a direct fallback can run."""
         state = self.work.work(repository, issue_number)
+        self._require_family(repository, issue_number, generation=generation, adoption=state.adopted.adoption_id if state.adopted else None)
         if not state.generation and not self.work.retained_implementation_work(repository, issue_number):
             return None
         if not state.adopted or state.terminal:
@@ -188,6 +196,7 @@ class ManagedImplementationContracts:
         self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, require_managed: bool = False, slots: ImplementationSlotRepository | None = None
     ) -> ManagedImplementationContract | None:
         """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
+        self._require_family(repository, issue_number, adoption=expected_adoption_id)
         admitted = _execution_adoption.get()
         if admitted:
             if (admitted.repository.casefold(), admitted.issue_number) != (repository.casefold(), issue_number) or expected_adoption_id not in (None, admitted.adoption_id):
@@ -215,6 +224,7 @@ class ManagedImplementationContracts:
         admitted_phase = authority()
         if admitted_phase is None:
             raise ManagedContractUnavailable("Implementation attempt ownership changed while reading its specification")
+        self._require_family(repository, issue_number, adoption=contract.adoption.adoption_id)
         self.work.pin_implementation_attempt(contract.adoption, attempt_id, incarnation, require_existing=admitted_phase == "retained")
         return contract
 
@@ -223,6 +233,8 @@ class ManagedImplementationContracts:
         current = self.resolve_pr(repository, pr_number, require_managed=bool(captured_id))
         if current and current.adoption.adoption_id != captured_id:
             raise ManagedContractUnavailable("The retained repair does not identify the active adopted specification")
+        if current:
+            self._require_family(repository, current.adoption.issue_number, adoption=captured_id)
         return current
 
     @_checked()

@@ -33,8 +33,11 @@ diagnostic is reused across retries, and readiness is withdrawn independently
 from both the declaring child and its current authoritative parent. Operational
 or ambiguous GitHub failures fail closed without asserting a specification
 defect or withdrawing readiness. Valid open direct or transitive prerequisites
-defer implementation (but not enabled semantic validation); only authoritative
-closure satisfies them.
+defer implementation while allowing specification review. In a
+[submitted specification family](managed-family-submission.md), a prerequisite
+is satisfied by its verified product integration or verified no-change outcome.
+Its specification cleanup is independently tracked. The earlier Issue-body
+workflow used native closure as its dependency evidence.
 
 Issue numbers do not imply precedence. Independent eligible siblings may run
 concurrently; numeric ordering is used only as a deterministic presentation

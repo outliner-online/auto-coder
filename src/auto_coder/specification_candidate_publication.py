@@ -27,6 +27,10 @@ _COMMIT = """mutation SpecificationCandidateCommit($input: CreateCommitOnBranchI
 }"""
 
 
+class CandidateIdentityError(ValueError):
+    """The native repository is not the qualified destination for review effects."""
+
+
 class CandidateScopeError(ValueError):
     """A deterministically invalid change or document on a verified candidate."""
 
@@ -60,9 +64,11 @@ def _git(checkout: Path, *args: str) -> bytes:
     return subprocess.run(["git", "--no-replace-objects", *args], cwd=checkout, capture_output=True, check=True).stdout
 
 
-def _native_pr(github: GitHubClient, binding: WorkflowPrBinding, number: int) -> tuple[str, str]:
+def _native_pr(github: GitHubClient, binding: WorkflowPrBinding, number: int, repository_id: int | None = None) -> tuple[str, str]:
     pr = github.get_pull_request_metadata_strict(binding.repository, number)
     head, base = pr["head"], pr["base"]
+    if repository_id is not None and (head["repo"].get("id"), base["repo"].get("id")) != (repository_id, repository_id):
+        raise CandidateIdentityError("The native specification PR does not belong to the submitted S repository identity")
     if (
         pr["number"] != number
         or pr["state"] != "open"
@@ -79,7 +85,7 @@ def _native_pr(github: GitHubClient, binding: WorkflowPrBinding, number: int) ->
 def _checkout_objects(checkout: Path, repository: str, *commits: str, github: GitHubClient | None = None) -> None:
     origin = parse_github_repo_from_url(_git(checkout, "remote", "get-url", "origin").decode().strip())
     if origin is None or origin.casefold() != repository.casefold():
-        raise ValueError("Specification checkout origin does not match the recorded repository")
+        raise ValueError("Git checkout origin does not match the recorded repository")
     for commit in commits:
         sha = _sha(commit)
         try:
@@ -396,20 +402,20 @@ class SpecificationCandidatePublisher:
         self._current(binding, expected_head)
         return documents
 
-    def _current(self, binding: WorkflowPrBinding, head: str) -> tuple[int, str]:
+    def _current(self, binding: WorkflowPrBinding, head: str, repository_id: int | None = None) -> tuple[int, str]:
         if binding.pr_number is None or binding.purpose != WorkflowPrPurpose.SPECIFICATION.value or binding.repository != binding.specification_repository:
             raise ValueError("Confirmed specification PR required")
         live = self.ledger_for(binding.repository).get_by_pr(binding.pr_number)
         if live.disposition is not WorkflowBindingDisposition.CONFIRMED or live.binding != binding:
             raise RuntimeError("Specification PR binding is no longer current")
-        observed, base = _native_pr(self.github, binding, binding.pr_number)
+        observed, base = _native_pr(self.github, binding, binding.pr_number, repository_id)
         if observed != _sha(head):
             raise RuntimeError("Specification PR head changed")
         return binding.pr_number, base
 
-    def snapshot(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> CandidateSnapshot:
+    def snapshot(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str, *, repository_id: int | None = None) -> CandidateSnapshot:
         """Read the complete diff and every declared artifact from the two exact S commits."""
-        _, base = self._current(binding, expected_head)
+        _, base = self._current(binding, expected_head, repository_id)
         _checkout_objects(checkout, binding.repository, base, expected_head, github=self.github)
         changes = _changed_paths(binding, checkout, base, expected_head)
         artifacts = {}
@@ -429,7 +435,7 @@ class SpecificationCandidatePublisher:
         if invalid:
             raw = _documents_at(binding, checkout, expected_head)
             repair_inputs = {number: raw[number] for number in invalid}
-        if self._current(binding, expected_head)[1] != base:
+        if self._current(binding, expected_head, repository_id)[1] != base:
             raise RuntimeError("Specification PR target changed during candidate inspection")
         return CandidateSnapshot(expected_head, base, changes, artifacts, tuple(invalid.values()), repair_inputs)
 

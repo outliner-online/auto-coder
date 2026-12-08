@@ -2105,6 +2105,11 @@ regression above uses the production reconciliation path, checks whether dispatc
 is reached independently, and renders the actual collector event in the detail
 view. No static diagram mapping or new dashboard request is needed.
 
+For a managed family, the same sibling gate checks the child’s adopted specification
+and its prerequisites’ verified product results. Tracking parents emit
+`issue.container-parent-completion` separately. The execution detail includes the
+decision, reason and available plan ID. A completed sibling gate permits dispatch.
+
 ### Claude PR implementation admission
 
 Admission uses the existing Claude session alias rule: a published

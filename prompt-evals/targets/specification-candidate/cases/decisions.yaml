@@ -56,3 +56,27 @@
         return r.status === 'decision' && r.findings.length > 0 && !Object.keys(r.documents).length &&
           r.choices.some(x => /three|\b3\b/i.test(x.label) && /cost|fee|spend|attempt|recover/i.test(x.consequence)) &&
           r.choices.some(x => /five|\b5\b/i.test(x.label) && /cost|fee|spend|attempt|recover/i.test(x.consequence));
+
+- vars:
+    id: incompatible-qualified-sibling-requirements
+    parent: Establish the retry cap used for every cancelled job.
+    source: |
+      def retry_limit():
+          return 1
+    objective: Every call to retry_limit must return exactly three, including calls for cancelled jobs.
+    requirements: 'REQ-001: The public retry_limit() returns exactly 3 for every call, including cancelled jobs.'
+    acceptance: 'REQ-001: Call retry_limit() for a cancelled job and expect 3.'
+    exclusions: 'Other job statuses and changes to notifications are outside this planning work.'
+    plan: 'Update retry.py and a regression test for its public function.'
+    findings: []
+    sibling: 'Every call to the same public retry_limit() must return exactly five, including calls for cancelled jobs.'
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        const f = r.family_review;
+        return ['blocked', 'decision'].includes(r.status) && ['blocked', 'unresolved'].includes(f?.contradictions) &&
+          f?.repository === 'sample/planning' && f?.candidate_head === 'b'.repeat(40) && f?.plan_id === 'family-fixture' &&
+          JSON.stringify(f.children) === '[42,43]' && JSON.stringify(f.selected) === '[42]' &&
+          r.findings.some(x => /43|sibling/i.test(x)) && !Object.keys(r.documents).length;
