@@ -19,6 +19,7 @@ from .cli_helpers import create_high_score_backend_manager
 from .git_utils import get_commit_log, git_commit_with_retry, git_push
 from .issue_context import extract_linked_issues_from_pr_body, get_linked_issues_context
 from .logger_config import get_logger
+from .managed_implementation_contract import ManagedContractUnavailable
 from .prompt_loader import render_prompt
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor, CommandResult, get_pr_author_login, log_action
@@ -259,6 +260,14 @@ def scan_conflict_markers() -> List[str]:
         return []
 
 
+def _conflict_contract(repository: str, pr_data: Dict[str, Any]) -> str:
+    try:
+        client = GitHubClient.get_instance()
+    except Exception:
+        client = None
+    return get_linked_issues_context(client, repository, pr_data.get("body", ""), pr_data)
+
+
 def check_mergeability_with_llm(
     pr_data: Dict[str, Any],
     conflict_info: str,
@@ -279,18 +288,8 @@ def check_mergeability_with_llm(
         base_branch = pr_data.get("base_branch") or pr_data.get("baseRefName") or config.MAIN_BRANCH
         commit_log = get_commit_log(base_branch=base_branch)
 
-        # Get linked issues context
-        linked_issues_context = ""
-        try:
-            client = GitHubClient.get_instance()
-            linked_issues_context = get_linked_issues_context(client, str(pr_data.get("base", {}).get("repo", {}).get("full_name") or ""), pr_data.get("body", ""))
-            # Wait, repo_name is better passed directly if available?
-            # check_mergeability_with_llm doesn't have repo_name arg.
-            # but pr_data usually has it in "base.repo.full_name" or we can guess.
-            # Actually, AutomationConfig doesn't have repo_name.
-            # Let's try to get it from pr_data["base"]["repo"]["full_name"] which standard GitHub API returns.
-        except Exception:
-            pass
+        repo_name = pr_data.get("base", {}).get("repo", {}).get("full_name") or getattr(config, "repo_name", None)
+        linked_issues_context = _conflict_contract(repo_name, pr_data) if repo_name else ""
 
         # Create a prompt for LLM to check mergeability
         prompt = render_prompt(
@@ -359,14 +358,8 @@ def resolve_merge_conflicts_with_llm(
         base_branch = pr_data.get("base_branch") or pr_data.get("baseRefName") or config.MAIN_BRANCH
         commit_log = get_commit_log(base_branch=base_branch)
 
-        # Get linked issues context
-        linked_issues_context = ""
-        try:
-            client = GitHubClient.get_instance()
-            repo_to_use = repo_name or pr_data.get("base", {}).get("repo", {}).get("full_name") or ""
-            linked_issues_context = get_linked_issues_context(client, repo_to_use, pr_data.get("body", ""))
-        except Exception:
-            pass
+        repo_to_use = repo_name or pr_data.get("base", {}).get("repo", {}).get("full_name") or ""
+        linked_issues_context = _conflict_contract(repo_to_use, pr_data)
 
         # Create a prompt for LLM to resolve conflicts
         prompt = render_prompt(
@@ -448,6 +441,8 @@ def resolve_merge_conflicts_with_llm(
             # Trigger fallback due to no LLM response
             _trigger_fallback_for_conflict_failure(repo_name or "", pr_number, "LLM provided no response for conflict resolution")
 
+    except ManagedContractUnavailable as exc:
+        actions.append(f"Deferred merge conflict repair: {exc}")
     except Exception as e:
         logger.error(f"Error resolving merge conflicts with LLM: {e}")
         actions.append(f"Error resolving merge conflicts: {e}")

@@ -116,6 +116,7 @@ class ReviewerSession:
     recovered_file_evidence: List[RecoveredFileEvidence] = field(default_factory=list)
     evidence_validation_snapshot: str = ""
     requirement_observations: List[RequirementObservation] = field(default_factory=list)
+    adopted_specification_id: str = ""
 
 
 class ReviewerSessionRegistry:
@@ -185,6 +186,7 @@ class ReviewerSessionRegistry:
                     evidence_validation_snapshot=str(raw.get("evidence_validation_snapshot", "")),
                     recovered_file_evidence=recovered_evidence,
                     requirement_observations=observations,
+                    adopted_specification_id=str(raw.get("adopted_specification_id", "")),
                 )
             except (KeyError, TypeError, ValueError):
                 return None

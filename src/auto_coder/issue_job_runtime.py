@@ -44,6 +44,7 @@ class IssueJobRuntime:
             create_pr,
             specification_repository=specification_repository,
             specification_branch=specification_branch,
+            github=ports.github,
         )
         self._publication_observer = publication_observer
 

@@ -122,7 +122,7 @@ from .github_pending_work import WorkIdentity, get_pending_work_store
 from .github_request_governor import GitHubRequestDeferred
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .invocation_admission import bind_ci_repair_designation, bind_invocation_target, bind_pr_review_designation
-from .issue_context import extract_linked_issues_from_pr_body, get_linked_issues_context, resolve_issue_oracles, validate_issue_references
+from .issue_context import extract_linked_issues_from_pr_body, get_linked_issues_context, managed_review_context, resolve_issue_oracles, validate_issue_references
 from .issue_stage_routing import IMPLEMENTATION_STAGE, ImplementationRetryRequest, IssueStageRoutingStore
 from .label_manager import LabelManager, LabelOperationError, filter_legacy_auto_coder_label
 from .llm_backend_config import get_pr_review_allowlist_from_config, get_review_adjudicator_allowlist_from_config
@@ -136,7 +136,9 @@ from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
 from .pr_blocker_closure import _BLOCKER_ID_RE, _GAP_ID_RE
 from .pr_processing_evidence import FinalGateEvidence
 from .pr_progress_policy import CIEvidenceState, ProgressPhase, ProgressRoute, PRProgressInputs, PRProgressScope, select_pr_progress
-from .pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt, resolve_existing_pr_repair_target
+from .pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
+from .pr_repair import controller_feedback_client as _controller_feedback_client
+from .pr_repair import resolve_existing_pr_repair_target
 from .pr_repair_dispatch import (
     PRRepairRequest,
     PRRepairResult,
@@ -389,7 +391,7 @@ def _two_tier_gate_inputs(
         "model": getattr(strong, "model", None),
         "options": getattr(strong, "options", None),
     }
-    contract = ContractSnapshot(tuple(issue_ids), "\n".join(requirements))
+    contract = ContractSnapshot(tuple(issue_ids), "\n".join(requirements), resolution.adopted_identity, managed_review_context(resolution.managed_contract) if resolution.managed_contract else "")
     policy = StrongPolicyIdentity(
         "backend_strong_pr_adversarial_validation",
         json.dumps(model_options, sort_keys=True, default=str),
@@ -737,6 +739,12 @@ def _review_correction_requirements_current(github_client: Any, repo_name: str, 
         resolution = resolve_issue_oracles(github_client, repo_name, pr_data=live, bypass_cache=True)
         if resolution.error:
             return False
+        if resolution.managed_contract is not None:
+            from .adversarial_validator import _requirement_manifest_identity, build_issue_requirement_manifest
+
+            approved = _requirement_manifest_identity(build_issue_requirement_manifest(resolution).requirements, resolution.adopted_identity)
+            if basis["contract_identity"] != approved:
+                return False
         requirements: dict[str, str] = {}
         for issue in resolution.issues:
             parsed = parse_requirement_contract(issue.number, issue.body)
@@ -2480,7 +2488,14 @@ def _offer_selected_local_pr_repair(
     # Observation cycle IDs identify one read, not one repair operation. Stable
     # workflow execution identities make independently repeated current-head
     # reads replay the same durable envelope across controller restarts.
-    evidence_identity = local_pr_repair_evidence_identity("", head_sha, base_identity, kind, failed)
+    from .managed_implementation_contract import ManagedImplementationContracts
+
+    try:
+        managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, int(pr_data["number"]))
+    except Exception as exc:
+        return PRRepairResult(RepairDisposition.DEFERRED, reason=f"Local repair awaits the adopted specification: {exc}")
+    adoption_id = managed.adoption.adoption_id if managed else ""
+    evidence_identity = local_pr_repair_evidence_identity(adoption_id, head_sha, base_identity, kind, failed)
     backend_name = _selected_local_backend_name(repo_name)
     try:
         operation_identity, settled_prior = _local_pr_repair_operation_identity(
@@ -2529,6 +2544,7 @@ def _offer_selected_local_pr_repair(
         upstream_attempt=operation_identity,
         upstream_incarnation=evidence_identity,
         source_evidence_identity=evidence_identity,
+        adopted_specification_id=adoption_id,
         invocation_input=json.dumps({"failed_check_identities": failed, "failed_checks": list(failed_checks)}, sort_keys=True, default=str),
         implementation_execution_id=context.implementation_execution_id,
         explicit_local_checkout=explicit_local_checkout,
@@ -2801,7 +2817,6 @@ def _retire_closed_cloud_checkpoint(repository: str, pr_number: int) -> None:
 
 
 _controller_feedback_state_path: ContextVar[Optional[Path]] = ContextVar("controller_feedback_state_path", default=None)
-_controller_feedback_client: ContextVar[Any] = ContextVar("controller_feedback_client", default=None)
 
 
 @contextmanager
@@ -3510,7 +3525,7 @@ def _verify_pending_local_correction(
             pr_number,
             head_sha,
             select_threads=select_threads,
-            linked_issue_contract=lambda: get_linked_issues_context(github_client, repo_name, pr_data.get("body", "")),
+            linked_issue_contract=lambda: get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data),
             worktree=lambda: isolated_pr_head_worktree(repo_name, pr_number, head_sha),
             publish=publish,
             head_is_current=lambda: github_client.get_pull_request_head_sha_strict(repo_name, pr_number) == head_sha,
@@ -5404,7 +5419,7 @@ def _create_pr_analysis_prompt(repo_name: str, pr_data: Dict[str, Any], pr_diff:
     pr_body = pr_data.get("body") or ""
 
     # Extract linked issues context
-    linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_body)
+    linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_body, pr_data)
 
     # Get commit log since branch creation
     commit_log = get_commit_log(base_branch=config.MAIN_BRANCH)
@@ -5656,7 +5671,20 @@ def is_current_head_adversarial_review_blocked(
     )
     if lookup_error or status is None:
         return False
-    return status in ADVERSARIAL_REVIEW_BLOCKING_STATUSES
+    if status in ADVERSARIAL_REVIEW_BLOCKING_STATUSES:
+        from .managed_implementation_contract import ManagedImplementationContracts
+
+        try:
+            managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
+            if managed is not None:
+                from .specification_product_verification import product_verifier
+
+                return status == product_verifier(github_client).ordinary_verdict(managed, pr_number, head_sha, str((pr_data.get("base") or {}).get("sha") or ""))
+        except Exception:
+            # The coordinator owns the deferred disposition when identity is unavailable.
+            return False
+        return True
+    return False
 
 
 def _get_published_adversarial_validation_comment(
@@ -6894,6 +6922,44 @@ def _coordinate_pr_review(
         actions.append(f"Skipping merge for PR #{pr_number} due to 'disable-auto-merge' label")
         return actions
 
+    from .managed_implementation_contract import ManagedImplementationContracts
+
+    try:
+        managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
+        managed_verdict = None
+        if managed is not None:
+            from .issue_context import IssueOracleResolution
+            from .specification_product_verification import product_verifier
+
+            pr_data = {**pr_data, "adopted_specification_id": managed.adoption.adoption_id, "requirement_manifest_revision": IssueOracleResolution(managed_contract=managed).adopted_identity}
+
+            verifier = product_verifier(github_client, config=config)
+            managed_verdict = verifier.ordinary_verdict(managed, pr_number, scope.head_sha, scope.base_sha)
+            if not _is_pr_adversarial_validation_enabled(config, repo_name):
+                _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, "The managed implementation requires per-REQ verification; ordinary review is disabled")
+                return actions
+    except Exception as exc:
+        _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, str(exc))
+        return actions
+
+    def record_managed_review(result: AdversarialValidationResult) -> bool:
+        if managed is None:
+            return True
+        try:
+            live = _strict_pull_request_target(github_client, repo_name, pr_number)
+            current = build_adversarial_validation_context(repo_name, live, config, github_client, bypass_cache=True)
+            if current.adopted_specification_id != managed.adoption.adoption_id or (current.product_head_sha, current.product_base_sha) != (scope.head_sha, scope.base_sha):
+                raise ValueError("The adopted specification or implementation head/base changed during review")
+            if not result.review_input_context_identity or validation_input_identity(current) != result.review_input_context_identity:
+                raise ValueError("The review does not identify the current adopted specification and product revision")
+            observation = verifier.record_pr(managed, pr_number, current, result)
+            if result.allows_auto_merge and observation.status != "pass":
+                raise ValueError(observation.reason or "Product requirements were not verified on the adopted specification and product revision")
+            return True
+        except Exception as exc:
+            _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, str(exc))
+            return False
+
     # Reconcile legacy reviewer output before reusing a saved result.
     try:
         retained_correction = resume_pending_review_publication(
@@ -7016,6 +7082,8 @@ def _coordinate_pr_review(
                         _record_pr_stage(pr_number, "pr.review-thread-gate", f"pr#{pr_number} review-thread gate", Outcome.FAILED, {"examined_head": head_sha_for_gate, "phase": "saved-result-lookup", "reason": current_status_error})
                         return actions
                     else:
+                        if managed is not None and current_status != managed_verdict:
+                            current_status = None
                         current_head_unreviewed = current_status is None
                         _gate_resumption, gate_resume_stop = _resume_closure_before_admission(github_client, repo_name, pr_data, head_sha_for_gate, force_adversarial_validation, actions, processing_status, config)
                         if gate_resume_stop:
@@ -7226,7 +7294,7 @@ def _coordinate_pr_review(
     # independent specification oracle, so validation is not applicable.
     # Dependabot PRs have automated provenance and are not subject to
     # adversarial validation.
-    adversarial_validation_enabled = adv_enabled and not _is_dependabot_pr(pr_data, controller_identity)
+    adversarial_validation_enabled = adv_enabled and (managed is not None or not _is_dependabot_pr(pr_data, controller_identity))
     adversarial_validation_applicable = False
     if not adversarial_validation_enabled:
         _record_pr_stage(
@@ -7325,7 +7393,17 @@ def _coordinate_pr_review(
             # An applicable saved ERROR must reach the normal same-head
             # trigger/reuse decision below. A review-count limit cannot turn
             # that non-result into merge clearance (#2770/REQ-001).
-            if adv_review_count >= max_adv_reviews and deferred_result is None and saved_status != "ERROR" and not provenance_fingerprint and not force_adversarial_validation and not revalidating_older_head_threads and not saved_review_revalidation and not exhaustion_retry_due:
+            if (
+                (managed is None or managed_verdict == "PASS")
+                and adv_review_count >= max_adv_reviews
+                and deferred_result is None
+                and saved_status != "ERROR"
+                and not provenance_fingerprint
+                and not force_adversarial_validation
+                and not revalidating_older_head_threads
+                and not saved_review_revalidation
+                and not exhaustion_retry_due
+            ):
                 exhaustion_info = check_pr_repair_exhaustion(repo_name, pr_number)
                 if exhaustion_info and exhaustion_info.is_exhausted:
                     actions.append(f"Automatic merge disabled for PR #{pr_number}: repair allowance exhausted for open blocker(s): {', '.join(exhaustion_info.exhausted_blocker_ids)}")
@@ -7463,6 +7541,9 @@ def _coordinate_pr_review(
                 pr_number,
                 head_sha,
             )
+            if managed is not None and published_status != managed_verdict:
+                published_status = None
+                saved_review_revalidation = True
             unfinished_closure_outcomes: tuple[Any, ...] = ()
             if lookup_error:
                 actions.append(f"Could not check prior adversarial validation for PR #{pr_number}: {lookup_error}; validation not started")
@@ -7480,7 +7561,7 @@ def _coordinate_pr_review(
                 return actions
             retained_reuse: Optional[ClosureEvidenceRecord | OrdinaryCorrectionEvidence] = None
             if resumption is not None:
-                if resumption.ordinary_pass_retained and published_status != "PASS":
+                if resumption.ordinary_pass_retained and published_status != "PASS" and (managed is None or managed_verdict == "PASS"):
                     retained_reuse = resumption.retained_record
                     saved_review_revalidation = True
                     actions.append(f"Resuming PR #{pr_number} at commit {head_sha[:8]} from the retained ordinary result of attempt {retained_reuse.attempt_sequence if retained_reuse else '?'}: its closure was accepted; outstanding publication and thread effects complete without another reviewer")
@@ -8285,6 +8366,8 @@ def _coordinate_pr_review(
                         actions.append(f"Withholding final PASS publication for PR #{pr_number}: {reason}")
                         return actions
 
+                    if not record_managed_review(val_result):
+                        return actions
                     publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
                     if publication.policy_refusal is True:
                         # Nothing was transmitted (not a transport failure and not an
@@ -8309,6 +8392,8 @@ def _coordinate_pr_review(
                             return actions
                         effective_application = replacement
                         val_result = replacement.result
+                        if not record_managed_review(val_result):
+                            return actions
                         publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
                         if publication.policy_refusal is True:
                             actions.append(f"Approval for PR #{pr_number} was refused again before transmission: {publication.reason}; the outstanding work is retained for the next processing run")
@@ -8921,6 +9006,14 @@ def _coordinate_pr_review(
             merge_disposition = MergeRouteDisposition()
 
             def merge_current_head() -> bool:
+                if managed is not None:
+                    try:
+                        proof_id = verifier.ordinary_verification_id(managed, pr_number, scope.head_sha, scope.base_sha)
+                        if not proof_id or verifier.current_pass(proof_id) is None:
+                            raise ValueError("No current per-REQ product verification for the adopted specification and exact head/base")
+                    except Exception as exc:
+                        _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, str(exc))
+                        return False
                 # Resolve H/B/M/P again inside the lowest merge mutation
                 # closure. This prevents any automatic origin from using a
                 # stale pre-validation snapshot or bypassing pending strong
@@ -11362,7 +11455,7 @@ def _checkpoint_cloud_review_repair(repo_name: str, pr_data: Dict[str, Any], git
 
     def send(logical_identity: str, bounded_target: ExistingPrRepairTarget) -> bool:
         details = render_prompt("pr.no_commit_checkpoint")
-        message = build_existing_pr_repair_prompt(bounded_target, details)
+        message = build_existing_pr_repair_prompt(bounded_target, details, github_client=github_client)
         try:
             with _pr_automation_client_scope(github_client):
                 accepted = _send_followup_with_quota_admission(
@@ -11529,9 +11622,12 @@ def _delegate_cloud_review_thread_repair(
                 return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: external feedback scope is unavailable"], route_disposition="LOCAL_REQUIRED")
             if bounded_scope:
                 feedback = f"{bounded_scope}\n\n{feedback}"
-            contract = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""))
+            from .managed_implementation_contract import ManagedImplementationContracts
+
+            managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
+            contract = managed.render() if managed is not None else get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
             details = render_prompt("pr.local_review_correction", actionable_feedback=feedback, linked_issue_contract=contract)
-            prompt = build_existing_pr_repair_prompt(target, details)
+            prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
             request = LocalReviewRepairRequest(
                 repository=repo_name,
                 pr_number=pr_number,
@@ -11540,6 +11636,7 @@ def _delegate_cloud_review_thread_repair(
                 head_sha=evidence.head_sha,
                 feedback_identities=tuple(identity for _thread_id, _body, identity in feedback_entries),
                 prompt=prompt,
+                adopted_specification_id=managed.adoption.adoption_id if managed else "",
             )
             try:
                 allowance_authority, allowance_reason = admit_local_repair_allowance(request)
@@ -11838,11 +11935,11 @@ def _deliver_cloud_review_thread_feedback(
             rendered_bundle += "\n\n" + external_feedback
         ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered_bundle)
         details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=rendered_bundle)
-        prompt = build_existing_pr_repair_prompt(target, details, bundle=bundle_to_bind)
+        prompt = build_existing_pr_repair_prompt(target, details, bundle=bundle_to_bind, github_client=github_client)
     else:
         feedback = "\n\n".join(f"Thread `{thread.id}`:\n{comment.body}" for thread, comment, _identity in pending)
         details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=feedback)
-        prompt = build_existing_pr_repair_prompt(target, details)
+        prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
     if provider == "codex-cloud":
         # An admission failure before entering the native sender must not consume
         # a one-use receipt left by an earlier invocation of the same request.
@@ -12198,13 +12295,14 @@ def _apply_review_adjudication_effects(repo_name: str, pr_number: int, pr_data: 
                     return "delivery_unknown"
 
                 if target is not None and origin is not None:
-                    status = deliver_scoped_followup(
-                        _cloud_review_repair_state_path(repo_name),
-                        target,
-                        upheld,
-                        current_source,
-                        send_scoped,
-                    )
+                    with _pr_automation_client_scope(github_client):
+                        status = deliver_scoped_followup(
+                            _cloud_review_repair_state_path(repo_name),
+                            target,
+                            upheld,
+                            current_source,
+                            send_scoped,
+                        )
             except Exception as exc:
                 logger.warning(f"Scoped adjudicated correction remains fenced for PR #{pr_number}: {exc}")
                 status = "delivery_unknown"
@@ -12240,7 +12338,7 @@ def _apply_review_adjudication_effects(repo_name: str, pr_number: int, pr_data: 
                         status = "pending"
                     else:
                         details = Template(get_prompt_template("codex_cloud.adjudication_upheld_repair_details")).safe_substitute(rationale=upheld.rationale, raw_finding=upheld.raw_finding)
-                        prompt = build_existing_pr_repair_prompt(target, details)
+                        prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
                         attribution_error = _revalidate_cloud_origin(repo_name, pr_number, resolution.origin, github_client=github_client)
                         if attribution_error:
                             actions.append(f"Adjudicated repair for PR #{pr_number} was not delivered: {attribution_error}")
@@ -12482,7 +12580,7 @@ def _delegate_cloud_merge_conflict_repair_locked(
             return CloudConflictDelegationResult(reason=f"a durable repair delivery receipt could not be reserved: {exc}")
 
     details = Template(get_prompt_template("pr.cloud_merge_conflict_repair_details")).safe_substitute(base_branch=target.base_branch)
-    message = build_existing_pr_repair_prompt(target, details)
+    message = build_existing_pr_repair_prompt(target, details, github_client=github_client)
     failure_reason: Optional[str] = None
     try:
         final_origin = _resolve_cloud_task_origin(repo_name, pr_data, github_client)
@@ -12663,7 +12761,7 @@ def _send_codex_cloud_error_feedback(
             actions.append(f"Deferred Codex Cloud continuation for PR #{pr_number}: graceful shutdown is draining")
             return CodexCloudFeedbackResult(retryable=True, actions=tuple(actions), deferred=True)
         expected_head = str(pr_data.get("head", {}).get("sha") or "")
-        with current_ci_failure_authority(github_client, repo_name, pr_number, expected_head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())) as authority:
+        with _pr_automation_client_scope(github_client), current_ci_failure_authority(github_client, repo_name, pr_number, expected_head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())) as authority:
             if not authority.allowed:
                 actions.append(f"Deferred Codex Cloud continuation for PR #{pr_number}: {authority.reason}")
                 return CodexCloudFeedbackResult(retryable=True, actions=tuple(actions), deferred=True)
@@ -12676,7 +12774,7 @@ def _send_codex_cloud_error_feedback(
             # current immutable observation supplies request identity and evidence.
             feedback = build_ci_repair_feedback(authority)
             details = render_prompt("codex_cloud.ci_review_repair_details", include_header=target is None, current_ci_evidence=feedback.evidence_json)
-            prompt = build_existing_pr_repair_prompt(target, details) if target else details
+            prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client) if target else details
             kwargs: dict[str, Any] = {"prompt": prompt, "logical_identities": (feedback.logical_identity,)}
             if callable(getattr(type(client), "send_existing_pr_followup", None)):
                 kwargs["new_effect_authorizer"] = lambda: _pr_automation_decision(github_client, repo_name, pr_number).allowed
@@ -13249,7 +13347,7 @@ def _deliver_adversarial_cloud_feedback(
             head_sha=head_sha,
             validation_report=delivery_report,
         )
-        prompt = build_existing_pr_repair_prompt(target, details, bundle=repair_bundle)
+        prompt = build_existing_pr_repair_prompt(target, details, bundle=repair_bundle, github_client=github_client)
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
         return [f"Could not check prior {provider} actionable feedback for PR #{pr_number}: {exc}"]
 
@@ -14240,7 +14338,7 @@ def _apply_github_actions_fix(
         logger.info(f"Extracted important errors from GitHub Actions logs for PR #{pr_number}")
 
         # Extract linked issues context
-        linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""))
+        linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
 
         # Create prompt for GitHub Actions error fix (no commit/push by LLM)
         fix_prompt = render_prompt(
@@ -14361,7 +14459,7 @@ def _apply_local_test_fix(
                 history_text = "\n\n".join(history_parts)
 
             # Extract linked issues context
-            linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""))
+            linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
 
             # Create prompt for local test error fix
             fix_prompt = render_prompt(

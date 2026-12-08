@@ -129,7 +129,7 @@ def build_review_prompt(review_input: ReviewExecutionInput, *, embedded_closure:
         pr_number=review_input.pr_number,
         open_epoch=review_input.open_epoch,
         attempt_sequence=review_input.attempt_sequence,
-        requirements_text=review_input.contract.requirements_text,
+        requirements_text=review_input.contract.adopted_context or review_input.contract.requirements_text,
         audited_head_sha=review_input.audited_head_sha or review_input.head_sha,
         finding_set_revision=review_input.finding_set_revision,
         findings=findings,

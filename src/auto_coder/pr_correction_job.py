@@ -98,6 +98,10 @@ def offer_pr_correction_job(
     """Atomically transfer a definitely-unentered correction to the runner."""
     if request.head_repository != request.repository:
         return None
+    captured = asdict(request)
+    if not request.adopted_specification_id:
+        captured.pop("adopted_specification_id")
+    payload = json.dumps(captured, sort_keys=True, separators=(",", ":"))
     store = store or LocalJobStore()
     repair_store = repair_store or LocalReviewRepairStore(local_review_repair_db_path(request.repository))
     allowance_ledger = allowance_ledger or RepairAllowanceLedger()
@@ -125,15 +129,13 @@ def offer_pr_correction_job(
         # A prior controller may have acquired the review owner but lost the
         # cross-store race to another unsettled PR edit. Re-enter the atomic
         # transfer instead of permanently stranding that valid retained claim.
-        payload = json.dumps(asdict(request), sort_keys=True, separators=(",", ":"))
-        offer = LocalJobOffer(LocalJobKind.PR_REVIEW_CORRECTION, request.repository, request.pr_number, request.attempt_id, backend_name, payload)
+        offer = LocalJobOffer(LocalJobKind.PR_REVIEW_CORRECTION, request.repository, request.pr_number, request.attempt_id, backend_name, payload, adopted_specification_id=request.adopted_specification_id)
         return store.offer_pr_correction(offer, request, repair_store, allowance_ledger)
     claim = repair_store.admit(request)
     if not claim.admitted:
         retained = repair_store.get(request, claim.attempt_id)
         return store.get(retained.local_job_id) if retained is not None and retained.local_job_id else None
-    payload = json.dumps(asdict(request), sort_keys=True, separators=(",", ":"))
-    offer = LocalJobOffer(LocalJobKind.PR_REVIEW_CORRECTION, request.repository, request.pr_number, request.attempt_id, backend_name, payload)
+    offer = LocalJobOffer(LocalJobKind.PR_REVIEW_CORRECTION, request.repository, request.pr_number, request.attempt_id, backend_name, payload, adopted_specification_id=request.adopted_specification_id)
     return store.offer_pr_correction(offer, request, repair_store, allowance_ledger)
 
 
@@ -165,8 +167,15 @@ class PRCorrectionJobAdapter:
         return authorized
 
     def _authority_is_current(self, job: LocalJobRecord, *, admitted_recovery: bool = False) -> bool:
+        from .managed_implementation_contract import ManagedImplementationContracts
+
         request = self._request(job)
         if job.kind is not LocalJobKind.PR_REVIEW_CORRECTION or request.attempt_id != job.upstream_attempt:
+            return False
+        if job.adopted_specification_id != request.adopted_specification_id:
+            return False
+        managed = ManagedImplementationContracts(self.github_client).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
+        if managed is not None and managed.render() not in request.prompt:
             return False
         from .pr_automation_guard import assess_pr_automation
 
@@ -250,8 +259,10 @@ class PRCorrectionJobAdapter:
         return LocalJobExecutionResult(result, json.dumps(asdict(outcome), sort_keys=True), outcome.reason)
 
     def _publication_allowed(self, request: LocalReviewRepairRequest) -> bool:
+        from .managed_implementation_contract import ManagedImplementationContracts
         from .pr_automation_guard import assess_pr_automation
 
+        ManagedImplementationContracts(self.github_client).resolve_repair(request.repository, request.pr_number, request.adopted_specification_id)
         return assess_pr_automation(self.github_client, request.repository, request.pr_number).allowed
 
     def invoke(self, job: LocalJobRecord) -> LocalJobExecutionResult:

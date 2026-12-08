@@ -480,6 +480,13 @@ class WorkflowPrBindingRepository:
             )
         )
 
+    def pending_implementation_bindings(self) -> tuple[WorkflowPrBinding, ...]:
+        """Return prepublication roles which may already have a native PR after a crash."""
+        raw = self._read()["bindings"]
+        if not isinstance(raw, dict):
+            raise ValueError("invalid workflow PR bindings")
+        return tuple(b for row in raw.values() if (b := self._binding(row)).state == "reserved" and b.purpose == WorkflowPrPurpose.IMPLEMENTATION.value)
+
     def get_active(
         self,
         issue_number: int,

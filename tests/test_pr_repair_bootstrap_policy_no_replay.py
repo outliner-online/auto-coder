@@ -37,15 +37,18 @@ from auto_coder.issue_processor import (
     _process_issue_codex_cloud_mode,
 )
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
+from auto_coder.managed_implementation_contract import ManagedContractUnavailable
 from auto_coder.pr_processor import (
     _delegate_cloud_merge_conflict_repair_result,
     _delegate_cloud_review_thread_repair,
+    _pr_automation_client_scope,
     _send_adversarial_validation_feedback_to_cloud_task,
     _send_codex_cloud_error_feedback,
 )
 from auto_coder.pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
 from auto_coder.prompt_loader import render_prompt
 from auto_coder.util.gh_cache import PullRequestRepairMetadata, ReviewThread, ReviewThreadComment
+from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.pr_automation_fakes import install_pr_history
 
 SHORT_OBJECTIVE_MARKER = "ISSUE AUTHORING AND REVIEW-RESPONSE POLICY:"
@@ -88,13 +91,33 @@ def cloud_home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _feedback_github_client(head="head-1") -> MagicMock:
+def _feedback_github_client(head="head-1", *, native_pr=None) -> MagicMock:
     """Supply authoritative identity and a complete empty receipt conversation."""
     client = MagicMock()
     client.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=20)
     client.get_pr_comments_strict.return_value = []
     install_pr_history(client, head)
+    if native_pr is not None:
+        client.get_pull_request_metadata_strict.return_value = {
+            **native_pr,
+            "state": "open",
+            "base": {**native_pr["base"], "repo": {"full_name": "owner/repo"}},
+            "head": {**native_pr["head"], "repo": {"full_name": "owner/repo"}},
+        }
     return client
+
+
+def test_pending_native_publication_stays_blocked_at_the_scoped_repair_send(cloud_home):
+    repository = "owner/repo"
+    pr = {"number": 5010, "head": {"ref": "reserved", "sha": "abc"}, "base": {"ref": "main"}}
+    github = _feedback_github_client(native_pr=pr)
+    WorkflowPrBindingRepository(repository).reserve(
+        target_branch="main", head_repository=repository, head_ref="reserved", purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(1865,), publication_attempt="pending", implementation_repository=repository, specification_repository="owner/spec", specification_branch="planning"
+    )
+    target = ExistingPrRepairTarget(repository, 5010, "reserved", "main", "abc")
+    with _pr_automation_client_scope(github), pytest.raises(ManagedContractUnavailable, match="pending publication"):
+        build_existing_pr_repair_prompt(target, "Repair the current pull request.")
+    github.get_pull_request_metadata_strict.assert_called_once_with(repository, 5010)
 
 
 def _minimal_prompts_yaml(directory, *, short_sentinel: str, boundary_sentinel: str, parent_sentinel: str):
@@ -342,7 +365,7 @@ def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_po
         "head": {"ref": "codex/issue-1865", "sha": "head-1"},
         "base": {"ref": "main"},
     }
-    github_client = _feedback_github_client()
+    github_client = _feedback_github_client(native_pr=pr_data)
     github_client.get_pr_comments.return_value = []
     github_client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(
         head_ref="codex/issue-1865",
@@ -395,7 +418,7 @@ def test_codex_cloud_initial_dispatch_then_every_repair_origin_omits_replayed_po
 
     # --- Adversarial-validation corrective feedback -----------------------------
     finding = "### Auto-Coder adversarial finding\n\nConcrete counterexample about empty input"
-    review_client = _feedback_github_client()
+    review_client = _feedback_github_client(native_pr=pr_data)
     review_client.get_pr_comments.return_value = []
     review_client.get_pr_review_threads_strict.return_value = [ReviewThread(id="PRRT_adv", comments=[ReviewThreadComment(database_id=2, body=finding)])]
     with (
@@ -602,7 +625,7 @@ def test_restart_with_new_effective_policy_config_does_not_refresh_existing_sess
             "base": {"ref": "main"},
         }
         thread = ReviewThread(id="PRRT_restart", comments=[ReviewThreadComment(database_id=1, body="Newer repair detail", author_login="reviewer")])
-        github_client = _feedback_github_client()
+        github_client = _feedback_github_client(native_pr=pr_data)
         github_client.get_pr_comments.return_value = []
         github_client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata(
             head_ref="codex/issue-1910",

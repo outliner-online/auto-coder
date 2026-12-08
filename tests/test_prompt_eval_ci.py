@@ -713,6 +713,7 @@ def test_registered_corpora_count_every_executable_case(prompt_eval_runner: Modu
         "test-oracle-gap-completion": 4,
         "incremental-pr-rereview": 4,
         "specification-candidate": 3,
+        "specification-product-verification": 3,
     }
 
 

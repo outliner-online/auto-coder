@@ -140,6 +140,25 @@
       "cases": [
         "prompt-evals/targets/specification-candidate/cases/*.yaml"
       ]
+    },
+    {
+      "id": "specification-product-verification",
+      "prompt_dependencies": [
+        {
+          "path": "src/auto_coder/prompts.yaml",
+          "keys": [
+            "header",
+            "specification_product_verification.no_change"
+          ]
+        },
+        {
+          "path": "prompt-evals/targets/specification-product-verification/prompt.py"
+        }
+      ],
+      "config": "prompt-evals/targets/specification-product-verification/promptfooconfig.yaml",
+      "cases": [
+        "prompt-evals/targets/specification-product-verification/cases/*.yaml"
+      ]
     }
   ]
 }

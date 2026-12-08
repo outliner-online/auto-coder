@@ -49,6 +49,7 @@ class IssueContract:
     issue_number: int
     requirements: tuple[Requirement, ...]
     objective_text: str
+    adopted_identity: str = ""
 
 
 @dataclass(frozen=True)
@@ -248,6 +249,8 @@ def contract_identity(contracts: Sequence[IssueContract], parser_version: str) -
         if not req_ids or len(req_ids) != len(set(req_ids)) or any(not req.id or not req.text for req in contract.requirements):
             raise ValueError("contracts must have complete, unique requirements")
         issues.append({"issue_id": contract.issue_id, "issue_number": contract.issue_number, "requirements": [{"id": req.id, "text": req.text} for req in contract.requirements]})
+        if contract.adopted_identity:
+            issues[-1]["adopted_identity"] = contract.adopted_identity
         objectives.append(hashlib.sha256(contract.objective_text.encode("utf-8")).hexdigest())
     canonical = json.dumps({"issues": issues, "parser_version": parser_version}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return canonical, hashlib.sha256(canonical.encode("utf-8")).hexdigest(), tuple(objectives)
@@ -255,6 +258,9 @@ def contract_identity(contracts: Sequence[IssueContract], parser_version: str) -
 
 def _serialized_context(context: ReviewContext) -> dict:
     value = asdict(context)
+    for contract in value["contracts"]:
+        if not contract.get("adopted_identity"):
+            contract.pop("adopted_identity", None)
     for group in (value["decisions"], value["pending_decisions"]):
         for record in group.values():
             if record["decision"].get("scoped_followup") is None:
@@ -512,7 +518,7 @@ class AdjudicationLedger:
             required_context_fields = {item.name for item in fields(ReviewContext)}
             if set(data) != required_context_fields:
                 raise ValueError
-            contracts = tuple(IssueContract(item["issue_id"], item["issue_number"], tuple(Requirement(**req) for req in item["requirements"]), item["objective_text"]) for item in data.pop("contracts"))
+            contracts = tuple(IssueContract(item["issue_id"], item["issue_number"], tuple(Requirement(**req) for req in item["requirements"]), item["objective_text"], item.get("adopted_identity", "")) for item in data.pop("contracts"))
             decisions = {key: DecisionRecord(_restore_decision(item["decision"]), SourceComment(**item["source"]), item["body_hash"]) for key, item in data.pop("decisions").items()}
             pending = {key: DecisionRecord(_restore_decision(item["decision"]), SourceComment(**item["source"]), item["body_hash"]) for key, item in data.pop("pending_decisions").items()}
             data["objective_fingerprints"] = tuple(data["objective_fingerprints"])

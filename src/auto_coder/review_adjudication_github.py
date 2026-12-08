@@ -484,17 +484,32 @@ class ReviewAdjudicationService:
         invalidate_issue_reads = getattr(self.github, "invalidate_issue_reads_for_adjudication", None)
         if callable(invalidate_issue_reads):
             invalidate_issue_reads(repository)
+        from .issue_context import IssueOracleResolution
+        from .managed_implementation_contract import ManagedImplementationContracts
+
+        managed = ManagedImplementationContracts(self.github).resolve_pr(repository, pr_number)
+        if managed is not None:
+            issue_numbers = (managed.adoption.issue_number,)
         issue_evidence = []
+        contracts: tuple[IssueContract, ...] = ()
         for number in issue_numbers:
             issue = self.github.get_issue_dispatch_snapshot_strict(repository, number)  # type: ignore[attr-defined]
             if not isinstance(issue, dict) or issue.get("number") != number or "pull_request" in issue:
                 raise ValueError(f"contributing Issue #{number} is unavailable or ambiguous")
             issue_id = issue.get("id")
+            if managed is not None:
+                if type(issue_id) is not int or issue_id <= 0:
+                    raise ValueError(f"Managed Issue #{number} lacks stable native identity")
+                identity = IssueOracleResolution(managed_contract=managed).adopted_identity
+                requirements = tuple(Requirement(row.requirement_id, row.text) for row in managed.artifact.manifest.requirements)
+                contracts = (IssueContract(issue_id, number, requirements, managed.artifact.text, identity),)
+                continue
             title, body = issue.get("title"), issue.get("body")
             if not isinstance(issue_id, int) or isinstance(issue_id, bool) or issue_id <= 0 or not isinstance(title, str) or not isinstance(body, str):
                 raise ValueError(f"contributing Issue #{number} lacks complete authoritative identity/body")
             issue_evidence.append(IssueEvidence(issue_id, number, title, body))
-        contracts = build_issue_contracts(issue_evidence)
+        if managed is None:
+            contracts = build_issue_contracts(issue_evidence)
         _, current_contract_digest, current_objectives = contract_identity(contracts, REQUIREMENT_CONTRACT_PARSER_VERSION)
         self.store.associate_issues(repository, pr_number, issue_numbers)
         self.apply_contract_binding(repository, pr_number, current_contract_digest, current_objectives)

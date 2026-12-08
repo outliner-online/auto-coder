@@ -1493,8 +1493,18 @@ class AutomationEngine:
         def dispatch(_retry: Optional[ImplementationRetryRequest]) -> CandidateProcessingResult:
             from . import issue_processor
             from .cli_helpers import create_high_score_backend_manager
+            from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
             result = CandidateProcessingResult(type="issue", number=issue_number, success=True)
+            execution_id = slots.current_execution_id(owner) or ""
+            try:
+                managed = ManagedImplementationContracts(self.github).resolve_attempt(repo_name, issue_number, execution_id, incarnation=execution_id, slots=slots)
+            except ManagedContractUnavailable as exc:
+                result.success = False
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.cloud_submission_not_started = True
+                result.actions = [f"Deferred Jules replacement: {exc}"]
+                return result
             try:
                 attempt = issue_processor.increment_attempt(repo_name, issue_number)
                 result.actions.append(f"Incremented attempt for issue #{issue_number} to {attempt}")
@@ -1505,6 +1515,7 @@ class AutomationEngine:
             if backend_manager is None:
                 logger.warning("backend_with_high_score is not configured; using the default backend for the Jules fallback")
             issue_data.update(current_snapshot)
+            contract_args: dict[str, Any] = {"managed_contract": managed, "specification_pair": managed.adoption.pair, "implementation_attempt": execution_id} if managed is not None else {}
             result.actions.extend(
                 issue_processor._take_issue_actions(
                     repo_name,
@@ -1513,6 +1524,7 @@ class AutomationEngine:
                     self.github,
                     backend_manager=backend_manager,
                     implementation_slots=slots,
+                    **contract_args,
                 )
             )
             return result
@@ -3358,6 +3370,9 @@ class AutomationEngine:
         from .issue_processor import _create_pr_for_issue
 
         def create_pr(record: Any, summary: str) -> object:
+            from .managed_implementation_handoff import current_job_contract
+
+            contract = current_job_contract(self.github, record)
             issue = self.github.get_issue(repo_name, record.target_number)
             if not isinstance(issue, dict):
                 issue = {"number": record.target_number, "title": getattr(issue, "title", "Unknown"), "body": getattr(issue, "body", "") or "", "labels": getattr(issue, "labels", []) or []}
@@ -3372,6 +3387,7 @@ class AutomationEngine:
                 None,
                 return_publication_evidence=True,
                 publication_attempt=record.job_id,
+                **({"managed_contract": contract} if contract is not None else {}),
             )
 
         def observe(result: IssuePublicationResult, origin: str, owner_restored: bool) -> None:
@@ -3382,7 +3398,7 @@ class AutomationEngine:
                 origin=origin,
                 label=f"issue job {result.job_id} publication finalization",
                 outcome=outcome,
-                facts={"job_id": result.job_id, "disposition": result.disposition, "pr_number": result.pr_number, "diagnostic": result.diagnostic, "owner_restored": owner_restored},
+                facts={"job_id": result.job_id, "disposition": result.disposition, "pr_number": result.pr_number, "diagnostic": result.diagnostic, "owner_restored": owner_restored, "verification_id": result.verification_id},
             )
 
         runtime = IssueJobRuntime(
@@ -6039,8 +6055,7 @@ class AutomationEngine:
         if not isinstance(authoritative, dict):
             raise RuntimeError(f"GitHub did not return authoritative PR metadata for PR #{number}")
         issue_numbers = extract_associated_issue_numbers(pr_data=authoritative)
-        if not issue_numbers:
-            raise ValueError("PR adjudication context requires complete explicit contributing Issue references")
+        # The adjudication service selects the bound sole member for managed PRs.
         return self.review_adjudications.refresh(repo_name, number, authoritative, issue_numbers, reviewer_ids or (), adjudicator_ids or ())
 
     def get_review_adjudication_snapshots(self, repo_name: str, pr_number: int) -> tuple[AdjudicationSnapshot, ...]:
@@ -10159,7 +10174,7 @@ class AutomationEngine:
                 github_logs = error_summary
 
             # Prepare enhanced prompt with structured context
-            linked_issues_context = get_linked_issues_context(self.github, repo_name, pr_data.get("body", ""))
+            linked_issues_context = get_linked_issues_context(self.github, repo_name, pr_data.get("body", ""), pr_data)
 
             prompt = render_prompt(
                 "pr.github_actions_fix_direct",

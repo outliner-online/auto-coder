@@ -94,10 +94,15 @@ class ContractSnapshot:
 
     issue_ids: Tuple[str, ...] = field(default_factory=tuple)
     requirements_text: str = ""
+    adopted_identity: str = ""
+    adopted_context: str = ""
 
     @property
     def identity(self) -> str:
-        return _stable_identity("contract", *sorted(self.issue_ids), self.requirements_text)
+        parts = ["contract", *sorted(self.issue_ids), self.requirements_text]
+        if self.adopted_identity:
+            parts.append(self.adopted_identity)
+        return _stable_identity(*parts)
 
 
 @dataclass(frozen=True)
@@ -392,6 +397,8 @@ class PrReviewCycleRepository:
             contract_snapshot=ContractSnapshot(
                 issue_ids=tuple(contract_raw.get("issue_ids", []) or []),
                 requirements_text=str(contract_raw.get("requirements_text", "")),
+                adopted_identity=str(contract_raw.get("adopted_identity", "")),
+                adopted_context=str(contract_raw.get("adopted_context", "")),
             ),
             policy=StrongPolicyIdentity(
                 strong_route=str(policy_raw.get("strong_route", "")),
@@ -698,7 +705,7 @@ class PrReviewCycleRepository:
                 "head_sha": provenance.head_sha,
                 "base_sha": provenance.base_sha,
                 "contract_identity": contract.identity,
-                "contract_snapshot": {"issue_ids": list(contract.issue_ids), "requirements_text": contract.requirements_text},
+                "contract_snapshot": {"issue_ids": list(contract.issue_ids), "requirements_text": contract.requirements_text, "adopted_identity": contract.adopted_identity, "adopted_context": contract.adopted_context},
                 "open_epoch": pr_state.get("open_epoch", 0),
                 "opening_token": opening_token,
                 "recorded_at": time.time(),
@@ -976,6 +983,8 @@ class PrReviewCycleRepository:
                 contract_snapshot=ContractSnapshot(
                     issue_ids=tuple(ordinary_pass["contract_snapshot"]["issue_ids"]),
                     requirements_text=str(ordinary_pass["contract_snapshot"]["requirements_text"]),
+                    adopted_identity=str(ordinary_pass["contract_snapshot"].get("adopted_identity", "")),
+                    adopted_context=str(ordinary_pass["contract_snapshot"].get("adopted_context", "")),
                 ),
                 policy=StrongPolicyIdentity(
                     strong_route=str(active_claim["policy"]["strong_route"]),
@@ -1002,7 +1011,7 @@ class PrReviewCycleRepository:
                     "base_sha": round_record.base_sha,
                     "contract_identity": round_record.contract_identity,
                     "policy_identity": round_record.policy_identity,
-                    "contract_snapshot": {"issue_ids": list(round_record.contract_snapshot.issue_ids), "requirements_text": round_record.contract_snapshot.requirements_text},
+                    "contract_snapshot": ordinary_pass["contract_snapshot"],
                     "policy": {"strong_route": round_record.policy.strong_route, "model_options": round_record.policy.model_options, "protocol_version": round_record.policy.protocol_version},
                     "claim_id": round_record.claim_id,
                     "open_epoch": round_record.open_epoch,

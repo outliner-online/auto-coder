@@ -35,6 +35,7 @@ class IssuePublicationResult:
     disposition: str
     pr_number: Optional[int] = None
     diagnostic: str = ""
+    verification_id: str = ""
 
 
 class PrCreationDefinitelyUnsent(RuntimeError):
@@ -68,7 +69,9 @@ class IssueJobFinalizer:
         *,
         specification_repository: str = "",
         specification_branch: str = "",
+        github=None,
     ) -> None:
+        self._github = github
         self._store = store
         self._slots = slots
         self._lookup_pr = lookup_pr
@@ -149,7 +152,10 @@ class IssueJobFinalizer:
             publication = self._store.get_effect(job_id, record.execution_incarnation, "publication")
             commit_receipt = self._store.get_effect(job_id, record.execution_incarnation, "commit")
             if record.diagnostic == "no_change" and publication is not None and publication.state == "skipped" and commit_receipt is not None and commit_receipt.state == "skipped":
-                return IssuePublicationResult(job_id, "no_change")
+                verification_id = self._completed_evidence(record, "product_verification")
+                if record.adopted_specification_id and not verification_id:
+                    return IssuePublicationResult(job_id, "pending", diagnostic="No-change job has no retained adopted requirement verification")
+                return IssuePublicationResult(job_id, "no_change", verification_id=verification_id)
             pr_reference = self._completed_evidence(record, "pr")
             commit = self._completed_evidence(record, "commit")
             if pr_reference.isdigit() and int(pr_reference) > 0 and record.diagnostic == f"pr:{pr_reference}" and self._completed_evidence(record, "association") == pr_reference and commit and self._completed_evidence(record, "push") == commit:
@@ -194,6 +200,13 @@ class IssueJobFinalizer:
                 "pending",
                 diagnostic="recorded specification repository pair conflicts with the durable implementation target; publication is deferred",
             )
+
+        from .managed_implementation_handoff import current_job_contract, retain_product_role
+
+        try:
+            managed_contract = current_job_contract(self._github, record)
+        except Exception as exc:
+            return IssuePublicationResult(job_id, "pending", diagnostic=f"Cannot verify this job's adopted specification: {exc}")
 
         owner = ImplementationOwner("issue", record.target_number)
         if not record.owner_incarnation or self._slots.owner_incarnation(owner) != record.owner_incarnation or self._slots.implementation_generation(owner) != record.owner_generation:
@@ -266,6 +279,28 @@ class IssueJobFinalizer:
             if status.returncode:
                 return self._pending(claim, "commit", status.stderr or "git status failed")
             if not status.stdout.strip() and head.stdout.strip() == record.source_commit:
+                if managed_contract is not None:
+                    from .specification_product_verification import product_verifier
+
+                    try:
+                        verifier = product_verifier(self._github, workspace)
+                        verification_id = self._completed_evidence(record, "product_verification")
+                        previous = verifier.current_pass(verification_id) if verification_id else None
+                        if previous is None or (previous.adoption_id, previous.issue_number, previous.target.repository, previous.target.branch, previous.target.kind, previous.target.sha) != (
+                            managed_contract.adoption.adoption_id,
+                            record.target_number,
+                            record.repository,
+                            record.implementation_target_branch,
+                            "no_change",
+                            record.source_commit,
+                        ):
+                            outcome = verifier.verify_no_change(managed_contract, expected_commit=record.source_commit)
+                            if outcome.status != "pass" or not outcome.verification_id:
+                                return self._pending(claim, "product_verification", outcome.reason or "Current product target lacks complete requirement verification")
+                            if not self._store.record_effect(claim, "product_verification", "completed", outcome.verification_id):
+                                return IssuePublicationResult(job_id, "pending", diagnostic="no-change verification checkpoint failed")
+                    except Exception as exc:
+                        return self._pending(claim, "product_verification", f"No-change verification unavailable: {exc}")
                 if not self._store.record_effect(claim, "commit", "skipped", "authenticated no-change result"):
                     return IssuePublicationResult(job_id, "pending", diagnostic="no-change commit checkpoint failed")
                 if not self._store.record_effect(claim, "publication", "skipped", "no changes"):
@@ -273,7 +308,7 @@ class IssueJobFinalizer:
                 if not self._store.settle(claim, "no_change"):
                     return IssuePublicationResult(job_id, "pending", diagnostic="could not settle no-change result")
                 self._finish_execution(record)
-                return IssuePublicationResult(job_id, "no_change")
+                return IssuePublicationResult(job_id, "no_change", verification_id=self._completed_evidence(record, "product_verification"))
             if not status.stdout.strip() and head.stdout.strip() != record.source_commit:
                 parent = self._git(workspace, "rev-parse", "HEAD^")
                 if parent.returncode or parent.stdout.strip() != record.source_commit:
@@ -472,6 +507,11 @@ class IssueJobFinalizer:
         )
         if confirmed_binding.disposition is not WorkflowBindingDisposition.CONFIRMED:
             return self._pending(claim, "pr_binding", confirmed_binding.diagnostic or f"PR #{pr_number} role could not be confirmed", "indeterminate")
+        if managed_contract is not None:
+            try:
+                retain_product_role(confirmed_binding)
+            except Exception as exc:
+                return self._pending(claim, "pr_binding", f"Retaining the product PR's managed role failed: {exc}")
         if not self._slots.record_implementation_pr_if_current(owner, pr_number, record.owner_incarnation, record.owner_generation):
             return self._pending(claim, "association", f"ownership association for PR #{pr_number} failed")
         self._store.record_effect(claim, "pr", "completed", str(pr_number))

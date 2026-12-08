@@ -17,6 +17,7 @@ from .local_ci_repair_execution import (
 )
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
+from .managed_implementation_contract import ManagedImplementationContracts
 from .muse_background_observation import bind_muse_job_observation
 from .pr_processing_evidence import begin_invocation_observation, observed_invocations
 from .pr_repair_workspace import PreparedPRRepairWorkspace, PRRepairSource, PRRepairWorkspaceProducer
@@ -92,6 +93,7 @@ class LocalCIRepairJobAdapter:
             if not authority.allowed or authority.failure_identities != retained.failed_check_identities:
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
             try:
+                ManagedImplementationContracts(github).resolve_repair(job.repository, job.target_number, job.adopted_specification_id)
                 metadata = github.get_pull_request_metadata_strict(job.repository, job.target_number)  # type: ignore[attr-defined]
                 base = metadata.get("base") or {}
                 head = metadata.get("head") or {}

@@ -1,0 +1,270 @@
+"""Resolve managed implementation contracts from the ordered adoption and immutable Git objects."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any
+
+from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+from .prompt_loader import render_prompt
+from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactResult, SpecificationArtifactSuccess, parse_specification_artifact, validate_artifact_reference
+from .specification_repository import ResolvedSpecificationPair
+from .specification_work_state import AdoptedRevision, WorkStateStore
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+
+class ManagedContractUnavailable(ValueError):
+    """Managed implementation work must wait for its complete, attributable specification."""
+
+
+_execution_adoption: ContextVar[AdoptedRevision | None] = ContextVar("implementation_execution_adoption", default=None)
+
+
+@contextmanager
+def bind_execution_adoption(adopted: AdoptedRevision | None) -> Iterator[None]:
+    """Fence nested provider admissions against the actual enclosing execution's durable decision."""
+    token = _execution_adoption.set(adopted)
+    try:
+        yield
+    finally:
+        _execution_adoption.reset(token)
+
+
+@contextmanager
+def _checked() -> Iterator[None]:
+    try:
+        yield
+    except ManagedContractUnavailable:
+        raise
+    except Exception as exc:
+        raise ManagedContractUnavailable(f"Managed implementation authority is unavailable ({type(exc).__name__}): {exc}") from exc
+
+
+@dataclass(frozen=True)
+class ManagedImplementationContract:
+    adoption: AdoptedRevision
+    artifact: SpecificationArtifactSuccess
+    binding: WorkflowPrBinding | None = None
+
+    def navigation(self) -> str:
+        """Render immutable GitHub navigation suitable for the product PR."""
+        ref = self.artifact.reference
+        repo, number = ref.specification_repository, self.adoption.pr_number
+        return f"Specification: [{repo}@{ref.commit}/{ref.path}](https://github.com/{repo}/blob/{ref.commit}/{ref.path})\nSpecification PR: [{repo}#{number}](https://github.com/{repo}/pull/{number})"
+
+    def render(self) -> str:
+        """Render the same complete, verified source and explicit obligations to every consumer."""
+        requirements = "\n".join(f"{req.requirement_id}: {req.text}" for req in self.artifact.manifest.requirements)
+        return render_prompt(
+            "issue.adopted_contract",
+            repository=self.adoption.repository,
+            issue_number=self.adoption.issue_number,
+            adoption_id=self.adoption.adoption_id,
+            navigation=self.navigation(),
+            requirements=requirements,
+            document=self.artifact.text,
+            include_header=False,
+        )
+
+
+def _reference(adopted: AdoptedRevision) -> SpecificationArtifactReference:
+    return SpecificationArtifactReference(adopted.pair.implementation.canonical_name, adopted.pair.specification.canonical_name, adopted.issue_number, adopted.commit, adopted.path)
+
+
+def _object_id(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", value):
+        raise ManagedContractUnavailable("GitHub returned an invalid immutable Git object identity")
+    return value
+
+
+def _tree_entry(api: Any, owner: str, name: str, tree_sha: str, filename: str) -> Mapping[str, Any]:
+    result = api.git.get_tree(owner, name, tree_sha)
+    entries = result.get("tree")
+    if result.get("sha") != tree_sha or result.get("truncated") is not False or not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+        raise ManagedContractUnavailable("The adopted specification Git tree is incomplete or mismatched")
+    matches = [entry for entry in entries if entry["path"] == filename]
+    if len(matches) != 1:
+        raise ManagedContractUnavailable("The adopted specification path is missing or ambiguous")
+    return matches[0]
+
+
+def read_native_implementation_artifact(github: Any, adopted: AdoptedRevision) -> SpecificationArtifactResult:
+    """Read through the S-scoped controller credential without providing an S worktree to the provider."""
+    ref = _reference(adopted)
+    authority = adopted.pair.specification
+    invalid = validate_artifact_reference(authority.canonical_name, ref)
+    if invalid:
+        return invalid
+    owner, name = authority.canonical_name.split("/")
+    api = github.api_for(authority.canonical_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+    identity = api.repos.get(owner, name)
+    if identity.get("full_name") != authority.canonical_name or authority.repository_id is not None and identity.get("id") != authority.repository_id:
+        raise ManagedContractUnavailable("The specification repository does not match its admitted identity")
+    commit = api.git.get_commit(owner, name, ref.commit)
+    if commit.get("sha") != ref.commit:
+        raise ManagedContractUnavailable("The specification commit differs from the adopted commit")
+    directory_name, filename = ref.path.split("/")
+    directory = _tree_entry(api, owner, name, _object_id(commit["tree"]["sha"]), directory_name)
+    if (directory.get("type"), directory.get("mode")) != ("tree", "040000"):
+        raise ManagedContractUnavailable("The adopted specification directory is not a Git tree")
+    entry = _tree_entry(api, owner, name, _object_id(directory["sha"]), filename)
+    if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
+        raise ManagedContractUnavailable("The adopted specification path is not a regular file")
+    sha = _object_id(entry["sha"])
+    raw = api.git.get_blob(owner, name, sha)
+    if raw.get("sha") != sha or raw.get("encoding") != "base64" or not isinstance(raw.get("content"), str):
+        raise ManagedContractUnavailable("The adopted specification blob is unavailable or mismatched")
+    contents = base64.b64decode("".join(raw["content"].splitlines()), validate=True)
+    git_object = f"blob {len(contents)}\0".encode("ascii") + contents
+    digest = hashlib.new("sha1" if len(sha) == 40 else "sha256", git_object).hexdigest()
+    if type(raw.get("size")) is not int or raw["size"] != len(contents) or digest != sha:
+        raise ManagedContractUnavailable("The adopted specification blob failed its size or Git object identity check")
+    return parse_specification_artifact(ref, contents)
+
+
+class ManagedImplementationContracts:
+    """Resolve only registered product work. A missing contract for known work is always a deferral."""
+
+    def __init__(
+        self, github: Any = None, *, work: WorkStateStore | None = None, ledger_for: Callable[[str], WorkflowPrBindingRepository] = WorkflowPrBindingRepository, artifact_reader: Callable[[AdoptedRevision], SpecificationArtifactResult] | None = None, dispatch_guard: IssueDispatchGuard | None = None
+    ) -> None:
+        self._github = github
+        self.ledger_for = ledger_for
+        self.dispatch_guard = dispatch_guard or IssueDispatchGuard()
+        with _checked():
+            self.work = work or WorkStateStore()
+        self.artifact_reader = artifact_reader or (lambda adopted: read_native_implementation_artifact(self.github, adopted))
+
+    @property
+    def github(self) -> Any:
+        if self._github is None:
+            from .util.gh_cache import GitHubClient
+
+            self._github = GitHubClient.get_instance()
+        return self._github
+
+    @_checked()
+    def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision | None:
+        """Pin a controller-owned slot before nested provider selection or a direct fallback can run."""
+        state = self.work.work(repository, issue_number)
+        if not state.generation and not self.work.retained_implementation_work(repository, issue_number):
+            return None
+        if not state.adopted or state.terminal:
+            raise ManagedContractUnavailable("The work has no active adopted specification for implementation")
+        owner = ImplementationOwner("issue", issue_number)
+        if slots.repo_name.casefold() != repository.casefold() or not execution_id or execution_id not in slots.active_execution_ids(owner) or slots.implementation_generation(owner) != generation:
+            raise ManagedContractUnavailable("The managed work does not own this exact active execution and generation")
+        self.work.pin_implementation_attempt(state.adopted, "slot-execution", execution_id, require_existing=inherited)
+        return state.adopted
+
+    @_checked()
+    def current(self, repository: str, issue_number: int, *, expected_adoption_id: str | None = None) -> ManagedImplementationContract:
+        state = self.work.work(repository, issue_number)
+        adopted = state.adopted
+        if state.terminal or adopted is None or (expected_adoption_id is not None and expected_adoption_id != adopted.adoption_id):
+            raise ManagedContractUnavailable("The work has no matching active adopted specification")
+        artifact = self.artifact_reader(adopted)
+        if not isinstance(artifact, SpecificationArtifactSuccess):
+            raise ManagedContractUnavailable(f"The complete adopted specification could not be read: {artifact.detail}")
+        if artifact.reference != _reference(adopted) or artifact.manifest.issue_number != issue_number or not artifact.manifest.explicit_contract_valid or not artifact.manifest.requirements:
+            raise ManagedContractUnavailable("The artifact does not identify the complete adopted specification")
+        fresh = self.work.work(repository, issue_number)
+        if fresh.adopted != adopted or fresh.terminal:
+            raise ManagedContractUnavailable("The adopted specification changed while reading its contract")
+        return ManagedImplementationContract(adopted, artifact)
+
+    @_checked()
+    def resolve_attempt(
+        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, require_managed: bool = False, slots: ImplementationSlotRepository | None = None
+    ) -> ManagedImplementationContract | None:
+        """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
+        admitted = _execution_adoption.get()
+        if admitted:
+            if (admitted.repository.casefold(), admitted.issue_number) != (repository.casefold(), issue_number) or expected_adoption_id not in (None, admitted.adoption_id):
+                raise ManagedContractUnavailable("The provider attempt does not match the enclosing work's admitted specification")
+            expected_adoption_id = admitted.adoption_id
+        state = self.work.work(repository, issue_number)
+        if not state.generation and not require_managed and expected_adoption_id is None and not self.work.retained_implementation_work(repository, issue_number):
+            return None
+        if not isinstance(attempt_id, str) or not attempt_id.strip() or not isinstance(incarnation, str) or not incarnation.strip():
+            raise ManagedContractUnavailable("An admitted implementation attempt and its execution incarnation are required")
+        owner = ImplementationOwner("issue", issue_number)
+        organization, name = repository.split("/", 1)
+        identity = IssueAttemptIdentity(organization, name, issue_number, attempt_id)
+
+        def authority() -> str | None:
+            if slots and slots.repo_name.casefold() == repository.casefold() and slots.current_execution_id(owner) == incarnation and incarnation in slots.active_execution_ids(owner):
+                return "entry"
+            return self.dispatch_guard.contract_admission(identity, incarnation)
+
+        if authority() is None:
+            raise ManagedContractUnavailable("No active controller ownership matches this exact implementation attempt and incarnation")
+        contract = self.current(repository, issue_number, expected_adoption_id=expected_adoption_id)
+        if expected_pair is not None and contract.adoption.pair != expected_pair:
+            raise ManagedContractUnavailable("The implementation attempt's repository pair differs from its adoption")
+        admitted_phase = authority()
+        if admitted_phase is None:
+            raise ManagedContractUnavailable("Implementation attempt ownership changed while reading its specification")
+        self.work.pin_implementation_attempt(contract.adoption, attempt_id, incarnation, require_existing=admitted_phase == "retained")
+        return contract
+
+    def resolve_repair(self, repository: str, pr_number: int, captured_id: str) -> ManagedImplementationContract | None:
+        """Check the captured adoption immediately before reusing a repair or entering its provider."""
+        current = self.resolve_pr(repository, pr_number, require_managed=bool(captured_id))
+        if current and current.adoption.adoption_id != captured_id:
+            raise ManagedContractUnavailable("The retained repair does not identify the active adopted specification")
+        return current
+
+    @_checked()
+    def resolve_pr(self, repository: str, pr_number: int, *, require_managed: bool = False) -> ManagedImplementationContract | None:
+        """Resolve a confirmed P role before any Issue-body or independent PR fallback."""
+        ledger = self.ledger_for(repository)
+        result = ledger.get_by_pr(pr_number)
+        if result.disposition is WorkflowBindingDisposition.NOT_FOUND:
+            if require_managed or self.work.retained_implementation_binding(repository, pr_number):
+                raise ManagedContractUnavailable("The recorded implementation PR role is missing")
+            pending = ledger.pending_implementation_bindings()
+            if pending:
+                pr = self.github.get_pull_request_metadata_strict(repository, pr_number)
+                if pr.get("number") != pr_number or pr["base"]["repo"]["full_name"].casefold() != repository.casefold():
+                    raise ManagedContractUnavailable("Native product PR identity is missing or ambiguous")
+                native = (pr["base"]["ref"], pr["head"]["repo"]["full_name"], pr["head"]["ref"])
+                if any((b.target_branch, b.head_repository, b.head_ref) == native for b in pending):
+                    raise ManagedContractUnavailable("The native implementation PR has a pending publication role")
+            return None
+        b = result.binding
+        if result.disposition is not WorkflowBindingDisposition.CONFIRMED or b is None or b.state != "confirmed" or b.purpose != WorkflowPrPurpose.IMPLEMENTATION.value or b.pr_number != pr_number or len(b.members) != 1 or b.repository.casefold() != repository.casefold():
+            raise ManagedContractUnavailable("A confirmed product implementation PR role is unavailable")
+        self.work.retain_implementation_binding(b)
+        contract = self.current(repository, b.members[0])
+        pair = contract.adoption.pair
+        if (b.repository, b.target_branch, b.implementation_repository, b.specification_repository, b.specification_branch) != (
+            pair.implementation.canonical_name,
+            pair.implementation.target_branch,
+            pair.implementation.canonical_name,
+            pair.specification.canonical_name,
+            pair.specification.target_branch,
+        ):
+            raise ManagedContractUnavailable("The implementation PR differs from the adopted repository pair")
+        pr = self.github.get_pull_request_metadata_strict(b.repository, pr_number)
+        base, head = pr["base"], pr["head"]
+        if (
+            pr.get("number") != pr_number
+            or (base["repo"]["full_name"], base["ref"], head["repo"]["full_name"], head["ref"]) != (b.repository, b.target_branch, b.head_repository, b.head_ref)
+            or pair.implementation.repository_id is not None
+            and base["repo"].get("id") != pair.implementation.repository_id
+        ):
+            raise ManagedContractUnavailable("The observed implementation PR repository or target does not match its confirmed role")
+        _object_id(head.get("sha"))
+        again = ledger.get_by_pr(pr_number)
+        active = self.work.work(repository, b.members[0])
+        if again.disposition is not WorkflowBindingDisposition.CONFIRMED or again.binding != b or active.adopted != contract.adoption or active.terminal:
+            raise ManagedContractUnavailable("The implementation role or its adoption changed during resolution")
+        return ManagedImplementationContract(contract.adoption, contract.artifact, b)
