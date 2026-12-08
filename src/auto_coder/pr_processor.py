@@ -1459,12 +1459,11 @@ def _resume_closure_before_admission(
         and retained.next_action == EffectiveNextAction.NONE.value
         and retained.publication == PUBLICATION_PENDING
         and retained.ordinary_correction is not None
-        # This resumption is specifically for an assessment waiting on native
-        # settlement.  Once GitHub authoritatively reports no unresolved
-        # thread, let the established retained-publication/recovery path finish
-        # (or recover) its immutable effects instead of treating a missing
-        # historical disposition as a new settlement wait.
-        and settlement_pending
+        # Strong closure records have a separate accepted-publication recovery
+        # path once native settlement is confirmed. Ordinary-only assessments
+        # must retain this carrier through publication as well: the Strong path
+        # cannot recover them, and resolution does not require a new reviewer.
+        and (settlement_pending or not retained.ordinary_correction.requires_strong_policy)
     ):
         ordinary = retained.ordinary_correction
         try:
@@ -1494,7 +1493,7 @@ def _resume_closure_before_admission(
             RetainedClosureResumption(
                 ordinary_pass_retained=True,
                 retained_record=ordinary,
-                reason="semantic validation completed; required review-thread settlement is pending",
+                reason="semantic validation completed; required review-thread settlement or publication is pending",
             ),
             False,
         )
