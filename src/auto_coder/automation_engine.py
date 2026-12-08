@@ -1522,7 +1522,7 @@ class AutomationEngine:
             if backend_manager is None:
                 logger.warning("backend_with_high_score is not configured; using the default backend for the Jules fallback")
             issue_data.update(current_snapshot)
-            contract_args: dict[str, Any] = {"managed_contract": managed, "specification_pair": managed.adoption.pair, "implementation_attempt": execution_id} if managed is not None else {}
+            contract_args: dict[str, Any] = {"managed_contract": managed, "specification_pair": managed.adoption.pair, "implementation_attempt": execution_id, "implementation_incarnation": execution_id} if managed is not None else {}
             result.actions.extend(
                 issue_processor._take_issue_actions(
                     repo_name,
@@ -1803,6 +1803,14 @@ class AutomationEngine:
             decomposition = self._get_decomposition_validator(repo_name)
             if decomposition_decision.verdict != "READY" or decomposition.identity(parent, children) != decomposition_decision.identity:
                 return record(False, "decomposition validation identity is stale or is not READY")
+            from .managed_work_settlement import ManagedWorkSettlementService
+
+            settlements = ManagedWorkSettlementService(self.github)
+            family = [settlements.read(repo_name, int(child["number"])) for child in children]
+            if any(child.managed for child in family):
+                for child_result in family:
+                    if not child_result.verified_product_delivery or not child_result.cleanup_settled:
+                        return record(False, f"Child #{child_result.issue_number} awaits verified product delivery and specification cleanup")
             individual = self._get_specification_validator(repo_name)
             for child in children:
                 number = child.get("number")
@@ -3924,17 +3932,24 @@ class AutomationEngine:
                 logger.warning("Registered specification merge for {}#{} remains pending: {}", observation.repository, observation.pr_number, exc)
 
     async def _reconcile_terminal_specification_cleanup(self, repo_name: str) -> None:
-        """Resume independent planning-repository cleanup even after the product Issue closed."""
+        """Resume terminal effects even when the product Issue is already closed."""
+        from .managed_no_change import recover_managed_no_change
+        from .managed_work_settlement import ManagedWorkSettlementService
         from .specification_cleanup import SpecificationCleanupService
         from .specification_work_state import WorkStateStore
         from .workflow_pr_binding import WorkflowPrPurpose
 
+        try:
+            await asyncio.to_thread(recover_managed_no_change, self.github, repo_name)
+        except Exception as exc:
+            logger.warning("Could not recover managed no-change verification for {}: {}", repo_name, exc)
         try:
             work = await asyncio.to_thread(WorkStateStore)
             terminal = await asyncio.to_thread(work.terminal_work, repo_name)
             if not terminal:
                 return
             service = await asyncio.to_thread(SpecificationCleanupService, self.github)
+            coordinator = ManagedWorkSettlementService(self.github, cleanup=service)
             observations = {item.binding_id: item for item in self.current_planning_pr_observations(repo_name, WorkflowPrPurpose.CANCELLATION_CLEANUP.value)}
         except Exception as exc:
             logger.warning("Could not enumerate terminal specification cleanup for {}: {}", repo_name, exc)
@@ -3943,11 +3958,12 @@ class AutomationEngine:
             try:
                 progress = await asyncio.to_thread(service.store.by_work, repo_name, item.issue_number)
                 observation = observations.get(progress.binding_id) if progress else None
-                result = await asyncio.to_thread(service.advance, repo_name, item.issue_number, observation)
-                if observation and result.settled and result.record and result.record.binding_id == observation.binding_id:
+                result = await asyncio.to_thread(coordinator.advance, repo_name, item.issue_number, observation)
+                cleanup = result.cleanup
+                if observation and cleanup and cleanup.settled and cleanup.record and cleanup.record.binding_id == observation.binding_id:
                     self.acknowledge_planning_pr_observation(observation)
-                elif not result.settled:
-                    logger.info("Specification cleanup for {}#{} remains {}: {}", repo_name, item.issue_number, result.status, result.reason)
+                if not result.workflow_settled:
+                    logger.info("Managed terminal effects for {}#{} remain pending: {}", repo_name, item.issue_number, result.reason or (cleanup.reason if cleanup else "awaiting a terminal decision"))
             except Exception as exc:
                 logger.warning("Specification cleanup for {}#{} remains pending: {}", repo_name, item.issue_number, exc)
 
@@ -4253,7 +4269,13 @@ class AutomationEngine:
         return stable
 
     def _route_standalone_issue(self, repo_name: str, issue: Dict[str, Any]) -> None:
+        from .specification_work_state import WorkStateStore
+
         number = int(issue["number"])
+        if WorkStateStore().work(repo_name, number).terminal:
+            self.issue_stage_routing.remove(repo_name, REVIEW_STAGE, number)
+            self.issue_stage_routing.remove(repo_name, IMPLEMENTATION_STAGE, number)
+            return
         contract = self._routing_contract(repo_name, issue, "standalone")
         requirements: list[ReviewRequirement] = []
         issue_is_open = self._is_authoritatively_open_issue(issue)
@@ -4272,7 +4294,10 @@ class AutomationEngine:
         self.issue_stage_routing.reconcile(implementation_classification(repo_name, number, implementation_key, priority, admitted, requirements))
 
     def _route_issue_family(self, repo_name: str, parent: Dict[str, Any], children: List[Dict[str, Any]]) -> None:
+        from .specification_work_state import WorkStateStore
+
         parent_number = int(parent["number"])
+        terminal = {item.issue_number for item in WorkStateStore().terminal_work(repo_name)}
         parent_contract = self._routing_contract(repo_name, parent, "parent")
         child_contracts = [self._routing_contract(repo_name, child, "child") for child in children]
         requirements: list[ReviewRequirement] = []
@@ -4294,7 +4319,7 @@ class AutomationEngine:
         if self._is_issue_specification_validation_enabled(repo_name):
             individual_validator = self._get_specification_validator(repo_name)
             for child in children:
-                if not self._is_authoritatively_open_issue(child):
+                if int(child["number"]) in terminal or not self._is_authoritatively_open_issue(child):
                     continue
                 number = int(child["number"])
                 relationship = self._child_review_context(parent, children, number)
@@ -4320,7 +4345,7 @@ class AutomationEngine:
         for child, contract in zip(children, child_contracts):
             number = int(child["number"])
             # A child's own readiness label is intentionally not consulted.
-            child_admitted = admitted and self._is_open_issue(child)
+            child_admitted = admitted and number not in terminal and self._is_open_issue(child)
             child_priority = self._issue_refill_priority(child)
             implementation_key = implementation_generation(contract, family_keys)
             self.issue_stage_routing.reconcile(
@@ -9124,6 +9149,10 @@ class AutomationEngine:
 
         result = product_merge_policy(self.github).reconcile(repo_name, pr_number)
         if result.permitted_to_finalize:
+            if result.decision is not None:
+                from .managed_work_settlement import reconcile_managed_delivery
+
+                reconcile_managed_delivery(self.github, result.decision)
             return True
         _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
         logger.info("Product merge reconciliation for {}#{} remains {}: {}", repo_name, pr_number, result.status, result.reason)

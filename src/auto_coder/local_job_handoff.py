@@ -892,6 +892,35 @@ class LocalJobStore:
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise LocalJobStoreUnavailable("Local-job storage could not be enumerated") from exc
 
+    def settled_no_change_handoffs(self, repository: str) -> tuple[LocalJobRecord, ...]:
+        """Find pre-handoff managed no-change results, including reclaimed workspaces."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT j.* FROM local_jobs j
+                WHERE j.repository=? AND j.kind='issue_implementation' AND j.state='settled'
+                AND j.invocation_outcome='completed' AND j.diagnostic='no_change' AND j.adopted_specification_id<>''
+                AND EXISTS (SELECT 1 FROM local_job_effects e WHERE e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation AND e.name='product_verification' AND e.state='completed')
+                AND NOT EXISTS (SELECT 1 FROM local_job_effects e WHERE e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation AND e.name='no_change_order' AND e.state='completed')
+                ORDER BY j.created_at""",
+                (repository,),
+            ).fetchall()
+            return tuple(self._record(row) for row in rows)
+
+    def acknowledge_settled_no_change(self, record: LocalJobRecord, identity: str) -> bool:
+        """Checkpoint reconciliation of an already settled, exact historical job."""
+        with self._connect() as db:
+            result = db.execute(
+                """INSERT INTO local_job_effects
+                SELECT job_id,execution_incarnation,'no_change_order','completed',?,? FROM local_jobs
+                WHERE job_id=? AND execution_incarnation=? AND state='settled' AND diagnostic='no_change'
+                AND adopted_specification_id<>'' AND invocation_outcome='completed'
+                ON CONFLICT(job_id,execution_incarnation,name) DO UPDATE SET state=excluded.state,evidence=excluded.evidence
+                WHERE local_job_effects.evidence=excluded.evidence""",
+                (identity, time.time(), record.job_id, record.execution_incarnation),
+            )
+            db.commit()
+            return result.rowcount == 1
+
     def retained_execution_ids(self, repository: str) -> frozenset[str]:
         """Read durable execution responsibility strictly for slot reclamation."""
         with self._connect() as connection:

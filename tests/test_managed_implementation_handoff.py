@@ -1,13 +1,11 @@
 """Pass a real adopted Git artifact through implementation admission, durable handoff and publication."""
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
-from auto_coder.issue_job_finalizer import IssueJobFinalizer
 from auto_coder.issue_processor import _create_pr_for_issue
 from auto_coder.llm_backend_config import LLMBackendConfiguration
 from auto_coder.local_job_handoff import LocalJobStore
@@ -87,40 +85,28 @@ async def test_actual_product_pr_body_contains_both_immutable_links(tmp_path, mo
 
 
 def test_managed_no_change_requires_passing_verification_before_local_settlement(tmp_path, monkeypatch):
-    from tests.test_issue_job_finalizer import _completed_job
+    from tests.test_managed_no_change import Scenario
 
-    _, _, store, slots, checkpoint = _completed_job(tmp_path, 47, change=False)
-    retained = SimpleNamespace(adoption=SimpleNamespace(adoption_id="current-adoption"))
-    source_sha = store.get(checkpoint.job_id).source_commit
-    proof = SimpleNamespace(adoption_id="current-adoption", issue_number=47, target=SimpleNamespace(kind="no_change", repository="owner/repo", branch="main", sha=source_sha))
-    monkeypatch.setattr("auto_coder.managed_implementation_handoff.current_job_contract", lambda *_: retained)
-    verdict = SimpleNamespace(status="pending", reason="Missing requirement evidence", verification_id="")
-    verified_targets = []
+    env = Scenario(tmp_path, monkeypatch)
+    env.accept_job(monkeypatch)
+    job = env.job
+    env.responses = [{"requirements": []}]
+    failed = env.finalizer().finalize(job.job_id)
+    assert failed.disposition == "pending" and failed.diagnostic
+    assert env.jobs.get_effect(job.job_id, job.execution_incarnation, "commit") is None
+    assert env.work.work(PRODUCT, 17).terminal is None
 
-    def verify(contract, *, expected_commit):
-        assert contract is retained
-        verified_targets.append(expected_commit)
-        return verdict
-
-    monkeypatch.setattr("auto_coder.specification_product_verification.product_verifier", lambda *_: SimpleNamespace(verify_no_change=verify, current_pass={"complete-adopted-coverage": proof}.get))
-
-    def forbidden(*_):
-        pytest.fail("A no-change result must never create a product PR")
-
-    finalizer = IssueJobFinalizer(store, slots, forbidden, forbidden)
-    first = finalizer.finalize(checkpoint.job_id)
-    assert first.disposition == "pending" and "Missing requirement" in first.diagnostic
-    assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "publication") is None
-    verdict.status, verdict.verification_id = "pass", "complete-adopted-coverage"
-    record_effect = store.record_effect
-    with monkeypatch.context() as interruption:
-        interruption.setattr(store, "record_effect", lambda claim, name, *args: False if name == "commit" else record_effect(claim, name, *args))
-        assert finalizer.finalize(checkpoint.job_id).disposition == "pending"
-        assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "product_verification").evidence == verdict.verification_id
-    last = finalizer.finalize(checkpoint.job_id)
-    assert (last.disposition, last.verification_id) == ("no_change", "complete-adopted-coverage")
-    assert finalizer.finalize(checkpoint.job_id) == last
-    assert verified_targets == [store.get(checkpoint.job_id).source_commit] * 2
+    env.responses = [env.evidence()]
+    original = LocalJobStore.record_effect
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalJobStore, "record_effect", lambda store, claim, name, *args: False if name == "commit" else original(store, claim, name, *args))
+        assert env.finalizer().finalize(job.job_id).disposition == "pending"
+    delivered = env.work.work(PRODUCT, 17).terminal
+    receipt = env.jobs.get_effect(job.job_id, job.execution_incarnation, "product_verification")
+    assert delivered.target.verification_id == receipt.evidence and delivered.result_sha == env.target
+    replay = env.finalizer().finalize(job.job_id)
+    assert (replay.disposition, replay.verification_id) == ("no_change", receipt.evidence)
+    assert env.finalizer().finalize(job.job_id) == replay and env.responses == []
 
 
 @pytest.mark.asyncio

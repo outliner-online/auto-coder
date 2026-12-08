@@ -192,6 +192,34 @@ def _record_dispatch_stage(
         logger.debug(f"Diagnostic trace recording failed for issue#{issue_number} stage {stage_id}; continuing", exc_info=True)
 
 
+class _ManagedIssueArguments(TypedDict, total=False):
+    managed_contract: "ManagedImplementationContract"
+    implementation_incarnation: str
+
+
+def _managed_no_change_action(github: GitHubClient, contract: "ManagedImplementationContract", attempt: Optional[str], incarnation: str, *, source: str = "") -> Optional[str]:
+    from .managed_no_change import managed_no_change, no_change_identity
+    from .specification_repository import specification_pair_identity
+
+    adopted = contract.adoption
+    try:
+        if not attempt or not incarnation:
+            raise ValueError("The managed implementation occurrence is unavailable")
+        occurrence = ("direct", attempt, incarnation)
+        service = managed_no_change(github, Path.cwd())
+        key = no_change_identity(adopted.repository, adopted.issue_number, adopted.adoption_id, occurrence)
+        if source:
+            service.begin(adopted.repository, adopted.issue_number, adopted.adoption_id, specification_pair_identity(adopted.pair), source, occurrence)
+        elif service.get(key) is None:
+            return None
+        result = service.advance(key)
+        if result.status == "delivered":
+            return f"Recorded verified no-change product delivery at {result.result_sha} ({result.verification_id})"
+        return f"No-change delivery {result.status}: {result.reason}"
+    except Exception as exc:
+        return f"Deferred managed no-change reconciliation: {exc}"
+
+
 def _take_issue_actions(
     repo_name: str,
     issue_data: Dict[str, Any],
@@ -204,6 +232,7 @@ def _take_issue_actions(
     raise_on_failure: bool = False,
     specification_pair: Optional["ResolvedSpecificationPair"] = None,
     managed_contract: Optional["ManagedImplementationContract"] = None,
+    implementation_incarnation: str = "",
 ) -> List[str]:
     """Take actions on an issue using direct LLM CLI analysis and implementation.
 
@@ -215,6 +244,10 @@ def _take_issue_actions(
     issue_number = issue_data["number"]
     implementation_branch = specification_pair.implementation.target_branch if specification_pair is not None else config.MAIN_BRANCH
 
+    if retry_authority is not None and managed_contract is not None:
+        retained = _managed_no_change_action(github_client, managed_contract, implementation_attempt, implementation_incarnation)
+        if retained is not None:
+            return [retained]
     retry_dispatch: Optional[RetryDispatchRepository] = None
     if retry_authority is not None:
         if retry_authority.status != "owned" or not retry_authority.ownership_reference:
@@ -268,6 +301,9 @@ def _take_issue_actions(
         # Ask LLM CLI to analyze the issue and take appropriate actions
         from .local_issue_start_notification import bind_synchronous_issue_start_notification
 
+        managed_arguments: _ManagedIssueArguments = {}
+        if managed_contract is not None:
+            managed_arguments = {"managed_contract": managed_contract, "implementation_incarnation": implementation_incarnation}
         notification_attempt = retry_authority.request_id if retry_authority is not None else implementation_attempt or "legacy-synchronous"
         with bind_synchronous_issue_start_notification(
             repository=repo_name,
@@ -285,7 +321,7 @@ def _take_issue_actions(
                 implementation_attempt=implementation_attempt,
                 raise_on_failure=raise_on_failure,
                 specification_pair=specification_pair,
-                **({"managed_contract": managed_contract} if managed_contract is not None else {}),
+                **managed_arguments,
             )
         actions.extend(action_results)
         if retry_dispatch is not None and retry_authority is not None:
@@ -1019,6 +1055,7 @@ def _process_issue_high_score_cloud(
         require_recorded_pair=retry_authority is not None or retained is not None,
     )
     managed_contract = None
+    implementation_incarnation = ""
     diagnostic = ""
     if admission.pair is not None:
         from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
@@ -1026,8 +1063,9 @@ def _process_issue_high_score_cloud(
         execution_id = retry_authority.ownership_reference if retry_authority else ""
         if not execution_id and implementation_slots is not None:
             execution_id = implementation_slots.current_execution_id(ImplementationOwner("issue", issue_number)) or ""
+        implementation_incarnation = execution_id or (retained.claim_incarnation if retained else "")
         try:
-            managed_contract = ManagedImplementationContracts(github_client).resolve_attempt(repo_name, issue_number, attempt_id, incarnation=execution_id or (retained.claim_incarnation if retained else ""), expected_pair=admission.pair, slots=implementation_slots)
+            managed_contract = ManagedImplementationContracts(github_client).resolve_attempt(repo_name, issue_number, attempt_id, incarnation=implementation_incarnation, expected_pair=admission.pair, slots=implementation_slots)
         except ManagedContractUnavailable as exc:
             diagnostic = f"Deferred issue #{issue_number}: {exc}"
     if admission.pair is None or diagnostic:
@@ -1069,6 +1107,7 @@ def _process_issue_high_score_cloud(
         specification_pair=admission.pair,
         managed_contract=managed_contract,
         implementation_attempt=attempt_id if managed_contract is not None else None,
+        implementation_incarnation=implementation_incarnation,
         retry_authority=retry_authority,
     )
 
@@ -1503,6 +1542,7 @@ def _apply_issue_actions_directly(
     raise_on_failure: bool = False,
     specification_pair: Optional["ResolvedSpecificationPair"] = None,
     managed_contract: Optional["ManagedImplementationContract"] = None,
+    implementation_incarnation: str = "",
 ) -> List[str]:
     """Ask LLM CLI to analyze an issue and take appropriate actions directly.
 
@@ -1521,6 +1561,9 @@ def _apply_issue_actions_directly(
         # Branch switching: Switch to PR-specified branch if available, otherwise create work branch
         target_branch: str
         if managed_contract is not None:
+            retained = _managed_no_change_action(github_client, managed_contract, implementation_attempt, implementation_incarnation)
+            if retained is not None:
+                return [retained]
             origin = cmd.run_command(["git", "remote", "get-url", "origin"])
             observed = parse_github_repo_from_url(origin.stdout.strip()) if origin.success else None
             if observed is None or observed.casefold() != managed_contract.adoption.pair.implementation.canonical_name.casefold():
@@ -1742,21 +1785,20 @@ def _apply_issue_actions_directly(
                                     commit_action = f"Failed to inspect existing changes: {diff_result.stderr}"
                             if commit_action != "No changes to commit":
                                 actions.append(commit_action)
-                            else:
+                            elif managed_contract is None:
                                 reason = f"Cannot create PR for issue #{issue_number}: no changes against {pr_base_branch}; issue remains open"
                                 actions.append(reason)
                                 _record_dispatch_stage(issue_number, "issue.pr-publication", f"issue#{issue_number} PR publication", Outcome.BLOCKED, {"reason": reason})
 
                     if managed_contract is not None and commit_action == "No changes to commit":
-                        from .specification_product_verification import product_verifier
-
+                        if "head_branch" in issue_data or pr_base_branch != managed_contract.adoption.pair.implementation.target_branch:
+                            return [*actions, "Deferred no-change delivery: the checked target is not the recorded implementation branch"]
                         target = cmd.run_command(["git", "rev-parse", "FETCH_HEAD^{commit}"])
-                        if not target.success:
-                            return [*actions, "Deferred no-change verification: product target is unavailable"]
-                        verified = product_verifier(github_client, Path.cwd()).verify_no_change(managed_contract, expected_commit=target.stdout.strip())
-                        if verified.status != "pass" or not verified.verification_id:
-                            return [*actions, f"Deferred no-change verification: {verified.reason}"]
-                        actions.append(f"Verified no-change product target {target.stdout.strip()} ({verified.verification_id})")
+                        if not target.success or not target.stdout.strip():
+                            return [*actions, "Deferred no-change delivery: product target is unavailable"]
+                        disposition = _managed_no_change_action(github_client, managed_contract, implementation_attempt, implementation_incarnation, source=target.stdout.strip())
+                        assert disposition is not None
+                        return [*actions, disposition]
 
                     get_trace_logger().log("Apply Changes", f"Commit/push result for issue #{issue_number}: {commit_action}", item_type="issue", item_number=issue_number)
                     if commit_action.startswith("Successfully"):

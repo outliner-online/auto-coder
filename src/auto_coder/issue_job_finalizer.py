@@ -114,6 +114,8 @@ class IssueJobFinalizer:
                 }
             ):
                 results.append(self.finalize(record.job_id))
+        for retained in self._store.settled_no_change_handoffs(repository):
+            results.append(self.finalize(retained.job_id))
         return tuple(results)
 
     def finalize(self, job_id: str) -> IssuePublicationResult:
@@ -128,11 +130,68 @@ class IssueJobFinalizer:
                 current = self._store.get(job_id)
                 if current is None or current.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or current.execution_incarnation != record.execution_incarnation:
                     return IssuePublicationResult(job_id, "rejected", diagnostic="job authority changed before finalization")
+                if current.adopted_specification_id:
+                    resumed = self._managed_no_change(current)
+                    if resumed is not None:
+                        return resumed
                 if current.state is not LocalJobState.SETTLED:
                     with checkout_lock(current.workspace_path):
                         return self._finalize_locked(job_id)
                 return self._finalize_locked(job_id)
+        if record is not None and record.adopted_specification_id:
+            resumed = self._managed_no_change(record)
+            if resumed is not None:
+                return resumed
         return self._finalize_locked(job_id)
+
+    def _managed_no_change(self, record: LocalJobRecord, *, authenticated: bool = False) -> IssuePublicationResult | None:
+        from .managed_no_change import managed_no_change, no_change_identity
+
+        if record.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or record.invocation_outcome is not InvocationOutcome.COMPLETED or record.state not in {LocalJobState.RESULT_RECORDED, LocalJobState.DOWNSTREAM_EFFECTS_PENDING, LocalJobState.SETTLED}:
+            return None
+        try:
+            occurrence = ("local-job", record.job_id, record.execution_incarnation)
+            key = no_change_identity(record.repository, record.target_number, record.adopted_specification_id, occurrence)
+            service = managed_no_change(self._github, Path(record.workspace_path) if record.workspace_path else None)
+            row = service.get(key)
+            historic = ""
+            if not authenticated and row is None:
+                historic = self._completed_evidence(record, "product_verification")
+                if not historic and record.state is not LocalJobState.SETTLED:
+                    return None
+                if record.state is LocalJobState.SETTLED and record.diagnostic != "no_change":
+                    return None
+                effects = [self._store.get_effect_strict(record.job_id, record.execution_incarnation, name) for name in ("commit", "publication")]
+                if record.state is LocalJobState.SETTLED and not all(effect and effect.state == "skipped" for effect in effects):
+                    raise ValueError("Historical no-change job lacks its skipped publication receipts")
+                if any(effect and effect.state not in {"pending", "skipped"} for effect in effects) or not service.verifier.historical_no_change(historic, record.repository, record.target_number, record.adopted_specification_id, record.source_commit):
+                    raise ValueError("Historical no-change job has no matching authenticated verification")
+            artifact = self._store.get_result_artifact(record.result_reference)
+            if not artifact or (artifact.job_id, artifact.execution_incarnation, artifact.outcome) != (record.job_id, record.execution_incarnation, InvocationOutcome.COMPLETED):
+                raise ValueError("The exact no-change result artifact is unavailable")
+            row = service.begin(record.repository, record.target_number, record.adopted_specification_id, record.specification_pair_identity, record.source_commit, occurrence, historical_verification=historic)
+            result = service.advance(row.id)
+            if result.status not in {"delivered", "superseded"}:
+                return IssuePublicationResult(record.job_id, "pending", diagnostic=result.reason)
+            delivered = result.status == "delivered"
+            if record.state is LocalJobState.SETTLED:
+                if record.diagnostic == "no_change" and not self._store.acknowledge_settled_no_change(record, row.id):
+                    raise ValueError("Cannot checkpoint the reconciled historical no-change disposition")
+            else:
+                claim = self._claim(record)
+                if record.state is LocalJobState.RESULT_RECORDED and not self._store.mark_downstream_pending(claim, executor_token=record.runner_owner):
+                    raise ValueError("Cannot retain the ordered no-change handoff")
+                if delivered and not self._store.record_effect(claim, "product_verification", "completed", result.verification_id):
+                    raise ValueError("No-change verification checkpoint failed")
+                for name in ("commit", "publication"):
+                    if not self._store.record_effect(claim, name, "skipped", "Authenticated no-change result"):
+                        raise ValueError(f"No-change {name} checkpoint failed")
+                if not self._store.record_effect(claim, "no_change_order", "completed", row.id) or not self._store.settle(claim, "no_change" if delivered else "superseded_no_change"):
+                    raise ValueError("Cannot settle the ordered no-change job")
+            self._finish_execution(record)
+            return IssuePublicationResult(record.job_id, "no_change" if delivered else "superseded", verification_id=result.verification_id if delivered else "", diagnostic=result.reason)
+        except Exception as exc:
+            return IssuePublicationResult(record.job_id, "pending", diagnostic=f"No-change delivery is pending: {exc}")
 
     def _finalize_locked(self, job_id: str) -> IssuePublicationResult:
         """Finalize while excluding concurrent consumers of the job workspace."""
@@ -280,27 +339,9 @@ class IssueJobFinalizer:
                 return self._pending(claim, "commit", status.stderr or "git status failed")
             if not status.stdout.strip() and head.stdout.strip() == record.source_commit:
                 if managed_contract is not None:
-                    from .specification_product_verification import product_verifier
-
-                    try:
-                        verifier = product_verifier(self._github, workspace)
-                        verification_id = self._completed_evidence(record, "product_verification")
-                        previous = verifier.current_pass(verification_id) if verification_id else None
-                        if previous is None or (previous.adoption_id, previous.issue_number, previous.target.repository, previous.target.branch, previous.target.kind, previous.target.sha) != (
-                            managed_contract.adoption.adoption_id,
-                            record.target_number,
-                            record.repository,
-                            record.implementation_target_branch,
-                            "no_change",
-                            record.source_commit,
-                        ):
-                            outcome = verifier.verify_no_change(managed_contract, expected_commit=record.source_commit)
-                            if outcome.status != "pass" or not outcome.verification_id:
-                                return self._pending(claim, "product_verification", outcome.reason or "Current product target lacks complete requirement verification")
-                            if not self._store.record_effect(claim, "product_verification", "completed", outcome.verification_id):
-                                return IssuePublicationResult(job_id, "pending", diagnostic="no-change verification checkpoint failed")
-                    except Exception as exc:
-                        return self._pending(claim, "product_verification", f"No-change verification unavailable: {exc}")
+                    result = self._managed_no_change(record, authenticated=True)
+                    assert result is not None
+                    return result
                 if not self._store.record_effect(claim, "commit", "skipped", "authenticated no-change result"):
                     return IssuePublicationResult(job_id, "pending", diagnostic="no-change commit checkpoint failed")
                 if not self._store.record_effect(claim, "publication", "skipped", "no changes"):

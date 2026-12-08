@@ -256,7 +256,7 @@ class OrdinaryIssueAdapterComposition:
                         implementation_attempt=request.identity.implementation_attempt_id,
                         raise_on_failure=True,
                         **({"specification_pair": pair} if pair is not None else {}),
-                        **({"managed_contract": managed_contract} if managed_contract is not None else {}),
+                        **({"managed_contract": managed_contract, "implementation_incarnation": active.claim_incarnation if active else ""} if managed_contract is not None else {}),
                         **({"retry_authority": request.retry_authority} if request.retry_authority is not None else {}),
                     )
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)

@@ -51,6 +51,17 @@ def submission_source_identity(snapshot: dict[str, object], submission_identity:
     return f"{submission_identity}:issue-id={issue_id}:updated-at={updated_at}"
 
 
+def submitted_native_issue_id(source_identity: str) -> int | None:
+    """Read the GitHub issue ID from an attributable submission with a native revision."""
+    _, marker, revision = source_identity.rpartition(":issue-id=")
+    if not marker:
+        return None
+    match = re.fullmatch(r"([1-9][0-9]*):updated-at=.+", revision)
+    if not match:
+        raise ValueError("Malformed native Issue identity in the confirmed Objective submission")
+    return int(match[1])
+
+
 def extract_objective(body: str) -> ObjectiveExtraction:
     """Structurally extract an Objective without interpreting its prose."""
     lines = body.replace("\r\n", "\n").split("\n")

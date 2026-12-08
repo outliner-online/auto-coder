@@ -13538,6 +13538,10 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
     if result.status == "unmanaged":
         _close_linked_issues(repo_name, pr_number, github_client)
+    elif result.decision is not None:
+        from .managed_work_settlement import reconcile_managed_delivery
+
+        reconcile_managed_delivery(github_client, result.decision)
     return True
 
 

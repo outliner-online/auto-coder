@@ -127,3 +127,48 @@ def management_fresh_status(config_path: Path) -> None:
         click.echo(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         raise click.ClickException(f"fresh status unavailable: {exc}") from exc
+
+
+def _operator_disposition(repo: str, issue: int, request_id: str, *, reason: str = "", prior: int | None = None) -> None:
+    import json
+    from dataclasses import asdict
+
+    from .managed_work_disposition import ManagedWorkDisposition
+    from .security_utils import redact_string
+    from .util.gh_cache import create_controller_client
+
+    try:
+        github = create_controller_client(repo)
+        service = ManagedWorkDisposition(github)
+        result = service.cancel(repo, issue, request_id, reason) if prior is None else service.register_successor(repo, prior, issue, request_id)
+    except Exception as exc:
+        raise click.ClickException(redact_string(str(exc))) from exc
+    report = asdict(result)
+    try:
+        from .managed_work_settlement import ManagedWorkSettlementService
+
+        settled = ManagedWorkSettlementService(github).advance(result.repository, prior if prior is not None else issue)
+        report.update(verified_product_delivery=settled.verified_product_delivery, cleanup_settled=settled.cleanup_settled, workflow_settled=settled.workflow_settled, settlement_reason=settled.reason)
+    except Exception as exc:
+        report.update(settlement_reason=redact_string(f"Settlement readback pending: {exc}"))
+    click.echo(json.dumps(report, sort_keys=True))
+
+
+@management_group.command("cancel-work")
+@click.option("--repo", required=True, metavar="OWNER/REPO")
+@click.option("--issue", type=click.IntRange(min=1), required=True)
+@click.option("--request-id", required=True)
+@click.option("--reason", required=True)
+def management_cancel_work(repo: str, issue: int, request_id: str, reason: str) -> None:
+    """Cancel one qualified managed Issue, preserving any prior delivery winner."""
+    _operator_disposition(repo, issue, request_id, reason=reason)
+
+
+@management_group.command("register-successor")
+@click.option("--repo", required=True, metavar="OWNER/REPO")
+@click.option("--prior", type=click.IntRange(min=1), required=True)
+@click.option("--issue", type=click.IntRange(min=1), required=True)
+@click.option("--request-id", required=True)
+def management_register_successor(repo: str, prior: int, issue: int, request_id: str) -> None:
+    """Link an explicitly selected new Issue to its terminal predecessor."""
+    _operator_disposition(repo, issue, request_id, prior=prior)
