@@ -70,6 +70,16 @@ def format_specification_repository_binding(pair: Optional[ResolvedSpecification
     )
 
 
+def workflow_repository_client(client: Any, repository: str) -> Any:
+    """Resolve a controller scoped to the recorded remote through its own operator configuration."""
+    from .util.gh_cache import GitHubClient, create_controller_client
+
+    bound = getattr(client, "_auth_repository", None)
+    if isinstance(client, GitHubClient) and isinstance(bound, str) and bound.casefold() != repository.casefold():
+        return create_controller_client(repository, disable_labels=client.disable_labels)
+    return client
+
+
 def _field(value: Any, name: str) -> Any:
     if isinstance(value, dict):
         return value.get(name)
@@ -100,7 +110,8 @@ def resolve_specification_pair(
         return PairResolution(diagnostic="implementation target branch is not configured")
     try:
         implementation_metadata = github_client.get_repository(implementation_repository)
-        specification_metadata = github_client.get_repository(specification_repository)
+        planning_client = workflow_repository_client(github_client, specification_repository)
+        specification_metadata = planning_client.get_repository(specification_repository)
         specification_default = _field(specification_metadata, "default_branch")
         selected_specification_branch = specification_branch or specification_default
         if not isinstance(selected_specification_branch, str) or not selected_specification_branch:
@@ -110,7 +121,7 @@ def resolve_specification_pair(
         if implementation.canonical_name.casefold() == specification.canonical_name.casefold() or (implementation.repository_id is not None and implementation.repository_id == specification.repository_id):
             raise ValueError("implementation and specification repositories must be distinct")
         github_client.get_repository_branch(implementation.canonical_name, implementation_branch)
-        github_client.get_repository_branch(specification.canonical_name, selected_specification_branch)
+        planning_client.get_repository_branch(specification.canonical_name, selected_specification_branch)
         return PairResolution(ResolvedSpecificationPair(implementation, specification, specification_repository))
     except Exception as exc:
         return PairResolution(diagnostic=f"specification repository pair is unavailable: {exc}")
@@ -121,8 +132,8 @@ def resolve_configuration_ownership_conflict(github_client: Any, assignments: tu
     owners: dict[tuple[str, object], ResolvedRepositoryIdentity] = {}
     try:
         for implementation_name, specification_name in assignments:
-            implementation = _identity(github_client.get_repository(implementation_name), implementation_name, "")
-            specification = _identity(github_client.get_repository(specification_name), specification_name, "")
+            implementation = _identity(workflow_repository_client(github_client, implementation_name).get_repository(implementation_name), implementation_name, "")
+            specification = _identity(workflow_repository_client(github_client, specification_name).get_repository(specification_name), specification_name, "")
             specification_key: tuple[str, object]
             if specification.repository_id is not None:
                 specification_key = ("id", specification.repository_id)

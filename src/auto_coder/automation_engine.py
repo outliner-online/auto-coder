@@ -516,7 +516,8 @@ class _PrProcessingStageHandler:
             return StageOutcome(error=exc), None
         pr_data = engine.github.get_pr_details(raw_pr)
         if pr_data.get("state") == "closed" or pr_data.get("merged") is True:
-            engine._reconcile_terminal_pr_resumption(self._repo_name, pr_data)
+            if engine._reconcile_terminal_pr_resumption(self._repo_name, pr_data) is False:
+                return StageOutcome(), None
             _record_pr_stage_result(pr_number, "pr.pending-work-resume-refresh", f"pr#{pr_number} pending-work resume refresh", Outcome.SUPERSEDED, {"reason": "PR is terminal", "state": pr_data.get("state"), "merged": pr_data.get("merged") is True})
             return StageOutcome(superseded=True), None
         current_head = str((pr_data.get("head") or {}).get("sha") or "")
@@ -605,7 +606,8 @@ class _MergeOperationResumeHandler:
         if pr_data.get("state") == "closed" or pr_data.get("merged") is True:
             from .merge_operation_state import get_merge_operation_store
 
-            engine._reconcile_terminal_pr_resumption(operation.identity.repository, pr_data)
+            if engine._reconcile_terminal_pr_resumption(operation.identity.repository, pr_data) is False:
+                return Outcome.DEFERRED
             get_merge_operation_store().supersede(operation.identity)
             _record_pr_stage_result(pr_number, "pr.merge-operation-resume-refresh", f"pr#{pr_number} merge-operation resume refresh", Outcome.SUPERSEDED, {"reason": "PR is terminal", "state": pr_data.get("state"), "merged": pr_data.get("merged") is True})
             return Outcome.SUPERSEDED
@@ -626,7 +628,12 @@ class _MergeOperationResumeHandler:
             # new head on its own terms rather than this handler fabricating
             # a re-evaluation for it (REQ-006).
             from .merge_operation_state import get_merge_operation_store
+            from .specification_product_merge import product_merge_policy
 
+            observed = product_merge_policy(engine.github, operations=get_merge_operation_store()).reconcile(operation.identity.repository, pr_number)
+            if not observed.open_for_attempt and not observed.permitted_to_finalize:
+                _record_pr_stage_result(pr_number, "pr.merge-operation-resume-refresh", f"pr#{pr_number} merge-operation resume refresh", Outcome.DEFERRED, {"reason": observed.reason})
+                return Outcome.DEFERRED
             get_merge_operation_store().supersede(operation.identity)
             _record_pr_stage_result(
                 pr_number,
@@ -3529,6 +3536,7 @@ class AutomationEngine:
         await asyncio.to_thread(recover_obligations_at_startup, slots)
         await self._reconcile_open_github_entities(repo_name)
         await self._reconcile_registered_planning_prs(repo_name)
+        await self._advance_registered_specification_merges(repo_name)
         # Explicit rerun acceptance precedes its wake.  If the prior process
         # stopped in that gap, the authority journal remains the durable
         # source from which Review-only routing is reconstructed here.
@@ -3791,6 +3799,16 @@ class AutomationEngine:
                     await self.invalidate_entity(repo_name, "issue", number)
             for number in entities.pull_requests:
                 await self.invalidate_entity(repo_name, "pr", number)
+            from .specification_work_state import WorkStateStore
+
+            product_bindings = await asyncio.to_thread(WorkflowPrBindingRepository(repo_name).registered_product_prs)
+            if product_bindings:
+                work = WorkStateStore()
+                for role in product_bindings:
+                    if role.pr_number is not None and role.pr_number not in entities.pull_requests and len(role.members) == 1:
+                        state = await asyncio.to_thread(work.work, repo_name, role.members[0])
+                        if state.terminal is None:
+                            await self.invalidate_entity(repo_name, "pr", role.pr_number)
             # A publication interrupted before confirmation remains a durable
             # targeted obligation even if an enumeration implementation omits
             # it. The subsequent PR worker always performs a fresh strict read.
@@ -3848,11 +3866,9 @@ class AutomationEngine:
         """Refresh registered planning PRs without admitting planning candidates."""
         role_handoffs = PlanningPrRoleHandoffStore(repo_name)
         role_consumer = self._planning_pr_role_consumer(repo_name, role_handoffs)
-        observer = PlanningPrObserver(
-            self.github,
-            PlanningPrObservationStore(repo_name),
-            self.planning_pr_observation_consumer or role_handoffs.accept,
-        )
+        from .specification_repository import workflow_repository_client
+
+        observations = PlanningPrObservationStore(repo_name)
         try:
             bindings = await asyncio.to_thread(lambda: tuple(self._registered_planning_bindings(repo_name)))
         except Exception as exc:
@@ -3867,6 +3883,8 @@ class AutomationEngine:
         authoritative: list[PlanningPrObservation] = []
         for binding in bindings:
             try:
+                planning = await asyncio.to_thread(workflow_repository_client, self.github, binding.repository)
+                observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or role_handoffs.accept)
                 authoritative.append(await asyncio.to_thread(observer.observe, binding))
             except Exception as exc:
                 # The last durable snapshot remains pending.  An unavailable
@@ -3880,6 +3898,29 @@ class AutomationEngine:
                 )
         if self.planning_pr_observation_consumer is None:
             role_consumer.refresh(tuple(authoritative))
+
+    async def _advance_registered_specification_merges(self, repo_name: str) -> None:
+        """Drive confirmed S roles outside refresh, which is also used by the final authorizer."""
+        from .specification_adoption import SpecificationAdoptionService
+        from .specification_merge import SpecificationMergeService
+        from .specification_merge_runtime import specification_candidates_for_pair
+        from .specification_work_state import WorkStateStore
+
+        for observation in self.current_planning_pr_observations(repo_name, "specification"):
+            try:
+                work = WorkStateStore()
+                registered = await asyncio.to_thread(work.specification, observation.binding_id)
+                if registered is None or registered.pair.implementation.canonical_name.casefold() != repo_name.casefold():
+                    continue
+                candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
+                service = SpecificationMergeService(SpecificationAdoptionService(candidates, work))
+                result = await service.advance(self, observation)
+                if result.status in {"adopted", "withdrawn", "rejected"}:
+                    self.acknowledge_planning_pr_observation(observation)
+                elif result.reason:
+                    logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
+            except Exception as exc:
+                logger.warning("Registered specification merge for {}#{} remains pending: {}", observation.repository, observation.pr_number, exc)
 
     async def _producer_loop(self, repo_name: str) -> None:
         """Run time-based maintenance without polling GitHub for candidate work."""
@@ -3916,6 +3957,7 @@ class AutomationEngine:
 
                 heartbeat("producer:check-updates", f"iteration {iteration}")
                 await self._reconcile_registered_planning_prs(repo_name)
+                await self._advance_registered_specification_merges(repo_name)
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
                 if self.is_draining:
@@ -5270,6 +5312,11 @@ class AutomationEngine:
                     if is_closed:
                         logger.info(f"Worker {worker_id} skipping closed {candidate.type} #{item_number}")
                         if candidate.type == "pr":
+                            if not await asyncio.to_thread(self._reconcile_closed_product_merge, repo_name, int(item_number)):
+                                if invalidation_claim is not None:
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
+                                    deferral_committed = True
+                                continue
                             # This state came from the validated HTTP snapshot above.
                             # A retirement failure leaves completion false, so
                             # the generation remains durable and retryable.
@@ -9024,7 +9071,7 @@ class AutomationEngine:
         result.actions = [f"Deferred BLOCKED publication: {obligation.reason.value}"]
         return result
 
-    def _reconcile_terminal_pr_resumption(self, repo_name: str, pr_data: dict[str, object]) -> None:
+    def _reconcile_terminal_pr_resumption(self, repo_name: str, pr_data: dict[str, object]) -> bool:
         """End stale resumption work without admitting another implementation.
 
         The caller has freshly observed terminal PR metadata. Ordinary slot
@@ -9034,10 +9081,23 @@ class AutomationEngine:
         pr_number = pr_data["number"]
         if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
             raise ValueError("Terminal PR resumption requires a positive PR number")
+        if not self._reconcile_closed_product_merge(repo_name, pr_number):
+            return False
         self.invalidations.retire_ci_watches(repo_name, pr_number)
         self._schedule_pr_owner_reclamation(repo_name, pr_data)
         self._get_implementation_slots(repo_name).reconcile(self.github)
         self.notify_pr_merged_or_closed()
+        return True
+
+    def _reconcile_closed_product_merge(self, repo_name: str, pr_number: int) -> bool:
+        from .specification_product_merge import product_merge_policy
+
+        result = product_merge_policy(self.github).reconcile(repo_name, pr_number)
+        if result.permitted_to_finalize:
+            return True
+        _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
+        logger.info("Product merge reconciliation for {}#{} remains {}: {}", repo_name, pr_number, result.status, result.reason)
+        return False
 
     def _schedule_pending_pr_capacity_check(self, repo_name: str, pr_data: Dict[str, Any], observed_pause: bool) -> None:
         """Wake capacity reconciliation without retiring PR checkpoints or starting work."""
@@ -10391,7 +10451,7 @@ class AutomationEngine:
                     return None
                 if propagate_errors:
                     self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), str(pr_data.get("state") or ""))
-                    if pr_data.get("state") == "closed":
+                    if pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
                         self.invalidations.retire_ci_watches(repo_name, number)
                         self._schedule_pr_owner_reclamation(repo_name, pr_data)
                     elif pr_data.get("state") == "open":
@@ -10400,6 +10460,8 @@ class AutomationEngine:
                             number,
                             str(pr_data.get("head", {}).get("sha") or ""),
                         )
+                if not propagate_errors and pr_data.get("state") == "closed":
+                    self._reconcile_closed_product_merge(repo_name, number)
                 if not self._is_pr_author_allowed(pr_data):
                     logger.info(f"Skipping PR #{number} - author not in PR allowlist")
                     return None

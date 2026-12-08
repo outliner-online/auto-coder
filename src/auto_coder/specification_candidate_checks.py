@@ -35,7 +35,7 @@ def _required(checks: object, publisher_field: str) -> set[tuple[str, int | None
     return required
 
 
-def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: str, runs_at_head: Sequence[Mapping], pr_number: int | None = None) -> tuple[str, ...]:
+def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: str, runs_at_head: Sequence[Mapping], pr_number: int | None = None, *, evidence: list[object] | None = None) -> tuple[str, ...]:
     """Evaluate the effective target-branch checks against this commit and publisher identity."""
     owner, name = repo.split("/")
     api = github.api_for(repo, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
@@ -43,6 +43,8 @@ def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: s
     if metadata.get("name") != branch or not isinstance(metadata.get("protected"), bool):
         raise ValueError("Cannot identify the specification branch protection")
     # GitHub's branch protected flag includes both classic protection and rulesets.
+    if evidence is not None:
+        evidence.append((metadata["protected"], metadata.get("protection")))
     if not metadata["protected"]:
         return ()
     protection = metadata.get("protection")
@@ -66,6 +68,8 @@ def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: s
     page = 1
     while True:
         rules = _array(rules_api.repos.get_branch_rules(owner, name, branch, per_page=100, page=page), "active branch rules")
+        if evidence is not None:
+            evidence.extend(rules)
         for rule in rules:
             if not isinstance(rule, Mapping) or not isinstance(rule.get("type"), str):
                 raise ValueError("Invalid specification branch rule")
@@ -121,6 +125,8 @@ def pending_required_checks(github: GitHubClient, repo: str, branch: str, sha: s
             raise ValueError("Commit status evidence is incomplete for the specification candidate")
         page += 1
 
+    if evidence is not None:
+        evidence.append(statuses)
     for context, publisher in required:
         runs = [run for run in runs_at_head if run.get("name") == context and (publisher is None or isinstance(app := run.get("app"), Mapping) and type(app.get("id")) is int and app["id"] == publisher)]
         status = statuses.get(context.casefold())

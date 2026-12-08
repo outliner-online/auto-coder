@@ -96,6 +96,23 @@ _LIFECYCLE_DIRECTIVE_KEYWORDS = r"(?:close|closes|closed|closing|fix|fixes|fixed
 _LIFECYCLE_DIRECTIVE_PATTERN = r"(?:^|[.!?;,:][ \t]+)[ \t]*(?:(?:[-*+]|\d+[.)]|\#{1,6})[ \t]+)?" rf"(?:also[ \t]+)?(?:this[ \t]+(?:(?:pr|pull request|change)[ \t]+)?)?" rf"{_LIFECYCLE_DIRECTIVE_KEYWORDS}\b:?\s+([a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+)?#(\d+)(?!\w|/REQ-)"
 
 
+_MERGE_ISSUE_TOKEN = r"(?:(?:https?://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/)|(?:(?P<short_repo>[\w.-]+/[\w.-]+)?#)|GH-)(?P<number>[0-9]+)"
+_MERGE_CLOSER = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b\s*:?\s*\[?" + _MERGE_ISSUE_TOKEN, re.IGNORECASE)
+_MERGE_LIST_ITEM = re.compile(r"(?:\]\(\s*|\s*(?:,\s*(?:and\s+)?|and\s+)\[?)" + _MERGE_ISSUE_TOKEN, re.IGNORECASE)
+
+
+def merge_closing_issue_references(text: str, repository: str) -> set[tuple[str, int]]:
+    """Identify possible GitHub closing targets in titles, descriptions and integrated commit messages."""
+    references = set()
+    for first in _MERGE_CLOSER.finditer(text):
+        match: re.Match[str] | None = first
+        while match:
+            qualified = match["url_repo"] or match["short_repo"] or repository
+            references.add((qualified.casefold(), int(match["number"])))
+            match = _MERGE_LIST_ITEM.match(text, match.end())
+    return references
+
+
 def extract_lifecycle_directive_issue_references(pr_body: str) -> List[Tuple[Optional[str], int]]:
     """Extract repository-local implementation-directive Issue references.
 

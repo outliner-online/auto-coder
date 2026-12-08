@@ -26,8 +26,20 @@ on the specification PR. A determined repair updates the same PR and requires
 review of the new head. Check and review failures concern the specification
 repository. Product application CI runs during product delivery.
 
-The adoption stage can pass the returned ticket to `ready_for_adoption`,
-which refreshes the registered PR and checks the current repository, member
-set, fixed intent, product source, specification commit, applicable checks and
-findings. An unambiguous passing candidate needs no additional per-Issue owner
-confirmation. Adoption and native merge are subsequent workflow operations.
+The controller submits the merge to the recorded specification repository.
+Immediately before the request it rechecks the passing review, fixed intent,
+open members, approved files, planning checks and native PR head. Issue-closing
+links and deferred GitHub merge routes block the request. The merge names the
+reviewed head and holds every member against withdrawal while delivery is
+uncertain.
+
+If the controller stops between reserving a native attempt and acquiring the
+group's permission to send, recovery records that the original attempt can no
+longer acquire permission. A fresh attempt can then make the request. An
+existing attempt without the registered specification role remains pending.
+
+After a lost response or a restart, the controller reads the original PR and
+matches its native merge commit to the approved files for all members. An
+incomplete or contradictory result keeps the group pending. A confirmed
+integration adopts the specification and leaves the product Issues open for
+implementation.

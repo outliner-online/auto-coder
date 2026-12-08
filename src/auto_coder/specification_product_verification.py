@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -206,6 +207,21 @@ class ProductVerificationService:
             return None
         return VerificationOutcome(row["status"], row["reason"], tuple(RequirementEvidence(**item) for item in json.loads(row["evidence"])), verification_id)
 
+    @staticmethod
+    def _gate_digest(evidence: list[object]) -> str:
+        return hashlib.sha256(json.dumps(evidence, sort_keys=True, default=str).encode()).hexdigest()
+
+    def retained_pr_gates(self, verification_id: str, contract: ManagedImplementationContract, target: ProductRevision, pr: dict) -> str:
+        """Reconcile the last actual pass and its gates on an independently proven merged H/B."""
+        latest = self._latest(target)
+        if not latest or latest["id"] != verification_id or not self._matches(latest, contract, target):
+            raise ValueError("The exact retained approval is missing or was superseded")
+        check_product_navigation(contract, pr)
+        evidence: list[object] = []
+        check_product_pr_gates(self.github, target, pr, evidence=evidence)
+        check_product_ci(self.github, target, evidence=evidence)
+        return self._gate_digest(evidence)
+
     def current_pass(self, verification_id: str) -> ProductVerification | None:
         """Resolve the verifier-issued ID again; independently enforced completion gates stay current."""
         try:
@@ -214,6 +230,7 @@ class ProductVerificationService:
             if not row or row["status"] != "pass":
                 return None
             target = ProductRevision(**json.loads(row["target"]))
+            evidence: list[object] = []
             if target.pr_number is None:
                 contract = self.contracts.current(target.repository, target.issue_number, expected_adoption_id=row["adoption"])
                 if product_branch(self.github, contract) != target:
@@ -227,13 +244,13 @@ class ProductVerificationService:
                 if live != target:
                     return None
                 check_product_navigation(contract, pr)
-                check_product_pr_gates(self.github, target, pr)
+                check_product_pr_gates(self.github, target, pr, evidence=evidence)
             if not self._matches(row, contract, target):
                 return None
             rows = tuple(RequirementEvidence(**item) for item in json.loads(row["evidence"]))
             if [(r.requirement_id, r.requirement_text) for r in rows] != [(r.requirement_id, r.text) for r in contract.artifact.manifest.requirements] or _status(rows).status != "pass":
                 return None
-            check_product_ci(self.github, target)
+            check_product_ci(self.github, target, evidence=evidence)
             refreshed: ManagedImplementationContract | None
             if target.pr_number is None:
                 if product_branch(self.github, contract) != target:
@@ -248,7 +265,7 @@ class ProductVerificationService:
                 return None
             kind = "no_change" if target.pr_number is None else "pr"
             final = FinalTarget(kind, target.repository, target.branch, target.sha, target.pr_number, target.binding_id, verification_id)
-            return ProductVerification(target.issue_number, contract.adoption.adoption_id, contract.artifact.reference, final)
+            return ProductVerification(target.issue_number, contract.adoption.adoption_id, contract.artifact.reference, final, target.base_sha, self._gate_digest(evidence))
         except Exception:
             return None
 

@@ -80,6 +80,15 @@ class SpecOperation:
 
 
 @dataclass(frozen=True)
+class SpecificationMergeAttempt:
+    repository: str
+    pr_number: int
+    head_sha: str
+    generation: int
+    attempt_id: str
+
+
+@dataclass(frozen=True)
 class FinalTarget:
     kind: str
     repository: str
@@ -113,6 +122,16 @@ class TerminalDecision:
     target: FinalTarget | None
     result_sha: str
     reason: str
+
+
+@dataclass(frozen=True)
+class ProductMergeApproval:
+    issue: int
+    adoption: str
+    generation: int
+    target: FinalTarget
+    base_sha: str
+    gates: str
 
 
 @dataclass(frozen=True)
@@ -165,10 +184,20 @@ class WorkStateStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS specification_attempt ON specifications(
                     lower(json_extract(binding_json, '$.implementation_repository')), json_extract(binding_json, '$.publication_attempt')
                 );
+                CREATE TABLE IF NOT EXISTS specification_merge_attempts (
+                    binding TEXT NOT NULL, generation INTEGER NOT NULL, attempt_id TEXT NOT NULL, repository TEXT NOT NULL,
+                    pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, state TEXT NOT NULL,
+                    PRIMARY KEY(repository, pr_number, generation, attempt_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS possible_specification_merge ON specification_merge_attempts(binding) WHERE state='possible';
                 CREATE TABLE IF NOT EXISTS adoptions (
                     seq INTEGER PRIMARY KEY, adoption TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL,
                     pair_json TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, result_sha TEXT NOT NULL, path TEXT NOT NULL,
                     UNIQUE(repo, issue, adoption)
+                );
+                CREATE TABLE IF NOT EXISTS unsent_product_attempts (request TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS product_merge_approvals (
+                    repo TEXT NOT NULL, pr INTEGER NOT NULL, approval TEXT NOT NULL, PRIMARY KEY(repo,pr)
                 );
                 CREATE TABLE IF NOT EXISTS finalizations (
                     request TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, issue INTEGER NOT NULL,
@@ -403,6 +432,8 @@ class WorkStateStore:
             self._owned(db, op)
             if op.ticket == ticket and op.member_digests == member_digests:
                 return op
+            if self._spec_merge(db, binding_id):
+                raise WorkConflict("A possibly delivered specification merge must be reconciled before replacing its ticket")
             if op.ticket and op.ticket.generation >= ticket.generation:
                 raise WorkConflict("Candidate review is stale or contradicts its captured content")
             db.execute("UPDATE specifications SET state='authorized', ticket=?, digests=?, reason=? WHERE id=?", (_encoded(asdict(ticket)), _encoded(member_digests), "Awaiting attributable merged result", binding_id))
@@ -414,7 +445,46 @@ class WorkStateStore:
             if op.state == "registered" or op.state == "authorized" and op.ticket == ticket:
                 db.execute("UPDATE specifications SET reason=? WHERE id=?", (reason, binding_id))
 
-    def adopt(self, binding_id: str, ticket: CandidateTicket, result_sha: str) -> tuple[AdoptedRevision, ...]:
+    @staticmethod
+    def _spec_merge(db: sqlite3.Connection, binding_id: str) -> SpecificationMergeAttempt | None:
+        row = db.execute("SELECT repository,pr_number,head_sha,generation,attempt_id FROM specification_merge_attempts WHERE binding=? AND state='possible'", (binding_id,)).fetchone()
+        return SpecificationMergeAttempt(**dict(row)) if row else None
+
+    def possible_spec_merge(self, binding_id: str) -> SpecificationMergeAttempt | None:
+        with self._transaction() as db:
+            return self._spec_merge(db, binding_id)
+
+    def fence_unclaimed_spec_merge(self, binding_id: str, attempt: SpecificationMergeAttempt) -> bool:
+        """Serialize pre-send retirement against the late sender's claim in the same transaction."""
+        with self._transaction(write=True) as db:
+            op = self._get_spec(db, binding_id)
+            if (op.binding.repository, op.binding.pr_number) != (attempt.repository, attempt.pr_number) or self._spec_merge(db, binding_id):
+                return False
+            key = (attempt.repository, attempt.pr_number, attempt.generation, attempt.attempt_id)
+            previous = db.execute("SELECT binding,head_sha,state FROM specification_merge_attempts WHERE repository=? AND pr_number=? AND generation=? AND attempt_id=?", key).fetchone()
+            if previous:
+                return tuple(previous) == (binding_id, attempt.head_sha, "never_sent")
+            # The late sender cannot insert its claim over the same primary key.
+            db.execute("INSERT INTO specification_merge_attempts(binding,repository,pr_number,generation,attempt_id,head_sha,state) VALUES(?,?,?,?,?,?,'never_sent')", (binding_id, *key, attempt.head_sha))
+            return True
+
+    def claim_spec_merge(self, binding_id: str, ticket: CandidateTicket, attempt: SpecificationMergeAttempt) -> None:
+        with self._transaction(write=True) as db:
+            op = self._get_spec(db, binding_id)
+            self._owned(db, op)
+            if op.state != "authorized" or op.ticket != ticket or self._spec_merge(db, binding_id):
+                raise WorkConflict("The group no longer owns an unsent authorized specification merge")
+            if (attempt.repository, attempt.pr_number, attempt.head_sha) != (op.binding.repository, op.binding.pr_number, ticket.identity.head_sha) or attempt.generation < 1 or not attempt.attempt_id:
+                raise WorkConflict("The adapter attempt does not identify this approved specification PR")
+            db.execute("INSERT INTO specification_merge_attempts(binding,repository,pr_number,head_sha,generation,attempt_id,state) VALUES(?,?,?,?,?,?,'possible')", (binding_id, attempt.repository, attempt.pr_number, attempt.head_sha, attempt.generation, attempt.attempt_id))
+
+    def release_spec_merge(self, binding_id: str, attempt: SpecificationMergeAttempt) -> None:
+        with self._transaction(write=True) as db:
+            if self._spec_merge(db, binding_id) != attempt:
+                raise WorkConflict("The specification merge attempt was superseded")
+            db.execute("UPDATE specification_merge_attempts SET state='retired' WHERE binding=? AND state='possible'", (binding_id,))
+
+    def adopt(self, binding_id: str, ticket: CandidateTicket, result_sha: str, *, merge_attempt: SpecificationMergeAttempt | None = None) -> tuple[AdoptedRevision, ...]:
         if not _commit(result_sha):
             raise WorkConflict("A full native integrated specification commit is required")
         with self._transaction(write=True) as db:
@@ -423,12 +493,15 @@ class WorkStateStore:
                 raise WorkConflict("Merged specification does not match the authorized active decision")
             if op.state == "authorized":
                 self._owned(db, op)
+                if self._spec_merge(db, binding_id) != merge_attempt:
+                    raise WorkConflict("The observed integration does not reconcile the active specification merge attempt")
                 b = op.binding
                 for n in b.members:
                     key = _key(b.implementation_repository, n)
                     db.execute("INSERT INTO adoptions(adoption,repo,issue,pair_json,pr,head_sha,result_sha,path) VALUES(?,?,?,?,?,?,?,?)", (binding_id, *key, _encoded(asdict(op.pair)), b.pr_number, ticket.identity.head_sha, result_sha, canonical_specification_path(n)))
                     db.execute("UPDATE work SET adoption=?, hold=NULL, generation=generation+1 WHERE repo=? AND issue=?", (binding_id, *key))
                 db.execute("UPDATE specifications SET state='adopted',result_sha=?,reason='' WHERE id=?", (result_sha, binding_id))
+                db.execute("UPDATE specification_merge_attempts SET state='retired' WHERE binding=? AND state='possible'", (binding_id,))
             return tuple(_revision(row) for row in db.execute("SELECT * FROM adoptions WHERE adoption=? ORDER BY issue", (binding_id,)))
 
     def withdraw(self, binding_id: str, reason: str, *, rejected: bool = False) -> bool:
@@ -441,6 +514,8 @@ class WorkStateStore:
                 return op.reason == reason
             if op.state not in {"preparing", "registered", "authorized"}:
                 return False
+            if self._spec_merge(db, binding_id):
+                raise WorkConflict("A possibly delivered specification merge must be reconciled before withdrawal")
             self._owned(db, op)
             db.execute("UPDATE work SET hold=NULL,generation=generation+1 WHERE hold=?", (binding_id,))
             db.execute("UPDATE specifications SET state=?,reason=? WHERE id=?", (disposition, reason, binding_id))
@@ -461,6 +536,8 @@ class WorkStateStore:
         elif target.kind != "no_change" or target.pr_number is not None or target.binding_id:
             raise WorkConflict("A no-change target cannot carry an implementation PR identity")
         with self._transaction(write=True) as db:
+            if db.execute("SELECT 1 FROM unsent_product_attempts WHERE request=?", (request_id,)).fetchone():
+                raise WorkConflict("This interrupted native attempt was fenced before wire authorization")
             existing = db.execute("SELECT * FROM finalizations WHERE request=?", (request_id,)).fetchone()
             if existing:
                 old = _final(existing)
@@ -571,3 +648,61 @@ class WorkStateStore:
             db.execute("INSERT INTO terminal VALUES(?,?,'cancelled',?,?,NULL,'',?)", (*key, request_id, work.adopted.adoption_id if work.adopted else None, reason))
             db.execute("UPDATE work SET terminal=?,generation=generation+1 WHERE repo=? AND issue=?", (request_id, *key))
             return _terminal(db.execute("SELECT * FROM terminal WHERE repo=? AND issue=?", key).fetchone())
+
+    @staticmethod
+    def _check_merge_approval(work: WorkState, approval: ProductMergeApproval) -> None:
+        if not work.adopted or work.adopted.adoption_id != approval.adoption or work.generation != approval.generation or work.hold or work.reservation or work.terminal:
+            raise WorkConflict("The approved work generation no longer owns product finalization")
+
+    def retain_merge_approval(self, approval: ProductMergeApproval) -> None:
+        """Record verified open-PR evidence without blocking a later amendment or cancellation."""
+        target = approval.target
+        if target.kind != "pr" or not target.binding_id or not target.verification_id or not _commit(target.sha) or not _commit(approval.base_sha) or not approval.gates or target.pr_number is None:
+            raise WorkConflict("Incomplete open product approval")
+        with self._transaction(write=True) as db:
+            self._check_merge_approval(self._work(db, target.repository, approval.issue), approval)
+            db.execute("INSERT OR REPLACE INTO product_merge_approvals VALUES(?,?,?)", (*_key(target.repository, target.pr_number), _encoded(asdict(approval))))
+
+    def merge_approval(self, repository: str, pr_number: int) -> ProductMergeApproval | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT approval FROM product_merge_approvals WHERE repo=? AND pr=?", _key(repository, pr_number)).fetchone()
+            if row is None:
+                return None
+            data = json.loads(row["approval"])
+            data["target"] = FinalTarget(**data["target"])
+            return ProductMergeApproval(**data)
+
+    def complete_external_merge(self, approval: ProductMergeApproval, result_sha: str) -> TerminalDecision:
+        """Order independently observed native delivery without claiming a controller send."""
+        target = approval.target
+        if target.pr_number is None or not _commit(result_sha):
+            raise WorkConflict("An external integration requires its exact product PR and result")
+        key = _key(target.repository, approval.issue)
+        request = f"external-merge:{target.binding_id}:{result_sha}"
+        with self._transaction(write=True) as db:
+            work = self._work(db, *key)
+            if work.terminal and work.terminal.request_id == request and work.terminal.target == target:
+                return work.terminal
+            self._check_merge_approval(work, approval)
+            row = db.execute("SELECT approval FROM product_merge_approvals WHERE repo=? AND pr=?", _key(target.repository, target.pr_number)).fetchone()
+            if not row or row["approval"] != _encoded(asdict(approval)):
+                raise WorkConflict("The open approval changed before external delivery was recorded")
+            db.execute("INSERT INTO terminal VALUES(?,?,'delivered',?,?,?,?,?)", (*key, request, approval.adoption, _encoded(asdict(target)), result_sha, "Confirmed independent native merge of the approved product revision"))
+            db.execute("UPDATE work SET terminal=?,generation=generation+1 WHERE repo=? AND issue=?", (request, *key))
+            return _terminal(db.execute("SELECT * FROM terminal WHERE request=?", (request,)).fetchone())
+
+    def fence_unsent_product_attempt(self, request: str, binding: WorkflowPrBinding, expected_head: str) -> bool:
+        """Choose pre-wire retirement or a competing final claim under the same work transaction."""
+        key = _key(binding.repository, binding.members[0])
+        with self._transaction(write=True) as db:
+            row = db.execute("SELECT * FROM finalizations WHERE request=?", (request,)).fetchone()
+            if row:
+                final = _final(row)
+                if (final.repository, final.issue_number, final.target.kind, final.target.binding_id, final.target.sha) != (*key, "pr", binding.binding_id, expected_head) or final.state not in {"reserved", "released"}:
+                    return False
+                if final.state == "reserved":
+                    self._owns_final(db, final)
+                    db.execute("UPDATE finalizations SET state='released',reason='Interrupted before native work authorization' WHERE request=?", (request,))
+                    db.execute("UPDATE work SET reservation=NULL,generation=generation+1 WHERE repo=? AND issue=?", key)
+            db.execute("INSERT OR IGNORE INTO unsent_product_attempts VALUES(?)", (request,))
+            return True

@@ -103,7 +103,10 @@ def read_native_implementation_artifact(github: Any, adopted: AdoptedRevision) -
     if invalid:
         return invalid
     owner, name = authority.canonical_name.split("/")
-    api = github.api_for(authority.canonical_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+    from .specification_repository import workflow_repository_client
+
+    planning_client = workflow_repository_client(github, authority.canonical_name)
+    api = planning_client.api_for(authority.canonical_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
     identity = api.repos.get(owner, name)
     if identity.get("full_name") != authority.canonical_name or authority.repository_id is not None and identity.get("id") != authority.repository_id:
         raise ManagedContractUnavailable("The specification repository does not match its admitted identity")
@@ -223,26 +226,37 @@ class ManagedImplementationContracts:
         return current
 
     @_checked()
-    def resolve_pr(self, repository: str, pr_number: int, *, require_managed: bool = False) -> ManagedImplementationContract | None:
+    def product_role(self, repository: str, pr_number: int, *, require_managed: bool = False) -> WorkflowPrBinding | None:
         """Resolve a confirmed P role before any Issue-body or independent PR fallback."""
         ledger = self.ledger_for(repository)
         result = ledger.get_by_pr(pr_number)
         if result.disposition is WorkflowBindingDisposition.NOT_FOUND:
             if require_managed or self.work.retained_implementation_binding(repository, pr_number):
                 raise ManagedContractUnavailable("The recorded implementation PR role is missing")
-            pending = ledger.pending_implementation_bindings()
+            pending = ledger.pending_publication_bindings()
             if pending:
                 pr = self.github.get_pull_request_metadata_strict(repository, pr_number)
-                if pr.get("number") != pr_number or pr["base"]["repo"]["full_name"].casefold() != repository.casefold():
+                base, head = pr.get("base") or {}, pr.get("head") or {}
+                base_name, head_name = (base.get("repo") or {}).get("full_name"), (head.get("repo") or {}).get("full_name")
+                base_ref, head_ref = base.get("ref"), head.get("ref")
+                if pr.get("number") != pr_number or not isinstance(base_name, str) or not isinstance(head_name, str) or not all(isinstance(value, str) and value.strip() for value in (base_name, base_ref, head_name, head_ref)) or base_name.casefold() != repository.casefold():
                     raise ManagedContractUnavailable("Native product PR identity is missing or ambiguous")
-                native = (pr["base"]["ref"], pr["head"]["repo"]["full_name"], pr["head"]["ref"])
-                if any((b.target_branch, b.head_repository, b.head_ref) == native for b in pending):
-                    raise ManagedContractUnavailable("The native implementation PR has a pending publication role")
+                native = (base_ref, head_name.casefold(), head_ref)
+                if any((b.target_branch, b.head_repository.casefold(), b.head_ref) == native for b in pending):
+                    raise ManagedContractUnavailable("The native PR has a pending publication role")
             return None
         b = result.binding
         if result.disposition is not WorkflowBindingDisposition.CONFIRMED or b is None or b.state != "confirmed" or b.purpose != WorkflowPrPurpose.IMPLEMENTATION.value or b.pr_number != pr_number or len(b.members) != 1 or b.repository.casefold() != repository.casefold():
             raise ManagedContractUnavailable("A confirmed product implementation PR role is unavailable")
         self.work.retain_implementation_binding(b)
+        return b
+
+    @_checked()
+    def resolve_pr(self, repository: str, pr_number: int, *, require_managed: bool = False) -> ManagedImplementationContract | None:
+        b = self.product_role(repository, pr_number, require_managed=require_managed)
+        if b is None:
+            return None
+        ledger = self.ledger_for(repository)
         contract = self.current(repository, b.members[0])
         pair = contract.adoption.pair
         if (b.repository, b.target_branch, b.implementation_repository, b.specification_repository, b.specification_branch) != (

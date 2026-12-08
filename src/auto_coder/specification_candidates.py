@@ -102,8 +102,8 @@ class SpecificationCandidateService:
             if self.pairs.read(self.repository, number, attempt) != pair:
                 raise ValueError("All candidate members must share the recorded repository pair")
             payload = self.product.get_issue_dispatch_snapshot_strict(self.repository, number)
-            if payload.get("number") != number or "pull_request" in payload or not isinstance(payload.get("body"), str):
-                raise ValueError(f"The current Issue snapshot is unavailable for #{number}")
+            if payload.get("number") != number or payload.get("state") != "open" or "pull_request" in payload or not isinstance(payload.get("body"), str):
+                raise ValueError(f"The current open Issue snapshot is unavailable for #{number}")
             anchor = self.anchors.require_confirmed_submission(number, payload["body"])
             if not anchor.original_text:
                 raise ValueError(f"Confirm the original Objective for #{number} before drafting")
