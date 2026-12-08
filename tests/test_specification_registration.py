@@ -7,6 +7,7 @@ import pytest
 from auto_coder.specification_artifact import SpecificationArtifactReference
 from auto_coder.specification_finalization import ProductFinalizationService, ProductVerification
 from auto_coder.specification_work_state import FinalTarget, WorkConflict, WorkStateStore
+from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository
 from tests.test_specification_adoption import GroupScenario
 from tests.test_specification_candidate_publication import PAIR, SPEC
 from tests.test_specification_candidates import ATTEMPT, DOCUMENT, PRODUCT, Scenario
@@ -84,3 +85,53 @@ async def test_delivery_uses_integrated_group_member_and_actual_product_target(t
     assert delivered.result_sha == env.source and delivered.target == target
     assert env.reopen().store.work(PRODUCT, 19).terminal is None
     assert env.reopen().reconcile(binding.binding_id).revisions == adoption.revisions
+
+
+@pytest.mark.parametrize("interruption", ["before-role", "after-member-claims", "after-role"])
+def test_interrupted_group_role_registration_can_release_a_sibling_after_restart(tmp_path, monkeypatch, interruption):
+    env = GroupScenario(tmp_path)
+    first, sibling = 17, 19
+    generations = {first: 0, sibling: 0}
+    reserve = env.service.publisher.reserve
+
+    def interrupt_role(*args, **kwargs):
+        if kwargs.get("preview"):
+            return reserve(*args, **kwargs)
+        if interruption != "before-role":
+            reserve(*args, **kwargs)
+        raise RuntimeError("Process stopped during role registration")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(env.service.publisher, "reserve", interrupt_role)
+        if interruption == "after-member-claims":
+
+            def interrupt_role_file(_ledger, _value):
+                raise RuntimeError("Process stopped during role registration")
+
+            failure.setattr(WorkflowPrBindingRepository, "_write", interrupt_role_file)
+        with pytest.raises(RuntimeError, match="during role registration"):
+            env.service.register_formal_change(env.adoption.store, (first, sibling), ATTEMPT, generations)
+    assert env.planning.pr is None
+
+    env.restart()
+    authority = env.reopen()
+    prepared = authority.store.work(PRODUCT, first).hold
+    assert prepared and authority.store.work(PRODUCT, sibling).hold == prepared
+    assert authority.store.specification(prepared).state == "preparing"
+    with pytest.raises(WorkConflict):
+        authority.store.cancel(PRODUCT, first, "cancel-first", "Repository owner cancelled this child")
+    disposition = authority.withdraw(prepared, "Repository owner withdrew the interrupted group request")
+    assert disposition.status == "withdrawn" and "retirement pending" not in disposition.reason
+    cancelled = authority.store.cancel(PRODUCT, first, "cancel-first", "Repository owner cancelled this child")
+    assert cancelled.kind == "cancelled"
+
+    after_restart = env.reopen().store
+    unaffected = after_restart.work(PRODUCT, sibling)
+    assert unaffected.hold is None and unaffected.terminal is None
+    fresh = env.service.register_formal_change(after_restart, (sibling,), "independent-sibling", {sibling: unaffected.generation})
+    assert fresh.binding.members == (sibling,) and fresh.binding.binding_id != prepared
+    replay = env.service.register_formal_change(after_restart, (first, sibling), ATTEMPT, generations)
+    assert replay.state == "withdrawn" and replay.binding.binding_id == prepared
+    assert env.reopen().store.work(PRODUCT, sibling).hold == fresh.binding.binding_id
+    assert env.reopen().store.work(PRODUCT, first).terminal == cancelled
+    assert env.planning.pr is None

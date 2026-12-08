@@ -165,7 +165,7 @@ class SpecificationCandidatePublisher:
         self.ledger_for = ledger_for
         self.reviewer_for = reviewer_for
 
-    def reserve(self, pair: ResolvedSpecificationPair, members: tuple[WorkflowPrMemberIdentity, ...], publication_attempt: str) -> WorkflowPrBinding:
+    def reserve(self, pair: ResolvedSpecificationPair, members: tuple[WorkflowPrMemberIdentity, ...], publication_attempt: str, *, preview: bool = False, binding_id: str | None = None) -> WorkflowPrBinding:
         """Reserve the qualified creation intent without sending a GitHub mutation."""
         product, spec = pair.implementation, pair.specification
         numbers = tuple(sorted(m.issue_number for m in members))
@@ -191,6 +191,8 @@ class SpecificationCandidatePublisher:
                 publication_attempt=publication_attempt,
                 specification_repository=spec.canonical_name,
                 specification_branch=spec.target_branch,
+                preview=preview,
+                binding_id=binding_id,
             )
         else:
             reservation = ledger.reserve(
@@ -203,6 +205,8 @@ class SpecificationCandidatePublisher:
                 implementation_repository=product.canonical_name,
                 specification_repository=spec.canonical_name,
                 specification_branch=spec.target_branch,
+                preview=preview,
+                binding_id=binding_id,
             )
         binding = reservation.binding
         if binding is None or reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:

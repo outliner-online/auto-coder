@@ -195,6 +195,8 @@ class WorkflowPrBindingRepository:
         specification_repository: str,
         specification_branch: str,
         successor_of: Optional[str] = None,
+        preview: bool = False,
+        binding_id: Optional[str] = None,
     ) -> WorkflowBindingResult:
         """Register a group from authoritative, qualified work identities.
 
@@ -232,6 +234,8 @@ class WorkflowPrBindingRepository:
             specification_branch=specification_branch,
             family_issue=family_issue,
             member_family_issues=tuple((member.issue_number, family_issue) for member in selected_members),
+            preview=preview,
+            binding_id=binding_id,
         )
 
     def reserve(
@@ -249,6 +253,8 @@ class WorkflowPrBindingRepository:
         specification_branch: Optional[str] = None,
         family_issue: Optional[int] = None,
         member_family_issues: tuple[tuple[int, int], ...] = (),
+        preview: bool = False,
+        binding_id: Optional[str] = None,
     ) -> WorkflowBindingResult:
         """Reserve all member/purpose keys before attempting GitHub publication."""
         normalized = tuple(sorted(set(members)))
@@ -300,7 +306,7 @@ class WorkflowPrBindingRepository:
                         current.member_family_issues,
                     )
                     current_identity = (current.repository, current.target_branch, current.head_repository, current.head_ref, current.purpose, current.members, current_pair)
-                    if current_identity == identity:
+                    if current_identity == identity and current.state in {"reserved", "confirmed"} and binding_id in (None, current.binding_id):
                         return WorkflowBindingResult(WorkflowBindingDisposition(current.state), current), False
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "publication attempt already identifies a different workflow PR"), False
                 bindings = [self._binding(raw) for raw in records.values()]
@@ -335,9 +341,17 @@ class WorkflowPrBindingRepository:
                         ),
                         False,
                     )
+                # Resume a crash between writing member claims and writing the role.
+                # Only this exact repository and publication attempt can own these claims.
+                orphan_ids = {claim["binding_id"] for claim in member_claims}
+                if len(orphan_ids) > 1 or (binding_id and orphan_ids and binding_id not in orphan_ids):
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="member claims contradict the prepared binding"), False
+                allocated_id = binding_id or next(iter(orphan_ids), None) or uuid.uuid4().hex
+                if allocated_id in records:
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="binding ID already belongs to another publication"), False
                 revision = int(value["revision"]) + 1
                 binding = WorkflowPrBinding(
-                    uuid.uuid4().hex,
+                    allocated_id,
                     self.repository,
                     target_branch,
                     head_repository,
@@ -355,6 +369,8 @@ class WorkflowPrBindingRepository:
                     family_issue,
                     normalized_family_evidence,
                 )
+                if preview:
+                    return WorkflowBindingResult(WorkflowBindingDisposition.RESERVED, binding), False
                 for member in normalized:
                     claims[
                         self._member_claim_key(
@@ -487,7 +503,7 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding lookup failed: {type(exc).__name__}")
 
-    def retire(self, binding_id: str, *, superseded: bool = False) -> WorkflowBindingResult:
+    def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None) -> WorkflowBindingResult:
         """Authoritatively withdraw a binding while retaining its immutable identity."""
 
         def operation(value):
@@ -495,8 +511,13 @@ class WorkflowPrBindingRepository:
             assert isinstance(records, dict)
             raw = records.get(binding_id)
             if raw is None:
-                return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND), False
-            current = self._binding(raw)
+                if prepared_binding is None or prepared_binding.binding_id != binding_id or prepared_binding.repository != self.repository or prepared_binding.state != "reserved" or superseded:
+                    return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND), False
+                # The ordered work store committed the exact intent before role creation.
+                # Preserve a tombstone even if only its cross-repository claims reached disk.
+                current = prepared_binding
+            else:
+                current = self._binding(raw)
             if current.state in {"withdrawn", "superseded"}:
                 # Retirement is a two-ledger transition: the binding record is
                 # persisted before its cross-repository member claim is

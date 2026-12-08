@@ -205,28 +205,38 @@ def test_order_local_role_reservation_with_work_eligibility_and_recover_original
     ledger = WorkflowPrBindingRepository(SPEC, tmp_path / "role.json")
     calls = []
 
-    def reserve():
-        result = ledger.reserve(target_branch="plans", head_repository=SPEC, head_ref="spec-branch", purpose=WorkflowPrPurpose.SPECIFICATION, members=(7,), publication_attempt="role", implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="plans")
-        calls.append(result.binding.binding_id)
+    def reserve(binding_id=None, *, preview=False):
+        result = ledger.reserve(
+            target_branch="plans", head_repository=SPEC, head_ref="spec-branch", purpose=WorkflowPrPurpose.SPECIFICATION, members=(7,), publication_attempt="role", implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="plans", binding_id=binding_id, preview=preview
+        )
+        if not preview:
+            calls.append(result.binding.binding_id)
         return result.binding
 
-    def interrupted():
-        reserve()
-        raise OSError("process interrupted before work commit")
+    def interrupted(binding_id):
+        reserve(binding_id)
+        raise OSError("process interrupted before role attachment")
 
-    with pytest.raises(OSError, match="before work commit"):
-        store.register_intent(PAIR, (7,), "role", {7: 0}, interrupted)
-    assert store.work(PRODUCT, 7).hold is None
+    def prepare():
+        return reserve(preview=True)
+
+    def unexpected(*_args):
+        pytest.fail("must not create another role or plan")
+
+    with pytest.raises(OSError, match="before role attachment"):
+        store.register_intent(PAIR, (7,), "role", {7: 0}, prepare, interrupted)
+    assert store.work(PRODUCT, 7).hold == calls[0]
     recovered = WorkStateStore(store.path)
-    op = recovered.register_intent(PAIR, (7,), "role", {7: 0}, reserve)
+    assert recovered.specification(calls[0]).state == "preparing"
+    op = recovered.register_intent(PAIR, (7,), "role", {7: 0}, unexpected, reserve)
     assert calls == [op.binding.binding_id] * 2 and recovered.work(PRODUCT, 7).hold == op.binding.binding_id
-    assert recovered.register_intent(PAIR, (7,), "role", {7: 0}, lambda: pytest.fail("must not reserve twice")) == op
+    assert recovered.register_intent(PAIR, (7,), "role", {7: 0}, unexpected, unexpected) == op
     with pytest.raises(WorkConflict):
-        recovered.register_intent(PAIR, (8,), "role", {8: 0}, lambda: pytest.fail("attempt already owns different work"))
+        recovered.register_intent(PAIR, (8,), "role", {8: 0}, unexpected, unexpected)
 
     recovered.cancel(PRODUCT, 8, "cancel", "owner submitted")
     with pytest.raises(WorkConflict):
-        recovered.register_intent(PAIR, (8,), "another-attempt", {8: 1}, lambda: pytest.fail("ineligible work must not acquire a role"))
+        recovered.register_intent(PAIR, (8,), "another-attempt", {8: 1}, unexpected, unexpected)
 
 
 def test_inserted_local_role_and_accepted_finalization_cannot_both_win(tmp_path):
@@ -238,7 +248,8 @@ def test_inserted_local_role_and_accepted_finalization_cannot_both_win(tmp_path)
     b = binding("amend", (7,), reserved=True)
     expected = {7: store.work(PRODUCT, 7).generation}
 
-    def reserve_role():
+    def reserve_role(binding_id):
+        assert binding_id == b.binding_id
         role_started.set()
         assert final_started.wait(timeout=10)
         return b
@@ -251,7 +262,7 @@ def test_inserted_local_role_and_accepted_finalization_cannot_both_win(tmp_path)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(finalize)
-        store.register_intent(PAIR, (7,), b.publication_attempt, expected, reserve_role)
+        store.register_intent(PAIR, (7,), b.publication_attempt, expected, lambda: b, reserve_role)
         future.result(timeout=10)
     assert rival.final("racing-send") is None and store.work(PRODUCT, 7).hold == b.binding_id
 

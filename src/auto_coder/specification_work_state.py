@@ -272,7 +272,7 @@ class WorkStateStore:
             if row is None or row["generation"] != expected[n] or row["hold"] or row["reservation"] or row["terminal"] or row["pair_json"] not in (None, pair_json):
                 raise WorkConflict(f"Specification registration conflicts with work #{n}")
 
-    def _new_registration(self, db: sqlite3.Connection, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair) -> SpecOperation:
+    def _new_registration(self, db: sqlite3.Connection, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, *, preparing: bool = False) -> SpecOperation:
         pair_json = _encoded(asdict(pair))
         for number in binding.members:
             db.execute(
@@ -280,11 +280,13 @@ class WorkStateStore:
                    ON CONFLICT(repo,issue) DO UPDATE SET pair_json=excluded.pair_json, hold=excluded.hold, generation=work.generation+1""",
                 (*_key(binding.implementation_repository, number), pair_json, binding.binding_id),
             )
-        db.execute("INSERT INTO specifications(id,binding_json,pair_json,state,reason) VALUES(?,?,?,'registered',?)", (binding.binding_id, _encoded(asdict(binding)), pair_json, "Awaiting exact specification review and confirmed integration"))
+        status = "preparing" if preparing else "registered"
+        reason = "Awaiting local role reservation; resume this intent or explicitly withdraw it" if preparing else "Awaiting exact specification review and confirmed integration"
+        db.execute("INSERT INTO specifications(id,binding_json,pair_json,state,reason) VALUES(?,?,?,?,?)", (binding.binding_id, _encoded(asdict(binding)), pair_json, status, reason))
         return self._get_spec(db, binding.binding_id)
 
-    def register_intent(self, pair: ResolvedSpecificationPair, numbers: tuple[int, ...], attempt: str, expected: dict[int, int], reserve: Callable[[], WorkflowPrBinding]) -> SpecOperation:
-        """Order creation of a local role reservation and its holds. The callback must do only local ledger I/O."""
+    def register_intent(self, pair: ResolvedSpecificationPair, numbers: tuple[int, ...], attempt: str, expected: dict[int, int], prepare: Callable[[], WorkflowPrBinding], reserve: Callable[[str], WorkflowPrBinding]) -> SpecOperation:
+        """Commit group holds and an exact role identity before creating any local publication claim."""
         self._expected(numbers, expected)
         if not attempt.strip():
             raise WorkConflict("A stable publication attempt is required")
@@ -293,13 +295,36 @@ class WorkStateStore:
             if previous:
                 if previous.pair != pair or previous.binding.members != numbers:
                     raise WorkConflict("Publication attempt already owns different work")
-                return previous
-            self._eligible(db, pair, numbers, expected)
-            binding = reserve()
+                if previous.state != "preparing":
+                    return previous
+                prepared = previous
+            else:
+                self._eligible(db, pair, numbers, expected)
+                binding = prepare()
+                self._check_binding(binding, pair)
+                if binding.publication_attempt != attempt or binding.members != numbers:
+                    raise WorkConflict("Publication plan does not match the ordered request")
+                prepared = self._new_registration(db, binding, pair, preparing=True)
+
+        with self._transaction(write=True) as db:
+            prepared = self._get_spec(db, prepared.binding.binding_id)
+            if prepared.state != "preparing":
+                return prepared
+            self._owned(db, prepared)
+            binding = reserve(prepared.binding.binding_id)
             self._check_binding(binding, pair)
-            if binding.publication_attempt != attempt or binding.members != numbers:
-                raise WorkConflict("Local publication reservation does not match the ordered request")
-            return self._new_registration(db, binding, pair)
+            self._same_registration(prepared, binding, pair)
+            db.execute("UPDATE specifications SET state='registered',binding_json=?,reason=? WHERE id=?", (_encoded(asdict(binding)), "Awaiting exact specification review and confirmed integration", binding.binding_id))
+            return self._get_spec(db, binding.binding_id)
+
+    @staticmethod
+    def _same_registration(op: SpecOperation, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair) -> None:
+        old, new = asdict(op.binding), asdict(binding)
+        for field in ("revision", "state", "pr_number"):
+            old.pop(field)
+            new.pop(field)
+        if op.pair != pair or old != new or op.binding.pr_number is not None and binding.pr_number not in (None, op.binding.pr_number):
+            raise WorkConflict("Conflicting immutable specification registration")
 
     def register(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, expected: dict[int, int]) -> SpecOperation:
         """Register a designated PR or attach its confirmed PR number to the durable creation intent."""
@@ -310,12 +335,7 @@ class WorkStateStore:
             if op is None:
                 self._eligible(db, pair, binding.members, expected)
                 return self._new_registration(db, binding, pair)
-            old, new = asdict(op.binding), asdict(binding)
-            for field in ("revision", "state", "pr_number"):
-                old.pop(field)
-                new.pop(field)
-            if op.pair != pair or old != new or op.binding.pr_number is not None and binding.pr_number not in (None, op.binding.pr_number):
-                raise WorkConflict("Conflicting immutable specification registration")
+            self._same_registration(op, binding, pair)
             if op.binding.state == "reserved" and binding.state == "confirmed":
                 if op.state != "registered" or binding.revision < op.binding.revision:
                     raise WorkConflict("Late PR cannot revive a retired or superseded intent")
@@ -373,7 +393,7 @@ class WorkStateStore:
             op = self._get_spec(db, binding_id)
             if op.state == disposition:
                 return op.reason == reason
-            if op.state not in {"registered", "authorized"}:
+            if op.state not in {"preparing", "registered", "authorized"}:
                 return False
             self._owned(db, op)
             db.execute("UPDATE work SET hold=NULL,generation=generation+1 WHERE hold=?", (binding_id,))

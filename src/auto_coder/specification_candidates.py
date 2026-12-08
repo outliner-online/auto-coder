@@ -147,13 +147,22 @@ class SpecificationCandidateService:
         The returned operation is durable even if no S branch exists yet.
         """
         work = self._work(numbers, attempt)
-        return state.register_intent(work.pair, numbers, attempt, expected, lambda: self.publisher.reserve(work.pair, work.members, attempt))
+        return state.register_intent(
+            work.pair,
+            numbers,
+            attempt,
+            expected,
+            lambda: self.publisher.reserve(work.pair, work.members, attempt, preview=True),
+            lambda binding_id: self.publisher.reserve(work.pair, work.members, attempt, binding_id=binding_id),
+        )
 
     def author_registered(self, state: WorkStateStore, binding_id: str) -> CandidateResult:
         """Resume only an explicitly ordered creation intent, using its recorded attempt."""
         operation = state.specification(binding_id)
         if operation is None or operation.binding.implementation_repository != self.repository:
             return CandidateResult("deferred", "Unknown specification work registration")
+        if operation.state == "preparing":
+            return CandidateResult("deferred", "Finish the durable specification registration before publishing its candidate")
         binding = operation.binding
 
         def active_generations() -> dict[int, int]:

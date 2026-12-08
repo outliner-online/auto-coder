@@ -8,7 +8,12 @@ valid.
 
 The controller explicitly registers the initial specification or an amendment
 before publishing it. An authorized caller supplies the current generation for
-each selected member. Registration sets a hold for the declared group. Drafting
+each selected member. Registration durably records the planned role identifier
+and a hold for every member before taking any publication claim. A crash
+during claim creation leaves the group in `preparing`. Replaying the same
+registration attaches that exact role. An explicit withdrawal releases the
+group and retires any partial claims for that role, allowing other members to
+proceed independently. Drafting
 and implementation may continue during the hold. Final product delivery waits
 for adoption or explicit withdrawal. To recover an interrupted publication,
 resume the same registration and attempt. An ordinary PR comment cannot open a

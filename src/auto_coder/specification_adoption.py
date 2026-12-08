@@ -169,7 +169,7 @@ class SpecificationAdoptionService:
         if operation is None or operation.state not in {"adopted", "withdrawn", "rejected"}:
             raise ValueError("Only a settled formal specification may release its PR role claims")
         ledger = self.candidates.publisher.ledger_for(operation.binding.repository)
-        retired = ledger.retire(binding_id, superseded=operation.state == "adopted")
+        retired = ledger.retire(binding_id, superseded=operation.state == "adopted", prepared_binding=operation.binding)
         if retired.disposition is not WorkflowBindingDisposition.CONFIRMED:
             raise RuntimeError(retired.diagnostic or "Could not release this settled specification PR binding")
 
