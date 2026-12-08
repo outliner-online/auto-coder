@@ -162,7 +162,7 @@ class IssueImplementationService:
             serialization = nullcontext() if ports.owner_already_serialized else self._slots.serialize(owner)
             with serialization:
                 try:
-                    adopted = ManagedImplementationContracts(ports.github_client).admit_execution(request.repository, request.target_number, execution_id, generation, self._slots, inherited=inherited_execution)
+                    adopted = ManagedImplementationContracts(ports.reconciliation_client or ports.github_client).admit_execution(request.repository, request.target_number, execution_id, generation, self._slots, inherited=inherited_execution)
                 except ManagedContractUnavailable as exc:
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.actions = [f"Deferred managed implementation: {exc}"]

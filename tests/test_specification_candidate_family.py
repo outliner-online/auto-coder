@@ -1,0 +1,317 @@
+"""Review and adopt submitted family groups across independent product and specification Git histories."""
+
+import json
+
+import pytest
+
+from auto_coder.managed_family import FamilyBlocked, ManagedFamilyAuthority, ManagedFamilyStore
+from auto_coder.specification_adoption import SpecificationAdoptionService
+from auto_coder.specification_candidate_publication import SpecificationCandidatePublisher
+from auto_coder.specification_candidates import SpecificationCandidateService
+from auto_coder.specification_repository import SpecificationPairStore
+from auto_coder.specification_work_state import WorkStateStore
+from tests.test_managed_family import FamilyNative
+from tests.test_specification_adoption import GroupScenario
+from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, git
+from tests.test_specification_candidates import DOCUMENT, OBJECTIVE, Planning, Scenario
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("_use_real_commands")]
+
+
+def validated_family_review(data):
+    family = data["family"]
+    return dict(plan_id=family["plan_id"], repository=data["specification_repository"], candidate_head=data["candidate_head"], children=[m["issue"] for m in family["children"]], selected=family["selected"], ownership="validated", contradictions="validated", dependencies="validated")
+
+
+class FamilyPlanning(Planning):
+    """Keep multiple real Git branches and independent native PRs in the same S."""
+
+    def __init__(self, checkout):
+        super().__init__(checkout)
+        self.prs = {}
+
+    def open_pr(self, owner, repo, **fields):
+        self.pr = None
+        pr = super().open_pr(owner, repo, **fields)
+        pr["number"] = 60 + self.creations
+        for side in ("base", "head"):
+            pr[side]["repo"]["id"] = PAIR.specification.repository_id
+        self.prs[pr["number"]] = pr
+        return pr
+
+    def find_pr_by_head_branch_strict(self, repository, branch):
+        assert repository == SPEC
+        return next((pr for pr in self.prs.values() if pr["head"]["ref"] == branch), None)
+
+    def get_pull_request_metadata_strict(self, repository, number):
+        self.pr = self.prs[number]
+        return super().get_pull_request_metadata_strict(repository, number)
+
+    def get_pr_reviews_strict(self, repo, number, *, require_complete):
+        assert repo == SPEC and require_complete
+        return [{"id": i, "user": {"login": "reviewer[bot]"}, "state": "COMMENTED", "commit_id": head, "body": body} for i, (r, n, head, body) in enumerate(self.reviewer.history, 1) if (r, n) == (repo, number)]
+
+    def get_pr_review_threads_strict(self, repo, number):
+        assert repo == SPEC and number in self.prs
+        return []
+
+    def get_pr_comments_strict(self, repo, number):
+        return self.get_pr_review_threads_strict(repo, number)
+
+
+class SubmittedGroup(Scenario):
+    def __init__(self, root):
+        super().__init__(root)
+        self.db = root / "family-work.sqlite3"
+        self.work = WorkStateStore(self.db)
+        self.native = FamilyNative(PAIR, 7, (17, 19, 23), dependencies={19: (23,)})
+        self.planning = FamilyPlanning(self.spec_root)
+        self.reopen()
+        self.plan = self.authority.submit(PRODUCT, 7, "family-submission", pair=PAIR, groups=((17, 19), (23,)), capture_submission=True)
+        self.verdict = {}
+        self.result = "ready"
+        self.findings = []
+
+    def reopen(self):
+        self.work = WorkStateStore(self.db)
+        self.authority = ManagedFamilyAuthority(self.native, store=ManagedFamilyStore(self.work), pairs=SpecificationPairStore())
+        self.service = SpecificationCandidateService(PRODUCT, self.product, self.planning, self.product_root, self.spec_root, family_authority=self.authority, prompt_runner=self.answer)
+        self.service.publisher = SpecificationCandidatePublisher(self.planning, reviewer_for=lambda _: self.planning.reviewer)
+        self.adoption = SpecificationAdoptionService(self.service, self.work)
+        self.engine = type(self.engine)(self.planning)
+
+    def answer(self, prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        self.prompts.append(data)
+        group = data["family"]["selected"]
+        response = {"status": "written", "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "jobs.py", "excerpt": "return job.input"}]}
+        if data["operation"] == "draft":
+            response["documents"] = {str(n): DOCUMENT.replace(OBJECTIVE, self.plan.member(n).objective) for n in group}
+        else:
+            assert data["operation"] == "review"
+            response.update(status=self.result, findings=self.findings, family_review={**validated_family_review(data), **self.verdict})
+        return json.dumps(response)
+
+    def publish(self, group):
+        attempt = self.plan.group_attempt(group)
+        op = self.service.register_formal_change(self.work, group, attempt, {n: self.work.work(PRODUCT, n).generation for n in group})
+        result = self.service.author_registered(self.work, op.binding.binding_id)
+        assert result.status == "submitted", result
+        return result.binding
+
+    async def review(self, binding):
+        await self.engine._reconcile_registered_planning_prs(PRODUCT)
+        observation = next(x for x in self.engine.current_planning_pr_observations(PRODUCT, "specification") if x.binding_id == binding.binding_id)
+        return await self.service.assess(self.engine, observation)
+
+    def edit(self, binding, n):
+        self.spec_ref = "refs/heads/" + binding.head_ref
+        text = git(self.spec_root, "show", f"{self.spec_ref}:changes/{n}.md") + "\nReview the updated public outcome.\n"
+        return self.edit_spec(f"changes/{n}.md", text)
+
+    def merge(self, binding):
+        self.planning.pr = self.planning.prs[binding.pr_number]
+        return GroupScenario.merge(self, binding)
+
+
+async def test_group_findings_survive_restart_and_only_corrected_group_is_adopted(tmp_path):
+    env = SubmittedGroup(tmp_path)
+    sibling = env.publish((23,))
+    group = env.publish((17, 19))
+    env.result = "blocked"
+    env.findings = ["#19 and #23 impose contradictory behavior on the same job."]
+    env.verdict = {"contradictions": "blocked"}
+    blocked = await env.review(group)
+    assert blocked.status == "blocked" and "#23" in blocked.detail
+    data = env.prompts[-1]
+    assert data["candidate_head"] == git(env.spec_root, "rev-parse", group.head_ref)
+    assert set(data["documents"]) == {"17", "19"} and data["family"]["parent"]["issue"] == 7
+    assert [(m["issue"], m["dependencies"]) for m in data["family"]["children"]] == [(17, []), (19, [23]), (23, [])]
+    (contract,) = data["family"]["sibling_contracts"]
+    assert (contract["issue"], contract["repository"], contract["pr_number"], contract["path"]) == (23, SPEC, sibling.pr_number, "changes/23.md")
+    assert contract["document"] == git(env.spec_root, "show", contract["reviewed_head"] + ":changes/23.md") + "\n"
+    env.reopen()
+    assert (await env.review(group)).status == "blocked"
+    receipt = env.service.state.family_receipt(blocked.ticket)
+    assert receipt.checks == {"ownership": "validated", "dependencies": "validated", "contradictions": "blocked"}
+    retained = receipt.scope["sibling_contracts"][0]
+    assert retained["reviewed_head"] == contract["reviewed_head"] and "document" not in retained and len(retained["document_sha256"]) == 64
+    assert (await env.adoption.authorize(env.engine, blocked.ticket)).status == "pending"
+    assert all(env.work.work(PRODUCT, n).adopted is None for n in group.members)
+    env.result, env.verdict, env.findings = "ready", {}, []
+    env.edit(group, 19)
+    ready = await env.review(group)
+    assert ready.status == "ready" and ready.ticket.identity.family_digest and ready.ticket != blocked.ticket
+    assert (await env.adoption.authorize(env.engine, ready.ticket)).status == "authorized"
+    integrated = env.merge(group)
+    env.reopen()
+    adopted = env.adoption.reconcile(group.binding_id)
+    assert adopted.status == "adopted", adopted.reason
+    assert [(a.issue_number, a.path, a.commit) for a in adopted.revisions] == [(17, "changes/17.md", integrated), (19, "changes/19.md", integrated)]
+    assert env.adoption.reconcile(group.binding_id).revisions == adopted.revisions
+    assert not env.work.work(PRODUCT, 7).adopted and not env.work.work(PRODUCT, 23).adopted
+
+
+@pytest.mark.parametrize("fault", ["omitted-child", "wrong-S", "unresolved", "missing-edge", "wrong-group"])
+async def test_generic_ready_cannot_override_unresolved_or_misdirected_family_verdict(tmp_path, fault):
+    env = SubmittedGroup(tmp_path)
+    group = env.publish((17, 19))
+    env.verdict = {"omitted-child": {"children": [17, 19]}, "wrong-S": {"repository": PRODUCT}, "unresolved": {"ownership": "unresolved"}, "missing-edge": {"dependencies": "blocked"}, "wrong-group": {"selected": [19]}}[fault]
+    reviewed = await env.review(group)
+    assert reviewed.status == "deferred" and reviewed.ticket and not env.service.state.ready(reviewed.ticket)
+    assert not env.planning.reviewer.history
+
+
+async def test_external_merge_cannot_adopt_after_an_independent_sibling_head_changed(tmp_path):
+    env = SubmittedGroup(tmp_path)
+    sibling = env.publish((23,))
+    group = env.publish((17, 19))
+    first = await env.review(group)
+    assert first.status == "ready"
+    env.edit(sibling, 23)
+    assert not await env.service.ready_for_adoption(env.engine, first.ticket)
+    current = await env.review(group)
+    assert current.ticket.identity.head_sha == first.ticket.identity.head_sha
+    assert current.ticket.identity.family_digest != first.ticket.identity.family_digest
+    assert (await env.adoption.authorize(env.engine, current.ticket)).status == "authorized"
+    env.merge(group)
+    env.edit(sibling, 23)
+    env.reopen()
+    pending = env.adoption.reconcile(group.binding_id)
+    assert pending.status == "pending" and "sibling" in pending.reason
+    assert all(env.work.work(PRODUCT, n).adopted is None for n in group.members)
+
+
+async def test_remote_family_change_fences_ready_and_unsubmitted_group_cannot_register(tmp_path):
+    env = SubmittedGroup(tmp_path)
+    for n in (7, 17, 23):
+        SpecificationPairStore().bind(n, "unapproved", PAIR)
+    with pytest.raises(FamilyBlocked):
+        env.service.register_formal_change(env.work, (17, 23), "unapproved", {17: 0, 23: 0})
+    with pytest.raises(FamilyBlocked):
+        env.service.register_formal_change(env.work, (7,), "unapproved", {7: 0})
+    group = env.publish((17, 19))
+    env.native.issues[23]["state"] = "closed"
+    ready = await env.review(group)
+    assert ready.status == "ready"  # Undrafted, closed sibling still contributes its fixed Objective.
+    env.native.offline.add(23)
+    assert (await env.review(group)).status == "deferred"
+    assert not env.service.state.ready(ready.ticket)
+    env.native.offline.clear()
+    env.native.children[7] = (17, 19)
+    assert (await env.review(group)).status == "blocked"
+
+
+async def test_sibling_integration_cleanup_and_closed_issue_keep_exact_family_evidence(tmp_path):
+    env = SubmittedGroup(tmp_path)
+    sibling = env.publish((23,))
+    group = env.publish((17, 19))
+    ready = await env.review(group)
+    sister_ready = await env.review(sibling)
+    assert (await env.adoption.authorize(env.engine, sister_ready.ticket)).status == "authorized"
+    integrated = env.merge(sibling)
+    assert env.adoption.reconcile(sibling.binding_id).status == "adopted"
+    git(env.spec_root, "read-tree", integrated)
+    git(env.spec_root, "update-index", "--force-remove", "changes/23.md")
+    deletion = git(env.spec_root, "commit-tree", git(env.spec_root, "write-tree"), "-p", integrated, data="Settle the sibling")
+    git(env.spec_root, "update-ref", "refs/heads/planned", deletion, integrated)
+    env.native.issues[23]["state"] = "closed"
+    env.reopen()
+    env.service.confirm_family_review(group, PAIR, ready.ticket)
+    fresh = await env.review(group)
+    assert fresh.status == "ready" and fresh.ticket.identity.family_digest == ready.ticket.identity.family_digest
+    assert env.prompts[-1]["family"]["sibling_contracts"][0]["document"] == git(env.spec_root, "show", integrated + ":changes/23.md") + "\n"
+
+
+async def test_wrong_native_s_repository_id_blocks_reviews_without_any_outbound_finding(tmp_path):
+    env = SubmittedGroup(tmp_path)
+    group = env.publish((17, 19))
+    env.planning.prs[group.pr_number]["head"]["repo"]["id"] = PAIR.implementation.repository_id
+    result = await env.review(group)
+    assert result.status == "blocked" and not env.planning.reviewer.history
+    assert env.work.work(PRODUCT, 17).adopted is None
+
+
+async def test_cold_product_object_cache_uses_only_p_scoped_read_on_each_review_entry_point(tmp_path, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    from auto_coder.github_controller_auth import ControllerCredential
+    from auto_coder.util.gh_cache import GitHubClient
+
+    env = SubmittedGroup(tmp_path)
+    grants = []
+    fetches = []
+
+    def grant(repo, permissions):
+        grants.append((repo, permissions))
+        return ControllerCredential("fixture-scoped-product-read", "app", repository=repo)
+
+    scoped = GitHubClient(auth_provider=SimpleNamespace(credential_for=grant), repository=PRODUCT)
+    monkeypatch.setattr(scoped, "api_for", env.product.api_for)
+    env.service.product = scoped
+    real_run = subprocess.run
+
+    def fetch_fixture(args, **kw):
+        if "fetch" in args:
+            assert args[-2:] == [f"https://github.com/{PRODUCT}.git", env.source]
+            assert kw["env"]["AUTO_CODER_GIT_READ_HEADER"].startswith("Authorization: Basic ")
+            fetches.append(kw["cwd"])
+            return real_run(["git", "fetch", "--no-tags", "--no-write-fetch-head", "--", str(env.product_root), env.source], cwd=kw["cwd"], capture_output=True)
+        return real_run(args, **kw)
+
+    monkeypatch.setattr(subprocess, "run", fetch_fixture)
+
+    def cold(name):
+        root = tmp_path / name
+        root.mkdir()
+        git(root, "init", "-q")
+        git(root, "remote", "add", "origin", f"https://github.com/{PRODUCT}.git")
+        env.service.product_checkout = root
+        return root
+
+    drafting = cold("private-product-drafting")
+    group = env.publish((17, 19))
+    reviewing = cold("private-product-review")
+    assert (await env.review(group)).status == "ready"
+    assert fetches == [drafting, reviewing] and grants == [(PRODUCT, {"contents": "read"})] * 2
+    assert git(reviewing, "rev-parse", env.source + "^{commit}") == env.source
+
+
+async def test_external_merge_after_observed_dependency_aba_cannot_resurrect_old_pass(tmp_path):
+    env = SubmittedGroup(tmp_path)
+    group = env.publish((17, 19))
+    ready = await env.review(group)
+    assert (await env.adoption.authorize(env.engine, ready.ticket)).status == "authorized"
+    env.native.children[7] = (17, 19)
+    assert not await env.service.ready_for_adoption(env.engine, ready.ticket)
+    env.native.children[7] = (17, 19, 23)
+    env.merge(group)
+    env.reopen()
+    result = env.adoption.reconcile(group.binding_id)
+    assert result.status == "pending" and all(env.work.work(PRODUCT, n).adopted is None for n in group.members)
+
+
+async def test_remote_sibling_publication_after_a_lost_create_is_never_treated_as_undrafted(tmp_path, monkeypatch):
+    env = SubmittedGroup(tmp_path)
+    group = env.publish((17, 19))
+    attempt = env.plan.group_attempt((23,))
+    operation = env.service.register_formal_change(env.work, (23,), attempt, {23: env.work.work(PRODUCT, 23).generation})
+    # No S branch or PR yet. The known sibling's fixed Objective is sufficient for independent review.
+    assert (await env.review(group)).status == "ready"
+    with monkeypatch.context() as lost:
+
+        def lose_confirmation(_self, *_args, **_kw):
+            raise TimeoutError("Controller interrupted after the native create")
+
+        lost.setattr("auto_coder.workflow_pr_binding.WorkflowPrBindingRepository.confirm", lose_confirmation)
+        with pytest.raises(TimeoutError):
+            env.service.author_registered(env.work, operation.binding.binding_id)
+    assert env.planning.creations == 2
+    env.reopen()
+    result = await env.review(group)
+    assert result.status == "deferred" and "23" in result.detail
+    assert env.service.author_registered(env.work, operation.binding.binding_id).status == "submitted"
+    assert env.planning.creations == 2
+    assert (await env.review(group)).status == "ready"
+    assert env.prompts[-1]["family"]["sibling_contracts"][0]["issue"] == 23

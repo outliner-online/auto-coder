@@ -42,7 +42,7 @@ def reset_collector():
     TraceCollector._instance = None
 
 
-def _mounted_detail(mock_ui, item_type: str, item_number: int):
+def _mounted_detail(mock_ui, item_type: str, item_number: int, repository: str = "owner/repo"):
     pages = {}
 
     def page(path):
@@ -53,7 +53,7 @@ def _mounted_detail(mock_ui, item_type: str, item_number: int):
         return register
 
     mock_ui.page.side_effect = page
-    init_dashboard(FastAPI(), MagicMock(spec=AutomationEngine), "owner/repo")
+    init_dashboard(FastAPI(), MagicMock(spec=AutomationEngine), repository)
     pages["/detail/{item_type}/{item_number}"](item_type=item_type, item_number=item_number)
     return mock_ui.mermaid.call_args[0][0] if mock_ui.mermaid.called else ""
 
@@ -1539,3 +1539,24 @@ def test_pr_no_commit_checkpoint_reaches_mounted_detail(mock_ui, tmp_path, monke
     assert checkpoint.facts["provider"] == "claude-routine"
     assert checkpoint.facts["head_sha"] == "1" * 40
     _assert_required_stage_visible(_mounted_detail(mock_ui, "pr", 5993), "no-commit recovery")
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.parametrize("number, stage, label", [(10, "issue.container-parent-completion", "container-parent completion"), (13, "issue.sibling-dependency-gate", "sibling dependency gate")])
+@patch("auto_coder.dashboard.ui")
+def test_managed_family_wait_reaches_mounted_detail(mock_ui, tmp_path, monkeypatch, number, stage, label):
+    from tests.test_managed_family_admission import PRODUCT, Scenario
+
+    scenario = Scenario(tmp_path, monkeypatch)
+    config = AutomationConfig(repo_name=PRODUCT)
+    engine = AutomationEngine(scenario.github, config)
+    result = engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(scenario.github.issues[number]), 0), config, origin="worker")
+    assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+    trace = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=number)
+    (event,) = [event for event in trace.events if event.stage_id == stage]
+    assert event.outcome == Outcome.DEFERRED.value
+    assert event.facts["reason"] == result.target_reason
+    assert event.facts["plan_id"] == scenario.plan.plan_id
+    diagram = _mounted_detail(mock_ui, "issue", number, PRODUCT)
+    _assert_required_stage_visible(diagram, label)
+    assert "outcome: deferred" in diagram

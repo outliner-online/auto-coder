@@ -1,0 +1,548 @@
+"""Submitted Issue families, fixed dependency graphs and repository-qualified specification groups."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, extract_objective, submission_source_identity, submitted_native_issue_id
+from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
+from .sibling_dependencies import BlockedByDeclarationStatus, GraphValidity, IssueEvidence, IssueState, IssueType, evaluate_family_graph, parse_blocked_by_declaration
+from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
+from .specification_work_state import WorkConflict, WorkStateStore, _encoded, _pair
+from .util.gh_cache import GitHubClient
+from .workflow_pr_binding import WorkflowPrBinding
+
+MANAGED_FAMILY_ATTEMPT_PREFIX = "managed-family:"
+
+
+class FamilyBlocked(WorkConflict):
+    """A positively identified contradiction requires an explicit correction."""
+
+
+class FamilyDeferred(WorkConflict):
+    """Current, complete and attributable family evidence is unavailable."""
+
+
+@dataclass(frozen=True)
+class FamilyMember:
+    issue: int
+    native_id: int
+    objective: str
+    source_identity: str
+    dependencies: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class FamilyPlan:
+    plan_id: str
+    pair: ResolvedSpecificationPair
+    root: FamilyMember
+    children: tuple[FamilyMember, ...]
+    groups: tuple[tuple[int, ...], ...]
+    request_id: str
+
+    @property
+    def tracking(self) -> bool:
+        return bool(self.children)
+
+    @property
+    def member_numbers(self) -> tuple[int, ...]:
+        return tuple(m.issue for m in self.children) or (self.root.issue,)
+
+    def member(self, issue: int) -> FamilyMember:
+        for member in (self.root, *self.children):
+            if member.issue == issue:
+                return member
+        raise FamilyBlocked(f"Issue #{issue} does not belong to the submitted family")
+
+    def group_for(self, issue: int) -> tuple[int, ...]:
+        for group in self.groups:
+            if issue in group:
+                return group
+        raise FamilyBlocked(f"Issue #{issue} has no specification group in this submission")
+
+    def group_attempt(self, group: tuple[int, ...]) -> str:
+        if group not in self.groups:
+            raise FamilyBlocked("The requested publication does not match a submitted specification group")
+        return MANAGED_FAMILY_ATTEMPT_PREFIX + self.plan_id + ":" + ",".join(map(str, group))
+
+
+def _partition(members: tuple[int, ...], groups: Sequence[Sequence[int]] | None) -> tuple[tuple[int, ...], ...]:
+    if groups is None:
+        return (members,)
+    if not groups or any(not group or any(type(n) is not int or n <= 0 for n in group) for group in groups):
+        raise FamilyBlocked("Every requested specification group requires distinct positive implementation Issue numbers")
+    normalized = tuple(sorted(tuple(sorted(g)) for g in groups))
+    if sorted(n for g in normalized for n in g) != list(members):
+        raise FamilyBlocked("The requested specification groups must partition the complete submitted implementation membership")
+    return normalized
+
+
+def _load(row: sqlite3.Row) -> FamilyPlan:
+    data = json.loads(row["snapshot"])
+
+    def member(raw: dict[str, Any]) -> FamilyMember:
+        return FamilyMember(**{**raw, "dependencies": tuple(raw["dependencies"])})
+
+    plan = FamilyPlan(row["id"], _pair(_encoded(data["pair"])), member(data["root"]), tuple(member(raw) for raw in data["children"]), tuple(tuple(g) for g in data["groups"]), data["request_id"])
+    if _digest(plan, row["previous"]) != plan.plan_id or row["repo"] != plan.pair.implementation.canonical_name.casefold() or row["root"] != plan.root.issue:
+        raise FamilyDeferred("The durable family snapshot does not match its recorded identity")
+    return plan
+
+
+def _snapshot(plan: FamilyPlan) -> str:
+    data = asdict(plan)
+    del data["plan_id"]
+    return _encoded(data)
+
+
+def _digest(plan: FamilyPlan, previous: str | None) -> str:
+    return hashlib.sha256(_encoded([previous, _snapshot(plan)]).encode()).hexdigest()
+
+
+class ManagedFamilyStore:
+    def __init__(self, work: WorkStateStore | None = None) -> None:
+        self.work = work or WorkStateStore()
+        with self.work._transaction(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS managed_family_plans(id TEXT PRIMARY KEY, repo TEXT NOT NULL, root INTEGER NOT NULL, request TEXT NOT NULL UNIQUE, previous TEXT, snapshot TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS managed_family_roles(repo TEXT NOT NULL, issue INTEGER NOT NULL, root INTEGER NOT NULL, plan TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(repo,issue))")
+            db.execute("CREATE TABLE IF NOT EXISTS managed_family_groups(repo TEXT NOT NULL, attempt TEXT NOT NULL, plan TEXT NOT NULL, members TEXT NOT NULL, PRIMARY KEY(repo,attempt))")
+
+    @staticmethod
+    def _role(db: sqlite3.Connection, repository: str, issue: int) -> sqlite3.Row | None:
+        return db.execute("SELECT * FROM managed_family_roles WHERE repo=? AND issue=?", (repository.casefold(), issue)).fetchone()
+
+    @staticmethod
+    def _get(db: sqlite3.Connection, plan_id: str) -> FamilyPlan:
+        row = db.execute("SELECT * FROM managed_family_plans WHERE id=?", (plan_id,)).fetchone()
+        if not row:
+            raise FamilyDeferred("The submitted family record is unavailable")
+        return _load(row)
+
+    def for_issue(self, repository: str, issue: int) -> FamilyPlan | None:
+        with self.work._transaction() as db:
+            row = self._role(db, repository, issue)
+            if row and not row["active"]:
+                raise FamilyBlocked("This Issue was explicitly removed from its submitted family")
+            return self._get(db, row["plan"]) if row else None
+
+    def for_dispatch(self, github: GitHubClient | None, repository: str, issue: int) -> FamilyPlan | None:
+        """Exclude incoming children of an active submitted root from legacy dispatch."""
+        plan = self.for_issue(repository, issue)
+        if plan is not None:
+            return plan
+        repo = repository.casefold()
+        with self.work._transaction() as db:
+            # Only a submitted tracking root has another active role under it.
+            # Independent repositories and singleton plans need no native hierarchy read.
+            rows = db.execute(
+                """SELECT DISTINCT r.root, i.native_id FROM managed_family_roles r
+                   LEFT JOIN work_issue_identities i ON i.repo=r.repo AND i.issue=r.root
+                   WHERE r.repo=? AND r.active=1 AND r.issue<>r.root""",
+                (repo,),
+            )
+            roots = {row["root"]: row["native_id"] for row in rows}
+        if not roots:
+            return None
+        try:
+            client = github if github is not None else GitHubClient.get_instance()
+            client.invalidate_issue_reads_for_adjudication(repository)
+            snapshot = client.get_issue_dispatch_snapshot_strict(repository, issue)
+            if _link(repository, snapshot)[0] != issue or "body" not in snapshot or (snapshot["body"] is not None and not isinstance(snapshot["body"], str)):
+                raise FamilyDeferred("Cannot identify this unregistered Issue and its declared tracking parent")
+            parent = client.get_parent_issue_details_strict(repository, issue)
+            if parent is not None:
+                if not isinstance(parent, Mapping) or not isinstance(parent.get("url"), str):
+                    raise FamilyDeferred("The native parent of the unregistered Issue is unavailable")
+                qualified = re.fullmatch(r"https://api\.github\.com/repos/([\w.-]+/[\w.-]+)/issues/[1-9][0-9]*", parent["url"], flags=re.IGNORECASE | re.ASCII)
+                if not qualified:
+                    raise FamilyDeferred("The native parent is missing its qualified Issue identity")
+                parent_repo = qualified[1]
+                parent_number, native_id = _link(parent_repo, parent)
+                if native_id in roots.values() or (parent_repo.casefold() == repo and parent_number in roots):
+                    raise FamilyBlocked(f"Issue #{issue} is attached to a submitted tracking parent but is absent from its intended member set; explicitly revise the family")
+            declaration = parse_parent_declaration(snapshot["body"])
+            if declaration.status is ParentDeclarationStatus.INVALID:
+                raise FamilyBlocked(declaration.reason or "The Issue has an ambiguous tracking parent")
+            if declaration.parent_number in roots:
+                raise FamilyBlocked(f"Issue #{issue} declares a submitted tracking parent but is absent from its intended member set; explicitly revise the family")
+            # A concurrent operator submission can have claimed the member during
+            # the native read. Its current role takes priority over legacy routing.
+            return self.for_issue(repository, issue)
+        except (FamilyBlocked, FamilyDeferred):
+            raise
+        except Exception as exc:
+            raise FamilyDeferred(f"Cannot identify the native parent of the unregistered Issue: {exc}") from exc
+
+    def by_root(self, repository: str, root: int) -> FamilyPlan | None:
+        plan = self.for_issue(repository, root)
+        return plan if plan and plan.root.issue == root else None
+
+    def by_attempt(self, repository: str, attempt: str) -> tuple[FamilyPlan, tuple[int, ...]] | None:
+        with self.work._transaction() as db:
+            row = db.execute("SELECT * FROM managed_family_groups WHERE repo=? AND attempt=?", (repository.casefold(), attempt)).fetchone()
+            return (self._get(db, row["plan"]), tuple(json.loads(row["members"]))) if row else None
+
+    def active(self, repository: str) -> tuple[FamilyPlan, ...]:
+        with self.work._transaction() as db:
+            return tuple(self._get(db, row["plan"]) for row in db.execute("SELECT plan FROM managed_family_roles WHERE repo=? AND root=issue AND active=1 ORDER BY root", (repository.casefold(),)))
+
+    def request(self, request_id: str) -> tuple[FamilyPlan, str | None] | None:
+        with self.work._transaction() as db:
+            row = db.execute("SELECT * FROM managed_family_plans WHERE request=?", (request_id,)).fetchone()
+            return (_load(row), row["previous"]) if row else None
+
+    def require_current(self, plan: FamilyPlan) -> None:
+        if self.by_root(plan.pair.implementation.canonical_name, plan.root.issue) != plan:
+            raise FamilyBlocked("This submitted family generation is no longer current")
+
+    def _change_allowed(self, db: sqlite3.Connection, plan: FamilyPlan, previous: FamilyPlan | None) -> None:
+        repo, root = plan.pair.implementation.canonical_name.casefold(), plan.root.issue
+        if previous:
+            if previous.pair != plan.pair or previous.root.native_id != plan.root.native_id or previous.tracking != plan.tracking:
+                raise FamilyBlocked("A revision cannot replace the recorded repository pair, root identity or tracking role")
+            for old in (previous.root, *previous.children):
+                state = self.work._work(db, repo, old.issue)
+                if state.hold or state.reservation or (state.adopted and not state.terminal):
+                    raise FamilyBlocked(f"Resolve active specification or product work for #{old.issue} before revising its family")
+                if state.terminal and old.issue in plan.member_numbers and plan.member(old.issue) != old:
+                    raise FamilyBlocked("A family revision cannot reinterpret an already terminal member")
+        for group in plan.groups:
+            terminals = [self.work._work(db, repo, n).terminal is not None for n in group]
+            if any(terminals) and not all(terminals):
+                raise FamilyBlocked("An already terminal work Issue cannot share a new specification publication with open work")
+        for member in (plan.root, *plan.children):
+            op = self._role(db, repo, member.issue)
+            if op and op["root"] != root:
+                raise FamilyBlocked(f"Issue #{member.issue} already belongs to another submitted family")
+            state = self.work._work(db, repo, member.issue)
+            if op and not op["active"] and self._get(db, op["plan"]).member(member.issue) != member:
+                raise FamilyBlocked("A revised family cannot silently repurpose a removed work identity")
+            if not op and (state.hold or state.reservation or state.adopted or state.terminal or (plan.tracking and member.issue == root and state.generation)):
+                raise FamilyBlocked(f"Issue #{member.issue} already has independent ordered work")
+
+    def accept(self, plan: FamilyPlan, pairs: SpecificationPairStore, previous: str | None) -> FamilyPlan:
+        repo = plan.pair.implementation.canonical_name.casefold()
+        with self.work._transaction(write=True) as db:
+            existing = db.execute("SELECT * FROM managed_family_plans WHERE request=?", (plan.request_id,)).fetchone()
+            if existing:
+                if _load(existing) != plan or existing["previous"] != previous:
+                    raise FamilyBlocked("The submission request has already identified a different family")
+                active = self._role(db, repo, plan.root.issue)
+                if not active or active["plan"] != plan.plan_id:
+                    raise FamilyBlocked("A later family revision superseded this request")
+                return plan
+            current = self._role(db, repo, plan.root.issue)
+            current_id = current["plan"] if current and current["active"] else None
+            if current_id != previous:
+                raise FamilyBlocked("A new submission or revision requires the exact current family generation")
+            self._change_allowed(db, plan, self._get(db, current_id) if current_id else None)
+            if pairs.path.resolve() != self.work.path.resolve():
+                db.execute("ATTACH DATABASE ? AS family_pairs", (str(pairs.path),))
+            pair_json = _encoded(asdict(plan.pair))
+            db.execute("INSERT INTO managed_family_plans VALUES(?,?,?,?,?,?)", (plan.plan_id, repo, plan.root.issue, plan.request_id, previous, _snapshot(plan)))
+            db.execute("UPDATE managed_family_roles SET active=0 WHERE repo=? AND root=?", (repo, plan.root.issue))
+            for member in (plan.root, *plan.children):
+                self.work._identify_issue(db, repo, member.issue, member.native_id)
+                db.execute("INSERT INTO managed_family_roles VALUES(?,?,?,?,1) ON CONFLICT(repo,issue) DO UPDATE SET active=1,plan=excluded.plan", (repo, member.issue, plan.root.issue, plan.plan_id))
+                if plan.tracking and member == plan.root:
+                    continue
+                if pairs.bind_in_transaction(db, member.issue, plan.request_id, plan.pair) != plan.pair:
+                    raise FamilyBlocked("A submitted member's fixed repository pair conflicts with the requested group")
+                row = db.execute("SELECT pair_json FROM work WHERE repo=? AND issue=?", (repo, member.issue)).fetchone()
+                if row and row["pair_json"] != pair_json:
+                    raise FamilyBlocked("An ordered work identity belongs to a different repository pair")
+                db.execute("INSERT OR IGNORE INTO work(repo,issue,generation,pair_json) VALUES(?,?,1,?)", (repo, member.issue, pair_json))
+            for group in plan.groups:
+                db.execute("INSERT INTO managed_family_groups VALUES(?,?,?,?)", (repo, plan.group_attempt(group), plan.plan_id, _encoded(group)))
+            return plan
+
+    @classmethod
+    def check_registration(cls, db: sqlite3.Connection, pair: ResolvedSpecificationPair, members: tuple[int, ...], attempt: str, binding: WorkflowPrBinding | None = None) -> None:
+        """Order the formal publication claim against the same local family revision as its reviewed inputs."""
+        managed_attempt = attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX)
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_family_roles'").fetchone():
+            if managed_attempt:
+                raise FamilyBlocked("The managed specification publication has no family authority")
+            return
+        repo = pair.implementation.canonical_name.casefold()
+        roles = [cls._role(db, repo, n) for n in members]
+        if not any(roles) and not managed_attempt:
+            return
+        if not all(r and r["active"] for r in roles) or len({r["plan"] for r in roles if r}) != 1:
+            raise FamilyBlocked("This publication combines missing, retired or different submitted family members")
+        assert roles[0] is not None
+        plan = cls._get(db, roles[0]["plan"])
+        if plan.pair != pair or members not in plan.groups:
+            raise FamilyBlocked("The product repository pair or specification group differs from the submitted family")
+        if binding is not None and (len(members) > 1 or binding.family_issue is not None or binding.member_family_issues):
+            if not plan.tracking or binding.family_issue != plan.root.issue or binding.member_family_issues != tuple((n, plan.root.issue) for n in members):
+                raise FamilyBlocked("The registered specification role identifies another tracking parent")
+        row = db.execute("SELECT * FROM managed_family_groups WHERE repo=? AND attempt=?", (repo, attempt)).fetchone()
+        if row:
+            if row["plan"] != plan.plan_id or tuple(json.loads(row["members"])) != members:
+                raise FamilyBlocked("The publication attempt belongs to another family revision or group")
+        elif managed_attempt or not all(WorkStateStore._work(db, repo, n).adopted for n in members):
+            raise FamilyBlocked("Initial specification publication requires the registered family group attempt")
+        else:
+            # An explicitly ordered amendment keeps the same complete adopted group.
+            db.execute("INSERT INTO managed_family_groups VALUES(?,?,?,?)", (repo, attempt, plan.plan_id, _encoded(members)))
+
+
+@dataclass(frozen=True)
+class _Issue:
+    number: int
+    native_id: int
+    body: str
+    updated_at: str
+    state: str
+    dependencies: tuple[int, ...]
+
+
+def _number(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise FamilyDeferred("A positive native Issue identity is unavailable")
+    return value
+
+
+def _repo_name(name: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", name) or any(part in {".", ".."} for part in name.split("/")):
+        raise FamilyBlocked("An explicit repository in owner/name form is required")
+    return name.casefold()
+
+
+def _link(repo: str, raw: Any) -> tuple[int, int]:
+    if not isinstance(raw, Mapping):
+        raise FamilyDeferred("The native Issue relationship is unreadable")
+    if "pull_request" in raw:
+        raise FamilyBlocked("A pull request cannot be a submitted family member or prerequisite")
+    n, native_id = _number(raw.get("number")), _number(raw.get("id"))
+    api_repo = f"https://api.github.com/repos/{repo}".casefold()
+    url = raw.get("url")
+    if not isinstance(url, str) or not url:
+        raise FamilyDeferred("A native Issue or dependency is missing its repository-qualified URL")
+    if url.casefold() != f"{api_repo}/issues/{n}" or ("repository_url" in raw and str(raw["repository_url"]).casefold() != api_repo):
+        raise FamilyBlocked(f"The native member or prerequisite #{n} belongs to a different repository or Issue")
+    return n, native_id
+
+
+def _links(repo: str, rows: Any) -> dict[int, int]:
+    if not isinstance(rows, list):
+        raise FamilyDeferred("A complete native Issue relationship list is unavailable")
+    items = [_link(repo, row) for row in rows]
+    result = dict(items)
+    if len(result) != len(items) or len(set(result.values())) != len(items):
+        raise FamilyBlocked("The native family graph contains duplicate Issue identities")
+    return result
+
+
+class ManagedFamilyAuthority:
+    def __init__(self, github: GitHubClient, *, store: ManagedFamilyStore | None = None, pairs: SpecificationPairStore | None = None, anchors_for: Callable[[str], ObjectiveAnchorStore] = ObjectiveAnchorStore) -> None:
+        self.github = github
+        self.store = store or ManagedFamilyStore()
+        self.pairs = pairs or SpecificationPairStore()
+        self.anchors_for = anchors_for
+
+    def _pair(self, repository: str, pair: ResolvedSpecificationPair) -> None:
+        p, s = pair.implementation, pair.specification
+        if _repo_name(repository) != _repo_name(p.canonical_name) or _repo_name(p.canonical_name) == _repo_name(s.canonical_name) or _number(p.repository_id) == _number(s.repository_id):
+            raise FamilyBlocked("A submitted family must use the fixed distinct implementation and specification repositories")
+        for identity in (p, s):
+            repo = identity.canonical_name
+            owner, name = repo.split("/")
+            github = workflow_repository_client(self.github, repo)
+            api = github.api_for(repo, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+            native = api.repos.get(owner, name)
+            name_on_github = native.get("full_name")
+            if not isinstance(name_on_github, str) or not name_on_github:
+                raise FamilyDeferred("A native repository identity is unavailable")
+            if _number(native.get("id")) != identity.repository_id or name_on_github.casefold() != repo.casefold():
+                raise FamilyBlocked("The current repository differs from the submitted pair")
+            ref = api.git.get_ref(owner, name, "heads/" + identity.target_branch)
+            obj = ref.get("object") or {}
+            if not identity.target_branch or not isinstance(ref.get("ref"), str) or obj.get("type") != "commit" or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(obj.get("sha", ""))):
+                raise FamilyDeferred("The admitted target branch has no current native commit")
+            if ref["ref"] != "refs/heads/" + identity.target_branch:
+                raise FamilyBlocked("The native target branch differs from the admitted repository pair")
+
+    def _read(self, repo: str, root: int) -> tuple[_Issue, ...]:
+        self.github.invalidate_issue_reads_for_adjudication(repo)
+        members = _links(repo, self.github.get_direct_sub_issues_strict(repo, root))
+        if root in members:
+            raise FamilyBlocked("A tracking parent cannot be its own direct child")
+        known_ids: dict[int, int] = {}
+        issues = []
+        evidence: dict[int, IssueEvidence] = {}
+        for number in (root, *sorted(members)):
+            raw = self.github.get_issue_dispatch_snapshot_strict(repo, number)
+            n, issue_id = _link(repo, raw)
+            if n != number or issue_id in known_ids.values() or (number in members and members[number] != issue_id):
+                raise FamilyBlocked("A native member has conflicting Issue numbers or stable IDs")
+            known_ids[n] = issue_id
+            body, updated = raw.get("body"), raw.get("updated_at")
+            if not isinstance(body, str) or not isinstance(updated, str) or not updated or raw.get("state") not in {"open", "closed"}:
+                raise FamilyDeferred(f"Current Issue text, revision or state is unavailable for #{n}")
+            parent = self.github.get_parent_issue_details_strict(repo, n)
+            parent_declaration = parse_parent_declaration(body)
+            if parent_declaration.status is ParentDeclarationStatus.INVALID:
+                raise FamilyBlocked(parent_declaration.reason or f"Malformed parent declaration for #{n}")
+            if n == root:
+                if parent is not None or parent_declaration.parent_number is not None:
+                    raise FamilyBlocked("Submit the native tracking parent of this child")
+                summary = raw.get("sub_issues_summary")
+                if isinstance(summary, Mapping) and _count(summary.get("total")) != len(members):
+                    raise FamilyDeferred("Declared native child count differs from the observed direct list")
+            else:
+                if parent is None:
+                    raise FamilyDeferred(f"Direct child #{n} has no reciprocal native parent observation")
+                if _link(repo, parent) != (root, known_ids[root]) or parent_declaration.parent_number not in (None, root):
+                    raise FamilyBlocked(f"Child #{n} identifies a different native or declared tracking parent")
+                if _links(repo, self.github.get_direct_sub_issues_strict(repo, n)):
+                    raise FamilyBlocked("A tracking member cannot also be an implementation child")
+            native = _links(repo, self.github.get_blocked_by_strict(repo, n))
+            declared = parse_blocked_by_declaration(body, parent_declaration.status, standalone=n == root)
+            if declared.status is BlockedByDeclarationStatus.INVALID:
+                raise FamilyBlocked(declared.reason or f"Malformed prerequisites for #{n}")
+            if n == root and (native or declared.dependencies):
+                raise FamilyBlocked("A submitted root has no sibling prerequisites")
+            for target in sorted(set(native) | set(declared.dependencies or ())):
+                if target not in members:
+                    if target not in native and target != root:
+                        # An unreadable edge target is not proof of an unrelated work.
+                        target_raw = self.github.get_issue_dispatch_snapshot_strict(repo, target)
+                        target_number, _ = _link(repo, target_raw)
+                        if target_number != target:
+                            raise FamilyDeferred("An external prerequisite could not be identified")
+                    raise FamilyBlocked(f"Prerequisite #{target} is outside the submitted direct implementation family")
+                if target in native and native[target] != members[target]:
+                    raise FamilyBlocked("The prerequisite has a conflicting native Issue identity")
+            deps = tuple(sorted(declared.dependencies if declared.dependencies is not None else native))
+            if n != root:
+                evidence[n] = IssueEvidence(n, repo, IssueType.ISSUE, IssueState.CLOSED if raw["state"] == "closed" else IssueState.OPEN, root, body, frozenset(native))
+            issues.append(_Issue(n, issue_id, body, updated, raw["state"], deps))
+        graph = evaluate_family_graph(evidence, root, repo)
+        for result in graph.results.values():
+            if result.is_valid_graph is GraphValidity.INVALID:
+                raise FamilyBlocked(result.reason or "The submitted prerequisite graph is invalid")
+            if result.is_valid_graph is not GraphValidity.VALID or result.is_synchronized is not True:
+                raise FamilyDeferred(result.reason or "The declared and native prerequisite graph must be reconciled")
+        return tuple(issues)
+
+    def _stable_issues(self, repo: str, root: int) -> tuple[_Issue, ...]:
+        # Observe exactly the root and its current direct children twice. No
+        # ownership authority is inferred by walking sibling references recursively.
+        first = self._read(repo, root)
+        if first != self._read(repo, root):
+            raise FamilyDeferred("The native family or a submitted revision changed during observation")
+        return first
+
+    def _members(self, repo: str, issues: tuple[_Issue, ...], *, capture_request: str | None) -> tuple[FamilyMember, ...]:
+        anchors = self.anchors_for(repo)
+        result = []
+        for raw in issues:
+            if extract_objective(raw.body).status != "PRESENT":
+                raise FamilyBlocked(f"Issue #{raw.number} requires a single fixed Objective")
+            known = self.store.work.known_issue_id(repo, raw.number)
+            if known not in (None, raw.native_id):
+                raise FamilyBlocked(f"The ordered identity for #{raw.number} differs from the native Issue")
+        for raw in issues:
+            if capture_request is not None:
+                source = submission_source_identity({"id": raw.native_id, "updated_at": raw.updated_at}, f"managed-family-submission:{capture_request}")
+                anchors.capture_submission(raw.number, raw.body, source)
+            anchor = anchors.require_confirmed_submission(raw.number, raw.body)
+            if not anchor.original_text or anchor.current.text != anchor.original_text or submitted_native_issue_id(anchor.source_identity) not in (None, raw.native_id):
+                raise FamilyBlocked(f"Current Objective or native Issue identity differs from the submitted one for #{raw.number}")
+            result.append(FamilyMember(raw.number, raw.native_id, anchor.original_text, anchor.source_identity, raw.dependencies))
+        return tuple(result)
+
+    def _pairs(self, pair: ResolvedSpecificationPair, numbers: tuple[int, ...], request: str, *, required: bool) -> None:
+        repo = pair.implementation
+        for n in numbers:
+            existing = self.pairs.read(repo.canonical_name, n, request, repo.repository_id)
+            if required and not existing:
+                raise FamilyDeferred(f"The recorded repository pair for #{n} is unavailable")
+            if existing and existing != pair:
+                raise FamilyBlocked(f"Child #{n} already belongs to a different specification pair")
+
+    def submit(
+        self,
+        repository: str,
+        root: int,
+        request_id: str,
+        *,
+        pair: ResolvedSpecificationPair,
+        groups: Sequence[Sequence[int]] | None = None,
+        expected_plan_id: str | None = None,
+        capture_submission: bool = False,
+    ) -> FamilyPlan:
+        """Accept one operator or authenticated intake request; a rescan never replaces the intended set."""
+        _number(root)
+        if not request_id.strip():
+            raise FamilyBlocked("A submitted family requires an explicit stable request identity")
+        try:
+            known_request = self.store.request(request_id)
+            if known_request:
+                known, previous = known_request
+                if (_repo_name(repository), root, pair, known.groups if groups is None else _partition(known.member_numbers, groups), expected_plan_id) != (known.pair.implementation.canonical_name.casefold(), known.root.issue, known.pair, known.groups, previous):
+                    raise FamilyBlocked("The submission request already identifies different work")
+                self.store.require_current(known)
+                return known
+            previous_plan = self.store.by_root(repository, root)
+            if (previous_plan.plan_id if previous_plan else None) != expected_plan_id:
+                raise FamilyBlocked("Revising the submitted family requires the exact previous plan ID")
+            if previous_plan and previous_plan.pair != pair:
+                raise FamilyBlocked("A revision must use the recorded pair of the existing family")
+            self._pair(repository, pair)
+            repo = pair.implementation.canonical_name
+            issues = self._stable_issues(repo, root)
+            already_intended = {previous_plan.root.issue, *previous_plan.member_numbers} if previous_plan else set()
+            for raw in issues:
+                if raw.number not in already_intended and raw.state != "open":
+                    raise FamilyBlocked(f"A newly submitted Issue must be open: #{raw.number}")
+            selected = tuple(m.number for m in issues[1:]) or (root,)
+            self._pairs(pair, selected, request_id, required=False)
+            if previous_plan and groups is None:
+                done = tuple(n for n in selected if self.store.work.work(repo, n).terminal is not None)
+                pending = tuple(n for n in selected if n not in done)
+                groups = tuple((n,) for n in done) + ((pending,) if pending else ())
+            partition = _partition(selected, groups)
+            members = self._members(repo, issues, capture_request=request_id if capture_submission else None)
+            draft = FamilyPlan("", pair, members[0], members[1:], partition, request_id)
+            plan = FamilyPlan(_digest(draft, expected_plan_id), pair, draft.root, draft.children, draft.groups, request_id)
+            return self.store.accept(plan, self.pairs, expected_plan_id)
+        except (FamilyBlocked, FamilyDeferred):
+            raise
+        except (ObjectiveEvidenceConflict, WorkConflict) as exc:
+            raise FamilyBlocked(str(exc)) from exc
+        except Exception as exc:
+            raise FamilyDeferred(f"Submitted family evidence is unavailable: {exc}") from exc
+
+    def verify(self, plan: FamilyPlan) -> None:
+        """Re-observe native roles, direct relations, fixed Objectives and the current accepted revision."""
+        try:
+            self.store.require_current(plan)
+            repo = plan.pair.implementation.canonical_name
+            self._pair(repo, plan.pair)
+            self._pairs(plan.pair, plan.member_numbers, plan.request_id, required=True)
+            members = self._members(repo, self._stable_issues(repo, plan.root.issue), capture_request=None)
+            if members != (plan.root, *plan.children):
+                raise FamilyBlocked("Native membership, fixed Objectives or direct prerequisites differ from the submitted family")
+            self.store.require_current(plan)
+        except (FamilyBlocked, FamilyDeferred):
+            raise
+        except (ObjectiveEvidenceConflict, WorkConflict) as exc:
+            raise FamilyBlocked(str(exc)) from exc
+        except Exception as exc:
+            raise FamilyDeferred(f"Current family evidence is unavailable: {exc}") from exc
+
+
+def _count(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise FamilyDeferred("The native child count is unavailable")
+    return value

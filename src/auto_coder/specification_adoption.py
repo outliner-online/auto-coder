@@ -150,6 +150,7 @@ class SpecificationAdoptionService:
                 raise ValueError("A later specification assessment superseded the captured passing review")
             if attempt is not None:
                 self._check_receipt(binding_id, ticket, attempt, result_sha)
+            self.candidates.confirm_family_review(binding, operation.pair, ticket)
             revisions = self.store.adopt(binding_id, ticket, result_sha, merge_attempt=attempt)
             return self._release(AdoptionOutcome("adopted", binding_id, revisions=revisions))
         except Exception as exc:

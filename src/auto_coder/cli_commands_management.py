@@ -172,3 +172,38 @@ def management_cancel_work(repo: str, issue: int, request_id: str, reason: str) 
 def management_register_successor(repo: str, prior: int, issue: int, request_id: str) -> None:
     """Link an explicitly selected new Issue to its terminal predecessor."""
     _operator_disposition(repo, issue, request_id, prior=prior)
+
+
+@management_group.command("submit-work")
+@click.option("--repo", required=True, metavar="OWNER/REPO")
+@click.option("--issue", type=click.IntRange(min=1), required=True)
+@click.option("--request-id", required=True)
+@click.option("--group", "group_values", multiple=True, metavar="N[,N...]", help="Specify the exact children for each specification PR. Repeat to partition the entire family.")
+@click.option("--expected-plan", help="Current plan ID for an explicit change of the submitted family.")
+def management_submit_work(repo: str, issue: int, request_id: str, group_values: tuple[str, ...], expected_plan: str | None) -> None:
+    """Submit a standalone Issue or the direct children of a tracking Issue."""
+    import json
+    from dataclasses import asdict
+
+    from .automation_config import AutomationConfig
+    from .managed_family import FamilyBlocked, FamilyDeferred
+    from .managed_specification_workflow import ManagedSpecificationWorkflow
+    from .security_utils import redact_string
+    from .util.gh_cache import create_controller_client
+
+    groups = []
+    for value in group_values:
+        numbers = value.split(",")
+        if any(not n.strip().isascii() or not n.strip().isdecimal() or int(n) < 1 for n in numbers):
+            raise click.BadParameter("each group must contain comma-separated positive Issue numbers", param_hint="--group")
+        groups.append(tuple(sorted(int(n) for n in numbers)))
+    try:
+        workflow = ManagedSpecificationWorkflow(create_controller_client(repo), AutomationConfig(repo_name=repo))
+        submission = workflow.submit(repo, issue, request_id, groups=tuple(groups) if groups else None, expected_plan_id=expected_plan, capture_submission=True)
+    except FamilyBlocked as exc:
+        raise click.ClickException("Submission blocked: " + redact_string(str(exc))) from exc
+    except FamilyDeferred as exc:
+        raise click.ClickException("Submission deferred: " + redact_string(str(exc))) from exc
+    except Exception as exc:
+        raise click.ClickException("Submission unavailable: " + redact_string(str(exc))) from exc
+    click.echo(json.dumps(asdict(submission), sort_keys=True))

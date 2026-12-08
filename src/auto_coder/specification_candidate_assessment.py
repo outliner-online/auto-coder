@@ -18,6 +18,9 @@ from .objective_evidence import extract_objective
 from .prompt_loader import render_prompt
 from .requirement_contract import build_normative_issue_manifest
 from .specification_artifact import _artifact_contract_body, canonical_specification_path
+from .specification_candidate_family import CandidateFamilyEvidence
+from .specification_candidate_publication import _checkout_objects
+from .util.gh_cache import GitHubClient
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
 
@@ -36,10 +39,11 @@ class CandidateChoice:
 
 @dataclass(frozen=True)
 class CandidateAssessment:
-    status: Literal["written", "ready", "repair", "decision"]
+    status: Literal["written", "ready", "repair", "decision", "blocked"]
     documents: dict[int, str] = field(default_factory=dict)
     findings: tuple[str, ...] = ()
     choices: tuple[CandidateChoice, ...] = ()
+    family_review: FamilyReview | None = None
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -147,9 +151,36 @@ def _source_citations(raw: object, checkout: Path, source_revision: str) -> None
             raise ValueError("Cited excerpt is absent at the recorded product revision")
 
 
-def _parse_assessment(response: str, operation: str, intents: tuple[CandidateIntent, ...], documents: Mapping[int, str], previous: Mapping[int, str], checkout: Path, source_revision: str) -> CandidateAssessment:
+@dataclass(frozen=True)
+class FamilyReview:
+    ownership: Literal["validated", "blocked", "unresolved"]
+    contradictions: Literal["validated", "blocked", "unresolved"]
+    dependencies: Literal["validated", "blocked", "unresolved"]
+
+
+def _family_review(raw: object, family: CandidateFamilyEvidence, head: str | None) -> FamilyReview:
+    if not isinstance(raw, dict) or set(raw) != {"plan_id", "repository", "candidate_head", "children", "selected", "ownership", "contradictions", "dependencies"}:
+        raise ValueError("Family review must assess ownership, contradictions and missing dependencies")
+    if (raw["plan_id"], raw["repository"], raw["candidate_head"]) != (family.plan_id, family.specification_repository, head):
+        raise ValueError("Family review belongs to a different submission or S revision")
+    for name, numbers in (("children", [member.issue for member in family.children]), ("selected", list(family.selected))):
+        value = raw[name]
+        if not isinstance(value, list) or not all(type(item) is int for item in value) or value != numbers:
+            raise ValueError("Family review must cover the exact child set and selected group")
+    verdict = FamilyReview(raw["ownership"], raw["contradictions"], raw["dependencies"])
+    if any(value not in ("validated", "blocked", "unresolved") for value in asdict(verdict).values()):
+        raise ValueError("Invalid family review verdict")
+    return verdict
+
+
+def _parse_assessment(response: str, operation: str, intents: tuple[CandidateIntent, ...], documents: Mapping[int, str], previous: Mapping[int, str], checkout: Path, source_revision: str, family: CandidateFamilyEvidence | None, candidate_head: str | None) -> CandidateAssessment:
     raw = json.loads(response, object_pairs_hook=_object)
-    if not isinstance(raw, dict) or set(raw) != {"status", "documents", "findings", "choices", "source_evidence"}:
+    fields = {"status", "documents", "findings", "choices", "source_evidence"}
+    family_review = None
+    if family and family.children and operation == "review":
+        fields.add("family_review")
+        family_review = _family_review(raw.get("family_review") if isinstance(raw, dict) else None, family, candidate_head)
+    if not isinstance(raw, dict) or set(raw) != fields:
         raise ValueError("Invalid candidate response fields")
     _source_citations(raw["source_evidence"], checkout, source_revision)
     findings = raw["findings"]
@@ -160,6 +191,12 @@ def _parse_assessment(response: str, operation: str, intents: tuple[CandidateInt
     status = raw["status"]
     if not isinstance(status, str):
         raise ValueError("Invalid candidate status")
+    if family_review:
+        adverse = any(value != "validated" for value in asdict(family_review).values())
+        if status == "ready" and adverse:
+            raise ValueError("Unresolved or invalid family decomposition cannot authorize a candidate")
+        if status == "blocked" and adverse and findings and not updates and not choices:
+            return CandidateAssessment("blocked", findings=tuple(findings), family_review=family_review)
     if status == "decision" and not updates and findings and len(choices) >= 2:
         options = []
         for choice in choices:
@@ -168,7 +205,7 @@ def _parse_assessment(response: str, operation: str, intents: tuple[CandidateInt
             options.append(CandidateChoice(choice["label"].strip(), choice["consequence"].strip()))
         if len({c.label.casefold() for c in options}) != len(options) or len({c.consequence.casefold() for c in options}) != len(options):
             raise ValueError("The proposed decision alternatives must be distinct")
-        return CandidateAssessment("decision", findings=tuple(findings), choices=tuple(options))
+        return CandidateAssessment("decision", findings=tuple(findings), choices=tuple(options), family_review=family_review)
     if choices:
         raise ValueError("Only a pending decision may offer choices")
     if operation == "review":
@@ -176,7 +213,7 @@ def _parse_assessment(response: str, operation: str, intents: tuple[CandidateInt
             raise ValueError("Review requires an unambiguous current-revision verdict")
         structural = [f"#{item.issue_number}: {message}" for item in intents for message in _document_findings(item, documents[item.issue_number], previous.get(item.issue_number))]
         combined = tuple(dict.fromkeys([*findings, *structural]))
-        return CandidateAssessment("repair", findings=combined) if combined else CandidateAssessment("ready")
+        return CandidateAssessment("repair", findings=combined, family_review=family_review) if combined else CandidateAssessment("ready", family_review=family_review)
     if status != "written" or findings or set(updates) != {str(item.issue_number) for item in intents} or not all(isinstance(text, str) and text.strip() for text in updates.values()):
         raise ValueError("Authoring must return exactly the declared members' complete documents")
     written = {int(key): text for key, text in updates.items()}
@@ -212,6 +249,8 @@ def evaluate_candidate(
     findings: tuple[str, ...] = (),
     selection: str | None = None,
     previous_documents: Mapping[int, str] | None = None,
+    family: CandidateFamilyEvidence | None = None,
+    product_client: GitHubClient | None = None,
     prompt_runner: Callable[[str], str] | None = None,
 ) -> CandidateAssessment:
     """Inspect an immutable product tree; return candidate data without writing either repository."""
@@ -244,6 +283,14 @@ def evaluate_candidate(
         "findings": findings,
         "owner_selection": selection,
     }
+    if family:
+        if family.implementation_repository != implementation_repository or family.specification_repository != specification_repository or set(family.selected) != members:
+            raise ValueError("Candidate family input differs from its selected repository and Issue group")
+        data["family"] = asdict(family)
+    if product_client is not None:
+        # A runtime object cache can be empty when the controller starts outside P.
+        # Fetch only the pinned product commit with P's scoped read credential.
+        _checkout_objects(source_checkout, implementation_repository, source_revision, github=product_client)
     with TemporaryDirectory(prefix="auto-coder-spec-preflight-") as directory:
         checkout = Path(directory) / "product"
         _git(Path(directory), "clone", "--shared", "--no-checkout", "--", str(source_checkout.resolve()), str(checkout))
@@ -264,4 +311,4 @@ def evaluate_candidate(
             response = (prompt_runner or _model_response)(prompt)
         finally:
             reset_command_execution_cwd(token)
-        return _parse_assessment(response, operation, intents, documents, previous_documents or {}, checkout, source_revision)
+        return _parse_assessment(response, operation, intents, documents, previous_documents or {}, checkout, source_revision, family, candidate_head)

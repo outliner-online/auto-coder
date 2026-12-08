@@ -1,0 +1,311 @@
+"""Product implementation and tracking-parent admission for submitted specification families."""
+
+from __future__ import annotations
+
+import hashlib
+from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
+from .runtime_locks import ensure_lock_directory, file_lock, lock_path
+from .security_utils import redact_string
+from .specification_artifact import canonical_specification_path
+from .specification_cleanup_state import CleanupRecord, CleanupStore
+from .specification_work_state import AdoptedRevision, WorkState, WorkStateStore
+
+AdmissionStatus = Literal["eligible", "tracking", "terminal", "waiting", "blocked", "deferred"]
+
+
+@dataclass(frozen=True)
+class FamilyAdmission:
+    status: AdmissionStatus
+    reason: str
+    plan_id: str = ""
+    generation: str = ""
+    native_id: int = 0
+    adoption_id: str = ""
+
+    @property
+    def eligible(self) -> bool:
+        return self.status == "eligible"
+
+
+def _failure(exc: Exception, plan_id: str = "") -> FamilyAdmission:
+    return FamilyAdmission("blocked" if isinstance(exc, FamilyBlocked) else "deferred", redact_string(str(exc) or type(exc).__name__), plan_id)
+
+
+def _revision_matches(work: WorkStateStore, plan: FamilyPlan, issue: int, revision: AdoptedRevision) -> bool:
+    p, s = plan.pair.implementation, plan.pair.specification
+    if revision.pair != plan.pair or revision.issue_number != issue or revision.repository.casefold() != p.canonical_name.casefold() or revision.specification_repository.casefold() != s.canonical_name.casefold() or revision.path != canonical_specification_path(issue):
+        return False
+    op = work.specification(revision.adoption_id)
+    if op is None:
+        raise FamilyDeferred("The recorded specification adoption is unavailable")
+    binding = op.binding
+    member = plan.member(issue)
+    ticket = op.ticket
+    if ticket is None or not ticket.identity.family_digest or ticket.identity.head_sha != revision.head_sha or (issue, member.objective, member.source_identity) not in ticket.identity.members:
+        return False
+    return (
+        op.state == "adopted"
+        and op.result_sha == revision.commit
+        and op.pair == plan.pair
+        and binding.purpose == "specification"
+        and binding.pr_number == revision.pr_number
+        and binding.target_branch == s.target_branch
+        and binding.repository.casefold() == s.canonical_name.casefold()
+        and issue in binding.members
+        and issue in op.member_digests
+    )
+
+
+class _FamilyReceipts:
+    def __init__(self, work: WorkStateStore, plan: FamilyPlan) -> None:
+        self.work = work
+        self.plan = plan
+        self.repository = plan.pair.implementation.canonical_name
+        self.groups: dict[tuple[int, ...], bool] = {}
+        self.states: dict[int, WorkState] = {}
+
+    def state(self, number: int) -> WorkState:
+        if number not in self.states:
+            self.states[number] = self.work.work(self.repository, number)
+        return self.states[number]
+
+    def owns_group(self, number: int) -> bool:
+        group = self.plan.group_for(number)
+        if group not in self.groups:
+            attempt = self.plan.group_attempt(group)
+            op = self.work.specification_for_attempt(self.plan.pair, attempt)
+            if not op or op.state != "adopted":
+                self.groups[group] = False
+            else:
+                if op.binding.members != group or op.pair != self.plan.pair:
+                    raise FamilyBlocked("The adopted specification publication belongs to different family members")
+                for member in group:
+                    original = next((r for r in self.work.history(self.repository, member) if r.adoption_id == op.binding.binding_id), None)
+                    if not original or not _revision_matches(self.work, self.plan, member, original):
+                        raise FamilyBlocked("The specification group lacks a complete adoption for every registered member")
+                self.groups[group] = True
+        return self.groups[group]
+
+    def delivered(self, number: int) -> bool:
+        state = self.state(number)
+        terminal, adopted = state.terminal, state.adopted
+        if not terminal or terminal.kind != "delivered" or not adopted or terminal.adoption_id != adopted.adoption_id or not _revision_matches(self.work, self.plan, number, adopted):
+            return False
+        if not self.owns_group(number):
+            # A revision can retain a terminal child with its original source,
+            # identity and prerequisites. Re-prove the original group receipt.
+            store = ManagedFamilyStore(self.work)
+            op = self.work.specification(adopted.adoption_id)
+            historical = store.by_attempt(self.repository, op.binding.publication_attempt) if op else None
+            if not historical:
+                return False
+            previous, _ = historical
+            if previous.pair != self.plan.pair or previous.root.native_id != self.plan.root.native_id or previous.member(number) != self.plan.member(number) or not _FamilyReceipts(self.work, previous).owns_group(number):
+                return False
+        target = terminal.target
+        if not target or target.repository.casefold() != self.repository.casefold() or target.branch != self.plan.pair.implementation.target_branch or not target.verification_id:
+            return False
+        return (target.kind == "no_change" and terminal.result_sha == target.sha) or (target.kind == "pr" and bool(target.binding_id and target.pr_number and terminal.result_sha))
+
+    def gate(self, github: Any, number: int) -> FamilyAdmission:
+        plan = self.plan
+        member = plan.member(number)
+        if plan.tracking and plan.root.issue == number:
+            return FamilyAdmission("tracking", "Tracking parent awaits verified deliveries and settled specification cleanup", plan.plan_id, native_id=member.native_id)
+        state = self.state(number)
+        if state.terminal:
+            return FamilyAdmission("terminal", f"Work is terminal ({state.terminal.kind})", plan.plan_id)
+        if not state.adopted or state.reservation or not self.owns_group(number):
+            return FamilyAdmission("waiting", "The submitted group needs a complete current adoption and available product work", plan.plan_id)
+        if not _revision_matches(self.work, plan, number, state.adopted):
+            raise FamilyBlocked("The current adopted revision belongs to different work")
+        missing = [str(n) for n in member.dependencies if not self.delivered(n)]
+        if missing:
+            return FamilyAdmission("waiting", "Awaiting verified product delivery of " + ", ".join("#" + n for n in missing), plan.plan_id)
+        native = github.get_issue_dispatch_snapshot_strict(self.repository, number)
+        if native.get("id") != member.native_id or native.get("number") != number or "pull_request" in native:
+            raise FamilyBlocked("The submitted implementation Issue identity has changed")
+        if native.get("state") != "open":
+            return FamilyAdmission("waiting", "The submitted implementation Issue is no longer open", plan.plan_id)
+        identity = (plan.plan_id, str(member.native_id), state.adopted.adoption_id, state.adopted.commit, state.adopted.path)
+        generation = hashlib.sha256("\0".join(identity).encode()).hexdigest()
+        return FamilyAdmission("eligible", "Adopted child contract and prerequisite deliveries are current", plan.plan_id, generation, member.native_id, state.adopted.adoption_id)
+
+
+def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None) -> dict[int, FamilyAdmission]:
+    numbers = (plan.root.issue, *(child.issue for child in plan.children if child.issue != plan.root.issue))
+    try:
+        store = store or ManagedFamilyStore()
+        ManagedFamilyAuthority(github, store=store).verify(plan)
+        receipts = _FamilyReceipts(store.work, plan)
+    except Exception as exc:
+        return dict.fromkeys(numbers, _failure(exc, plan.plan_id))
+    gates = {}
+    for number in numbers:
+        try:
+            gates[number] = receipts.gate(github, number)
+        except Exception as exc:
+            gates[number] = _failure(exc, plan.plan_id)
+    return gates
+
+
+def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
+    try:
+        store = ManagedFamilyStore(work)
+        plan = store.for_dispatch(github, repository, issue)
+        if plan is None:
+            return None
+        if github is None:
+            from .util.gh_cache import GitHubClient
+
+            github = GitHubClient.get_instance()
+        ManagedFamilyAuthority(github, store=store).verify(plan)
+        return _FamilyReceipts(store.work, plan).gate(github, issue)
+    except Exception as exc:
+        return _failure(exc)
+
+
+def has_family_role(repository: str, issue: int, github: Any = None) -> bool:
+    """A retained or unreadable role precludes using a historical Issue-body admission."""
+    try:
+        return ManagedFamilyStore().for_dispatch(github, repository, issue) is not None
+    except Exception:
+        return True
+
+
+def complete_managed_family(github: Any, repository: str, parent: int, *, work: WorkStateStore | None = None) -> tuple[bool, str]:
+    try:
+        store = ManagedFamilyStore(work)
+        plan = store.for_issue(repository, parent)
+        if not plan or not plan.tracking or plan.root.issue != parent:
+            return False, "The Issue is not the submitted tracking parent"
+        path = lock_path(repository, store.work.path, "family-parent-close", str(parent))
+        ensure_lock_directory(path)
+        with file_lock(path, reentrant=False):
+            return _close_tracking_parent(github, store, plan)
+    except Exception as exc:
+        return False, _failure(exc).reason
+
+
+def _close_tracking_parent(github: Any, store: ManagedFamilyStore, plan: FamilyPlan) -> tuple[bool, str]:
+    from .managed_issue_projection import _definitely_refused
+
+    repository, parent = plan.pair.implementation.canonical_name, plan.root.issue
+    authority = ManagedFamilyAuthority(github, store=store)
+    authority.verify(plan)
+    receipts = _FamilyReceipts(store.work, plan)
+    cleanups = CleanupStore(store.work)
+    settled: list[CleanupRecord] = []
+    for child in plan.children:
+        if not receipts.delivered(child.issue):
+            return False, f"Child #{child.issue} lacks verified product delivery for its submitted contract"
+        cleanup = cleanups.by_work(repository, child.issue)
+        state = receipts.state(child.issue)
+        if not cleanup or not cleanup.settled or cleanup.terminal != state.terminal or cleanup.pair != plan.pair or cleanup.adoption != state.adopted:
+            return False, f"Child #{child.issue} awaits attributable settled specification cleanup"
+        settled.append(cleanup)
+
+    def observe() -> str:
+        github.invalidate_issue_reads_for_adjudication(repository)
+        issue = github.get_issue_dispatch_snapshot_strict(repository, parent)
+        if issue.get("number") != parent or issue.get("id") != plan.root.native_id or "pull_request" in issue:
+            raise FamilyBlocked("The native destination differs from the submitted tracking parent")
+        if issue.get("state") == "closed" and issue.get("state_reason") == "completed":
+            return "confirmed"
+        if issue.get("state") != "open":
+            raise FamilyDeferred("The native tracking parent lacks a completed disposition")
+        timeline = github.get_issue_timeline_strict(repository, parent)
+        if not isinstance(timeline, list):
+            raise FamilyDeferred("Tracking-parent lifecycle history is unavailable")
+        events = [e for e in timeline if e.get("event") in {"closed", "reopened"}]
+        if any(type(e.get("id")) is not int or e["id"] <= 0 for e in events) or len({e["id"] for e in events}) != len(events):
+            raise FamilyDeferred("Tracking-parent lifecycle history is ambiguous")
+        if events:
+            if events[-1]["event"] == "reopened":
+                return "reopened"
+            raise FamilyDeferred("Tracking-parent state and lifecycle history disagree")
+        return "open"
+
+    def advance(status: str) -> str:
+        with store.work._transaction(write=True) as db:
+            current = store._role(db, repository, parent)
+            if not current or not current["active"] or current["plan"] != plan.plan_id:
+                raise FamilyBlocked("The tracking-parent plan changed before closure")
+            if any(cleanups._get(db, c.cleanup_id) != c for c in settled):
+                raise FamilyDeferred("A child's specification cleanup changed before tracking-parent closure")
+            db.execute("CREATE TABLE IF NOT EXISTS family_parent_closures(plan_id TEXT PRIMARY KEY, native_id INTEGER NOT NULL, status TEXT NOT NULL)")
+            row = db.execute("SELECT native_id,status FROM family_parent_closures WHERE plan_id=?", (plan.plan_id,)).fetchone()
+            if row and row["native_id"] != plan.root.native_id:
+                raise FamilyBlocked("The stored tracking parent identity differs")
+            if status == "prepared" and row:
+                return str(row["status"])
+            db.execute("INSERT OR REPLACE INTO family_parent_closures VALUES(?,?,?)", (plan.plan_id, plan.root.native_id, status))
+            return status
+
+    def observed(native: str) -> tuple[bool, str]:
+        advance(native)
+        if native == "confirmed":
+            return True, "All child deliveries and cleanups are settled and the tracking parent is completed"
+        return False, "The tracking parent was reopened; its native disposition is preserved"
+
+    native = observe()
+    if native != "open":
+        return observed(native)
+    phase = advance("prepared")
+    if phase in {"reopened", "confirmed"}:
+        return False, "The tracking parent was reopened after completion"
+    if phase == "possible":
+        return False, "A prior tracking-parent close awaits native confirmation"
+
+    # Preparation is recoverable after restart. Resolve credentials and perform
+    # every remote read before recording the last possible-send boundary.
+    api = github.api_for(repository, required_permissions={"issues": "write"})
+    authority.verify(plan)
+    native = observe()
+    if native != "open":
+        return observed(native)
+    from .util.gh_cache import GitHubClient
+    from .util.github_request_outcome import GitHubRequestContext, guard_github_mutations
+
+    wire_claimed = False
+    replay_refused = False
+
+    def prepare(_request: Any, context: GitHubRequestContext) -> None:
+        nonlocal replay_refused
+        if wire_claimed:
+            replay_refused = True
+            raise FamilyDeferred("The previous native close attempt requires reconciliation")
+        if context.method != "PATCH" or context.repository != repository or context.item != str(parent) or context.endpoint_template != f"/repos/{repository}/issues/{{id}}":
+            raise FamilyBlocked("The native close targets a different Issue")
+        authority.verify(plan)
+        if observe() != "open":
+            raise FamilyDeferred("The tracking-parent disposition changed before the native request")
+
+    def claim(_request: Any, _context: GitHubRequestContext) -> None:
+        nonlocal wire_claimed
+        if wire_claimed:
+            raise FamilyDeferred("The previous native close attempt requires reconciliation")
+        advance("possible")
+        wire_claimed = True
+
+    # Production dispatch persists the possible-send fence only after the HTTP
+    # governor admits this exact PATCH. Revalidation in its wire slot is local.
+    instrumented = isinstance(github, GitHubClient)
+    guard = guard_github_mutations(prepare, claim) if instrumented else nullcontext()
+    try:
+        with guard:
+            if not instrumented:
+                advance("possible")
+            api.issues.update(*repository.split("/"), parent, state="closed", state_reason="completed")
+    except Exception as exc:
+        if not replay_refused and _definitely_refused(exc):
+            advance("retryable")
+        raise
+    native = observe()
+    if native != "open":
+        return observed(native)
+    return False, "Tracking-parent close awaits native confirmation"
