@@ -12,7 +12,7 @@ import json
 import os
 import threading
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Optional
@@ -346,7 +346,14 @@ class WorkflowPrBindingRepository:
                 orphan_ids = {claim["binding_id"] for claim in member_claims}
                 if len(orphan_ids) > 1 or (binding_id and orphan_ids and binding_id not in orphan_ids):
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="member claims contradict the prepared binding"), False
-                allocated_id = binding_id or next(iter(orphan_ids), None) or uuid.uuid4().hex
+                prepared_claim = any(claim.get("prepared") for claim in member_claims)
+                if preview or binding_id or prepared_claim:
+                    existing_keys = {key for key, claim in claims.items() if isinstance(claim, dict) and (claim.get("repository"), claim.get("publication_attempt")) == (self.repository, publication_attempt)}
+                    requested_keys = {self._member_claim_key(implementation_repository, purpose, n) for n in normalized}
+                    if existing_keys and existing_keys != requested_keys:
+                        return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="publication attempt has claims for different work"), False
+                retained_id = next(iter(orphan_ids), None) if preview or prepared_claim else None
+                allocated_id = binding_id or retained_id or uuid.uuid4().hex
                 if allocated_id in records:
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="binding ID already belongs to another publication"), False
                 revision = int(value["revision"]) + 1
@@ -382,6 +389,7 @@ class WorkflowPrBindingRepository:
                         "binding_id": binding.binding_id,
                         "repository": self.repository,
                         "publication_attempt": publication_attempt,
+                        **({"prepared": True} if binding_id or prepared_claim else {}),
                     }
                 # Persist the authority first: a crash may conservatively retain
                 # a claim, but can never expose duplicate active ownership.
@@ -513,11 +521,15 @@ class WorkflowPrBindingRepository:
             if raw is None:
                 if prepared_binding is None or prepared_binding.binding_id != binding_id or prepared_binding.repository != self.repository or prepared_binding.state != "reserved" or superseded:
                     return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND), False
+                if any(self._binding(other).publication_attempt == prepared_binding.publication_attempt for other in records.values()):
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="publication attempt already belongs to another binding"), False
                 # The ordered work store committed the exact intent before role creation.
                 # Preserve a tombstone even if only its cross-repository claims reached disk.
                 current = prepared_binding
             else:
                 current = self._binding(raw)
+                if prepared_binding and replace(current, revision=prepared_binding.revision, state=prepared_binding.state, pr_number=prepared_binding.pr_number) != prepared_binding:
+                    return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="role does not match the ordered specification registration"), False
             if current.state in {"withdrawn", "superseded"}:
                 # Retirement is a two-ledger transition: the binding record is
                 # persisted before its cross-repository member claim is
