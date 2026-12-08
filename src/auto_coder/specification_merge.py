@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .issue_context import merge_closing_issue_references
@@ -14,10 +16,79 @@ from .pr_automation_guard import assess_pr_automation
 from .specification_adoption import AdoptionOutcome, SpecificationAdoptionService
 from .specification_candidate_publication import _git
 from .specification_candidate_state import CandidateTicket
-from .specification_work_state import SpecificationMergeAttempt, SpecOperation
+from .specification_repository import ResolvedRepositoryIdentity
+from .specification_work_state import SpecificationMergeAttempt
+from .util.gh_cache import GitHubClient
+from .workflow_pr_binding import WorkflowPrBinding
 
 if TYPE_CHECKING:
     from .automation_engine import AutomationEngine
+
+
+def _merge_methods(planning: GitHubClient, target: ResolvedRepositoryIdentity) -> dict[str, bool]:
+    api = planning.api_for(target.canonical_name, required_permissions={"metadata": "read"}, extra_headers={"Cache-Control": "no-cache"})
+    repo = api.repos.get(*target.canonical_name.split("/"))
+    if repo.get("full_name") != target.canonical_name or (target.repository_id is not None and repo.get("id") != target.repository_id):
+        raise ValueError("Native specification repository differs from the recorded target")
+    keys = (("squash", "allow_squash_merge"), ("merge", "allow_merge_commit"), ("rebase", "allow_rebase_merge"))
+    return {method: repo[key] for method, key in keys if type(repo.get(key)) is bool}
+
+
+def check_planning_merge(planning: GitHubClient, checkout: Path, binding: WorkflowPrBinding, target: ResolvedRepositoryIdentity, number: int, sha: str) -> None:
+    repo = target.canonical_name
+    guard = assess_pr_automation(planning, repo, number)
+    if not guard.allowed or guard.head_sha != sha:
+        raise ValueError(guard.reason or "The current specification PR is unavailable for automation")
+    pr = planning.get_pull_request_metadata_strict(repo, number)
+    base, head = pr["base"], pr["head"]
+    if (
+        (pr.get("number"), pr.get("state"), base["repo"]["full_name"], base["ref"], head["repo"]["full_name"], head["ref"], head["sha"]) != (number, "open", repo, target.target_branch, binding.head_repository, binding.head_ref, sha)
+        or target.repository_id is not None
+        and (base["repo"].get("id") != target.repository_id or head["repo"].get("id") != target.repository_id)
+    ):
+        raise ValueError("Specification PR no longer identifies the approved native repository, branch and head")
+    if pr.get("draft") is not False or pr.get("merged") is not False or pr.get("mergeable") is not True or pr.get("mergeable_state") != "clean":
+        raise ValueError("The native specification PR and its applicable checks are not clear to merge")
+    checks = planning.get_check_runs_for_ref_strict(repo, sha)
+    if any(run.get("head_sha") != sha or run.get("status") != "completed" or run.get("conclusion") not in {"success", "neutral", "skipped"} for run in checks):
+        raise ValueError("A check of the reviewed specification head is incomplete or unsuccessful")
+    # GitHub can close Issues through manual associations or through commit messages
+    # integrated into the target branch. Inspect both before authorizing a send.
+    messages = _git(checkout, "log", "--format=%B%x00", base["sha"] + ".." + sha, "--").decode()
+    if not isinstance(pr.get("body"), str) or not isinstance(pr.get("title"), str) or any(merge_closing_issue_references(value, repo) for value in (pr["title"], pr["body"], *messages.split("\0"))):
+        raise ValueError("Missing specification PR text or an unauthorized Issue-closing directive")
+    routes = planning.get_pr_merge_routes_strict(repo, number)
+    if (routes.repository, routes.pr_number, routes.head_sha) != (repo, number, sha) or routes.auto_merge or routes.queued or routes.closing_issues:
+        raise ValueError("The registered specification PR has a deferred merge route, Issue-closing link or changed head")
+
+
+class PlanningMergeRejected(ValueError):
+    """A definitive refusal is still current for the same native head and policy."""
+
+
+def send_planning_merge(operations: MergeOperationStore, planning: GitHubClient, target: ResolvedRepositoryIdentity, observation: PlanningPrObservation, scope: str, retire_unclaimed: Callable[[MergeOperation], None], authorize: Callable[[MergeOperationIdentity, int, str], None]) -> None:
+    identity = MergeOperationIdentity("https://api.github.com", observation.repository, observation.pr_number)
+    existing = operations.get(identity)
+    if existing and existing.not_before > time.time():
+        raise ValueError("Existing native merge attempt awaits its retry deadline")
+    methods = _merge_methods(planning, target)
+    method = next((name for name, allowed in methods.items() if allowed), None)
+    if method is None:
+        raise ValueError("No supported synchronous merge method is enabled in the specification repository")
+    if existing:
+        effect = existing.effect(EffectName.MERGE)
+        if effect.state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN}:
+            retire_unclaimed(existing)
+        elif effect.state is EffectState.CONFIRMED_COMPLETE:
+            raise ValueError("Native specification merge awaits readback")
+        elif effect.state is EffectState.CONFIRMED_REJECTED and existing.expected_head_sha == observation.head_sha:
+            rejected = operations.get_attempt(identity, EffectName.MERGE, effect.generation, effect.attempt_id)
+            if methods.get(existing.merge_method) is not False or not rejected or rejected.attempt_scope != scope:
+                raise PlanningMergeRejected("Native rejection requires a corrected repository policy or an explicit retry")
+            operations.manual_reset_effect(identity, EffectName.MERGE)
+    operation = operations.get_or_create(identity, expected_head_sha=observation.head_sha, merge_method=method, approval_credential_role="", reviewer_identity="", needs_approval=False)
+    token, sender = controller_merge_sender(planning, observation.repository)
+    attempt_merge(operations, token, identity, sender_binding=sender, expected_generation=operation.generation, expected_head_sha=observation.head_sha, attempt_scope=scope, attempt_authorizer=authorize)
 
 
 class SpecificationMergeService:
@@ -25,15 +96,6 @@ class SpecificationMergeService:
         self.operations = operations or adoption.merge_operations or get_merge_operation_store()
         self.adoption = SpecificationAdoptionService(adoption.candidates, adoption.store, merge_operations=self.operations)
         self.candidates = adoption.candidates
-
-    def _merge_methods(self, op: SpecOperation) -> dict[str, bool]:
-        target = op.pair.specification
-        api = self.candidates.planning.api_for(target.canonical_name, required_permissions={"metadata": "read"}, extra_headers={"Cache-Control": "no-cache"})
-        repo = api.repos.get(*target.canonical_name.split("/"))
-        if repo.get("full_name") != target.canonical_name or (target.repository_id is not None and repo.get("id") != target.repository_id):
-            raise ValueError("Native specification repository differs from the recorded target")
-        keys = (("squash", "allow_squash_merge"), ("merge", "allow_merge_commit"), ("rebase", "allow_rebase_merge"))
-        return {method: repo[key] for method, key in keys if type(repo.get(key)) is bool}
 
     def _retire_unclaimed(self, binding_id: str, native: MergeOperation) -> None:
         effect = native.effect(EffectName.MERGE)
@@ -45,35 +107,6 @@ class SpecificationMergeService:
             raise ValueError("A possibly delivered specification merge awaits native readback")
         if not self.operations.record_confirmed_unsent(native.identity, EffectName.MERGE, effect.attempt_id, effect.generation, "Specification work claim was never acquired and has been fenced"):
             raise ValueError("Native specification attempt changed during pre-send recovery")
-
-    def _check_send(self, op: SpecOperation, ticket: CandidateTicket) -> None:
-        binding, target = op.binding, op.pair.specification
-        repo, number, sha = target.canonical_name, ticket.identity.pr_number, ticket.identity.head_sha
-        planning = self.candidates.planning
-        guard = assess_pr_automation(planning, repo, number)
-        if not guard.allowed or guard.head_sha != sha:
-            raise ValueError(guard.reason or "The current specification PR is unavailable for automation")
-        pr = planning.get_pull_request_metadata_strict(repo, number)
-        base, head = pr["base"], pr["head"]
-        if (
-            (pr.get("number"), pr.get("state"), base["repo"]["full_name"], base["ref"], head["repo"]["full_name"], head["ref"], head["sha"]) != (number, "open", repo, target.target_branch, binding.head_repository, binding.head_ref, sha)
-            or target.repository_id is not None
-            and (base["repo"].get("id") != target.repository_id or head["repo"].get("id") != target.repository_id)
-        ):
-            raise ValueError("Specification PR no longer identifies the approved native repository, branch and head")
-        if pr.get("draft") is not False or pr.get("merged") is not False or pr.get("mergeable") is not True or pr.get("mergeable_state") != "clean":
-            raise ValueError("The native specification PR and its applicable checks are not clear to merge")
-        checks = planning.get_check_runs_for_ref_strict(repo, sha)
-        if any(run.get("head_sha") != sha or run.get("status") != "completed" or run.get("conclusion") not in {"success", "neutral", "skipped"} for run in checks):
-            raise ValueError("A check of the reviewed specification head is incomplete or unsuccessful")
-        # GitHub can close Issues through manual associations or through commit messages
-        # integrated into the target branch. Inspect both before authorizing a send.
-        messages = _git(self.candidates.specification_checkout, "log", "--format=%B%x00", base["sha"] + ".." + sha, "--").decode()
-        if not isinstance(pr.get("body"), str) or not isinstance(pr.get("title"), str) or any(merge_closing_issue_references(value, repo) for value in (pr["title"], pr["body"], *messages.split("\0"))):
-            raise ValueError("Missing specification PR text or an unauthorized Issue-closing directive")
-        routes = planning.get_pr_merge_routes_strict(repo, number)
-        if (routes.repository, routes.pr_number, routes.head_sha) != (repo, number, sha) or routes.auto_merge or routes.queued or routes.closing_issues:
-            raise ValueError("The registered specification PR has a deferred merge route, Issue-closing link or changed head")
 
     async def advance(self, engine: AutomationEngine, observation: PlanningPrObservation) -> AdoptionOutcome:
         binding_id = observation.binding_id
@@ -108,7 +141,7 @@ class SpecificationMergeService:
                 current = asyncio.run_coroutine_threadsafe(self.adoption.authorize(engine, ticket), loop).result()
                 if current.status != "authorized":
                     raise ValueError(current.reason or "The passing candidate was superseded")
-                self._check_send(op, ticket)
+                check_planning_merge(self.candidates.planning, self.candidates.specification_checkout, op.binding, op.pair.specification, observation.pr_number, observation.head_sha)
                 record = self.operations.get_attempt(identity, EffectName.MERGE, generation, attempt_id)
                 if not record or record.expected_head_sha != observation.head_sha or record.outcome != "reserved" or record.attempt_scope != "specification:" + binding_id:
                     raise ValueError("The adapter no longer owns the exact specification merge attempt")
@@ -118,31 +151,7 @@ class SpecificationMergeService:
                     raise ValueError("The candidate decision changed before the specification merge")
                 self.adoption.store.claim_spec_merge(binding_id, ticket, SpecificationMergeAttempt(identity.repository, identity.pr_number, observation.head_sha, generation, attempt_id))
 
-            def send() -> None:
-                identity = MergeOperationIdentity("https://api.github.com", observation.repository, observation.pr_number)
-                existing = self.operations.get(identity)
-                if existing and existing.not_before > time.time():
-                    raise ValueError("Existing native merge attempt awaits its retry deadline")
-                methods = self._merge_methods(op)
-                method = next((name for name, allowed in methods.items() if allowed), None)
-                if method is None:
-                    raise ValueError("No supported synchronous merge method is enabled in the specification repository")
-                if existing:
-                    effect = existing.effect(EffectName.MERGE)
-                    if effect.state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN}:
-                        self._retire_unclaimed(binding_id, existing)
-                    elif effect.state is EffectState.CONFIRMED_COMPLETE:
-                        raise ValueError("Native specification merge awaits readback")
-                    elif effect.state is EffectState.CONFIRMED_REJECTED and existing.expected_head_sha == observation.head_sha:
-                        rejected = self.operations.get_attempt(identity, EffectName.MERGE, effect.generation, effect.attempt_id)
-                        if methods.get(existing.merge_method) is not False or not rejected or rejected.attempt_scope != "specification:" + binding_id:
-                            raise ValueError("Native rejection requires a corrected repository policy or an explicit retry")
-                        self.operations.manual_reset_effect(identity, EffectName.MERGE)
-                operation = self.operations.get_or_create(identity, expected_head_sha=observation.head_sha, merge_method=method, approval_credential_role="", reviewer_identity="", needs_approval=False)
-                token, sender = controller_merge_sender(self.candidates.planning, observation.repository)
-                attempt_merge(self.operations, token, identity, sender_binding=sender, expected_generation=operation.generation, expected_head_sha=observation.head_sha, attempt_scope="specification:" + binding_id, attempt_authorizer=authorize)
-
-            await asyncio.to_thread(send)
+            await asyncio.to_thread(send_planning_merge, self.operations, self.candidates.planning, op.pair.specification, observation, "specification:" + binding_id, lambda native: self._retire_unclaimed(binding_id, native), authorize)
             return await asyncio.to_thread(self.adoption.reconcile, binding_id)
         except Exception as exc:
             return AdoptionOutcome("pending", binding_id, str(exc) or type(exc).__name__)

@@ -671,7 +671,7 @@ class MergeOperationStore:
         (``DELIVERY_UNKNOWN`` awaiting reconciliation, ``CONFIRMED_REJECTED``,
         or the operation is operationally blocked/superseded/merge-confirmed).
         """
-        if not isinstance(attempt_scope, str) or attempt_scope and (effect_name is not EffectName.MERGE or not re.fullmatch(r"(?:implementation|specification):[^\s]+", attempt_scope)):
+        if not isinstance(attempt_scope, str) or attempt_scope and (effect_name is not EffectName.MERGE or not re.fullmatch(r"(?:implementation|specification|cancellation_cleanup):[^\s]+", attempt_scope)):
             raise ValueError("A scoped native merge attempt requires its workflow role and binding")
         current_time = time.time() if now is None else now
         try:

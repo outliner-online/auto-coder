@@ -244,6 +244,11 @@ class WorkStateStore:
         with self._transaction() as db:
             return self._work(db, repository, issue_number)
 
+    def terminal_work(self, repository: str) -> tuple[WorkState, ...]:
+        """Find terminal Issues even when their implementation PR and Issue have already closed."""
+        with self._transaction() as db:
+            return tuple(self._work(db, repository, row["issue"]) for row in db.execute("SELECT issue FROM work WHERE repo=? AND terminal IS NOT NULL ORDER BY issue", (repository.casefold(),)))
+
     def history(self, repository: str, issue_number: int) -> tuple[AdoptedRevision, ...]:
         with self._transaction() as db:
             return tuple(_revision(row) for row in db.execute("SELECT * FROM adoptions WHERE repo=? AND issue=? ORDER BY seq", _key(repository, issue_number)))

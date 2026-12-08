@@ -3537,6 +3537,7 @@ class AutomationEngine:
         await self._reconcile_open_github_entities(repo_name)
         await self._reconcile_registered_planning_prs(repo_name)
         await self._advance_registered_specification_merges(repo_name)
+        await self._reconcile_terminal_specification_cleanup(repo_name)
         # Explicit rerun acceptance precedes its wake.  If the prior process
         # stopped in that gap, the authority journal remains the durable
         # source from which Review-only routing is reconstructed here.
@@ -3922,6 +3923,34 @@ class AutomationEngine:
             except Exception as exc:
                 logger.warning("Registered specification merge for {}#{} remains pending: {}", observation.repository, observation.pr_number, exc)
 
+    async def _reconcile_terminal_specification_cleanup(self, repo_name: str) -> None:
+        """Resume independent planning-repository cleanup even after the product Issue closed."""
+        from .specification_cleanup import SpecificationCleanupService
+        from .specification_work_state import WorkStateStore
+        from .workflow_pr_binding import WorkflowPrPurpose
+
+        try:
+            work = await asyncio.to_thread(WorkStateStore)
+            terminal = await asyncio.to_thread(work.terminal_work, repo_name)
+            if not terminal:
+                return
+            service = await asyncio.to_thread(SpecificationCleanupService, self.github)
+            observations = {item.binding_id: item for item in self.current_planning_pr_observations(repo_name, WorkflowPrPurpose.CANCELLATION_CLEANUP.value)}
+        except Exception as exc:
+            logger.warning("Could not enumerate terminal specification cleanup for {}: {}", repo_name, exc)
+            return
+        for item in terminal:
+            try:
+                progress = await asyncio.to_thread(service.store.by_work, repo_name, item.issue_number)
+                observation = observations.get(progress.binding_id) if progress else None
+                result = await asyncio.to_thread(service.advance, repo_name, item.issue_number, observation)
+                if observation and result.settled and result.record and result.record.binding_id == observation.binding_id:
+                    self.acknowledge_planning_pr_observation(observation)
+                elif not result.settled:
+                    logger.info("Specification cleanup for {}#{} remains {}: {}", repo_name, item.issue_number, result.status, result.reason)
+            except Exception as exc:
+                logger.warning("Specification cleanup for {}#{} remains pending: {}", repo_name, item.issue_number, exc)
+
     async def _producer_loop(self, repo_name: str) -> None:
         """Run time-based maintenance without polling GitHub for candidate work."""
         logger.info("Producer started")
@@ -3958,6 +3987,7 @@ class AutomationEngine:
                 heartbeat("producer:check-updates", f"iteration {iteration}")
                 await self._reconcile_registered_planning_prs(repo_name)
                 await self._advance_registered_specification_merges(repo_name)
+                await self._reconcile_terminal_specification_cleanup(repo_name)
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
                 if self.is_draining:
