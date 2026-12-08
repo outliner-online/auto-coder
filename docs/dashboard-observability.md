@@ -2623,6 +2623,15 @@ therefore keep treating the existing production ownership/dispatch stages as
 the success oracle and must not infer a start merely from a pending or claimed
 Implementation-lane row.
 
+For an adopted managed specification, the running producer checks this lane
+when normal slots are free. The Issue execution records the existing
+`implementation-lane-pump` origin. The `test_producer_dispatches_the_adopted_specification_once`
+regression in `tests/test_managed_specification_workflow.py` drives the producer
+through adoption and repeated maintenance with slots initially free or full.
+It checks that the slot execution and implementation attempt both identify
+the adopted specification and that a dependent child waits for delivery of
+its prerequisite.
+
 ## Explicit retry dispatch handoff journal
 
 Identity-based explicit retry dispatch adds a durable handoff journal between

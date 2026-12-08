@@ -950,6 +950,7 @@ class Candidate:
     issue_number: Optional[int] = None
     invalidation_generation: Optional[int] = None
     urgent_admission: bool = False
+    implementation_generation: Optional[str] = None
 
 
 class ExplicitTargetOutcome(str, Enum):

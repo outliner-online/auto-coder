@@ -3415,17 +3415,18 @@ class AutomationEngine:
             await self.invalidate_entity(repository, "issue", number, delivery_id=f"specification-intake:{native_id}:{stamp}", event_type="specification-intake", action="observed")
         await asyncio.to_thread(intake.polled, repository, through)
 
-    async def _reconcile_managed_families(self, repo_name: str) -> None:
+    async def _reconcile_managed_families(self, repo_name: str) -> set[int]:
         """Resume accepted specification submissions and reevaluate all affected child lanes."""
         from .managed_family_admission import complete_managed_family
         from .managed_specification_workflow import ManagedSpecificationWorkflow, route_managed_family
 
+        routed_members: set[int] = set()
         try:
             workflow = await asyncio.to_thread(ManagedSpecificationWorkflow, self.github, self.config)
             plans = await asyncio.to_thread(workflow.plans.active, repo_name)
         except Exception as exc:
             logger.warning("Managed family enumeration for {} remains pending: {}", repo_name, exc)
-            return
+            return routed_members
         for plan in plans:
             try:
                 progress = await asyncio.to_thread(workflow.advance, plan)
@@ -3433,10 +3434,12 @@ class AutomationEngine:
                     if group.status in {"blocked", "deferred", "decision_required"}:
                         logger.info("Specification for {} members {} is {}: {}", repo_name, group.members, group.status, group.detail)
                 terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name)
+                routed_members.update(plan.member_numbers)
                 if terminal_family:
                     await asyncio.to_thread(complete_managed_family, self.github, repo_name, plan.root.issue)
             except Exception as exc:
                 logger.warning("Managed family {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
+        return routed_members
 
     async def _advance_registered_specification_merges(self, repo_name: str) -> None:
         """Drive confirmed S roles outside refresh, which is also used by the final authorizer."""
@@ -3548,7 +3551,14 @@ class AutomationEngine:
                 await self._reconcile_registered_planning_prs(repo_name)
                 await self._advance_registered_specification_merges(repo_name)
                 await self._reconcile_terminal_specification_cleanup(repo_name)
-                await self._reconcile_managed_families(repo_name)
+                routed_members = await self._reconcile_managed_families(repo_name)
+                if routed_members:
+                    await self._run_local_critical(
+                        "adopted Issue implementation dispatch",
+                        partial(self.pump_issue_implementation_lane, managed_members=routed_members, max_items=len(routed_members)),
+                        repo_name,
+                        skip_unentered_on_drain=True,
+                    )
                 try:
                     await self._discover_changed_submissions(repo_name)
                 except Exception as exc:
@@ -3937,12 +3947,14 @@ class AutomationEngine:
         repo_name: str,
         origin: str = "implementation-lane-pump",
         max_items: int = 8,
+        *,
+        managed_members: Optional[set[int]] = None,
     ) -> list[ImplementationLaneOutcome]:
-        """Consume durable implementation work in priority/FIFO order.
+        """Consume one priority/FIFO pass over pending implementations.
 
-        Routing refresh is deliberately the worker's only review-facing
-        operation: it reads durable decisions while semantic execution remains
-        exclusively owned by :meth:`pump_issue_review_lane`.
+        The producer considers only members of reconciled submissions. Historical
+        rows do not trigger intake. Each deferred target waits for the next pass
+        while independent targets may still acquire a free slot.
         """
         worker = IssueImplementationWorker(self.issue_stage_routing)
         outcomes: list[ImplementationLaneOutcome] = []
@@ -3955,14 +3967,10 @@ class AutomationEngine:
             snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, item.target_number)
             if not isinstance(snapshot, dict) or snapshot.get("number") != item.target_number:
                 return "stale"
+            candidate = Candidate("issue", snapshot, item.priority, issue_number=item.target_number, implementation_generation=item.generation)
             self._lane_context.implementation = True
             try:
-                result = self._process_single_candidate_unified(
-                    repo_name,
-                    Candidate("issue", snapshot, item.priority),
-                    self.config,
-                    origin=origin,
-                )
+                result = self._process_single_candidate(repo_name, candidate, origin=origin)
             finally:
                 self._lane_context.implementation = False
             if self.issue_stage_routing.is_implementation_owned(repo_name, item.target_number, item.generation) and not self.issue_stage_routing.implementation_not_started(repo_name, item.target_number, item.generation):
@@ -3971,11 +3979,18 @@ class AutomationEngine:
                 return "stale"
             return "deferred"
 
-        for _ in range(max(0, max_items)):
-            outcome = worker.run_one(repo_name, refresh=refresh, dispatch=dispatch)
-            if outcome is None:
+        for item in self.issue_stage_routing.pending(repo_name, IMPLEMENTATION_STAGE):
+            if self.is_draining or len(outcomes) >= max_items:
                 break
-            outcomes.append(outcome)
+            if managed_members is not None:
+                if item.target_number not in managed_members or self._refill_admission_paused(repo_name, item.target_number) or self._future_issue_admission_deferral(repo_name, item.target_number) is not None:
+                    continue
+                if not self._get_implementation_slots(repo_name).normal_capacity_snapshot()[0]:
+                    break
+            try:
+                outcomes.append(worker.run_item(item, refresh=refresh, dispatch=dispatch))
+            except Exception as exc:
+                logger.warning("Implementation lane {}#{} awaits retry: {}", repo_name, item.target_number, exc)
         return outcomes
 
     def accept_issue_review_rerun(self, request_id: str, subjects: Sequence[ReviewSubject]) -> tuple[SubjectRerunStatus, ...]:
@@ -6470,6 +6485,12 @@ class AutomationEngine:
         family_admission = self.observe_managed_issue(repo_name, item_number) if candidate.type == "issue" else None
         if family_admission is not None:
             facts = {"admission": family_admission.status, "plan_id": family_admission.plan_id}
+            if candidate.implementation_generation is not None and candidate.implementation_generation != family_admission.generation and not family_admission.retryable:
+                result.target_outcome = ExplicitTargetOutcome.SKIPPED
+                result.target_reason = "The queued implementation generation is no longer current"
+                result.actions = [result.target_reason]
+                _record_issue_stage_result(item_number, "issue.sibling-dependency-gate", f"issue#{item_number} sibling dependency gate", Outcome.SKIPPED, {**facts, "reason": result.target_reason})
+                return result
             if family_admission.status == "tracking":
                 result.success, result.target_reason = complete_managed_family(self.github, repo_name, item_number)
                 result.target_outcome = ExplicitTargetOutcome.SUCCESS if result.success else ExplicitTargetOutcome.DEFERRED
@@ -6568,6 +6589,12 @@ class AutomationEngine:
             if candidate.type != "issue":
                 return True
             if family_admission is not None:
+                if candidate.implementation_generation is not None:
+                    # The service repeats this check under dispatch authority. A
+                    # competing start removes the claimed arrival on ownership.
+                    claim = self.issue_stage_routing.get(repo_name, IMPLEMENTATION_STAGE, item_number)
+                    if claim is None or claim.generation != candidate.implementation_generation or claim.state != "starting":
+                        return False
                 fresh = managed_family_gate(self.github, repo_name, item_number)
                 if fresh is not None and fresh.retryable and fresh.failure is not None:
                     raise ParentOperationalError(fresh.reason) from fresh.failure

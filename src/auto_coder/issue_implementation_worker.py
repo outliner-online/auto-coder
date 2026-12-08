@@ -54,17 +54,28 @@ class IssueImplementationWorker:
         item = self.next_work(repository)
         if item is None:
             return None
+        return self.run_item(item, refresh=refresh, dispatch=dispatch)
+
+    def run_item(
+        self,
+        item: PendingLaneItem,
+        *,
+        refresh: Callable[[PendingLaneItem], Optional[PendingLaneItem]],
+        dispatch: Callable[[PendingLaneItem], str],
+    ) -> ImplementationLaneOutcome:
+        repository = item.repository
         current = refresh(item)
         if current is None or current.generation != item.generation:
             self._routing.remove_generation(repository, IMPLEMENTATION_STAGE, item.target_number, item.generation)
             return ImplementationLaneOutcome(item.target_number, item.generation, "stale")
         if not self._routing.begin(item):
             return ImplementationLaneOutcome(item.target_number, item.generation, "deferred")
-        current = refresh(item)
-        if current is None or current.generation != item.generation:
-            self._routing.remove_generation(repository, IMPLEMENTATION_STAGE, item.target_number, item.generation)
-            return ImplementationLaneOutcome(item.target_number, item.generation, "stale")
-        status = dispatch(item)
+        try:
+            current = refresh(item)
+            status = "stale" if current is None or current.generation != item.generation else dispatch(item)
+        except Exception:
+            self._routing.defer(item)
+            raise
         if status == "deferred":
             self._routing.defer(item)
         elif status == "stale":

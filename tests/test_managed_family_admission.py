@@ -330,3 +330,41 @@ def test_parent_reserves_only_at_http_send_and_reconciles_after_restart(tmp_path
         done, reason = complete_managed_family(s.github, PRODUCT, 10)
     assert done == (fault != "cleanup_changed"), reason
     assert s.sends == ([] if fault == "cleanup_changed" else [10])
+
+
+def test_superseded_lane_claim_cannot_dispatch_the_new_adoption(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch)
+    first = s.adopt((11, 12))
+    s.adopt((13,))
+    engine = AutomationEngine(s.github, AutomationConfig(repo_name=PRODUCT))
+    engine.config.ISSUE_ALLOWLIST = [7001]
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+    engine.implementation_slots = slots
+    engine._refresh_issue_stage_routing(PRODUCT, 11)
+    original = s.gate(11)
+    handoffs = []
+    dispatch = engine._process_single_candidate
+
+    def replace_before_admission(repo, candidate, origin):
+        # The worker has passed its final lane refresh. A distinct writer adopts an amendment now.
+        s.ledger.retire(first.binding_id)
+        s.adopt((11, 12), "amend")
+        return dispatch(repo, candidate, origin=origin)
+
+    def accept(repo, candidate, *_args):
+        handoffs.append(s.gate(candidate.data["number"]).adoption_id)
+        return CandidateProcessingResult(type="issue", number=candidate.data["number"], success=True)
+
+    monkeypatch.setattr(engine, "_process_single_candidate_reserved", accept)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_process_single_candidate", replace_before_admission)
+        [stale] = engine.pump_issue_implementation_lane(PRODUCT, max_items=1, managed_members={11})
+
+    current = s.gate(11)
+    assert original.eligible and current.eligible and current.generation != original.generation
+    assert (stale.target_number, stale.generation, stale.status) == (11, original.generation, "stale")
+    assert not handoffs and slots.active_owners() == ()
+    engine._refresh_issue_stage_routing(PRODUCT, 11)
+    [fresh] = engine.pump_issue_implementation_lane(PRODUCT, max_items=1, managed_members={11})
+    assert (fresh.target_number, fresh.generation, fresh.status) == (11, current.generation, "owned")
+    assert handoffs == [current.adoption_id]
