@@ -304,6 +304,14 @@ separate stages. See [the admission contract](settled-codex-task-review-reassess
 
 ### Reviewer results waiting for GitHub confirmation
 
+Ordinary semantic PASS awaiting native review-thread settlement appears as
+`pr.adversarial-validation` / `DEFERRED`, `phase=thread-settlement`, with the
+original attempt identity and `VALIDATED — THREAD RESOLUTION PENDING`
+disposition. With Strong disabled, authoritative resolution resumes that same
+assessment through final publication; it does not add a reviewer interaction.
+Incomplete readback remains pending. Confirmed publication uses the existing
+completed PASS event and separate merge stages.
+
 A completed reviewer interaction can remain unaccepted while current HEAD or
 other required input evidence is unavailable. The existing Decision Log then
 shows `pr.adversarial-validation` / `DEFERRED` with

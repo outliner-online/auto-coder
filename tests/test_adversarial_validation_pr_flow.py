@@ -274,10 +274,10 @@ def test_real_thread_closure_reuses_reply_after_pr_publication_failure(receipt_s
             assert scenario.transport.effects.count("unresolve") == 0
             assert len(scenario.transport.posts) == 1
             run_validation.assert_called_once()
-            publish.assert_called_once()
+            publish.assert_not_called()
             merge_pr.assert_not_called()
             assert any("Review-thread closure incomplete" in action for action in first_actions), first_actions
-            assert any("closure remains unfinished" in action for action in first_actions), first_actions
+            assert any("VALIDATED — THREAD RESOLUTION PENDING" in action for action in first_actions), first_actions
             events = [event for event in record_stage.call_args_list if event.args[1] == "pr.review-thread-closure"]
             assert len(events) == 1
             assert events[0].args[:4] == (PR_NUMBER, "pr.review-thread-closure", f"pr#{PR_NUMBER} review-thread closure", Outcome.BLOCKED)

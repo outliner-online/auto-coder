@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Seque
 
 from .accepted_finding_bridge import AcceptedFindingProjection, AcceptedFindingRecord
 from .automation_config import AutomationConfig, ProcessedPRResult, PRProcessingOutcome
-from .effective_decision_application import RetainedDecision
+from .effective_decision_application import OrdinaryCorrectionEvidence, RetainedDecision
 from .ordinary_closure_evidence import ClosureEvidenceRecord
 
 
@@ -34,7 +34,11 @@ class RetainedClosureResumption:
     """Outcome of reconciling retained closure evidence without a model call."""
 
     ordinary_pass_retained: bool = False
-    retained_record: Optional[ClosureEvidenceRecord] = None
+    # A retained Strong-closure record and a retained ordinary assessment both
+    # expose the same attempt/result fields consumed by the coordinator.  Keep
+    # the carrier generic so native-thread settlement can resume before final
+    # review publication without manufacturing Strong closure evidence.
+    retained_record: Optional[ClosureEvidenceRecord | OrdinaryCorrectionEvidence] = None
     revalidate: bool = False
     discussion_changed: bool = False
     discussion_unavailable: bool = False
@@ -409,7 +413,12 @@ def assess_saved_review_state(ports, repo_name: str, pr_data: Dict[str, Any], he
         # A failed recovery must retain its spent allowance even when ERROR is
         # otherwise eligible for an ordinary retry. New discussion still gets
         # its own evidence-bound assessment below.
-        if pending is None or not pending.discussion_revalidation_thread_ids or not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts):
+        if (
+            pending is None
+            or not pending.discussion_revalidation_thread_ids
+            or (pending.ordinary_correction is None and not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts))
+            or (pending.ordinary_correction is not None and not pending.discussion_revalidation_preserves_authority)
+        ):
             return SavedReviewAssessment()
     try:
         bridge, target = ports._accepted_state_inputs(repo_name, pr_data, head_sha)

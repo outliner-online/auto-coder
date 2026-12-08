@@ -21,6 +21,21 @@ The production regression is
 `test_unresolved_adversarial_finding_revalidates_new_head_or_saved_pass` in
 `tests/test_adversarial_validation_pr_flow.py`.
 
+A completed semantic PASS is retained independently from its required native
+thread settlement. Until authoritative GitHub readback confirms every required
+thread effect, production exposes `VALIDATED — THREAD RESOLUTION PENDING`, emits
+no final PASS or APPROVE review, and does not merge. Reentry, duplicate webhooks,
+and process reconstruction reuse the retained normalized assessment and retry
+only settlement. Once settlement is confirmed, the same attempt publishes its
+final PASS and eligible approval once; changed substantive discussion revokes
+reuse and follows normal independent reassessment.
+
+With optional Strong review disabled, the ordinary retained assessment remains
+the recovery source after native resolution is confirmed and until final
+publication is confirmed. Resolution alone never admits a replacement reviewer.
+Recovery preserves the original head/base, contract/policy, and registered latest
+attempt checks; incomplete discussion readback still defers publication.
+
 ## Current-head review after acknowledged cloud repairs
 
 A current head with no applicable verdict can proceed to its first independent
