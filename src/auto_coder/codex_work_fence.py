@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Callable, Optional, TypeVar
+from typing import TYPE_CHECKING, Callable, Optional, TypeVar
 
 from .codex_observation import CodexRunObservation, ObservationBinding, PullRequestPresence
 from .codex_work_accounting import CodexSendProvenance, CodexWorkAccounting, CodexWorkPhase, WorkAccountingStatus
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotUnavailable
+
+if TYPE_CHECKING:
+    from .util.gh_cache import GitHubClient
 
 T = TypeVar("T")
 
@@ -227,7 +230,7 @@ def stable_codex_operation_id(kind: str, source_request_id: str) -> str:
     return f"{kind}:{digest}"
 
 
-def production_codex_fence(repository: str, task_id: str, kind: str, source_request_id: str, causal_baseline: Optional[str] = None, *, reconcile: bool = True) -> tuple[CodexWorkFence, CodexWorkIdentity]:
+def production_codex_fence(repository: str, task_id: str, kind: str, source_request_id: str, causal_baseline: Optional[str] = None, *, reconcile: bool = True, github: Optional[GitHubClient] = None) -> tuple[CodexWorkFence, CodexWorkIdentity]:
     """Resolve a task through durable CloudRun and current slot evidence.
 
     Scoped admission may read existing accounting without enriching old records.
@@ -247,7 +250,7 @@ def production_codex_fence(repository: str, task_id: str, kind: str, source_requ
     run = matches[0]
     from .managed_implementation_handoff import require_cloud_issue_receipt
 
-    require_cloud_issue_receipt(run)
+    require_cloud_issue_receipt(run, github)
     slots = ImplementationSlotRepository(repository, 1)
     owner = ImplementationOwner("issue", run.issue_number)
     incarnation = slots.owner_incarnation(owner)
@@ -267,7 +270,7 @@ def production_codex_fence(repository: str, task_id: str, kind: str, source_requ
         task_id,
         causal_baseline,
     )
-    return CodexWorkFence(accounting, check_execution=lambda: require_cloud_issue_receipt(run)), identity
+    return CodexWorkFence(accounting, check_execution=lambda: require_cloud_issue_receipt(run, github)), identity
 
 
 def production_codex_issue_fence(
