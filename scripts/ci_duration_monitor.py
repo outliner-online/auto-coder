@@ -396,8 +396,13 @@ def _submitted(client: Client, issue: ManagedIssue) -> bool:
     return any(event.get("event") == "labeled" and _object(event.get("label", {})).get("name") == READY_LABEL for event in _pages(client, f"issues/{issue.number}/events"))
 
 
-def _complete_specification(issue: ManagedIssue) -> bool:
-    return all(section in issue.body for section in ("## Objective", "## Requirements", "## Acceptance Scenarios", "## Initial Implementation Prompt")) and re.search(r"^REQ-\d{3}:", issue.body, re.MULTILINE) is not None
+def _submittable_intent(issue: ManagedIssue) -> bool:
+    lines = issue.body.splitlines()
+    if "<!-- ci-duration-intent:v1 -->" not in lines or lines.count("## Objective") != 1:
+        return False
+    following = lines[lines.index("## Objective") + 1 :]
+    objective = next((line.strip() for line in following if line.strip()), "")
+    return bool(objective and not objective.startswith("#"))
 
 
 def _prepare_labels(client: Client) -> None:
@@ -448,9 +453,9 @@ def run_monitor(client: Client, workflows: tuple[Workflow, ...], repository: str
         logger.info("{} {} / {} (run {}, attempt {})", action["action"], observation.workflow.path, observation.family.name, trigger.run_id, trigger.attempt)
         if issue is not None:
             processed.add(issue.number)
-        if issue is not None and not submitted and not _complete_specification(issue):
-            action["action"] = "awaiting-complete-specification"
-            logger.warning("Pending managed issue {} no longer has a complete specification; not submitting", issue.number)
+        if issue is not None and not submitted and not _submittable_intent(issue):
+            action["action"] = "awaiting-owner-intent"
+            logger.warning("Pending managed issue {} needs an explicit current intent before submission", issue.number)
             continue
         if not publish or action["action"] == "unchanged":
             continue
@@ -480,8 +485,8 @@ def run_monitor(client: Client, workflows: tuple[Workflow, ...], repository: str
         keys = re.findall(r"^<!-- ci-duration-monitor:v1:[0-9a-f]{24} -->$", retained, re.MULTILINE)
         if not keys or len(set(keys)) != 1 or _submitted(client, issue):
             continue
-        if not _complete_specification(issue):
-            logger.warning("Pending managed issue {} no longer has a complete specification; not submitting", issue.number)
+        if not _submittable_intent(issue):
+            logger.warning("Pending managed issue {} needs an explicit current intent before submission", issue.number)
             continue
         markers = re.findall(r"^<!-- ci-duration-evidence:v1:[0-9]+:[0-9]+:[0-9]+ -->$", retained, re.MULTILINE)
         if not markers:

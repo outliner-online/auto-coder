@@ -50,6 +50,7 @@ from src.auto_coder.specification_analyzer import (
     IndividualReviewEvidence,
     analyze_issue_specification,
 )
+from tests.fixtures.review_specification import ReviewSpecifications
 from tests.test_opencode_backend import (
     _driver,
     _event,
@@ -229,8 +230,18 @@ from src.auto_coder.backend_manager import BackendManager
 from tests.utils.supervised_local import make_test_supervisor
 
 
+@pytest.fixture
+def adopted_specs(tmp_path, monkeypatch):
+    specs = ReviewSpecifications(monkeypatch, tmp_path)
+    monkeypatch.setattr("src.auto_coder.adversarial_validator.resolve_issue_oracles", specs.resolve)
+    monkeypatch.setattr("src.auto_coder.issue_context.resolve_issue_oracles", specs.resolve)
+    for number in (PR_NUMBER, PR_NUMBER + 1):
+        specs.adopt(REPO_NAME, number, ISSUE_NUMBER, VALID_ISSUE_BODY)
+    return specs
+
+
 @pytest.fixture(autouse=True)
-def _supervise_local_opencode(monkeypatch: pytest.MonkeyPatch) -> None:
+def _supervise_local_opencode(monkeypatch: pytest.MonkeyPatch, adopted_specs) -> None:
     monkeypatch.setattr(BackendManager, "_production_local_supervisor", staticmethod(make_test_supervisor))
 
 
@@ -729,7 +740,7 @@ class TestAC004SnapshotBindingAndInvalidation:
 
         assert not validation_snapshot_is_current(REPO_NAME, pr_data_new, auto_config, github_client, snapshot)
 
-    def test_normative_issue_change_invalidates_checkpoint(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_changed_adoption_invalidates_checkpoint(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adopted_specs) -> None:
         repo, head_sha = _build_test_repo(tmp_path)
         from src.auto_coder.automation_config import AutomationConfig
 
@@ -740,7 +751,7 @@ class TestAC004SnapshotBindingAndInvalidation:
         context = build_adversarial_validation_context(REPO_NAME, pr_data, auto_config, github_client)
         snapshot = context.validation_snapshot
 
-        # Issue requirements are edited
+        # Historical Issue edits do not alter the adopted artifact.
         altered_issue = """## Objective
 Add greet() function.
 
@@ -755,6 +766,8 @@ REQ-002: greet() logs greeting.
             "state": "open",
         }
 
+        assert validation_snapshot_is_current(REPO_NAME, pr_data, auto_config, github_client, snapshot)
+        adopted_specs.adopt(REPO_NAME, PR_NUMBER, ISSUE_NUMBER, altered_issue)
         assert not validation_snapshot_is_current(REPO_NAME, pr_data, auto_config, github_client, snapshot)
 
 

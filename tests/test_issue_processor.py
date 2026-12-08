@@ -14,6 +14,7 @@ from src.auto_coder.issue_context import extract_lifecycle_directive_issue_refer
 from src.auto_coder.issue_job_finalizer import PrCreationEvidence, publication_attempt_marker
 from src.auto_coder.issue_processor import _apply_issue_actions_directly, _create_pr_for_issue
 from src.auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.issue_execution_support import invoke_adopted
 
 
 def _cmd_result(success=True, stdout="", stderr="", returncode=0):
@@ -70,7 +71,8 @@ def test_existing_work_branch_not_recreated():
                                 return None
 
                         with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                            _apply_issue_actions_directly(
+                            invoke_adopted(
+                                _apply_issue_actions_directly,
                                 repo_name,
                                 issue_data,
                                 config,
@@ -127,7 +129,8 @@ def test_missing_work_branch_created_with_correct_base():
                                 return None
 
                         with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                            _apply_issue_actions_directly(
+                            invoke_adopted(
+                                _apply_issue_actions_directly,
                                 repo_name,
                                 issue_data,
                                 config,
@@ -179,7 +182,7 @@ def _capture_action_prompt_for_issue(issue_number, raw_labels, config=None):
                         github_client.get_all_sub_issues.return_value = []
 
                         with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=RecordingLLM()):
-                            _apply_issue_actions_directly(repo_name, issue_data, config, github_client)
+                            invoke_adopted(_apply_issue_actions_directly, repo_name, issue_data, config, github_client)
 
     assert captured_prompts, "action_prompt was never rendered/sent to the LLM"
     return captured_prompts[0]
@@ -208,7 +211,7 @@ class TestIssueActionPromptIgnoresLegacyAutoCoderLabel:
     def test_prompt_never_shows_legacy_label_in_issue_labels_text(self):
         prompt = _capture_action_prompt_for_issue(103, ["bug", "@auto-coder"])
         assert "@auto-coder" not in prompt
-        assert "Labels: bug" in prompt or "bug" in prompt
+        assert "REQ-001: Deliver the agreed product outcome" in prompt
 
     def test_malicious_alias_cannot_reinterpret_legacy_label_into_prompt_choice(self):
         """AS-005 applied to the issue-side label-to-prompt selector."""
@@ -271,7 +274,8 @@ class TestPRMessageGeneration:
         ):
             mock_run_prompt.return_value = message_response
 
-            result = _create_pr_for_issue(
+            result = invoke_adopted(
+                _create_pr_for_issue,
                 repo_name=repo_name,
                 issue_data=issue_data,
                 work_branch=work_branch,
@@ -487,7 +491,8 @@ class TestPRLabelCopying:
         ):
             mock_run_prompt.return_value = json_response
 
-            result = _create_pr_for_issue(
+            result = invoke_adopted(
+                _create_pr_for_issue,
                 repo_name=repo_name,
                 issue_data=issue_data,
                 work_branch=work_branch,
@@ -1099,6 +1104,7 @@ class TestKeepLabelOnPRCreation:
                 _cmd_result(success=False, stderr="not found", returncode=1),  # rev-parse work branch missing
                 _cmd_result(success=fetch_ok, stderr="fetch rejected" if not fetch_ok else ""),
                 _cmd_result(success=diff_code == 0, returncode=diff_code, stderr="bad revision" if diff_code == 128 else ""),
+                _cmd_result(success=True, stdout="a" * 40),
             ]
 
             with patch("src.auto_coder.issue_processor.LabelManager", fake_label_manager):
@@ -1133,7 +1139,8 @@ class TestKeepLabelOnPRCreation:
                                                 return "Already implemented; no changes needed. Invalid input is now handled."
 
                                         with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                                            actions = _apply_issue_actions_directly(
+                                            actions = invoke_adopted(
+                                                _apply_issue_actions_directly,
                                                 repo_name,
                                                 issue_data,
                                                 config,
@@ -1148,6 +1155,10 @@ class TestKeepLabelOnPRCreation:
         snapshot = collector.get_snapshot(item_type="issue", item_number=issue_number)
         events = [event for event in snapshot.events if event.execution_id == execution.scope.execution_id]
         commit_stages = [event for event in events if event.stage_id == "issue.local-commit-push"]
+        if commit_action == "No changes to commit" and diff_code == 0 and fetch_ok:
+            assert not expects_pr and not keeps_label
+            assert any("no-change" in action.lower() for action in actions)
+            return
         assert len(commit_stages) == 1
         assert commit_stages[0].outcome == expected_outcome
         if commit_action == "No changes to commit":
@@ -1292,7 +1303,8 @@ class TestKeepLabelOnPRCreation:
             mock_cmd.run_command.side_effect = command_results
             actions = []
             for _ in range(invocation_count):
-                actions = _apply_issue_actions_directly(
+                actions = invoke_adopted(
+                    _apply_issue_actions_directly,
                     repo_name,
                     issue_data,
                     config,
@@ -1379,7 +1391,8 @@ class TestKeepLabelOnPRCreation:
                                             return "Made some changes to fix the issue"
 
                                     with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                                        _apply_issue_actions_directly(
+                                        invoke_adopted(
+                                            _apply_issue_actions_directly,
                                             repo_name,
                                             issue_data,
                                             config,
@@ -1441,7 +1454,8 @@ class TestKeepLabelOnPRCreation:
                                         return "Made some changes to fix the issue"
 
                                 with patch("src.auto_coder.issue_processor.get_llm_backend_manager", return_value=DummyLLM()):
-                                    _apply_issue_actions_directly(
+                                    invoke_adopted(
+                                        _apply_issue_actions_directly,
                                         repo_name,
                                         issue_data,
                                         config,

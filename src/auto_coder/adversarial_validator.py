@@ -34,13 +34,13 @@ from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_met
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged
 from .invocation_admission import pr_review_designated
-from .issue_context import IssueOracleResolution, VerifiedIssueOracle, get_linked_issues_context, resolve_issue_oracles
+from .issue_context import IssueOracleResolution, get_linked_issues_context, resolve_issue_oracles
 from .logger_config import get_logger
 from .ordinary_correction_references import CANONICAL_CORRECTION_PREFIX, CanonicalCorrectionContext, build_correction_reference_context, validate_correction_reference
 from .pr_review_execution import ReviewExecutionInput, ReviewExecutionResult, build_review_prompt, parse_review_result
 from .progress_footer import ProgressStage
 from .prompt_loader import render_prompt
-from .requirement_contract import build_normative_issue_manifest, is_explicit_test_deliverable
+from .requirement_contract import is_explicit_test_deliverable
 from .review_capture import validation_evidence
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
 from .reviewer_session_registry import RecoveredFileEvidence, RequirementObservation, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
@@ -1720,66 +1720,16 @@ def extract_changed_test_files(pr_diff: str) -> List[str]:
     return [f for f in all_files if is_test_file(f)]
 
 
-def extract_issue_requirements(issue_context: str) -> List[IssueRequirement]:
-    """Create stable, machine-checkable requirement units from the Issue oracle.
-
-    Every substantive oracle line is included, so a reviewer cannot silently omit
-    a requirement-bearing prose line. Non-requirement background may be marked
-    IRRELEVANT by the reviewer, but it still needs an explicit coverage entry.
-    """
-    requirements: List[IssueRequirement] = []
-    seen: set[str] = set()
-    ignored_labels = {"issue description:", "parent issue description:"}
-    for raw_line in issue_context.splitlines():
-        text = raw_line.strip()
-        if not text or text.lower() in ignored_labels:
-            continue
-        normalized = re.sub(r"^#{1,6}\s+", "", text)
-        normalized = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+|\[[ xX]\]\s+)", "", normalized).strip()
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        digest = hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()[:10]
-        requirement_id = f"REQ-{len(requirements) + 1:03d}-{digest}"
-        requirements.append(IssueRequirement(requirement_id=requirement_id, text=normalized))
-    return requirements
-
-
-def _explicit_requirements_section(issue: VerifiedIssueOracle) -> tuple[bool, List[tuple[str, str]], Optional[str]]:
-    """Adapt the shared contract oracle to the adversarial manifest builder."""
-    manifest = build_normative_issue_manifest(issue.number, issue.title, issue.body)
-    entries = [(entry.requirement_id, entry.text) for entry in manifest.requirements]
-    return manifest.explicit_contract_present, entries, manifest.error
-
-
 def build_issue_requirement_manifest(resolution: IssueOracleResolution) -> IssueRequirementManifest:
-    """Build a contract from direct Issue bodies, using legacy extraction only when needed."""
+    """Use only the adopted artifact for a managed PR's requirement coverage."""
     if resolution.error:
-        return IssueRequirementManifest(error=resolution.error)
-    if resolution.managed_contract is not None:
-        artifact = resolution.managed_contract.artifact
-        return IssueRequirementManifest([IssueRequirement(f"#{artifact.reference.issue_number}/{entry.requirement_id}", entry.text) for entry in artifact.manifest.requirements], "explicit-contract")
-    parsed: List[tuple[VerifiedIssueOracle, bool, List[tuple[str, str]]]] = []
-    modes: set[str] = set()
-    for issue in resolution.issues:
-        explicit, entries, error = _explicit_requirements_section(issue)
-        if error:
-            return IssueRequirementManifest(mode="explicit-contract", error=error)
-        if explicit:
-            modes.add("explicit-contract")
-            parsed.append((issue, True, entries))
-        else:
-            modes.add("legacy-extraction")
-            legacy = [(requirement.requirement_id, requirement.text) for requirement in extract_issue_requirements(issue.body)]
-            parsed.append((issue, False, legacy))
-
-    requirements: List[IssueRequirement] = []
-    for issue, explicit, entries in parsed:
-        for requirement_id, requirement_text in entries:
-            validator_id = f"#{issue.number}/{requirement_id}" if explicit else requirement_id
-            requirements.append(IssueRequirement(requirement_id=validator_id, text=requirement_text))
-    mode = "mixed" if len(modes) > 1 else next(iter(modes), "legacy-extraction")
-    return IssueRequirementManifest(requirements=requirements, mode=mode)
+        return IssueRequirementManifest(mode="unavailable", error=resolution.error)
+    if resolution.managed_contract is None:
+        if resolution.issues or resolution.managed_unavailable:
+            return IssueRequirementManifest(mode="unavailable", error="Issue-contract review requires an adopted specification")
+        return IssueRequirementManifest(mode="independent-pr")
+    artifact = resolution.managed_contract.artifact
+    return IssueRequirementManifest([IssueRequirement(f"#{artifact.reference.issue_number}/{entry.requirement_id}", entry.text) for entry in artifact.manifest.requirements], "explicit-contract")
 
 
 def _split_diff_by_file(pr_diff: str) -> List[FileDiffEvidence]:
@@ -1841,7 +1791,7 @@ def build_adversarial_validation_context(
 ) -> AdversarialValidationContext:
     """Compile issue specification, PR diff, and changed tests for validation.
 
-    Recovers oracle/specification from PR body, title, branch name, and session.
+    Recovers the adopted specification through the registered product PR role.
     Every changed-file patch that GitHub's diff endpoint returns is supplied in
     full; no Auto-Coder-local character budget hides or samples a file.
 
@@ -1956,11 +1906,11 @@ def build_adversarial_validation_context(
 
         is_diff_truncated = bool(unverified_files)
 
-    # Extract linked issues context (from body, title, branch name, session)
+    # Only a qualified managed role can provide an implementation oracle.
     resolution = resolve_issue_oracles(client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=bypass_cache)
     issue_context = "" if resolution.managed_unavailable else get_linked_issues_context(client, repo_name, pr_body=pr_body, pr_data=pr_data, resolution=resolution, strict=strict_issue_context)
     manifest = build_issue_requirement_manifest(resolution)
-    if not bypass_cache and resolution.managed_contract is None:
+    if not bypass_cache:
         # A cache-bypassing call only reconfirms a snapshot; the first construction is what the reviewer consumes.
         validation_evidence.observe_context_inputs(repo_name, pr_body, resolution, issue_context, pr_data.get("updated_at"))
 
@@ -4922,7 +4872,8 @@ def run_adversarial_validation(
         return retain_evidence(
             AdversarialValidationResult(
                 result="BLOCKED",
-                summary=context.requirement_manifest_error or f"Oracle acquisition failed for PR #{pr_number}: no linked issue specification found to falsify against",
+                summary=context.requirement_manifest_error or f"Issue-contract validation of PR #{pr_number} requires its adopted specification",
+                diagnostic_category="missing_adopted_specification",
             )
         )
 

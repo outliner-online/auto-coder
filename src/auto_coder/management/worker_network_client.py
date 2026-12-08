@@ -20,9 +20,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from auto_coder.issue_guidance_correction import HEX as GUIDANCE_ID
-from auto_coder.issue_guidance_correction import PATH as GUIDANCE_PATH
-from auto_coder.issue_guidance_correction import Correction
 from auto_coder.worker_network_protocol import (
     MAX_RESPONSE_BYTES,
     PROTOCOL_VERSION,
@@ -244,39 +241,6 @@ class WorkerNetworkClient:
         if not self._has_worker_identity():
             return self._unavailable_without_worker()
         return self._call("GET", "/v1/reevaluations/" + operation_id, worker_run=self.worker_process_run_id or "", worker_generation=self.worker_deployment_generation or "")
-
-    def submit_issue_guidance(self, correction: Correction, process_run_id: str, deployment_generation: str) -> WorkerNetworkResult:
-        document: dict[str, object] = {
-            "operation_id": correction.operation_id,
-            "repository": self.config.repository,
-            "channel": self.config.channel,
-            "expected_process_run_id": process_run_id,
-            "expected_deployment_generation": deployment_generation,
-            "number": correction.number,
-            "expected_body_sha256": correction.expected_body_sha256,
-            "findings": correction.findings,
-            "expires_at": correction.expires_at,
-        }
-        return self._call("POST", GUIDANCE_PATH, document, worker_run=process_run_id, worker_generation=deployment_generation)
-
-    def publish_issue_guidance(self, operation_id: str, candidate_sha256: str, expires_at: int, process_run_id: str, deployment_generation: str) -> WorkerNetworkResult:
-        document: dict[str, object] = {
-            "operation_id": operation_id,
-            "repository": self.config.repository,
-            "channel": self.config.channel,
-            "expected_process_run_id": process_run_id,
-            "expected_deployment_generation": deployment_generation,
-            "candidate_sha256": candidate_sha256,
-            "expires_at": expires_at,
-        }
-        return self._call("POST", GUIDANCE_PATH + "/publish", document, worker_run=process_run_id, worker_generation=deployment_generation)
-
-    def read_issue_guidance(self, operation_id: str) -> WorkerNetworkResult:
-        if not GUIDANCE_ID.fullmatch(operation_id):
-            raise ValueError("invalid correction operation ID")
-        if not self._has_worker_identity():
-            return self._unavailable_without_worker()
-        return self._call("GET", GUIDANCE_PATH + "/" + operation_id, worker_run=self.worker_process_run_id or "", worker_generation=self.worker_deployment_generation or "")
 
     def _has_worker_identity(self) -> bool:
         if self.worker_process_run_id is None or self.worker_deployment_generation is None:

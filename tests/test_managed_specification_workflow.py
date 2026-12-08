@@ -118,17 +118,21 @@ class FamilyProduct(FamilyNative):
 
 
 class FamilyScenario:
-    def __init__(self, directory, monkeypatch, children, dependencies):
+    def __init__(self, directory, monkeypatch, children, dependencies, *, root=7):
+        self.root = root
         self.p = directory / "application"
         self.s = directory / "planning"
         make_repo(self.p, PRODUCT, "main")
         (self.p / "outcomes.py").write_text("OUTCOME_19 = 19\nOUTCOME_23 = 23\n")
         git(self.p, "add", "outcomes.py")
         git(self.p, "commit", "-qm", "Expose existing outcomes")
+        from auto_coder.merge_operation_state import MergeOperationStore
+
+        monkeypatch.setattr("auto_coder.merge_operation_state._DEFAULT_STORE", MergeOperationStore(directory / "merge-operations.sqlite3"))
         self.product_head = git(self.p, "rev-parse", "main")
         self.spec_base = make_repo(self.s, SPEC, "planned")
         self.planning = PlanningRepository(self.s)
-        self.github = FamilyProduct(self.p, self.planning, root=7, children=children, dependencies=dependencies)
+        self.github = FamilyProduct(self.p, self.planning, root=root, children=children, dependencies=dependencies)
         self.prompts = []
         self.sends = []
         self.config = AutomationConfig(repo_name=PRODUCT)
@@ -188,7 +192,7 @@ class FamilyScenario:
         return httpx.Response(200, json={"merged": True, "sha": result}, request=request)
 
     def submit(self, *groups):
-        args = ["submit-work", "--repo", PRODUCT, "--issue", "7", "--request-id", "owner-family"]
+        args = ["submit-work", "--repo", PRODUCT, "--issue", str(self.root), "--request-id", "owner-family"]
         for group in groups:
             args.extend(["--group", group])
         outcome = CliRunner().invoke(management_group, args)
@@ -306,3 +310,20 @@ def test_attached_child_cannot_acquire_a_legacy_review_or_implementation_lane(tm
     refused = managed_family_gate(env.github, PRODUCT, 29)
     assert refused and refused.status == "blocked"
     assert env.planning.creations == 1 and env.workflow.plans.for_issue(PRODUCT, 29) is None
+
+
+def adopt_standalone(env):
+    """Install a genuinely integrated standalone specification for downstream runtime tests."""
+    import asyncio
+
+    report = env.submit()
+    assert report["groups"][0]["specification_pr"] == 61
+
+    async def integrate():
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        await env.engine._advance_registered_specification_merges(PRODUCT)
+
+    asyncio.run(integrate())
+    state = WorkStateStore()
+    plan = env.workflow.plans.by_root(PRODUCT, 7)
+    assert managed_family_gate(env.github, PRODUCT, 7).eligible, state.specification_for_attempt(PAIR, plan.group_attempt((7,)))

@@ -1,4 +1,8 @@
-# Muse Issue review checkout
+# Historical Muse Issue review checkout
+
+Current controllers author and review the registered specification PR in the configured specification repository. See [the specification workflow cutover](specification-workflow-cutover.md). An existing `issue_review.checkout` setting cannot reactivate Issue-body review.
+
+The following settings describe pinned controllers draining pre-cutover work.
 
 Operators using Muse for individual Issue specification or parent/child
 decomposition review must supply an
@@ -31,35 +35,4 @@ command-configuration environment variables fail closed before Muse dispatch.
 No checkout is inferred from the controller directory, neighboring repositories,
 or the independent auto-coder update-source workspace.
 
-Ordinary Review-lane intake already carries its exact repository and Issue
-identity into the scheduled specification lifecycle. At Muse entry, that identity
-selects the configured checkout and binds the invocation's command directory
-before the existing private-workspace preparation and real Muse no-edit Git
-snapshot. The binding is restored on return and exception without changing the
-process directory. Private copies and retained sessions keep their existing
-ownership and cleanup rules. Decomposition review uses the same binding with the
-scheduled parent identity and complete direct-child set. PR review, editable
-execution, and other providers retain their existing directory behavior.
-
-Setup errors produce an explicit retryable `ERROR`, never a saved `READY` or
-`BLOCKED` authorization or an implementation handoff. Correcting configuration
-allows the same Review arrival to retry. This source change does not configure
-an active worker or provision a checkout; operators must supply the value before
-using this feature.
-
-`tests/test_issue_review_checkout.py` crosses ordinary engine intake, the real
-Review scheduler, default specification analysis, private-workspace preparation,
-and Muse Git preflight with deterministic local MSP hosts. Its launch oracle
-reads the actual Git worktree/HEAD, verifies overlapping repository and Issue
-identities, and checks invalid inputs, retry, exception cleanup and thread reuse.
-An explicit old-behavior control removes only the new binding and reproduces
-the non-Git controller's Muse HEAD failure before host launch.
-
-`tests/test_decomposition_review_checkout.py` crosses the engine's authoritative
-family scheduling, real validation scheduler, default decomposition analyzer,
-private-workspace preparation and real Muse no-edit Git preflight. It stops at
-`Popen` before any MSP host or external provider starts. An independent Git oracle
-verifies the selected source, private worktree, HEAD and parent identity from
-non-Git, unrelated-Git and matching controller directories. Invalid selections,
-retry, concurrent repositories and an old-binding control are covered. The
-deliberate stop returns `ERROR` and grants no terminal review authorization.
+The checkout resolver selects the repository recorded in the invocation and restores the previous command directory on return or exception. `tests/test_issue_review_checkout.py` verifies the origin metadata boundary and that a configured checkout cannot launch a retired Issue-body review.

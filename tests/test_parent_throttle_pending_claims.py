@@ -16,7 +16,11 @@ from tests.test_pending_work_resumption import _admitted_issue_engine, _github_e
 def _parent_wait_engine(tmp_path, monkeypatch):
     issue = {"number": 7, "title": "Fresh Issue", "body": "## Requirements\nREQ-001: Preserve behavior.", "labels": [{"name": "review-ready"}], "state": "open", "user": {"id": 1}}
     engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=None)
+    native = "https://api.github.com/repos/owner/repo"
+    issue.update(id=70, url=f"{native}/issues/7", repository_url=native, created_at="2025-01-01T00:00:00Z", updated_at="2025-01-01T00:00:00Z", user={"id": 1, "login": "owner", "type": "User"})
+    engine.github.get_issue_dispatch_snapshot_strict.return_value = dict(issue)
+    engine.github.get_issue_timeline_strict = MagicMock(return_value=[])
+    engine._is_issue_author_allowed = MagicMock(return_value=False)
     error = _github_error(GitHubApiOutcome.PRIMARY_THROTTLED, retry_after=60)
     result = engine._defer_wrapped_reconciliation("owner/repo", 7, issue, error, CandidateProcessingResult(type="issue", number=7))
     assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
@@ -70,14 +74,18 @@ def test_parent_wait_blocks_unclaimed_intake_even_with_resumption_origin(tmp_pat
 def test_generic_throttle_is_not_a_parent_intake_wait(tmp_path, monkeypatch):
     issue = {"number": 7, "title": "Ordinary Issue", "body": "", "labels": [], "state": "open", "user": {"id": 1}}
     engine, store = _admitted_issue_engine(monkeypatch, tmp_path, issue)
-    engine._get_authoritative_parent_number = MagicMock(return_value=None)
+    native = "https://api.github.com/repos/owner/repo"
+    issue.update(id=70, url=f"{native}/issues/7", repository_url=native, created_at="2025-01-01T00:00:00Z", updated_at="2025-01-01T00:00:00Z", user={"id": 1, "login": "owner", "type": "User"})
+    engine.github.get_issue_dispatch_snapshot_strict.return_value = dict(issue)
+    engine.github.get_issue_timeline_strict = MagicMock(return_value=[])
+    engine._is_issue_author_allowed = MagicMock(return_value=False)
     engine._defer_issue_evaluation("owner/repo", 7, issue, _github_error(GitHubApiOutcome.PRIMARY_THROTTLED, retry_after=60), CandidateProcessingResult(type="issue", number=7))
     retained = store.all_pending()[0]
     assert ISSUE_PARENT_RECONCILIATION_EFFECT not in retained.unfinished_effects
     assert engine._future_issue_admission_deferral("owner/repo", 7) is None
     with patch.object(engine, "_process_single_candidate_reserved") as implementation:
         result = engine._process_single_candidate_unified("owner/repo", Candidate("issue", issue, 0), engine.config, origin="worker")
-    assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert result.target_outcome is ExplicitTargetOutcome.BLOCKED
     assert engine.github.get_issue_dispatch_snapshot_strict.call_count > 0
     assert store.get(retained.identity) == retained
     implementation.assert_not_called()

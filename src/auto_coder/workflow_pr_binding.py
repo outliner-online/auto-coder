@@ -540,7 +540,7 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding lookup failed: {type(exc).__name__}")
 
-    def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None) -> WorkflowBindingResult:
+    def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None, require_unpublished: bool = False) -> WorkflowBindingResult:
         """Authoritatively withdraw a binding while retaining its immutable identity."""
 
         def operation(value):
@@ -559,6 +559,8 @@ class WorkflowPrBindingRepository:
                 current = self._binding(raw)
                 if prepared_binding and replace(current, revision=prepared_binding.revision, state=prepared_binding.state, pr_number=prepared_binding.pr_number) != prepared_binding:
                     return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="role does not match the ordered specification registration"), False
+            if require_unpublished and current.pr_number is not None:
+                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, current, "the publication already identifies a native PR"), False
             if current.state in {"withdrawn", "superseded"}:
                 # Retirement is a two-ledger transition: the binding record is
                 # persisted before its cross-repository member claim is

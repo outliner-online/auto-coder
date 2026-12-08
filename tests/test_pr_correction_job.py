@@ -500,7 +500,7 @@ def test_engine_completion_wake_invalidates_pr_before_settling_job(tmp_path: Pat
     engine = AutomationEngine(MagicMock(), AutomationConfig())
     monkeypatch.setattr("auto_coder.automation_engine.LocalJobStore", lambda: jobs)
     monkeypatch.setattr("auto_coder.automation_engine.LocalJobRunner", CapturingRunner)
-    monkeypatch.setattr(engine.issue_stage_routing, "recover", MagicMock(side_effect=RuntimeError("captured")))
+    monkeypatch.setattr(engine.invalidations, "recover", MagicMock(side_effect=RuntimeError("captured")))
     monkeypatch.setattr("auto_coder.automation_engine.resume_pr_correction_publication", MagicMock(), raising=False)
 
     async def scenario() -> None:

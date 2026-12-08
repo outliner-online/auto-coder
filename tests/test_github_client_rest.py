@@ -7,11 +7,9 @@ import pytest
 from src.auto_coder.automation_config import AutomationConfig, CandidateProcessingResult
 from src.auto_coder.automation_engine import AutomationEngine
 from src.auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
-from src.auto_coder.specification_analyzer import SpecificationAnalysisResult
-from src.auto_coder.specification_validation_lifecycle import SpecificationValidationLifecycle
 from src.auto_coder.util.gh_cache import GitHubClient
 from src.auto_coder.util.github_action import GitHubActionsStatusResult
-from tests.objective_submission_fakes import record_owner_submission
+from tests.issue_execution_support import adopt_issue
 
 
 class TestGitHubClientREST:
@@ -249,13 +247,12 @@ class TestGitHubClientREST:
         ]
         github.get_open_issues_json.side_effect = client.get_open_issues_json
         engine = AutomationEngine(github, config=AutomationConfig(env_override=False))
-        engine._specification_validators["owner/repo"] = SpecificationValidationLifecycle(
-            "owner/repo",
-            "test-validator",
-            tmp_path / "specification-validations.json",
-            lambda _manifest, _body: SpecificationAnalysisResult("READY"),
-        )
-        record_owner_submission("owner/repo", issue, store=engine._get_specification_validator("owner/repo").objective_store)
+        admitted = adopt_issue("owner/repo", issue["number"])
+        github.api_for.side_effect = admitted.github.api_for
+        github.get_parent_issue_details_strict.return_value = None
+        github.get_blocked_by_strict.return_value = []
+        github.get_direct_sub_issues_strict.return_value = []
+        github.get_item_type_strict.return_value = "issue"
         slots = ImplementationSlotRepository("owner/repo", 1, tmp_path / "slots.json")
         if labels == ["urgent"]:
             assert slots.start_execution(ImplementationOwner("issue", 99)) is not None
@@ -269,7 +266,7 @@ class TestGitHubClientREST:
             )
         )
         github.get_issue_dispatch_snapshot_strict.return_value = {
-            **issue,
+            **admitted.github.issues[1742],
             "labels": [{"name": "implementation-ready"}, *issue["labels"]],
         }
 

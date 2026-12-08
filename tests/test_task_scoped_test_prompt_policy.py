@@ -67,7 +67,7 @@ def test_label_selected_prompt_and_backend_wrappers_preserve_policy() -> None:
     muse_payload = render_prompt("muse.execution", mode="edit", result_root="/tmp/result", task_prompt=selected)
     opencode_payload = render_prompt("opencode.execution", result_root="/tmp/result", task_prompt=selected)
 
-    assert "URGENT ISSUE" in selected
+    assert "This intake has no adopted specification" in selected
     assert selected.count(POLICY) == 1
     assert muse_payload.count(POLICY) == 1
     assert opencode_payload.count(POLICY) == 1
@@ -75,7 +75,7 @@ def test_label_selected_prompt_and_backend_wrappers_preserve_policy() -> None:
 
 def test_custom_label_template_receives_policy_when_it_maps_to_governed_key(tmp_path: Path) -> None:
     custom = tmp_path / "prompts.yaml"
-    custom.write_text(Path(DEFAULT_PROMPTS_PATH).read_text(encoding="utf-8").replace("URGENT ISSUE", "CUSTOM URGENT ISSUE"), encoding="utf-8")
+    custom.write_text(Path(DEFAULT_PROMPTS_PATH).read_text(encoding="utf-8").replace("  urgent: *issue_intake", '  urgent: "CUSTOM URGENT ISSUE"'), encoding="utf-8")
 
     prompt = render_prompt(
         "issue.action",

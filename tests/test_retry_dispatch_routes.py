@@ -13,6 +13,7 @@ from auto_coder.issue_processor import (
 )
 from auto_coder.issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from auto_coder.retry_dispatch import RetryDispatchRepository
+from tests.issue_execution_support import invoke_adopted
 
 
 def owned_authority(issue_number: int = 41, request_id: str = "request-routes", attempt_id: str = "attempt-routes") -> ImplementationRetryRequest:
@@ -45,8 +46,8 @@ def test_local_retry_claims_before_real_invocation_and_completed_replay_does_not
     backend = MagicMock(backend_name="local-alias")
 
     with patch("auto_coder.issue_processor._apply_issue_actions_directly", return_value=["implemented"]) as invoke:
-        first = _take_issue_actions("owner/repo", issue(), AutomationConfig(), github, backend_manager=backend, retry_authority=owned_authority())
-        replay = _take_issue_actions("owner/repo", issue(), AutomationConfig(), github, backend_manager=backend, retry_authority=owned_authority())
+        first = invoke_adopted(_take_issue_actions, "owner/repo", issue(), AutomationConfig(), github, backend_manager=backend, retry_authority=owned_authority())
+        replay = invoke_adopted(_take_issue_actions, "owner/repo", issue(), AutomationConfig(), github, backend_manager=backend, retry_authority=owned_authority())
 
     assert first == ["implemented"]
     assert replay == ["implemented"]
@@ -68,8 +69,8 @@ def test_claude_retry_alias_claims_once_and_replay_repairs_same_receipt(tmp_path
     client = MagicMock()
     client.fire_routine.return_value = ("session-routes", "https://example.test/session-routes")
     with patch("auto_coder.claude_routine_client.ClaudeRoutineClient", return_value=client), patch("auto_coder.issue_processor.get_commit_log", return_value=""):
-        first = _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=authority)
-        replay = _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=authority)
+        first = invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=authority)
+        replay = invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=authority)
 
     assert "session-routes" in first[-1]
     assert "already accepted" in replay[0]
@@ -84,10 +85,17 @@ def test_claude_stale_retry_replay_preserves_newer_accepted_pointer(tmp_path, mo
     client.fire_routine.side_effect = [("session-1", "url-1"), ("session-2", "url-2")]
     first_authority = owned_authority(request_id="request-1", attempt_id="attempt-1")
     with patch("auto_coder.claude_routine_client.ClaudeRoutineClient", return_value=client), patch("auto_coder.issue_processor.get_commit_log", return_value=""):
-        _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)
+        invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)
+        # Explicitly withdraw the prior product publication before starting its successor.
+        from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+
+        ledger = WorkflowPrBindingRepository("owner/repo")
+        previous = ledger.get_active(41, WorkflowPrPurpose.IMPLEMENTATION).binding
+        assert previous is not None
+        ledger.retire(previous.binding_id, superseded=True)
         second_authority = owned_authority(request_id="request-2", attempt_id="attempt-2")
-        _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=second_authority)
-        replay = _process_issue_claude_routine_mode("owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)
+        invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=second_authority)
+        replay = invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue(), AutomationConfig(), github, backend_name="routine-alias", retry_authority=first_authority)
 
     assert CloudManager("owner/repo").get_binding(41).task_id == "session-2"
     assert "historical" in replay[0]
@@ -122,7 +130,7 @@ def test_cloud_selectors_forward_owned_authority_and_named_alias(selector, backe
         patch("auto_coder.quota_selector.rank_high_score_backends_by_quota", return_value=["named-alias"]),
         patch(f"auto_coder.issue_processor.{adapter}", return_value=["selected"]) as dispatch,
     ):
-        assert selector("owner/repo", issue(), AutomationConfig(), MagicMock(), retry_authority=authority) == ["selected"]
+        assert invoke_adopted(selector, "owner/repo", issue(), AutomationConfig(), MagicMock(), retry_authority=authority) == ["selected"]
 
     assert dispatch.call_args.kwargs["backend_name"] == "named-alias"
     assert dispatch.call_args.kwargs["retry_authority"] == authority

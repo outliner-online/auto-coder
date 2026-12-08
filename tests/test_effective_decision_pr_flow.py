@@ -22,7 +22,7 @@ import pytest
 
 from auto_coder.accepted_finding_bridge import RootObservation
 from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
-from auto_coder.adversarial_validator import run_adversarial_validation
+from auto_coder.adversarial_validator import IssueRequirement, run_adversarial_validation
 from auto_coder.automation_config import AutomationConfig, ProcessedPRResult, PRProcessingOutcome
 from auto_coder.canonical_pr_blocker_ledger import BlockerDisposition, CanonicalPRBlockerLedger
 from auto_coder.ci_observation import (
@@ -58,6 +58,7 @@ from auto_coder.util.gh_cache import PullRequestRoutingMetadata, ReviewThread, R
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.utils import CommandResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.fixtures.review_specification import ReviewSpecifications
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_accepted_finding_bridge import (  # noqa: F401  (env is a shared fixture)
     CONTRACT,
@@ -202,6 +203,7 @@ class Flow:
     origin: str = "cloud"
     provider_name: str = "claude-routine"
     requirement_text: Optional[str] = None
+    spec_navigation: str = ""
     auto_status: bool = False
     saved_status: Optional[str] = "PASS"
     head: str = ""
@@ -232,20 +234,72 @@ class Flow:
     production_thread_collection: bool = False
 
     def __post_init__(self) -> None:
+        from tests.test_accepted_finding_bridge import _context
+
+        self.specifications = ReviewSpecifications(self.monkeypatch, self.env.tmp)
+        requirements = _context().issue_requirements
+        if self.requirement_text is not None:
+            requirements = [IssueRequirement("#2401/REQ-001", self.requirement_text)]
+        document = "## Requirements\n" + "".join(f"{req.requirement_id.split('/')[-1]}: {req.text}\n" for req in requirements)
+        self.specifications.adopt(REPO, self.pr, 2401, document)
         self.head = self.head or self.env.head
         self.current_base = self.current_base or self.env.base
         self.router = RouterClient(self.head)
         install_pr_history(self.client, lambda _repo, _pr: self.live_head or self.head)
+        self.client.get_pull_request_metadata_strict.side_effect = lambda *_a, **_k: {**self.pr_data(), "head": {**self.pr_data()["head"], "sha": self.live_head or self.head}, "base": {**self.pr_data()["base"], "sha": self.current_base, "repo": {"full_name": REPO, "id": 31}}, "state": "open"}
         # Retain the same production publication proof used at public ingress.
         if self.origin == "cloud":
             if self.provider_name == "codex-cloud":
-                from auto_coder.cloud_run import CloudRun, CloudRunRepository
+                from auto_coder.cloud_run import CloudRun
+                from tests.issue_execution_support import admitted_cloud_publication
 
-                CloudRunRepository(REPO).save(CloudRun(REPO, 2401, 0, "codex-cloud", task_id=self.task_id, backend_name="codex-cloud", submission_outcome="accepted", launch_identity=f"flow-{self.pr}", publication_head_repository=REPO, publication_head_ref="feature-branch"))
+                run = CloudRun(REPO, 2401, 0, "codex-cloud", task_id=self.task_id, backend_name="codex-cloud", submission_outcome="accepted", launch_identity=f"flow-{self.pr}", publication_head_repository=REPO, publication_head_ref="feature-branch")
+                document = self.specifications.resolve(self.client, REPO, self.pr_data()).managed_contract.artifact.text
+                admitted_cloud_publication(self.monkeypatch, self.client, self.pr_data(), run, document=document)
+                resolution = self.specifications.previous(self.client, REPO, self.pr_data())
+                assert resolution.managed_contract is not None, resolution.error
+                self.specifications.revisions[REPO, self.pr] = resolution
+                self._publish_spec_navigation(resolution.managed_contract)
             else:
                 from auto_coder.cloud_manager import CloudManager
 
                 assert CloudManager(REPO).add_session(2401, self.task_id, provider="claude-routine", backend_name="claude-routine")
+
+    def _publish_spec_navigation(self, contract) -> None:
+        import base64
+
+        from tests.issue_execution_support import oid
+
+        self.spec_navigation = contract.navigation()
+        content = b"guard = True\n"
+        sha = oid("blob", content)
+        self.client.get_pr_changed_files_strict.return_value = [{"filename": "src/state.py", "status": "modified", "sha": sha}]
+        specification_api = self.client.api_for.side_effect
+
+        def native_api(repository, **kwargs):
+            api = specification_api(repository, **kwargs)
+            if repository == REPO:
+                api.git.get_blob = lambda _owner, _repo, blob: {"encoding": "base64", "sha": sha, "size": len(content), "content": base64.b64encode(content).decode()} if blob == sha else {}
+            return api
+
+        self.client.api_for.side_effect = native_api
+
+    def change_requirement(self, text: str) -> None:
+        """Adopt the amended specification before the next review authority check."""
+        self.requirement_text = text
+        document = f"## Requirements\nREQ-001: {text}\n"
+        if self.origin == "cloud" and self.provider_name == "codex-cloud":
+            from tests.issue_execution_support import adopt_issue
+
+            old = self.specifications.resolve(self.client, REPO, self.pr_data()).managed_contract
+            amended = adopt_issue(REPO, 2401, pair=old.adoption.pair, document=document, amend=True)
+            self.client.api_for.side_effect = amended.github.api_for
+            current = self.specifications.previous(self.client, REPO, self.pr_data())
+            assert current.managed_contract is not None, current.error
+            self.specifications.revisions[REPO, self.pr] = current
+            self._publish_spec_navigation(current.managed_contract)
+        else:
+            self.specifications.adopt(REPO, self.pr, 2401, document)
 
     @property
     def task_id(self) -> str:
@@ -300,7 +354,9 @@ class Flow:
             body = f"Fixes #2401\nhttps://chatgpt.com/codex/tasks/{self.task_id}"
         else:
             body = f"Fixes #2401\nhttps://claude.ai/code/{self.task_id}"
-        return {"number": self.pr, "body": body, "labels": [], "head": {"repo": {"full_name": REPO}, "ref": "feature-branch", "sha": self.head}, "base": {"ref": "main", "sha": self.env.base}}
+        if self.spec_navigation:
+            body += "\n" + self.spec_navigation
+        return {"number": self.pr, "body": body, "labels": [], "merged": False, "changed_files": 1, "head": {"repo": {"full_name": REPO}, "ref": "feature-branch", "sha": self.head}, "base": {"repo": {"full_name": REPO, "id": 31}, "ref": "main", "sha": self.env.base}}
 
     # -- execution -----------------------------------------------------
 
@@ -339,7 +395,6 @@ class Flow:
         client.get_pr_reviews_strict.return_value = []
         client.get_pull_request_head_sha_strict.side_effect = lambda *_a, **_k: self.live_head or self.head
         client.get_pull_request.side_effect = lambda *_a, **_k: {"head": {"sha": self.live_head or self.head}, "base": {"sha": self.current_base}}
-        client.get_pull_request_metadata_strict.side_effect = lambda *_a, **_k: {**self.pr_data(), "head": {**self.pr_data()["head"], "sha": self.live_head or self.head}, "base": {**self.pr_data()["base"], "sha": self.current_base, "repo": {"full_name": REPO}}, "state": "open"}
 
         def current_state(*_a: object, **_k: object) -> ClaimedReviewThreadGateState:
             if self.production_thread_collection:
@@ -383,19 +438,24 @@ class Flow:
         manager.continue_session.side_effect = next_response
 
         def current_validation_context(repo_name: str, pr_data: dict[str, Any], *_args: object, **_kwargs: object):
-            from auto_coder.adversarial_validator import IssueRequirement, _requirement_manifest_identity, _snapshot_digest
+            from auto_coder.adversarial_validator import _requirement_manifest_identity, _snapshot_digest, build_issue_requirement_manifest
             from tests.test_accepted_finding_bridge import _context
 
             context = _context()
             context.repo_name = repo_name
             context.pr_number = int(pr_data["number"])
             context.pr_body = str(pr_data.get("body") or "")
-            if self.requirement_text is not None:
-                context.issue_context = f"Issue #2401 REQ-001: {self.requirement_text}"
-                context.issue_requirements = [IssueRequirement("#2401/REQ-001", self.requirement_text)]
+            resolution = self.specifications.resolve(self.client, repo_name, pr_data)
+            manifest = build_issue_requirement_manifest(resolution)
+            context.adopted_specification_id = resolution.managed_contract.adoption.adoption_id
+            context.product_head_sha = pr_data["head"]["sha"]
+            context.product_base_sha = pr_data["base"]["sha"]
+            context.issue_context = resolution.managed_contract.render()
+            context.issue_requirements = manifest.requirements
+            context.requirement_manifest_mode = manifest.mode
             files = [{"filename": path, "raw_diff_sha256": hashlib.sha256(context.pr_diff.encode()).hexdigest()} for path in context.all_changed_files]
-            context.validation_snapshot = _snapshot_digest(repo_name, pr_data, files, context.issue_requirements, context.pr_diff)
-            context.requirement_manifest_identity = _requirement_manifest_identity(context.issue_requirements)
+            context.validation_snapshot = _snapshot_digest(repo_name, pr_data, files, context.issue_requirements, context.pr_diff, resolution.adopted_identity)
+            context.requirement_manifest_identity = _requirement_manifest_identity(context.issue_requirements, resolution.adopted_identity)
             return context
 
         def real_validation(*args: Any, **kwargs: Any):
@@ -633,7 +693,6 @@ def test_experimental_ordinary_finding_reaches_its_implementer_once(flow_env: En
     context = _context()
     context.requirement_manifest_mode = "explicit-contract"
     monkeypatch.setattr("tests.test_accepted_finding_bridge._context", lambda: replace(context))
-    flow.client.get_issue.return_value = {"number": 2401, "title": "Preserve state", "body": "## Requirements\nREQ-001: Preserve accepted findings."}
     finding = {**_demonstrated_finding_with_anchor(40), "requirement_id": "#2401/REQ-001"}
     flow.model_responses = [json.dumps({"result": "NEEDS_FIX", "summary": "The admitted head drops state.", "findings": [finding], "requirement_coverage": [{"requirement_id": "#2401/REQ-001", "status": "VIOLATED", "evidence": finding["counterexample"]}]})]
 

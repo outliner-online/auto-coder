@@ -15,6 +15,9 @@ from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDelive
 from auto_coder.codex_work_accounting import CodexWorkAccounting
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotUnavailable
 from auto_coder.pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
+from auto_coder.specification_work_state import WorkStateStore
+from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.issue_execution_support import admitted_cloud_run
 from tests.test_legacy_review_source_evidence import ordinary  # noqa: F401
 from tests.test_scoped_review_followup import HEAD, PR, REPO, TASK
 
@@ -22,10 +25,23 @@ SECOND = PR + 1
 SECOND_TASK = "task_e_second"
 
 
-def second_run(*, published=True, branch="second-branch", repository=REPO):
-    return CloudRun(
+def second_run(*, published=True, branch="second-branch", repository=REPO, pair=None, native_id=None):
+    run = CloudRun(
         repository, 9, 2, "codex-cloud", task_id=SECOND_TASK, backend_name="codex-cloud", environment_id="environment", base_branch="main", launch_identity="launch-second", publication_head_repository=repository, publication_head_ref=branch, pull_request_numbers=[SECOND] if published else []
     )
+    ledger = WorkflowPrBindingRepository(repository)
+    previous = ledger.get_active(9, WorkflowPrPurpose.IMPLEMENTATION).binding
+    if previous:
+        # A new attempt supersedes the old publication role but retains its wire history.
+        ledger.retire(previous.binding_id, superseded=True)
+    adoption = WorkStateStore().work(repository, 9).adopted
+    _, run = admitted_cloud_run(run, pair=adoption.pair if adoption else pair, native_id=native_id)
+    if published:
+        role = ledger.get_active(9, WorkflowPrPurpose.IMPLEMENTATION).binding
+        assert role is not None
+        bound = ledger.confirm(role.binding_id, SECOND, repository=repository, target_branch=run.base_branch, head_repository=repository, head_ref=branch)
+        assert bound.binding and bound.binding.pr_number == SECOND
+    return run
 
 
 def operations(incarnation):
@@ -58,7 +74,7 @@ def test_actual_ordinary_unknown_then_native_ci_continuation_uses_verified_subje
     old_operation = next(item for item in before if item.kind == "follow-up")
     native = json.loads(_codex_followup_state_path(REPO).read_text())
     slots = ImplementationSlotRepository(REPO, 1)
-    other = second_run()
+    other = second_run() if control != "same_head_different_base" else None
     if control != "missing_slot_membership":
         assert slots.record_implementation_pr(ImplementationOwner("issue", 9), SECOND)
     if control != "same_head_different_base":
@@ -104,23 +120,36 @@ def test_actual_ordinary_unknown_then_native_ci_continuation_uses_verified_subje
         path.write_text(json.dumps(document))
     elif control == "cross_repo_target":
         target.repo_name = "other/repo"
+    if control not in {"different_pr", "same_head_different_base", "url_only_head_identity"}:
+        _github.get_pull_request_metadata_strict.return_value = {
+            "number": target.pr_number,
+            "head": {"ref": target.head_branch, "sha": target.head_sha, "repo": {"full_name": REPO}},
+            "base": {"ref": target.base_branch, "repo": {"full_name": REPO, "id": 3}},
+        }
     if control in {"different_pr", "same_head_different_base", "url_only_head_identity"}:
         from auto_coder.codex_pr_attribution import CodexPrAttributionRepository, resolve_codex_pr_origin
 
         metadata = {
             "number": SECOND,
             "body": "Fixes #9" + ("\nhttps://chatgpt.com/codex/tasks/" + SECOND_TASK if control == "url_only_head_identity" else ""),
-            "head": {"ref": target.head_branch, "repo": {"full_name": REPO}},
-            "base": {"ref": target.base_branch, "repo": {"full_name": REPO}},
+            "head": {"ref": target.head_branch, "sha": target.head_sha, "repo": {"full_name": REPO}},
+            "base": {"ref": target.base_branch, "repo": {"full_name": REPO, "id": 3}},
         }
         _github.get_pull_request_metadata_strict.return_value = metadata
         resolved = resolve_codex_pr_origin(REPO, _github.get_pull_request_metadata_strict(REPO, SECOND), CloudRunRepository(REPO), CodexPrAttributionRepository(REPO))
-        assert resolved.origin is not None
+        assert (resolved.origin is not None) is (control != "same_head_different_base")
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
     wham.resolve_latest_assistant_turn.side_effect = lambda task_id: task_id + "~assttrn_1"
     client = CodexCloudClient(repo_name=REPO)
-    prompt = build_existing_pr_repair_prompt(target, "Existing authorized CI continuation")
-    accepted = client.continue_if_paused(TASK if control == "same_head_different_base" else SECOND_TASK, prompt=prompt, repair_target=None if control == "missing_target" else target, force=force)
+    from auto_coder.managed_implementation_contract import ManagedContractUnavailable
+
+    try:
+        prompt = build_existing_pr_repair_prompt(target, "Existing authorized CI continuation")
+    except ManagedContractUnavailable:
+        assert control in {"same_pr_new_head", "same_pr_reopened", "same_head_different_base"}
+        accepted = False
+    else:
+        accepted = client.continue_if_paused(TASK if control == "same_head_different_base" else SECOND_TASK, prompt=prompt, repair_target=None if control == "missing_target" else target, force=force)
     assert accepted is (control == "different_pr")
     assert wham.send_follow_up.call_count == (2 if control == "different_pr" else 1)
     retained = operations(incarnation)
@@ -163,6 +192,7 @@ def test_actual_initial_publication_monitor_requires_positive_branch_and_fresh_o
             "closed" if control == "closed" or not reopened[0] else "open",
         )
 
+    observations.github = _github
     observations.observe.side_effect = observe
 
     async def enqueue(_number):
@@ -200,8 +230,8 @@ def test_actual_initial_publication_monitor_requires_positive_branch_and_fresh_o
         published = {
             "number": SECOND,
             "body": "Fixes #9",
-            "head": {"ref": "second-branch", "repo": {"full_name": REPO}},
-            "base": {"ref": "main", "repo": {"full_name": REPO}},
+            "head": {"ref": "second-branch", "sha": "d" * 40, "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "repo": {"full_name": REPO, "id": 3}},
         }
         _github.get_pull_request_metadata_strict.return_value = published
         assert resolve_codex_pr_origin(REPO, _github.get_pull_request_metadata_strict(REPO, SECOND), runs, CodexPrAttributionRepository(REPO)).origin is not None
@@ -230,6 +260,11 @@ def test_old_incarnation_cannot_be_reinterpreted_as_verified_current_subject(ord
     CodexWorkAccounting(slots).initialize_fresh(owner, fresh)
     assert slots.record_implementation_pr(owner, SECOND)
     CloudRunRepository(REPO).save(second_run())
+    _github.get_pull_request_metadata_strict.return_value = {
+        "number": SECOND,
+        "head": {"ref": "second-branch", "sha": "b" * 40, "repo": {"full_name": REPO}},
+        "base": {"ref": "main", "repo": {"full_name": REPO, "id": 3}},
+    }
     wham.resolve_latest_assistant_turn.side_effect = lambda task_id: task_id + "~assttrn_1"
     target = ExistingPrRepairTarget(REPO, SECOND, "second-branch", "main", "b" * 40)
     with pytest.raises(ImplementationSlotUnavailable, match="inventory is incomplete"):
@@ -239,7 +274,7 @@ def test_old_incarnation_cannot_be_reinterpreted_as_verified_current_subject(ord
     assert all(item.send_provenance is None for item in operations(fresh) if item.task_id == TASK)
 
 
-def test_different_repository_same_issue_number_has_its_own_verified_subject(ordinary):
+def test_different_repository_same_issue_number_has_its_own_verified_subject(ordinary, monkeypatch):
     run, old, _new, wham, _github, incarnation = ordinary
     run((old,))
     original = operations(incarnation)
@@ -250,7 +285,22 @@ def test_different_repository_same_issue_number_has_its_own_verified_subject(ord
     fresh = slots.establish_incarnation(owner)
     CodexWorkAccounting(slots).initialize_fresh(owner, fresh)
     assert slots.record_implementation_pr(owner, SECOND)
-    CloudRunRepository(repository).save(second_run(repository=repository))
+    from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+
+    spec_repo = "independent/specifications"
+    pair = ResolvedSpecificationPair(ResolvedRepositoryIdentity(repository, 1, "main"), ResolvedRepositoryIdentity(spec_repo, 2, "main"), spec_repo)
+    second = second_run(repository=repository, pair=pair, native_id=20009)
+    CloudRunRepository(repository).save(second)
+    from auto_coder.util.gh_cache import GitHubClient
+    from tests.issue_execution_support import adopt_issue
+
+    github = adopt_issue(repository, 9, pair=pair, native_id=20009).github
+    github.get_pull_request_metadata_strict = lambda repo, pr: {
+        "number": pr,
+        "head": {"ref": "second-branch", "sha": "b" * 40, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "repo": {"full_name": repo, "id": 1}},
+    }
+    monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(lambda: github))
     wham.resolve_latest_assistant_turn.side_effect = lambda task_id: task_id + "~assttrn_1"
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
     target = ExistingPrRepairTarget(repository, SECOND, "second-branch", "main", "b" * 40)

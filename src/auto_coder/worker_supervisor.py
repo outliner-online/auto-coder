@@ -256,18 +256,6 @@ class WorkerSupervisor:
                     self.store.write(state)
                     return
                 worker["process_run_id"] = observation["process_run_id"]
-                if worker.get("mode") == "release_maintenance":
-                    maintenance_observation = observation.get("maintenance")
-                    lifecycle_observation = observation.get("lifecycle")
-                    accepted = state["legacy_maintenance"]["authorization"]
-                    worker["maintenance_ready"] = (
-                        isinstance(maintenance_observation, dict)
-                        and maintenance_observation == {**accepted, "status": "READY", "all_automation_suspended": True}
-                        and isinstance(lifecycle_observation, dict)
-                        and lifecycle_observation.get("state") == "maintenance_ready"
-                        and lifecycle_observation.get("daemon_serving") is False
-                        and lifecycle_observation.get("startup_reconciled") is False
-                    )
                 worker["binding_observed_at"] = time.time()
                 worker["observed_artifact"] = observation.get("artifact")
                 if worker["runtime_id"] == "bootstrap":
@@ -334,15 +322,12 @@ class WorkerSupervisor:
                 if alive:
                     if isinstance(worker, dict) and worker.get("stop_requested"):
                         status = "MAINTENANCE_DRAINING"
-                    elif time.time() >= maintenance["authorization"]["expires_at"]:
-                        status = "MAINTENANCE_SUSPENDED"
                     else:
-                        ready = isinstance(worker, dict) and worker.get("maintenance_ready") and worker.get("binding_status") == "VERIFIED"
-                        status = "MAINTENANCE_READY" if ready else "MAINTENANCE_STARTING"
+                        status = "MAINTENANCE_SUSPENDED"
                 elif maintenance.get("closed_generation"):
                     status = "MAINTENANCE_STOPPED"
                 elif not maintenance["records"] and maintenance.get("pending_launch") is None:
-                    status = "MAINTENANCE_AUTHORIZED"
+                    status = "MAINTENANCE_SUSPENDED"
                 else:
                     status = "NEEDS_ATTENTION"
                 return {"status": status, "supervisor_incarnation": self.incarnation, "selected_runtime_id": state.get("selected_runtime_id"), "worker": worker, "alive": alive, "automation_suspended": True}
@@ -354,7 +339,7 @@ class WorkerSupervisor:
         """Expose identity and genuine READY binding, never local installation paths."""
         if not isinstance(worker, dict):
             return None
-        allowed = ("mode", "maintenance_ready", "process_run_id", "deployment_generation", "runtime_id", "binding_status", "runtime_binding", "stop_requested")
+        allowed = ("mode", "process_run_id", "deployment_generation", "runtime_id", "binding_status", "runtime_binding", "stop_requested")
         return {key: worker[key] for key in allowed if key in worker}
 
     @classmethod
@@ -1190,6 +1175,8 @@ class WorkerSupervisor:
             return {"status": "UNAVAILABLE"}
         generation = uuid.uuid4().hex
         environment = os.environ.copy()
+        # A pinned pre-cutover interpreter must not restart its retired queue.
+        environment.pop("AUTO_CODER_ENABLE_MCP_ISSUE_GUIDANCE_CORRECTION", None)
         environment.update(
             AUTO_CODER_DEPLOYMENT_GENERATION=generation,
             AUTO_CODER_MANAGEMENT_SOCKET=str(self.worker_socket),

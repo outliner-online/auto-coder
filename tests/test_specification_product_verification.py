@@ -31,6 +31,9 @@ class ProductGit:
         self.native_reads = []
         self.request_changes = False
 
+    def __getattr__(self, name):
+        return getattr(self.planning, name)
+
     def api_for(self, repo, **kwargs):
         if repo == SPEC:
             return self.planning.api_for(repo, **kwargs)
@@ -236,6 +239,20 @@ def test_registered_pr_pass_is_bound_to_real_diff_and_current_ordinary_and_indep
     incomplete = env.verifier().record_pr(contract, 31, ctx, result)
     assert incomplete.status == "pending" and incomplete.requirements[-1].disposition == "pending"
     assert env.verifier().current_pass(accepted.verification_id) is None
+
+
+@pytest.mark.parametrize("verdict", ["NEEDS_FIX", "NEEDS_TESTS", "BLOCKED", "INCONCLUSIVE"])
+def test_managed_nonpass_review_resumes_only_for_its_verified_revision(tmp_path, verdict):
+    env = ProductScenario(tmp_path)
+    contract = env.published({"README.md": "Lasting product documentation.\n"})
+    context, result = env.reviewed(contract)
+    result.result = verdict
+    env.verifier().record_pr(contract, 31, context, result)
+    restarted = env.verifier()
+    assert restarted.ordinary_verdict(contract, 31, context.product_head_sha, context.product_base_sha) == verdict
+    assert restarted.ordinary_verification_id(contract, 31, context.product_head_sha, context.product_base_sha) is None
+    env.github.pr["base"]["sha"] = "f" * 40
+    assert restarted.ordinary_verdict(contract, 31, context.product_head_sha, "f" * 40) is None
 
 
 @pytest.mark.parametrize(

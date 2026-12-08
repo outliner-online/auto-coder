@@ -1327,7 +1327,7 @@ class PendingWorkScheduler:
                 return
             try:
                 await asyncio.to_thread(self._apply_outcome, identity, outcome)
-                unchanged_issue = identity.stage == "issue-processing" and outcome == StageOutcome()
+                unchanged_issue = identity.stage == "specification-intake" and outcome == StageOutcome()
                 if unchanged_issue:
                     self._unchanged_waits[key] = (regular_expiry, generation)
                 else:

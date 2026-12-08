@@ -435,9 +435,6 @@ class LLMBackendConfiguration:
     backend_for_noedit_order: List[str] = field(default_factory=list)
     backend_for_noedit_default: Optional[str] = None
     backend_for_noedit_explicit: bool = False
-    # Single local adapter for management Issue guidance generation; absent keeps
-    # the historical Issue reviewer route.
-    backend_issue_guidance_correction: Optional[str] = None
     # Local PR CI/conflict repair selection is independent of remote Issue dispatch.
     backend_for_failed_pr_order: List[str] = field(default_factory=list)
     backend_for_failed_pr_explicit: bool = False
@@ -773,7 +770,7 @@ class LLMBackendConfiguration:
 
         # Exclude reserved top-level keys from recursion
         reserved_keys = {
-            "backend_issue_guidance_correction",
+            "backend_issue_guidance_correction",  # Ignore the retired selector in existing installations.
             "backend",
             "backend_cloud",
             "message_backend",
@@ -944,15 +941,7 @@ class LLMBackendConfiguration:
             fallback_name = backend_strong_pr_adversarial_validation_data.get("name", "backend_strong_pr_adversarial_validation")
             backend_strong_pr_adversarial_validation = parse_backend_config(fallback_name, backend_strong_pr_adversarial_validation_data)
 
-        guidance_backend = None
-        if "backend_issue_guidance_correction" in data:
-            guidance = data["backend_issue_guidance_correction"]
-            if not isinstance(guidance, dict) or set(guidance) != {"backend"} or not isinstance(guidance["backend"], str) or not guidance["backend"].strip():
-                raise ValueError("backend_issue_guidance_correction requires exactly one nonempty backend string")
-            guidance_backend = guidance["backend"]
-
         config = cls(
-            backend_issue_guidance_correction=guidance_backend,
             backend_order=backend_order,
             backend_priority_groups=backend_priority_groups,
             backend_selector_explicit=backend_selector_explicit,
@@ -1416,8 +1405,6 @@ class LLMBackendConfiguration:
         }
         if self.backend_for_failed_pr_explicit or self.backend_for_failed_pr_order:
             data["backend_for_failed_pr"] = {"order": self.backend_for_failed_pr_order}
-        if self.backend_issue_guidance_correction is not None:
-            data["backend_issue_guidance_correction"] = {"backend": self.backend_issue_guidance_correction}
 
         # Add backend_with_high_score section if configured
         if backend_with_high_score_data:

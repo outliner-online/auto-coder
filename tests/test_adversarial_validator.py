@@ -27,7 +27,6 @@ from auto_coder.adversarial_validator import (
     build_issue_requirement_manifest,
     extract_all_changed_files,
     extract_changed_test_files,
-    extract_issue_requirements,
     format_adversarial_review_summary,
     format_change_provenance_clarification,
     is_test_file,
@@ -44,6 +43,20 @@ from auto_coder.reviewer_session_registry import ReviewerSession, ReviewerSessio
 from auto_coder.trace_logger import get_trace_logger
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.utils import CommandResult
+
+
+@pytest.fixture
+def adopted_review(tmp_path, monkeypatch, _use_real_commands):
+    from auto_coder.issue_context import resolve_issue_oracles
+    from tests.test_managed_implementation_contract import PRODUCT, Scenario
+
+    scenario = Scenario(tmp_path)
+    scenario.publish(scenario.reserve_product())
+    contracts = scenario.contracts()
+    monkeypatch.setattr("auto_coder.managed_implementation_contract.ManagedImplementationContracts", lambda _github: contracts)
+    resolution = resolve_issue_oracles(scenario.github, PRODUCT, pr_data={"number": 31})
+    assert resolution.managed_contract is not None, resolution.error
+    return resolution.managed_contract
 
 
 def _dynamic_context() -> AdversarialValidationContext:
@@ -1212,85 +1225,12 @@ diff --git a/src/service_test.py b/src/service_test.py
 
         assert extract_all_changed_files(quoted_diff) == ["src/日本.py"]
 
-    def test_issue_requirements_receive_stable_machine_checkable_ids(self):
-        requirements = extract_issue_requirements("Issue Description:\nR1: Persist state.\nR2: Emit an audit event.")
-
-        assert [requirement.text for requirement in requirements] == ["R1: Persist state.", "R2: Emit an audit event."]
-        assert requirements[0].requirement_id.startswith("REQ-001-")
-        assert requirements[1].requirement_id.startswith("REQ-002-")
-
-    def test_explicit_contract_uses_only_requirements_section(self):
-        issue = VerifiedIssueOracle(
-            number=1591,
-            body="## Context\nBackground only.\n### Requirements\n- REQ-001: Preserve IDs.\nREQ-002: Preserve Origin: #12/REQ-007\n## Acceptance Scenarios\nREQ-999: Not normative.",
-        )
-
-        manifest = build_issue_requirement_manifest(IssueOracleResolution(issues=(issue,)))
-
-        assert manifest.mode == "explicit-contract"
-        assert manifest.error is None
-        assert [(item.requirement_id, item.text) for item in manifest.requirements] == [
-            ("#1591/REQ-001", "Preserve IDs."),
-            ("#1591/REQ-002", "Preserve Origin: #12/REQ-007"),
-        ]
-
-    def test_explicit_contract_accepts_backticked_requirement_labels(self):
-        issue = VerifiedIssueOracle(
-            number=1588,
-            body=("## Requirements\n" "- `REQ-001:` Classify only materially relevant unspecified policy choices.\n" "* `REQ-002`: Do not invent policy.\n" "1. `REQ-003:` Keep gaps separate from findings."),
-        )
-
-        manifest = build_issue_requirement_manifest(IssueOracleResolution(issues=(issue,)))
-
-        assert manifest.error is None
-        assert [(item.requirement_id, item.text) for item in manifest.requirements] == [
-            ("#1588/REQ-001", "Classify only materially relevant unspecified policy choices."),
-            ("#1588/REQ-002", "Do not invent policy."),
-            ("#1588/REQ-003", "Keep gaps separate from findings."),
-        ]
-
-    @pytest.mark.parametrize("extra_line", ["```", "    code example", "continuation text", "- [ ] task prose"])
-    def test_explicit_contract_keeps_line_oriented_semantics_at_adversarial_boundary(self, extra_line):
-        issue = VerifiedIssueOracle(number=1726, title="Line grammar", body=f"## Requirements\nREQ-001: Valid.\n{extra_line}")
-
-        manifest = build_issue_requirement_manifest(IssueOracleResolution(issues=(issue,)))
-
-        assert manifest.mode == "explicit-contract"
-        assert manifest.requirements == []
-        assert "malformed entries" in (manifest.error or "")
-
-    def test_duplicate_explicit_ids_across_issues_are_issue_qualified(self):
-        issues = (
-            VerifiedIssueOracle(number=101, body="## Requirements\nREQ-001: First contract."),
-            VerifiedIssueOracle(number=102, body="###### Requirements\n* REQ-001: Second contract."),
-        )
-
-        manifest = build_issue_requirement_manifest(IssueOracleResolution(issues=issues))
-
-        assert [item.requirement_id for item in manifest.requirements] == ["#101/REQ-001", "#102/REQ-001"]
-
-    @pytest.mark.parametrize(
-        "body, diagnostic",
-        [
-            ("## Requirements\nREQ-001: One.\nREQ-001: Again.", "duplicate IDs"),
-            ("## Requirements\nMust do something.", "malformed entries"),
-            ("## Requirements\n\n## Context\nNothing", "no valid REQ-NNN entries"),
-        ],
-    )
-    def test_invalid_explicit_contract_fails_closed_without_legacy_fallback(self, body, diagnostic):
-        manifest = build_issue_requirement_manifest(IssueOracleResolution(issues=(VerifiedIssueOracle(number=7, body=body),)))
-
-        assert manifest.requirements == []
-        assert manifest.mode == "explicit-contract"
-        assert diagnostic in (manifest.error or "")
-
-    def test_legacy_manifest_extracts_direct_issue_body_only(self):
-        issue = VerifiedIssueOracle(number=8, body="Context line.\nRequired behavior.")
-
-        manifest = build_issue_requirement_manifest(IssueOracleResolution(issues=(issue,)))
-
-        assert manifest.mode == "legacy-extraction"
-        assert [item.text for item in manifest.requirements] == ["Context line.", "Required behavior."]
+    @pytest.mark.parametrize("body", ["Prose only.", "## Requirements\nREQ-001: Valid.", "## Requirements\nREQ-001: Valid.\n```"])
+    def test_historical_issues_cannot_be_promoted_to_the_review_contract(self, body):
+        resolution = IssueOracleResolution(issues=(VerifiedIssueOracle(number=17, body=body),))
+        manifest = build_issue_requirement_manifest(resolution)
+        assert manifest.requirements == [] and manifest.mode == "unavailable"
+        assert "adopted specification" in manifest.error
 
 
 class TestParseAdversarialValidationResponse:
@@ -1736,7 +1676,8 @@ class TestBuildAdversarialValidationContext:
         assert context.pr_number == 42
         assert context.pr_title == "Implement rate limiting"
         assert "tests/test_x.py" in context.changed_tests
-        assert "Linked Issue #10" in context.issue_context
+        assert context.issue_context == "" and not context.issue_requirements
+        mock_client.get_issue.assert_not_called()
         assert not context.is_diff_truncated
 
     def test_build_context_supplies_complete_evidence_for_diff_far_beyond_former_budget(self):
@@ -1955,11 +1896,11 @@ class TestBuildAdversarialValidationContext:
 
         assert "+cached = True" in cached_context.pr_diff
         assert "+fresh = True" in fresh_context.pr_diff
-        assert "Cached authoritative requirement text" in cached_context.issue_context
-        assert "Fresh authoritative requirement text" in fresh_context.issue_context
+        assert fresh_context.issue_context == cached_context.issue_context == ""
+        assert fresh_context.requirement_manifest_mode == "independent-pr"
         assert fresh_context.validation_snapshot != cached_context.validation_snapshot
 
-    def test_parent_context_outage_only_blocks_explicit_complete_input_comparison(self):
+    def test_independent_pr_snapshot_is_invariant_to_parent_outage_and_inline_contract_edits(self):
         """Background prose availability must not change child/diff snapshot rules."""
         from auto_coder.adversarial_validator import validation_snapshot_is_current
         from auto_coder.github_request_governor import GitHubRequestDeferred
@@ -2009,19 +1950,13 @@ class TestBuildAdversarialValidationContext:
         pr_data = {"number": 42, "title": "Implement feature", "body": "Fixes #10", "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}}
         config = AutomationConfig()
         reviewed = build_adversarial_validation_context("owner/repo", pr_data, config, github_client=client)
-        assert "Parent background" in reviewed.issue_context
-
+        assert reviewed.issue_context == ""
         client.parent_unavailable = True
+        client.issue_body += "\nREQ-002: Reject a missing value."
+        fresh = build_adversarial_validation_context("owner/repo", pr_data, config, github_client=client, bypass_cache=True, strict_issue_context=True)
+        assert fresh.validation_snapshot == reviewed.validation_snapshot
         assert validation_snapshot_is_current("owner/repo", pr_data, config, client, reviewed.validation_snapshot)
         assert client.strict_parent_calls == 0
-
-        with pytest.raises(GitHubRequestDeferred) as captured:
-            build_adversarial_validation_context("owner/repo", pr_data, config, github_client=client, bypass_cache=True, strict_issue_context=True)
-        assert captured.value is outage
-        assert client.strict_parent_calls == 1
-
-        client.issue_body += "\nREQ-002: Reject a missing value."
-        assert not validation_snapshot_is_current("owner/repo", pr_data, config, client, reviewed.validation_snapshot)
 
     def test_complete_patch_with_source_lines_resembling_diff_headers_is_not_misclassified(self):
         """A real added/deleted source line that happens to start with `++`/`--`
@@ -2120,7 +2055,7 @@ class TestBuildAdversarialValidationContext:
         assert not unverified
         assert "+allow_forbidden_state()" in evidence
 
-    def test_hierarchical_oracle_selection_prefers_explicit_linking_keyword(self):
+    def test_independent_pr_with_closing_link_and_mention_has_no_managed_oracle(self):
         """When explicit linking keywords exist in body, other reference issues are NOT included."""
         mock_client = MagicMock()
         mock_client.get_pr_diff.return_value = "diff --git a/src/main.py b/src/main.py\n+++ b/src/main.py"
@@ -2150,8 +2085,9 @@ class TestBuildAdversarialValidationContext:
         }
 
         context = build_adversarial_validation_context("owner/repo", pr_data, config, github_client=mock_client)
-        assert "Linked Issue #100" in context.issue_context
-        assert "Linked Issue #200" not in context.issue_context
+        assert context.issue_context == ""
+        assert context.issue_requirements == []
+        mock_client.get_issue.assert_not_called()
 
     def test_unaggregated_inconclusive_result_remains_blocked_until_precedence_is_applied(self):
         """Direct result construction remains fail-closed; parsed results apply precedence."""
@@ -2168,7 +2104,7 @@ class TestBuildAdversarialValidationContext:
         assert not res.is_pass
         assert res.is_blocked
 
-    def test_parent_issue_scope_boundary_notice(self):
+    def test_unowned_pr_cannot_inherit_a_parent_or_child_contract(self):
         """Parent issue context includes explicit SCOPE BOUNDARY NOTICE ensuring sub-issue PR scope is preserved."""
         mock_client = MagicMock()
         mock_client.get_pr_diff.return_value = "diff --git a/src/main.py b/src/main.py\n+++ b/src/main.py"
@@ -2185,10 +2121,9 @@ class TestBuildAdversarialValidationContext:
         pr_data = {"number": 10, "title": "feat: feature A", "body": "Fixes #101"}
 
         context = build_adversarial_validation_context("owner/repo", pr_data, config, github_client=mock_client)
-        assert "Linked Issue #101: Sub-issue A" in context.issue_context
-        assert "SCOPE BOUNDARY NOTICE" in context.issue_context
-        assert "Do NOT require parent requirements outside the child issue scope" in context.issue_context
-        assert "Parent Issue #100 (CONTEXT ONLY" in context.issue_context
+        assert context.issue_context == ""
+        mock_client.get_parent_issue_details.assert_not_called()
+        mock_client.get_parent_issue_body.assert_not_called()
 
     @patch("auto_coder.claude_client.get_llm_config")
     @patch("auto_coder.claude_client.subprocess.run")
@@ -2441,8 +2376,8 @@ class TestBuildAdversarialValidationContext:
             assert "workspace-write" in called_cmd
             assert "--full-auto" in called_cmd
 
-    def test_oracle_recovery_falls_back_to_title_when_no_body_link(self):
-        """Issue specification is recovered from PR title when body omits linking phrase."""
+    def test_title_and_branch_cannot_supply_a_managed_contract(self):
+        """A title mention does not create a qualified product PR role."""
         mock_client = MagicMock()
         mock_client.get_pr_diff.return_value = "diff --git a/src/main.py b/src/main.py\n+++ b/src/main.py"
         mock_client.get_pr_changed_file_count.return_value = 1
@@ -2461,15 +2396,16 @@ class TestBuildAdversarialValidationContext:
         }
 
         context = build_adversarial_validation_context("owner/repo", pr_data, config, github_client=mock_client)
-        assert "Linked Issue #1567" in context.issue_context
-        assert "Limit to 100 req/min" in context.issue_context
+        assert context.issue_context == ""
+        assert context.requirement_manifest_mode == "independent-pr"
+        mock_client.get_issue.assert_not_called()
 
 
 class TestRunAdversarialValidation:
     """Test executing adversarial validation."""
 
     @patch("auto_coder.adversarial_validator.run_llm_prompt")
-    def test_fetched_invalid_contract_blocks_before_llm_at_context_boundary(self, mock_run_prompt):
+    def test_direct_issue_contract_validation_without_adoption_does_not_invoke_model(self, mock_run_prompt):
         """The fetched oracle's shared manifest error must survive context construction."""
         issue_body = "## Requirements\nREQ-001: Valid.\n```"
         github = MagicMock()
@@ -2496,12 +2432,10 @@ class TestRunAdversarialValidation:
             backend_manager=manager,
         )
 
-        expected_error = "Issue #1726 Requirements section contains malformed entries: ```"
         assert result.result == "BLOCKED"
-        assert result.diagnostic_category == "invalid_requirement_contract"
-        assert result.summary == expected_error
-        assert result.diagnostic_reason == expected_error
-        github.get_issue.assert_called_once_with("owner/repo", 1726)
+        assert result.diagnostic_category == "missing_adopted_specification"
+        assert "requires its adopted specification" in result.summary
+        github.get_issue.assert_not_called()
         mock_run_prompt.assert_not_called()
         assert manager.mock_calls == []
 
@@ -2697,7 +2631,7 @@ class TestRunAdversarialValidation:
         assert "Never carry forward a status merely because the previous reviewer reported it" in normalized_prompt
         assert "exactly one coverage entry for every stable requirement ID" in normalized_prompt
         assert "initial validation remains a full-coverage, fail-closed review" in normalized_prompt
-        assert "Stable Issue Requirement Manifest:\nManifest mode: legacy-extraction\n- REQ-003: Rereview must converge." in prompt
+        assert "Stable requirement manifest for the admitted work:\nManifest mode: legacy-extraction\n- REQ-003: Rereview must converge." in prompt
         assert "Changed/Added Tests:\n- tests/test_fix.py" in prompt
         assert "corrective_change = True" in prompt
         assert "Your mission: Falsify the implementation" not in prompt
@@ -2917,7 +2851,7 @@ class TestRunAdversarialValidation:
         assert result.result == "PASS"
 
     @patch("auto_coder.adversarial_validator.run_llm_prompt")
-    def test_reviewer_invocation_receives_complete_changed_file_manifest_beyond_former_budget(self, mock_run_prompt):
+    def test_reviewer_invocation_receives_complete_changed_file_manifest_beyond_former_budget(self, mock_run_prompt, adopted_review):
         """Production-path regression (REQ-001): the manifest reaching the reviewer prompt
         must list every retrieved changed path, exercising the real context builder rather
         than manually composing the prompt section (a mocked context cannot catch a
@@ -2938,9 +2872,9 @@ class TestRunAdversarialValidation:
 
         config = AutomationConfig()
         config.MAX_PR_DIFF_SIZE = 50  # far smaller than the manifest; must not bound it
-        pr_data = {"number": 200, "title": "Large manifest PR", "body": "Fixes #10", "head_sha": "c" * 40}
+        pr_data = {"number": 31, "title": "Large manifest PR", "body": "Fixes #10", "head_sha": "c" * 40}
 
-        run_adversarial_validation("owner/repo", pr_data, config, github_client=mock_client, backend_manager=MagicMock())
+        run_adversarial_validation("example/application", pr_data, config, github_client=mock_client, backend_manager=MagicMock())
 
         assert mock_run_prompt.called
         prompt = mock_run_prompt.call_args.args[0]
@@ -3054,7 +2988,7 @@ class TestRunAdversarialValidation:
         assert not result.is_pass
         assert result.is_blocked
         assert result.result == "BLOCKED"
-        assert "Oracle acquisition failed" in result.summary
+        assert "requires its adopted specification" in result.summary
 
     @patch("auto_coder.adversarial_validator.build_adversarial_validation_context")
     def test_run_adversarial_validation_missing_diff_fails_closed_to_blocked(self, mock_build_ctx):
@@ -3603,7 +3537,7 @@ class TestRunAdversarialValidation:
         assert result.diagnostic_category == "pass_with_unresolvable_changed_file_count"
 
     @patch("auto_coder.adversarial_validator.run_llm_prompt")
-    def test_stale_raw_diff_for_an_already_decided_file_is_rejected_at_finalization(self, mock_run_prompt):
+    def test_stale_raw_diff_for_an_already_decided_file_is_rejected_at_finalization(self, mock_run_prompt, adopted_review):
         """REQ-002/REQ-010/REQ-011/REQ-012: the finalization snapshot recheck
         must catch a changed raw diff for a file the initial round already
         decided from, even when the authoritative REST listing, PR metadata,
@@ -3671,7 +3605,7 @@ class TestRunAdversarialValidation:
             {
                 "result": "PASS",
                 "summary": "src/a.py verified from the (cached) diff",
-                "requirement_coverage": [{"requirement_id": "REQ-001", "status": "VERIFIED", "evidence": "src/a.py's diff shows correct behavior"}],
+                "requirement_coverage": [{"requirement_id": "#17/REQ-001", "status": "VERIFIED", "evidence": "src/a.py's diff shows correct behavior"}],
                 "findings": [],
             }
         )
@@ -3682,15 +3616,15 @@ class TestRunAdversarialValidation:
             {
                 "result": "PASS",
                 "summary": "src/b.py recovered",
-                "requirement_coverage": [{"requirement_id": "REQ-001", "status": "VERIFIED", "evidence": "src/a.py's diff shows correct behavior"}],
-                "evidence_recovery": [{"path": "src/b.py", "source": "current-PR retrieval", "status": "RECOVERED", "evidence": "complete src/b.py", "requirement_ids": ["REQ-001"]}],
+                "requirement_coverage": [{"requirement_id": "#17/REQ-001", "status": "VERIFIED", "evidence": "src/a.py's diff shows correct behavior"}],
+                "evidence_recovery": [{"path": "src/b.py", "source": "current-PR retrieval", "status": "RECOVERED", "evidence": "complete src/b.py", "requirement_ids": ["#17/REQ-001"]}],
                 "findings": [],
             }
         )
 
         result = run_adversarial_validation(
-            "owner/repo",
-            {"number": 100, "head_sha": "head-1", "body": "Fixes #10"},
+            "example/application",
+            {"number": 31, "head_sha": "head-1", "body": "Fixes #10"},
             AutomationConfig(),
             github_client=client,
             backend_manager=manager,
@@ -4387,17 +4321,12 @@ class TestParseThreadDispositions:
         assert result.thread_dispositions[0].status == "ADDRESSED"
 
 
-@pytest.mark.parametrize(
-    "issues, expected",
-    [
-        ((VerifiedIssueOracle(number=2422, body="## Requirements\nREQ-001: First."),), ["#2422/REQ-001"]),
-        ((VerifiedIssueOracle(number=2422, body="## Requirements\nREQ-001: First."), VerifiedIssueOracle(number=2423, body="## Requirements\nREQ-002: Second.")), ["#2422/REQ-001", "#2423/REQ-002"]),
-    ],
-)
-def test_explicit_requirement_ids_are_always_issue_qualified(issues, expected) -> None:
-    manifest = build_issue_requirement_manifest(IssueOracleResolution(issues=issues))
-    assert manifest.error is None
-    assert [requirement.requirement_id for requirement in manifest.requirements] == expected
+def test_adopted_requirement_ids_are_qualified_and_ignore_unrelated_issue_prose(adopted_review):
+    resolution = IssueOracleResolution(issues=(VerifiedIssueOracle(number=3, body="REQ-999: Unrelated."),), managed_contract=adopted_review)
+    manifest = build_issue_requirement_manifest(resolution)
+    assert manifest.error is None and manifest.mode == "explicit-contract"
+    assert [req.requirement_id for req in manifest.requirements] == ["#17/REQ-001", "#17/REQ-002"]
+    assert [req.text for req in manifest.requirements] == [req.text for req in adopted_review.artifact.manifest.requirements]
 
 
 @pytest.mark.parametrize("reported_id", ["#2422/REQ-001", "REQ-001", "#2423/REQ-001"])

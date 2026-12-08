@@ -82,6 +82,10 @@ class OwnerWorkflow:
         self.calls.append((manifest.issue_number, self.store.require_confirmed_submission(manifest.issue_number, body).original_text))
         return SpecificationAnalysisResult("READY")
 
+    def historical_submission(self, member=None):
+        member = member or self.github.issue
+        self.store.capture_submission(member["number"], member["body"], f"accepted-before-cutover:{member['id']}")
+
     def ready(self, member=None, delivery="owner-ready"):
         member = member or self.github.issue
         return post_webhook(self.app, {"action": "labeled", "repository": {"full_name": REPO}, "issue": dict(member), "sender": OWNER, "label": {"name": "implementation-ready"}}, delivery, SECRET)
@@ -138,17 +142,19 @@ def test_missing_original_can_be_confirmed_with_exact_selected_revision_after_re
 
 
 @pytest.mark.parametrize("family", [False, True])
-def test_fresh_scope_decision_resumes_real_issue_flow_and_fences_old_reply(tmp_path, monkeypatch, family):
+def test_scope_decision_fences_old_reply_without_authorizing_coding(tmp_path, monkeypatch, family):
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     w = OwnerWorkflow(IssueGitHub(family))
     if family:
+        w.historical_submission(w.github.parent)
         assert w.ready(w.github.parent, "parent-ready").status_code == 200
+    w.historical_submission()
     assert w.ready().status_code == 200
     submitted_a = dict(w.github.issue)
     original = json.loads(w.store.path.read_text())["71"]["objective_anchor"]
     w.github.issue["body"] = w.github.issue["body"].replace("Purpose A", "Purpose B")
     selected_b = dict(w.github.issue)
-    assert w.ready(delivery="conflicting-ready-b").status_code == 503
+    assert w.ready(delivery="conflicting-ready-b").status_code == 200
     before_preflight = json.loads(w.store.path.read_text())["71"]
     assert before_preflight["objective_anchor"]["original_text"] == "Purpose A"
     assert "objective_scope_preflights" not in before_preflight
@@ -179,9 +185,9 @@ def test_fresh_scope_decision_resumes_real_issue_flow_and_fences_old_reply(tmp_p
     w.reopen()
     with patch.object(w.engine, "_process_single_candidate_reserved", return_value=CandidateProcessingResult("issue", 71, "Work", True, ["fixture handoff"])) as dispatch:
         result = w.engine._process_single_candidate_unified(REPO, Candidate("issue", dict(w.github.issue), 0, issue_number=71), w.engine.config)
-    assert result.actions == ["fixture handoff"]
-    assert w.calls == [(71, "Purpose B")]
-    dispatch.assert_called_once()
+    assert not result.success and result.target_reason
+    assert w.calls == []
+    dispatch.assert_not_called()
     if family:
         assert w.store.require_confirmed_submission(70, w.github.parent["body"]).original_text == "Coordinate the child."
     w.github.issue["body"] = w.github.issue["body"].replace("Purpose B", "Purpose C")
@@ -196,6 +202,7 @@ def test_fresh_scope_decision_resumes_real_issue_flow_and_fences_old_reply(tmp_p
 @pytest.mark.parametrize("change", ["revision", "predecessor", "expired", "old-comment"])
 def test_scope_confirmation_requires_the_still_current_preflight(workflow, monkeypatch, change):
     w = workflow
+    w.historical_submission()
     assert w.ready().status_code == 200
     w.github.issue["body"] = issue_body("Purpose B")
     prepared = w.command("preflight", "scope-b", 200)
@@ -223,9 +230,14 @@ def test_scope_confirmation_requires_the_still_current_preflight(workflow, monke
 
 def test_owner_can_resolve_conflicting_sources_by_confirming_original_text(workflow):
     w = workflow
+    w.historical_submission()
     assert w.ready().status_code == 200
     w.github.issue["body"] = issue_body("Conflicting proposal")
-    assert w.ready(delivery="conflict").status_code == 503
+    from auto_coder.objective_evidence import ObjectiveEvidenceConflict
+
+    with pytest.raises(ObjectiveEvidenceConflict):
+        w.store.capture_submission(71, w.github.issue["body"], "historical-conflicting-source")
+    assert w.ready(delivery="conflict").status_code == 200
     w.github.issue["body"] = issue_body("Purpose A")
     assert w.command("preflight", "retain-a", 400).json()["objective_decision"]["assessment"] == "confirm_original"
     assert w.command("confirm", "retain-a", 401).status_code == 200
@@ -237,6 +249,7 @@ def test_owner_can_resolve_conflicting_sources_by_confirming_original_text(workf
 
 def test_routine_issue_edit_does_not_request_a_scope_decision(workflow):
     w = workflow
+    w.historical_submission()
     assert w.ready().status_code == 200
     w.github.issue["body"] = issue_body("Unrequested replacement")
     response = post_webhook(w.app, {"action": "edited", "repository": {"full_name": REPO}, "issue": dict(w.github.issue), "sender": OWNER}, "edit", SECRET)
@@ -291,6 +304,7 @@ def test_requested_preflight_and_accepted_decision_reach_mounted_issue_detail(wo
 
 def test_confirmation_persistence_failure_can_redeliver_after_restart(workflow):
     w = workflow
+    w.historical_submission()
     assert w.ready().status_code == 200
     w.github.issue["body"] = issue_body("Purpose B")
     assert w.command("preflight", "durable-b", 700).status_code == 200
@@ -306,6 +320,7 @@ def test_confirmation_persistence_failure_can_redeliver_after_restart(workflow):
 
 def test_reply_written_before_assessment_cannot_later_consume_its_preflight(workflow):
     w = workflow
+    w.historical_submission()
     assert w.ready().status_code == 200
     w.github.issue["body"] = issue_body("Purpose B")
     # The owner knows the request id/revision, but this reply predates the

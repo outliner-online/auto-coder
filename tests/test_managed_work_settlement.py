@@ -117,14 +117,20 @@ def test_cancelled_child_never_supplies_success_to_legacy_parent_completion(tmp_
 
 
 def test_manual_reopen_removes_queued_standalone_lanes_without_reimplementation(tmp_path, monkeypatch):
-    env = ProductScenario(tmp_path)
-    env.work.cancel(PRODUCT, 17, "owner-cancel", "Owner request")
-    monkeypatch.setattr("auto_coder.specification_work_state.WorkStateStore", lambda: WorkStateStore(env.work.path))
-    engine = object.__new__(AutomationEngine)
-    removed = []
-    engine.issue_stage_routing = SimpleNamespace(remove=lambda repo, stage, issue: removed.append((repo, stage, issue)))
-    engine._route_standalone_issue(PRODUCT, {"number": 17, "state": "open"})
-    assert set(removed) == {(PRODUCT, "review", 17), (PRODUCT, "implementation", 17)}
+    from auto_coder.automation_config import AutomationConfig
+    from auto_coder.issue_stage_routing import IssueStageRoutingStore, LaneClassification
+    from tests.issue_execution_support import adopt_issue
+
+    accepted = adopt_issue(PRODUCT, 17)
+    engine = AutomationEngine(accepted.github, AutomationConfig(repo_name=PRODUCT))
+    engine.issue_stage_routing = IssueStageRoutingStore(tmp_path / "routing.db")
+    for stage in ("review", "implementation"):
+        engine.issue_stage_routing.reconcile(LaneClassification(PRODUCT, stage, 17, "older", 0, True))
+    work = WorkStateStore()
+    terminal = work.cancel(PRODUCT, 17, "owner-cancel", "Owner request")
+    engine._route_standalone_issue(PRODUCT, accepted.github.issues[17])
+    assert all(engine.issue_stage_routing.get(PRODUCT, stage, 17) is None for stage in ("review", "implementation"))
+    assert work.work(PRODUCT, 17).terminal == terminal
 
 
 def test_delivery_survives_lost_projection_response_and_concurrent_restart(tmp_path, monkeypatch):

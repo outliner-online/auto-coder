@@ -13,6 +13,8 @@ higher-priority condition (unmergeable, urgent, breaking-change) still wins
 
 from unittest.mock import Mock, patch
 
+import pytest
+
 from auto_coder.adversarial_validator import adversarial_validation_comment_marker
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine
@@ -20,6 +22,7 @@ from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.pr_processor import is_current_head_adversarial_review_blocked
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.fixtures.review_specification import ReviewSpecifications
 
 # Matches the autouse `_stub_reviewer_app_identity` fixture in tests/conftest.py.
 REVIEWER_LOGIN = "auto-coder-reviewer[bot]"
@@ -42,6 +45,13 @@ def _pr_data(number: int, head_sha: str, mergeable: bool = True, labels=None, li
         "mergeable": mergeable,
         "created_at": "2024-01-01T00:00:00Z",
     }
+
+
+@pytest.fixture(autouse=True)
+def review_specs(monkeypatch, tmp_path, test_repo_name):
+    specs = ReviewSpecifications(monkeypatch, tmp_path)
+    for number in (1, 101, 102):
+        specs.adopt(test_repo_name, number, 42, "## Requirements\nREQ-001: Preserve the reviewed behavior.")
 
 
 class TestAdversarialReviewBlockedUnit:
@@ -108,7 +118,7 @@ class TestAdversarialReviewBlockedUnit:
     def test_no_linked_issue_oracle_is_not_blocked(self, mock_github_client, test_repo_name):
         """Without a linked-Issue specification oracle, adversarial validation never applies."""
         head_sha = "2" * 40
-        pr_data = _pr_data(1, head_sha, linked_issue=None)
+        pr_data = _pr_data(9, head_sha, linked_issue=None)
         mock_github_client.get_pr_reviews_strict.return_value = [_adversarial_review(head_sha, "NEEDS_FIX")]
 
         assert is_current_head_adversarial_review_blocked(mock_github_client, test_repo_name, pr_data, AutomationConfig()) is False

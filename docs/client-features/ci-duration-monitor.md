@@ -60,13 +60,12 @@ aggregation are not proof that job splitting would help.
 ## Issue ownership and review handoff
 
 The English issue template lives in `.github/ci-duration-issue.md`. It includes a
-fixed Objective, explicit `REQ-NNN` contract, acceptance scenarios, non-goals,
-source pointers, and a repository-specific initial implementation plan. This is
-a review candidate, not a claim that metadata alone proves a safe partition.
-Reviewers must inspect current code, repair material gaps, and decompose missing
-independent prerequisites before implementation.
+fixed Objective, observed job/step evidence and links to source at the recorded
+revision. The reviewer uses these inputs on the registered specification PR
+in the configured planning repository, including checking whether sharding
+would preserve selection, failure propagation and the required aggregate check.
 
-The monitor creates the complete issue with only the `ci-duration-monitor`
+The monitor creates the intent Issue with only the `ci-duration-monitor`
 management label, posts an initial identity/evidence comment, then adds
 **`review-ready` as the final mutation for that submission**. Both the body and
 the retained initial comment carry an exact stable repository/workflow/family
@@ -80,8 +79,7 @@ applied `review-ready` label is never reapplied after a reviewer consumes it.
 An issue created before an interrupted/failed readiness operation is completed
 on a later run only when there is no historical readiness event. Complete pending
 submissions are recovered from retained identity/evidence even after the original
-run ages outside the discovery window; incomplete edited specifications are not
-submitted automatically. Failed writes
+run ages outside the discovery window; a pending Issue must retain the new intent marker and a nonempty Objective. Old inline contracts await an explicit owner submission. The label requests evaluation and carries no coding authority. Failed writes
 are not blindly retried; an accepted operation with a lost response is recovered
 from GitHub on the next scan.
 

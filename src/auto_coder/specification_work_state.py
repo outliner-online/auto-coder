@@ -411,6 +411,12 @@ class WorkStateStore:
             if row["adoption"] != revision.adoption_id:
                 raise WorkConflict("A different specification is pinned to this implementation attempt")
 
+    def implementation_attempt_adoption(self, repository: str, issue: int, attempt: str, incarnation: str) -> str | None:
+        """Read the original immutable provider receipt after reservation or terminal delivery."""
+        with self._transaction() as db:
+            row = db.execute("SELECT adoption FROM implementation_contract_attempts WHERE repo=? AND issue=? AND attempt=? AND incarnation=?", (*_key(repository, issue), attempt, incarnation)).fetchone()
+            return str(row["adoption"]) if row else None
+
     def retained_implementation_binding(self, repository: str, pr_number: int) -> str | None:
         with self._transaction() as db:
             row = db.execute("SELECT binding FROM implementation_contract_prs WHERE repo=? AND pr=?", _key(repository, pr_number)).fetchone()

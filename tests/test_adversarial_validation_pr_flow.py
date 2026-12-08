@@ -56,11 +56,37 @@ from auto_coder.util.gh_cache import GitHubClient, ReviewThread, ReviewThreadCom
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.utils import CommandResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.fixtures.review_specification import ReviewSpecifications
 from tests.pr_automation_fakes import install_mock_pr_history, install_pr_history
 from tests.test_accepted_finding_bridge import _simulated_review_source
 from tests.test_review_thread_closure_receipt import BASE, HEAD, PR_NUMBER, REPOSITORY, THREAD_ID
 from tests.test_review_thread_closure_receipt import receipt_scenario as receipt_scenario
 from tests.test_review_thread_validation import _closure_client
+
+
+@pytest.fixture
+def review_specifications(tmp_path, monkeypatch):
+    return ReviewSpecifications(monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def codex_review_specification(review_specifications):
+    review_specifications.adopt("owner/repo", 90, 99, "## Requirements\nREQ-001: Preserve the reviewed behavior.\n")
+
+
+@pytest.fixture
+def merge_specification(review_specifications):
+    review_specifications.adopt("owner/repo", 100, 99, "## Requirements\nREQ-001: Preserve the reviewed behavior.\n")
+
+
+@pytest.fixture
+def claimed_thread_specification(review_specifications):
+    review_specifications.adopt("owner/repo", 123, 99, "## Requirements\nREQ-001: Preserve the reviewed behavior.\n")
+
+
+@pytest.fixture
+def thread_closure_specification(review_specifications):
+    review_specifications.adopt("owner/repo", 5746, 42, "## Requirements\nREQ-001: Reset the retry counter before each retry.\n")
 
 
 def controller_github_mock() -> MagicMock:
@@ -132,6 +158,7 @@ def test_take_pr_actions_preserves_structured_adversarial_failure() -> None:
     assert actions == ["Adversarial review publication blocked PR #100"]
 
 
+@pytest.mark.usefixtures("thread_closure_specification")
 @pytest.mark.parametrize("failure_mode", ["publication-retry", "receipt-cleanup-observability", "publication-rollback-storage-loss"])
 def test_real_thread_closure_reuses_reply_after_pr_publication_failure(receipt_scenario, monkeypatch, tmp_path, failure_mode):
     """Publication retry reuses the reply; unfinished receipt cleanup stays blocked."""
@@ -342,6 +369,7 @@ def test_real_thread_closure_reuses_reply_after_pr_publication_failure(receipt_s
     assert any(f"Successfully merged PR #{PR_NUMBER}" in action for action in second_actions), second_actions
 
 
+@pytest.mark.usefixtures("thread_closure_specification")
 @pytest.mark.parametrize("response_kind", ["definitive", "uncertain"])
 def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_scenario, monkeypatch, tmp_path, response_kind):
     """REQ-004: exercise refusal persistence through the ordinary PR processor."""
@@ -549,31 +577,21 @@ class TestAdversarialValidationEligibility:
 
         assert eligibility.is_applicable is False
         assert eligibility.issue_numbers == ()
-        assert eligibility.lookup_error is not None
-        client.get_issue.assert_called_once_with("owner/repo", 42)
-
-    def test_verified_linked_issue_makes_validation_applicable(self):
-        client = controller_github_mock()
-        client.get_pr_review_threads_strict.return_value = []
-        client.get_issue.return_value = {"number": 42, "title": "Behavioral contract"}
-        pr_data = {"number": 100, "body": "Fixes #42"}
-
-        eligibility = _get_adversarial_validation_eligibility(client, "owner/repo", pr_data)
-
-        assert eligibility.is_applicable is True
-        assert eligibility.issue_numbers == (42,)
         assert eligibility.lookup_error is None
+        client.get_issue.assert_not_called()
 
-    def test_title_inferred_issue_uses_same_verified_oracle_resolution(self):
+    def test_bound_product_pr_uses_specification_even_if_issue_reference_disagrees(self, review_specifications):
         client = controller_github_mock()
-        client.get_pr_review_threads_strict.return_value = []
-        client.get_issue.return_value = {"number": 42, "title": "Behavioral contract", "body": "Required behavior"}
-        pr_data = {"number": 100, "title": "Implement issue #42", "body": "Implementation details"}
+        review_specifications.adopt("owner/repo", 100, 42, "## Requirements\nREQ-001: Preserve the retry counter.\n")
+        eligibility = _get_adversarial_validation_eligibility(client, "owner/repo", {"number": 100, "body": "Fixes #7"})
+        assert eligibility.is_applicable and eligibility.issue_numbers == (42,)
+        client.get_issue.assert_not_called()
 
-        eligibility = _get_adversarial_validation_eligibility(client, "owner/repo", pr_data)
-
-        assert eligibility.is_applicable is True
-        assert eligibility.issue_numbers == (42,)
+    def test_title_cannot_grant_an_independent_pr_an_issue_contract(self):
+        client = controller_github_mock()
+        eligibility = _get_adversarial_validation_eligibility(client, "owner/repo", {"number": 100, "title": "Fix issue #42"})
+        assert not eligibility.is_applicable and eligibility.lookup_error is None
+        client.get_issue.assert_not_called()
 
 
 class TestAdversarialValidationPRComment:
@@ -1136,7 +1154,7 @@ class TestAdversarialValidationCodexFeedback:
 
     def test_provider_initialization_failure_reports_non_delivery_without_fallback(self, tmp_path):
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
-        assert manager.add_session(1677, "jules-session", provider="jules")
+        assert manager.add_session(1676, "jules-session", provider="jules")
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
         resolver_error = RuntimeError("Jules configuration unavailable")
         pr_data = {"number": 1676, "body": "Fixes #1677"}
@@ -1172,11 +1190,11 @@ class TestAdversarialValidationCodexFeedback:
             actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head", "report", MagicMock())
 
         resolver.assert_not_called()
-        assert actions == ["Adversarial feedback was not delivered for PR #1676: multiple conflicting cloud task associations were found"]
+        assert actions == ["Adversarial feedback was not delivered for PR #1676: no provider-owned cloud task association was found"]
 
     def test_receipt_is_scoped_by_provider_when_raw_task_id_is_reused(self, tmp_path):
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
-        assert manager.add_session(99, "shared-id", provider="codex-cloud")
+        assert manager.add_session(100, "shared-id", provider="codex-cloud")
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
         finding = "### Auto-Coder adversarial finding\n\nShared finding"
         thread = ReviewThread(id="PRRT_shared", comments=[ReviewThreadComment(database_id=301, body=finding)])
@@ -1206,7 +1224,7 @@ class TestAdversarialValidationCodexFeedback:
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", side_effect=lambda provider, _repo: {"codex-cloud": codex, "jules": jules}[provider]) as resolver,
         ):
             first_actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github, [finding])
-            assert manager.add_session(99, "shared-id", provider="jules")
+            assert manager.add_session(100, "shared-id", provider="jules")
             second_actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github, [finding])
 
         assert resolver.call_count == 2
@@ -1215,7 +1233,10 @@ class TestAdversarialValidationCodexFeedback:
         assert "codex-cloud task 'shared-id'" in first_actions[0]
         assert "jules task 'shared-id'" in second_actions[0]
 
-    def test_invalid_metadata_falls_back_to_pr_body_task_for_delivery(self, tmp_path):
+    def test_invalid_metadata_falls_back_to_corroborated_pr_body_task_for_delivery(self, tmp_path, monkeypatch):
+        from auto_coder.cloud_run import CloudRun
+        from tests.issue_execution_support import admitted_cloud_publication
+
         finding = "### Auto-Coder adversarial finding\n\nConcrete counterexample"
         github_client = controller_github_mock()
         github_client.get_pr_comments.return_value = []
@@ -1228,15 +1249,19 @@ class TestAdversarialValidationCodexFeedback:
             "number": 1670,
             "body": "Fixes #99\n\nhttps://chatgpt.com/codex/tasks/task_e_real123",
             "_codex_task_id": "task_fake",
-            "head": {"ref": "codex/issue-99", "sha": "head123"},
-            "base": {"ref": "main"},
+            "head": {"ref": "codex/issue-99", "sha": "a" * 40, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "sha": "b" * 40, "repo": {"id": 1, "full_name": "owner/repo"}},
         }
+
+        github_client.get_pull_request_metadata_strict.return_value = pr_data
+        run = CloudRun("owner/repo", 99, 0, "codex-cloud", task_id="task_e_real123", backend_name="codex-cloud", launch_identity="initial-provider-attempt", publication_head_repository="owner/repo", publication_head_ref=pr_data["head"]["ref"])
+        admitted_cloud_publication(monkeypatch, github_client, pr_data, run)
 
         with (
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "delivery.json"),
             patch("auto_coder.codex_cloud_client.CodexCloudClient", return_value=cloud_client),
         ):
-            actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github_client, [finding])
+            actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, pr_data["head"]["sha"], finding, github_client, [finding])
 
         assert cloud_client.send_followup.call_args.args[0] == "task_e_real123"
         assert all("task_fake" not in action for action in actions)
@@ -1674,6 +1699,7 @@ class TestAdversarialValidationPRFlow:
         ) as publisher:
             yield publisher
 
+    @pytest.mark.usefixtures("merge_specification")
     @pytest.mark.parametrize("strong_reason", ["strong reviewer route is UNAVAILABLE", "strong audit execution failed: reviewed base " + "b" * 40 + " fetch failed (exit=128): fatal: remote unavailable"])
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -1836,6 +1862,7 @@ class TestAdversarialValidationPRFlow:
         cloud_feedback.assert_not_called()
         checkout_or_local_repair.assert_not_called()
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.recover_pending_adversarial_publications", return_value=ReviewPublicationResult(True, "", ""))
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -1881,6 +1908,7 @@ class TestAdversarialValidationPRFlow:
         mock_recover_publications.assert_called_once_with("owner/repo", 100)
         assert any("already validated as PASS" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.recover_pending_adversarial_publications", return_value=ReviewPublicationResult(False, "", "root evidence temporarily unavailable"))
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -1927,6 +1955,7 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("publication incomplete" in action and "root evidence temporarily unavailable" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.AdversarialValidationAttemptRepository")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -1985,6 +2014,7 @@ class TestAdversarialValidationPRFlow:
         stale_registry.save.assert_not_called()
         assert any("newer attempt is already applicable" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -2028,6 +2058,7 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("deferred" in action.lower() for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -2071,6 +2102,7 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("already validated as EXHAUSTED" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.AdversarialValidationAttemptRepository")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -2124,6 +2156,7 @@ class TestAdversarialValidationPRFlow:
         # No --force was passed; the due retry ran on its own (REQ-005).
         assert any("due for automatic retry" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.AdversarialValidationAttemptRepository")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -2196,6 +2229,7 @@ class TestAdversarialValidationPRFlow:
         mock_mergeable,
         mock_exit_in_progress,
         attempt_repository_type,
+        review_specifications,
     ):
         from auto_coder.adversarial_validation_attempts import AdversarialValidationAttempt
         from auto_coder.adversarial_validator import build_adversarial_validation_context
@@ -2237,6 +2271,7 @@ class TestAdversarialValidationPRFlow:
             def get_parent_issue_details(self, repo_name, issue_number):
                 return None
 
+        review_specifications.adopt("owner/repo", 100, 99, "## Requirements\nREQ-001: M2 behavior must be preserved.")
         client = ManifestChangingClient()
         install_pr_history(client, "head-h2")
         pr_data = {"number": 100, "body": "Fixes #99", "labels": [], "head": {"ref": "feature", "sha": "head-h2"}}
@@ -2278,7 +2313,7 @@ class TestAdversarialValidationPRFlow:
         client.get_pr_comments_strict = client.get_pr_comments
         client.get_authenticated_user_login.return_value = "controller"
         client.get_pull_request.return_value = {"head": {"sha": "head-h2"}}
-        client.requirement_text = "M3 changed behavior must be preserved."
+        review_specifications.adopt("owner/repo", 100, 99, "## Requirements\nREQ-001: M3 changed behavior must be preserved.")
 
         actions = _handle_pr_merge(client, "owner/repo", pr_data, config, {})
 
@@ -2286,6 +2321,7 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("validation snapshot changed before durable acceptance" in action for action in actions), list(actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     def test_retained_observations_cross_pr_acceptance_and_provider_restart(self, tmp_path, monkeypatch, dedicated_reviewer_publication):
         """#3039/REQ-006: only admitted scoped progress reaches the next review."""
         from dataclasses import asdict, replace
@@ -2452,6 +2488,7 @@ class TestAdversarialValidationPRFlow:
             merge_pr.assert_not_called()
             assert dedicated_reviewer_publication.call_count == 5
 
+    @pytest.mark.usefixtures("merge_specification")
     def test_real_validator_cannot_eagerly_persist_superseded_gap_closure(self, tmp_path):
         """The owning attempt fence contains real parsing and reviewer storage."""
         from contextlib import nullcontext
@@ -2570,6 +2607,7 @@ class TestAdversarialValidationPRFlow:
         publish_review.assert_not_called()
         merge_pr.assert_not_called()
 
+    @pytest.mark.usefixtures("merge_specification")
     @pytest.mark.parametrize("newer_state", ["PUBLISHED", "TERMINAL", "IN_PROGRESS"])
     def test_thread_disposition_uses_latest_completed_attempt(self, dedicated_reviewer_publication, tmp_path, newer_state):
         from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
@@ -2641,6 +2679,7 @@ class TestAdversarialValidationPRFlow:
             merge_pr.assert_not_called()
             assert any("Ignored late adversarial-validation attempt" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.recover_pending_adversarial_publications", return_value=ReviewPublicationResult(True, "", ""))
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -2700,6 +2739,7 @@ class TestAdversarialValidationPRFlow:
         assert any("remains non-pass" in action for action in actions)
         assert "Sent saved report" in actions
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -2751,6 +2791,7 @@ class TestAdversarialValidationPRFlow:
         assert status.outcome is PRProcessingOutcome.DEFERRED
         assert status.retry_not_before is None
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -2805,6 +2846,7 @@ class TestAdversarialValidationPRFlow:
         assert any("Published APPROVE adversarial review" in a for a in actions)
         assert any("Successfully merged PR #100" in a for a in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @pytest.mark.parametrize("local", [False, True])
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
@@ -2893,6 +2935,7 @@ class TestAdversarialValidationPRFlow:
         else:
             assert any("no local automatic adversarial fix was attempted" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     def test_handle_pr_merge_persists_nonempty_provider_snapshot_for_restart_delivery(self, tmp_path, dedicated_reviewer_publication):
         """The production validation boundary preserves B through publication and restart."""
         task_id = "task_e_real123"
@@ -2991,6 +3034,7 @@ class TestAdversarialValidationPRFlow:
         assert post.call_count == 2
         replay_post.assert_not_called()
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3035,6 +3079,7 @@ class TestAdversarialValidationPRFlow:
         assert callable(dedicated_reviewer_publication.call_args.kwargs["new_effect_authorizer"])
         assert any("Adversarial validation blocked PR #100" in a for a in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3119,6 +3164,7 @@ class TestAdversarialValidationPRFlow:
         client.add_comment_to_pr.assert_not_called()
         assert any("Successfully merged PR #100" in a for a in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3164,6 +3210,7 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("Adversarial validation blocked PR #100" in a for a in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3207,6 +3254,7 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("head SHA changed" in a for a in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3430,7 +3478,7 @@ class TestAdversarialValidationPRFlow:
     @patch("auto_coder.pr_processor.run_adversarial_validation")
     @patch("auto_coder.pr_processor.isolated_pr_head_worktree")
     @patch("auto_coder.pr_processor._merge_pr")
-    def test_unresolved_explicit_issue_reference_fails_closed(
+    def test_independent_pr_reference_requires_no_historical_issue_lookup(
         self,
         mock_merge_pr,
         mock_worktree,
@@ -3453,10 +3501,11 @@ class TestAdversarialValidationPRFlow:
 
         mock_run_validation.assert_not_called()
         mock_worktree.assert_not_called()
-        mock_merge_pr.assert_not_called()
-        assert any("Could not verify adversarial-validation eligibility" in action for action in actions)
-        assert not any("no linked Issue specification oracle" in action for action in actions)
+        client.get_issue.assert_not_called()
+        assert not any("Could not verify adversarial-validation eligibility" in action for action in actions)
+        assert any("no linked Issue specification oracle" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3493,6 +3542,7 @@ class TestAdversarialValidationPRFlow:
         assert status.error is None
         assert status.outcome is PRProcessingOutcome.DEFERRED
 
+    @pytest.mark.usefixtures("codex_review_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=True, ids=[1]))
@@ -3567,6 +3617,7 @@ class TestAdversarialValidationPRFlow:
         assert status.error == "reviews API unavailable"
         assert status.outcome is PRProcessingOutcome.FAILED
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3602,6 +3653,7 @@ class TestAdversarialValidationPRFlow:
         mock_merge_pr.assert_not_called()
         assert any("Codex review completed" in action and "unresolved review threads" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3649,6 +3701,7 @@ class TestAdversarialValidationPRFlow:
         )
         mock_merge_pr.assert_called_once()
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -3984,6 +4037,7 @@ class TestMaxAdversarialValidationsGating:
         ) as publisher:
             yield publisher
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -4025,6 +4079,7 @@ class TestMaxAdversarialValidationsGating:
         assert any("reached maximum adversarial review limit (0)" in action for action in actions)
         assert any("Successfully merged PR #100" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -4067,6 +4122,7 @@ class TestMaxAdversarialValidationsGating:
         assert any("reached maximum adversarial review limit (2)" in action for action in actions)
         assert any("Successfully merged PR #100" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -4117,6 +4173,7 @@ class TestMaxAdversarialValidationsGating:
         assert any("Adversarial validation passed" in action for action in actions)
         assert any("Successfully merged PR #100" in action for action in actions)
 
+    @pytest.mark.usefixtures("merge_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -5020,6 +5077,7 @@ class TestClaimedReviewThreadValidationFlow:
         assert rationale in published_body
         assert evidence in published_body
 
+    @pytest.mark.usefixtures("claimed_thread_specification")
     @pytest.mark.parametrize("saved_verdict", ["INCONCLUSIVE", "ERROR"])
     @pytest.mark.parametrize("review_cap", [None, 1], ids=["unlimited", "reached-cap"])
     def test_new_provenance_reply_revalidates_and_passes_same_sha(self, saved_verdict, review_cap):
@@ -5082,6 +5140,7 @@ class TestClaimedReviewThreadValidationFlow:
         assert any("unchanged commit" in action and "new implementer provenance evidence" in action for action in actions)
         assert any("Successfully merged PR #123" in action for action in actions)
 
+    @pytest.mark.usefixtures("claimed_thread_specification")
     def test_publication_failure_reopens_thread_and_next_cycle_passes_same_sha(self, tmp_path, monkeypatch):
         from auto_coder.adversarial_validator import ReviewThreadDisposition
         from auto_coder.pr_processor import ClaimedReviewThreadGateState
@@ -5156,6 +5215,7 @@ class TestClaimedReviewThreadValidationFlow:
         merge_pr.assert_called_once()
         assert any("Successfully merged PR #123" in action for action in second_actions)
 
+    @pytest.mark.usefixtures("claimed_thread_specification")
     def test_ambiguous_publication_pass_does_not_merge_reopened_thread_without_revalidation(self, tmp_path, monkeypatch):
         from auto_coder.adversarial_validator import ReviewThreadDisposition
         from auto_coder.pr_processor import ClaimedReviewThreadGateState
@@ -5237,6 +5297,7 @@ class TestClaimedReviewThreadValidationFlow:
         merge_pr.assert_called_once()
         assert any("Successfully merged PR #123" in action for action in second_actions)
 
+    @pytest.mark.usefixtures("claimed_thread_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")
@@ -5295,6 +5356,7 @@ class TestClaimedReviewThreadValidationFlow:
         assert any("Successfully merged PR #123" in a for a in actions)
         mock_merge_pr.assert_called_once()
 
+    @pytest.mark.usefixtures("claimed_thread_specification")
     @patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True)
     @patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"})
     @patch("auto_coder.pr_processor._check_github_actions_status")

@@ -499,7 +499,7 @@ def test_process_issues_only_preserves_production_deferred_issue_outcome():
     summary = completion.call_args.args[1]
     assert summary["Status"] == "Deferred"
     assert summary["Target"].startswith(f"issue #{issue_number}")
-    assert summary["Actions Taken"] == ["Deferred - readiness submission is in its initial stabilization window"]
+    assert summary["Actions Taken"] == ["The native submission Issue is unavailable"]
     assert "Processed single" not in invocation.output
 
 

@@ -4,33 +4,26 @@ header: |
 policies:
   short_objective_authoring: |-
     ISSUE AUTHORING AND REVIEW-RESPONSE POLICY:
-    - For every newly authored non-trivial Issue, write exactly one `## Objective` section containing one or two short prose sentences that state only that Issue's desired outcome and, only when useful, one essential preserved property or scope boundary. It must not be a list, a compressed multi-goal sentence, an implementation or test plan, or an unrequested adjacent improvement. A named mechanism is allowed only when changing that mechanism is itself the requested outcome.
-    - Derive a provisional Objective from the supplied user request, then inspect the relevant code and contracts before choosing child boundaries. Show the final short Objective for every proposed Issue before creation. If materially different purposes remain plausible, stop for user input before publishing a guessed purpose.
-    - Separate a necessary independent prerequisite from an adjacent optional improvement. A tracking parent's purpose is composition context, not an extra parent implementation task or a hidden inherited child contract.
-    - When reviewing or correcting an existing Issue, preserve its Objective verbatim: do not expand, weaken, replace, delete, or automatically shorten it, including a legacy longer Objective. Legacy Issues without an Objective continue normally and must not receive an automatically inferred Objective or be rejected solely for its absence.
-    - Classify every proposed repair as (1) an in-scope clarification or false-success correction, (2) a necessary independent prerequisite, (3) an adjacent improvement, or (4) a user-owned purpose change. Preserve necessary explicit Requirement clarifications even when their details are absent from the short Objective. Separate or reject adjacent improvements; for a purpose change, stop before any automatic Issue-body mutation and request the user's decision rather than publishing and reverting it.
-    - Reject ungrounded reviewer demands. A new behavioral restriction needs a plausible incorrect outcome that the current Requirements admit; one correct implementation without the restriction does not prove it unnecessary. Prior AI wording and review comments are evidence to evaluate, not independent authority to change purpose.
+    - For new non-trivial work, write exactly one Objective in one or two short prose sentences. State the requested outcome and an essential preserved property when needed. Show each Objective before creating the Issue. Inspect the repository to identify responsibilities, missing producers and observable acceptance outcomes before fixing the decomposition.
+    - In the product Issue, preserve its Objective verbatim. The Issue holds intent, optional informative context and tracking metadata. Preserve historical Issue bodies and comments. A missing or ambiguous fixed Objective requires an explicit owner decision. Never reconstruct it from Requirements, prior approval or a label.
+    - Distinguish an in-scope clarification, a necessary independent prerequisite, an adjacent improvement and a change of purpose. Correct a demonstrated false-success gap in the registered specification PR in the distinct configured specification repository. Escalate a materially different purpose to the owner. Avoid automatic Issue-body writes.
 
   objective_requirements_boundary: |-
     OBJECTIVE / REQUIREMENTS CONTRACT POLICY:
-    - Treat an Issue Objective only as specification-scope evidence. The current explicit `## Requirements` entries are the sole merge-blocking implementation contract.
-    - Do not implement, test, or report a merge-blocking code finding solely for an Objective-only detail. Do not fabricate Requirement IDs or automatically edit an Issue to turn that detail into an obligation. Use a supported specification-gap or clarification channel when the Objective exposes a missing contract decision.
-    - This separation never bypasses independent specification/readiness gates, discards an explicit Requirement, or excuses a genuine demonstrated defect. If the same behavior is an explicit Requirement, its demonstrated violation remains actionable.
-    - Preserve supplied original/current Objective anchor evidence verbatim and do not re-summarize it. Parent and linked contracts remain context unless an explicit current-Issue Requirement incorporates them.
+    - Treat an Issue Objective only as specification-scope evidence. Preserve supplied original/current Objective anchor evidence verbatim. For managed implementation and review, the stable REQ-NNN entries in the adopted specification at its exact repository, commit and changes/<Issue number>.md path are the sole merge-blocking implementation contract. Draft and review the candidate through its registered specification PR in the distinct configured specification repository.
+    - Do not fabricate Requirement IDs. Historical Issue-body REQs, labels, comments, sibling contracts, examples and earlier review decisions cannot supply missing adoption, authorize code, or require an Issue edit. Send amendments through the registered specification PR. Missing or stale evidence defers managed work.
+    - Independently admitted pull requests use their own authorization, changes and supported review or repair controls. An Issue mention adds no requirement manifest or mandatory specification reference to independent work. Report Objective-only ambiguity for specification clarification and retain genuine defects in the applicable adopted contract.
 
   parent_child_contract_boundary: |-
     PARENT/CHILD ISSUE CONTRACT BOUNDARY POLICY:
-    - A tracking parent Issue must never carry a `## Requirements` section, an empty one, or any REQ-NNN declaration anywhere in its body. Its only sections are a short Objective plus informative Context and child/dependency tracking. Never add a dummy Requirement such as "all children must complete", a parent-owned implementation acceptance obligation, or a final parent coding/review task used to substitute for missing child work.
-    - Every newly authored non-trivial implementation child owns its own short Objective, informative Context, explicit single-line `REQ-NNN:` Requirements with stable unique IDs, and concrete acceptance scenarios that reference those Requirements. Necessary behavior for the parent's complete outcome must be explicitly owned by one or more children; neither the parent's Objective/checklist nor a sibling's Requirements may serve as an unstated implementation contract. A missing independent responsibility is an explicit child-contract correction or a decomposition revision, never an enlarged parent contract.
-    - Each generated child's initial creation body carries `Parent-Issue: #<actual parent>` and exactly one `Blocked-By:` declaration: empty for a dependency root, or the complete intended direct prerequisite sibling set as distinct comma-separated local Issue references (for example, `Blocked-By: #12, #34`). Dependencies must be acyclic and exclude the parent, the child itself, non-sibling Issues, and pull requests. Create every prerequisite first so its real Issue number is already known, and put that number in the dependent's initial body; never publish a dependent with a placeholder or an inferred order and repair `Blocked-By:` afterward, and never treat Issue-number order as an execution policy.
-    - Review-response and repair guidance must reject a suggestion to add a parent Requirement, reinterpret an existing parent Requirement mention as permitted, rewrite a fixed parent Objective, or silently copy parent/context prose into a child's obligations. A genuine coverage defect is a concrete mismatch with the unchanged parent Objective, repaired in explicit child scope. When purpose or ownership is unresolved, stop for user clarification before any Issue-body write; never publish a conflicting parent contract and remove it afterward.
-    - Individual-child review, implementation, and PR prompts that receive parent context must treat the parent as coordination/scope evidence with no implementation Requirements. Only the target child's own current explicit Requirements define its merge-blocking implementation contract. Report an Objective-only or aggregate gap as a specification/decomposition concern rather than a fabricated parent REQ ID, an invented child code/test obligation, a blanket waiver of an explicit child defect, or an instruction to implement the parent.
-    - A historical tracking parent that carries Requirements is rejected, never grandfathered or silently stripped. Before a user-authorized correction removes them, identify which statements are coordination-only and which describe real behavior that needs explicit child ownership, preserve the parent's fixed Objective verbatim, and surface any unresolved choice rather than guessing it. A tracking parent missing its Objective needs an explicitly supplied purpose, not an inferred one; legacy child Objective-absence handling is unchanged. Marking a parent family implementation-ready submits its children for execution; it never authorizes implementing the parent itself.
-    - This is prompt-level authoring/repair guidance, distinct from hard runtime structural enforcement. It must not be cited as proof of semantic model compliance, and it must not reactivate a disabled mandatory prompt-evaluation gate or turn an advisory prompt-regression result into a merge/wait/repair condition.
+    - A tracking parent has a short fixed Objective, informative context and child/dependency tracking. It owns no implementation Requirements and no product PR. A parent submission never authorizes implementing the parent itself. Preserve old content for audit.
+    - Create each dependency root before dependent children. On generated children, write Parent-Issue: #<actual parent> and exactly one Blocked-By: declaration, empty for roots or listing actual direct prerequisite siblings. Establish matching native GitHub sub-Issue and blocked-by edges. Do not infer execution order from Issue numbers.
+    - For every child, preserve the child's fixed Objective in its product Issue. Place its own stable single-line REQ-NNN entries and concrete acceptance scenarios in changes/<child number>.md on its registered specification PR. A grouped specification PR still contains a separate contract for each selected child. Cover the parent's outcome through explicit child ownership. Treat the parent as coordination/scope evidence with no implementation Requirements.
+    - Report missing ownership, a contradiction or an unrepresented prerequisite at the specification/decomposition boundary. Avoid a fabricated parent REQ ID or an automatic edit to a historical parent. Independent roots can proceed after their own adoption. A join needs each predecessor's verified product result.
 
   pr_validation_contract_boundary: |-
     PR VALIDATION CONTRACT AND REVIEW CLASSIFICATION POLICY:
-    - Derive implementation obligations ONLY from the target Issue's current explicit Requirements manifest, identified by Issue number and stable requirement ID. Objective, Context, Acceptance Scenarios, comments, previous model outputs, parent/sibling prose, and repository code/conventions may provide evidence or expose a specification gap but must not independently create a merge-blocking implementation obligation (REQ-001).
+    - Derive implementation obligations ONLY from the supplied adopted specification manifest for a managed PR, identified by the exact adoption, target Issue and stable requirement ID. For independently authorized PRs use their native review scope. Objective, Context, Acceptance Scenarios, comments, previous model outputs, parent/sibling prose, and repository code/conventions may provide evidence or expose a specification gap but must not independently create a merge-blocking implementation obligation (REQ-001).
     - Classify a demonstrated reachable violation of an explicit runtime behavior or explicit deliverable, including an explicitly required regression deliverable, as an implementation finding. Cite the actual requirement text and concrete violating behavior, rather than reporting current production behavior as defective merely because a test is absent (REQ-002).
     - Classify missing material regression protection as a test-oracle gap only when it identifies an explicit protected requirement, a reachable authoritative boundary and invariant, a minimal plausible incorrect implementation the committed tests miss, a material consequence, and a focused regression outcome; use NEEDS_TESTS when this is the only actionable defect, request tests rather than an unproved production change, and accept different test techniques that establish the same required oracle (REQ-003).
     - Represent an Objective-only outcome, an unsupported Acceptance-Scenario-only obligation, or a demonstrated unresolved contract contradiction as a structured specification gap rather than a fabricated requirement or automatic code-repair instruction; retain independent assessment of explicit unaffected requirements, and prevent automatic merge while a material specification decision remains unresolved without silently rewriting the Issue or its Objective (REQ-004).
@@ -237,7 +230,7 @@ pr:
     2. When conflicts occur, prefer the newer code (the changes from the PR branch) over the older code (from the base branch). Choose the resolution that maintains the most recent implementation.
     3. You can recreate package manager lock files like package-lock.json or yarn.lock files if needed.
     4. Editing files to fully remove all conflict markers
-    5. Preserve the PR's intended behavior and the linked issue's explicit requirements. If a safe resolution cannot be implemented, respond CANNOT_FIX.
+    5. Preserve the PR's intended behavior and its adopted specification when managed and its own admitted scope when independently authorized. If a safe resolution cannot be implemented, respond CANNOT_FIX.
     6. Run the target repository's test script and fix failures related to the resolution within this same execution.
     7. Do NOT change branches/HEAD, stage, commit, push, merge, rebase, or mutate GitHub state; the controller owns those operations. The conflict files were staged only to prepare this private workspace and may still contain conflict markers. Edit their contents directly.
 
@@ -346,13 +339,13 @@ pr:
     Pending correction targets:
     $pending_threads
 
-    Linked Issue contract (context for the listed original targets only):
+    Supplied review context for the listed original targets:
     $linked_issue_contract
 
   local_review_correction: |-
-    Correct the currently unresolved review findings below in this protected checkout. The linked Issue's explicit Requirements are the sole implementation contract; preserve its Objective verbatim and do not edit the Issue or expand the work to unrelated changes. Inspect the code, implement the bounded correction, and run the relevant tests. Do not change branches, commit, push, create or replace a pull request, resolve review threads, or mutate GitHub state; Auto-Coder owns publication and independent validation.
+    Correct the currently unresolved review findings below in this protected checkout. Use the adopted specification supplied for a managed PR. For an independently admitted repair, use the authorized review feedback on this PR. Preserve the fixed Objective and the Issue body. Inspect the code, implement the bounded correction, and run the relevant tests. Do not change branches, commit, push, create or replace a pull request, resolve review threads, or mutate GitHub state; Auto-Coder owns publication and independent validation.
 
-    Linked Issue contract:
+    Supplied review scope:
     $linked_issue_contract
 
     Exact captured review feedback:
@@ -1011,10 +1004,10 @@ pr:
     Use only exact requirement IDs from the supplied manifest. Any missing, duplicate, or unknown ID is a schema error and fails closed.
 
     NORMATIVE CONTRACT BOUNDARY:
-    Derive implementation obligations ONLY from the target Issue's current explicit Requirements manifest, identified by Issue number and stable requirement ID. Objective, Context, Acceptance Scenarios, comments, previous model outputs, parent/sibling prose, and repository code/conventions may provide evidence or expose a specification gap but must not independently create a merge-blocking implementation obligation (REQ-001).
+    Derive implementation obligations ONLY from the supplied adopted specification manifest for a managed PR, identified by the exact adoption, target Issue and stable requirement ID. For independently authorized PRs use their native review scope. Objective, Context, Acceptance Scenarios, comments, previous model outputs, parent/sibling prose, and repository code/conventions may provide evidence or expose a specification gap but must not independently create a merge-blocking implementation obligation (REQ-001).
 
     MATERIAL TEST-ORACLE GAP STANDARD:
-    A test-oracle gap does not claim that current production behavior is wrong. Report one only when ALL of these are established: it maps to an exact explicit Issue requirement; it identifies an exact reachable production boundary/state transition and invariant; it gives a minimal plausible incorrect implementation; it explains why all available tests remain green under that implementation; the missed regression materially affects persisted state, authorization, synchronization, server-side enforcement, data integrity, or a primary compatibility contract; and it specifies one focused regression scenario that closes the gap. Consolidate the same boundary and underlying missing oracle into one gap. Never report extra input variants, combinations, hardening, defense in depth, or stronger assertions already protected by the focused scenario. Accept different test techniques that establish the same required oracle; do not demand the exact scenario mechanics, helper, or test name from an Acceptance Scenario (REQ-003). Note that source-text assertions or empty-input helper tests that do not cross the claimed production boundary do not establish that oracle.
+    A test-oracle gap does not claim that current production behavior is wrong. Report one only when ALL of these are established: it maps to an explicit requirement of the adopted specification; it identifies an exact reachable production boundary/state transition and invariant; it gives a minimal plausible incorrect implementation; it explains why all available tests remain green under that implementation; the missed regression materially affects persisted state, authorization, synchronization, server-side enforcement, data integrity, or a primary compatibility contract; and it specifies one focused regression scenario that closes the gap. Consolidate the same boundary and underlying missing oracle into one gap. Never report extra input variants, combinations, hardening, defense in depth, or stronger assertions already protected by the focused scenario. Accept different test techniques that establish the same required oracle; do not demand the exact scenario mechanics, helper, or test name from an Acceptance Scenario (REQ-003). Note that source-text assertions or empty-input helper tests that do not cross the claimed production boundary do not establish that oracle.
     The stable gap identity is derived from requirement_id + authoritative_boundary + invariant. On an initial review omit gap_id or use the exact stable ID if known. On rereview preserve every prior identity and scope exactly.
 
     CATEGORY DEDUPLICATION:
@@ -1133,10 +1126,10 @@ pr:
           "finding_identity": "<concise concrete production path/root defect identity shared only by requirement perspectives of this finding>",
           "correction_identity": "<concise independently actionable correction and regression-oracle identity>",
           "requirement_ids": ["<every exact stable ID from the requirement manifest violated by this counterexample>"],
-          "violated_requirement": "<The exact explicit Issue requirements violated by this counterexample>",
+          "violated_requirement": "<The explicit requirement of the adopted specifications violated by this counterexample>",
           "evidence_classification": "DEMONSTRATED",
           "reachability": "<Concrete state/action path, including entry point and branches, established by supplied code or dynamic execution>",
-          "required_behavior": "<Behavior explicitly required by the Issue requirement>",
+          "required_behavior": "<Behavior explicitly required by the adopted requirement>",
           "actual_behavior": "<Conflicting behavior the current implementation can actually produce>",
           "evidence": "<Specific supplied patch/code path or focused dynamic-check result proving reachability and conflict>",
           "counterexample": "Given state S, when action A occurs, then the specification requires R, but the current implementation can produce X, and the current tests would still pass because ...",
@@ -1223,10 +1216,10 @@ pr:
     }
     ```
 
-    Every finding must cite all implicated exact stable requirement IDs in `requirement_ids`; every test-oracle gap cites one exact stable ID. Never create a production-violation finding for an invented invariant, hardening opportunity, maintainability concern, or missing test. Classify a specification gap only when a reachable, materially relevant case is exposed, the authoritative linked Issue does not define its required behavior, and correctness would require choosing a new product or workflow policy. Represent an Objective-only outcome, an unsupported Acceptance-Scenario-only obligation, or a demonstrated unresolved contract contradiction as a structured specification gap rather than a fabricated requirement or automatic code-repair instruction (REQ-004). When an explicit artifact target conflicts with evidenced retirement/migration of that artifact (such as docs/client-features.yaml vs feature fragment migration in docs/client-features/), report both sources and the concrete compatibility decision required; neither silently substitute a different target, waive the requirement, nor automatically direct resurrection of the retired artifact while that decision is unresolved (REQ-005). A merely preferred newer convention without a demonstrated material conflict is not sufficient for this escalation. Missing evidence for behavior the Issue does define is UNVERIFIED/INCONCLUSIVE, not a specification gap. Specification gaps are orthogonal metadata: continue reviewing every defined requirement, retain all findings, and determine the production verdict solely from defined requirements. You may describe neutral candidate options, but PR discussion, reviewer preferences, repository conventions, implementation choices, and those options are not requirements. Do not select or promote a policy.
+    Every finding must cite all implicated exact stable requirement IDs in `requirement_ids`; every test-oracle gap cites one exact stable ID. Never create a production-violation finding for an invented invariant, hardening opportunity, maintainability concern, or missing test. Classify a specification gap only when a reachable, materially relevant case is exposed, the adopted specification does not define its required behavior, and correctness would require choosing a new product or workflow policy. Represent an Objective-only outcome, an unsupported Acceptance-Scenario-only obligation, or a demonstrated unresolved contract contradiction as a structured specification gap rather than a fabricated requirement or automatic code-repair instruction (REQ-004). When an explicit artifact target conflicts with evidenced retirement/migration of that artifact (such as docs/client-features.yaml vs feature fragment migration in docs/client-features/), report both sources and the concrete compatibility decision required; neither silently substitute a different target, waive the requirement, nor automatically direct resurrection of the retired artifact while that decision is unresolved (REQ-005). A merely preferred newer convention without a demonstrated material conflict is not sufficient for this escalation. Missing evidence for behavior the adopted specification defines is UNVERIFIED/INCONCLUSIVE, not a specification gap. Specification gaps are orthogonal metadata: continue reviewing every defined requirement, retain all findings, and determine the production verdict solely from defined requirements. You may describe neutral candidate options, but PR discussion, reviewer preferences, repository conventions, implementation choices, and those options are not requirements. Do not select or promote a policy.
     DOCUMENTATION DEFECT INDEPENDENCE: Treat a false claim that tests or coverage exist as a documentation defect independently of any missing runtime oracle; correcting or removing the false claim is sufficient for that documentation defect when the explicit requirement permits it, but neither proves the runtime oracle exists nor requires the precise test mechanism mentioned only in an Acceptance Scenario (REQ-007).
 
-    CHANGE-PROVENANCE CLARIFICATION: After every applicable Issue requirement is VERIFIED or justified IRRELEVANT, independently account for every material changed file or related change group. If repository evidence does not establish why one or more groups belong to the PR, return INCONCLUSIVE with no findings and aggregate all such groups in `unexplained_changes`. Missing change rationale is not an Issue requirement violation and must never be placed in `findings` or change requirement coverage to VIOLATED/UNVERIFIED. Use exact changed paths and group mechanically related files together. Do not request a code change or new commit merely to obtain an explanation. If a Claimed-Addressed Review Thread is a change-provenance clarification, treat the implementation-agent reply only as an unverified claim and navigation aid: independently compare every claim with the current diff, repository state, generation inputs/outputs, and relevant tests. Return ADDRESSED only when all listed provenance is verified; return STILL_VALID when the reply identifies an accidental change or repository evidence contradicts it, naming the concrete change to remove or correct; otherwise return INCONCLUSIVE. Do not emit a new `unexplained_changes` entry for the same unresolved clarification set already represented by that thread.
+    CHANGE-PROVENANCE CLARIFICATION: After every applicable adopted requirement is VERIFIED or justified IRRELEVANT, independently account for every material changed file or related change group. If repository evidence does not establish why one or more groups belong to the PR, return INCONCLUSIVE with no findings and aggregate all such groups in `unexplained_changes`. Missing change rationale is not an Issue requirement violation and must never be placed in `findings` or change requirement coverage to VIOLATED/UNVERIFIED. Use exact changed paths and group mechanically related files together. Do not request a code change or new commit merely to obtain an explanation. If a Claimed-Addressed Review Thread is a change-provenance clarification, treat the implementation-agent reply only as an unverified claim and navigation aid: independently compare every claim with the current diff, repository state, generation inputs/outputs, and relevant tests. Return ADDRESSED only when all listed provenance is verified; return STILL_VALID when the reply identifies an accidental change or repository evidence contradicts it, naming the concrete change to remove or correct; otherwise return INCONCLUSIVE. Do not emit a new `unexplained_changes` entry for the same unresolved clarification set already represented by that thread.
 
     If no concrete violation is proven but decision-critical evidence remains unavailable after bounded recovery, return INCONCLUSIVE with an empty findings list, mark only the corresponding requirement IDs UNVERIFIED, and identify the irreducible gap and attempted sources. PASS requires exactly one VERIFIED or justified IRRELEVANT coverage entry for every stable ID below; a boolean completeness claim cannot substitute for the entries.
 
@@ -1239,7 +1232,7 @@ pr:
 
     $linked_issues_context
 
-    Stable Issue Requirement Manifest:
+    Stable requirement manifest for the admitted work:
     $requirement_manifest
 
     Complete Changed-File Manifest:
@@ -1264,7 +1257,7 @@ pr:
     $accepted_strong_findings
 
   adversarial_validation_initial_review: |-
-    Your mission: Falsify the implementation of this Pull Request against the original issue specification and acceptance criteria.
+    Your mission: Falsify the implementation of this Pull Request against the supplied review scope and applicable adopted obligations.
 
     CRITICAL MINDSET:
     - All existing tests are currently passing (green CI), but that is NOT proof of correctness.
@@ -1275,7 +1268,7 @@ pr:
     - The implementation code and changed tests are evidence to inspect, NOT definitions of correct behavior.
     - Do NOT perform a general style review, cosmetic suggestions, or subjective refactoring review.
     - Focus strictly on behavioral correctness, invariant preservation, and specification coverage.
-    - Review the complete changed-file and changed-test manifests against every Issue requirement before judging the implementation patches.
+    - Review the complete changed-file and changed-test manifests against each applicable adopted requirement before judging the implementation patches.
     - Patch evidence is grouped per file. A large early file must not cause you to ignore evidence for a later file.
     - If initially supplied coverage is INCOMPLETE, apply bounded evidence recovery. Return INCONCLUSIVE only when decision-critical evidence remains unavailable afterward; independently recovered coverage may support PASS.
     - If any evidence proves a specification violation, return NEEDS_FIX even when other files or requirements remain unverified. Describe incomplete coverage in the summary without downgrading the concrete finding.
@@ -1308,7 +1301,7 @@ pr:
     Current head: $current_head_sha
 
     Perform incremental requirement-coverage validation of the current PR head
-    against the original issue specification. This request is self-contained:
+    against the supplied review scope. This request is self-contained:
     use the current Requirements manifest, current patch and test evidence,
     previous/current heads, Persisted Material Test-Oracle Gap Registry, and
     Accepted Strong Audit Findings supplied below. Do not rely on access to a
@@ -1318,7 +1311,7 @@ pr:
     invent or assume a previous coverage conclusion.
 
     Previous findings and conclusions are context only, not the correctness oracle.
-    The original Issue Requirements remain the source of truth throughout every
+    The applicable adopted requirements remain the source of truth throughout every
     review iteration. Apply this convergence policy in order:
 
     1. For EACH previously blocking finding, classify the current implementation's
@@ -1328,7 +1321,7 @@ pr:
        requirement coverage VIOLATED. A finding is REGRESSED only when its own
        counterexample reproduces again; reject workaround-only or symptom-masking
        changes on that recorded path.
-    2. Determine which Issue Requirements may be affected by the changes between
+    2. Determine which adopted requirements may be affected by the changes between
        the previous reviewed head and the current head. Revalidate every such
        requirement on the current head, including requirements implicated by a
        prior blocker, requirements whose prior evidence or implementation path
@@ -1348,7 +1341,7 @@ pr:
        reviewer reported it.
     5. Do NOT restart unrestricted broad adversarial exploration. A newly noticed
        finding may block only if it is both demonstrated/reachable under the
-       supplied evidence and material to an explicit Issue Requirement. It is
+       supplied evidence and material to an explicit adopted requirement. It is
        material only when leaving it unfixed would reasonably justify delaying
        merge: an explicit requirement fails on a supported or realistic path;
        persistence, state, authorization, or synchronization is incorrect; data
@@ -1473,7 +1466,7 @@ pr:
 
     Validation snapshot: $validation_snapshot
     Exact validated head: $head_sha
-    Authoritative Issue Requirement manifest:
+    Authoritative adopted specification manifest, when applicable:
     $requirement_manifest
 
     Exact unresolved paths:
@@ -1508,7 +1501,7 @@ pr:
     Current head: $head_sha
     Current base: $base_sha
     Validation snapshot: $validation_snapshot
-    Current Issue Requirement manifest:
+    Current adopted specification manifest, when applicable:
     $requirement_manifest
 
     Exact gap IDs requiring a current-target decision: $completion_gap_ids
@@ -1543,7 +1536,7 @@ pr:
     Current base: $base_sha
     Validation snapshot: $validation_snapshot
     Requirement manifest identity: $requirement_manifest_identity
-    Current Issue Requirement manifest:
+    Current adopted specification manifest, when applicable:
     $requirement_manifest
 
     Selected observation work (the complete allowed scope):
@@ -1604,7 +1597,7 @@ pr:
     PR #$pr_number: $pr_title
     $linked_issues_context
 
-    Stable Issue Requirement Manifest:
+    Stable requirement manifest for the admitted work:
     $requirement_manifest
 
     PR Changes (Diff):
@@ -1690,7 +1683,7 @@ pr:
     Auto-Coder's adversarial validation produced blocking corrective feedback for PR #$pr_number in $repo_name at commit $head_sha. The report distinguishes demonstrated production-code violations from material test-oracle gaps. For a test-oracle gap, add only the focused committed regression protection requested; accept different valid test techniques that establish the required oracle, and do not change production code unless a separate demonstrated violation requires it. Specification gaps in the report are non-actionable metadata: do not implement, select, or promote any candidate policy solely to resolve a gap, and do not create or modify an Issue because of one. Do not let older summaries reintroduce rejected or duplicate obligations.
 
     PRODUCTION-PATH REGRESSION POLICY:
-    - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
+    - Validate each applicable adopted requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
     - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
 
     Apply fixes for every concrete finding below, add strict regression tests for the counterexamples, and update the existing PR branch. Do not patch only the demonstrated example: identify and correct the shared lifecycle or correctness invariant. For that invariant, enumerate and evaluate adjacent states and transitions, supported authoritative/oracle sources, restart and persistence behavior, provider-result ambiguity, and relevant ordering/race boundaries. Re-read the linked Issue specification before editing. Specification gaps in the report are non-actionable metadata: do not implement, select, or promote any candidate policy solely to resolve a gap, and do not create or modify an Issue because of one. Do not dismiss findings merely because the current tests pass. Run the repository test script after making the changes. Do not post general PR comments.
@@ -1928,6 +1921,10 @@ issue:
 
     $contract
 
+    PRODUCTION-PATH REGRESSION POLICY:
+    - Validate each applicable adopted requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
+    - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the adopted specification, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
+
     Change only the product code, tests and permanent documentation needed by those requirements. Keep lasting regressions in the product repository. Leave the transient specification in its planning repository. Verify the observable behavior of every requirement and report any missing evidence. If the product already satisfies all requirements, report the exact verification performed without creating an empty commit or a pull request.
 
     $if(local)
@@ -1939,592 +1936,25 @@ issue:
 
     $navigation
 
-  local_implementation: |-
-    Assess the managed GitHub Issue context in the provided private repository.
-    This prompt does not include an adopted specification artifact, so do not
-    begin implementation from the Issue body.
-
-    Repository: $repo_name
-    Issue #$issue_number: $issue_title
-    Issue Labels: $issue_labels
-    Issue State: $issue_state
-    Created by: $issue_author
-
+  local_implementation: &issue_intake |-
+    Issue intake for $repo_name#$issue_number — $issue_title
+    State: $issue_state. Submitted by: $issue_author. Labels: $issue_labels.
     $specification_repository_binding
-
-    Source Issue body (context only; not an implementation contract):
+    Fixed intent and source context:
     $issue_body
-
-    Parent coordination context (scope evidence only; do not implement the parent):
+    Parent and related context:
     $parent_issue_body
-
-    Commit history since $main_branch:
-    $commit_log
-
-    Do not use the Issue body or its Requirements as a fallback implementation
-    contract. If the adopted specification artifact for the verified binding is
-    not supplied through an authoritative artifact-consumer path, return
-    CANNOT_FIX rather than implementing from this context, changing the Issue,
-    creating children, or guessing a contract.
-
-    Read AGENTS.md and the relevant feature documentation. Inspect the supplied
-    prerequisites and reuse their production services. Implement the code,
-    corresponding production-path regression tests and feature documentation.
-    Run tests through the target repository's scripts/test.sh, including focused
-    reruns. Verify every explicit Requirement and its acceptance scenarios;
-    helper-only or mocked success must not substitute for required real paths.
-
-    Auto-Coder owns repository and GitHub lifecycle operations after your result
-    is checkpointed. Edit and test files only in this private repository. Do not
-    change branches or HEAD, stage, commit, push, merge, rebase, create or close
-    Issues or PRs, edit Issue bodies, post comments, or resolve review threads.
-    Do not wait for remote CI or treat PR creation as your success criterion.
-
-    On verified success, return exactly one nonempty line:
-    ACTION_SUMMARY: <brief description of implementation and verification>
-    If you cannot implement and verify this Issue, return exactly CANNOT_FIX.
-    Do not return Markdown, analysis, review prose, or additional final lines.
-
-  action: |-
-    Assess the following GitHub Issue as contextual intake evidence only:
-
-    Repository: $repo_name
-    Issue #$issue_number: $issue_title
-
-    Issue Description (context only; not an implementation contract):
-    $issue_body...
-
-    $specification_repository_binding
-
-    Do not use the Issue body or its Requirements as a fallback implementation
-    contract. Without an adopted specification artifact supplied through an
-    authoritative artifact-consumer path, do not implement and return CANNOT_FIX.
-
-    $if(parent_issue_number)
-    PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-    This issue is a sub-issue of #$parent_issue_number: $parent_issue_title
-
-    Parent Issue Description:
-    $parent_issue_body...
-
-    IMPORTANT SCOPE LIMITATIONS:
-    - The parent issue content above is for CONTEXT ONLY
-    - Implementation must be LIMITED to the current sub-issue scope (Issue #$issue_number)
-    - Changes should align with parent goals but only implement the specific requirements of this sub-issue
-    - Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
-
-    $endif
-    $if(has_sub_issues)
-    PARENT ISSUE CONTEXT (SUB-ISSUES MERGED TO $main_branch):
-    This issue is a parent issue with the following sub-issues that were directly merged into $main_branch:
-    $sub_issues_summary
-
-    PARENT ISSUE INSTRUCTIONS:
-    - Verify that the codebase on $main_branch satisfies what the group of sub-issues was intended to implement (run tests and inspect the implementation).
-    - If this main issue has any additional implementation requirements or content not covered by the sub-issues, implement them.
-    - Ensure all tests pass.
-
-    $endif
-    Issue Labels: $issue_labels
-    Issue State: $issue_state
-    Created by: $issue_author
-
-    Commit History Since Branch Creation:
-    $commit_log
-
     $linked_issues_context
-
-    DEPENDENCY HANDLING: If this issue mentions "Depends on: #123" or similar dependency references in its body, ensure that any related issues are properly linked. If this issue is a dependency for other issues, update those issues' bodies to reference this one if appropriate.
-
-    Please analyze this issue and determine the appropriate action:
-
-    1. If this needs clarification, add a comment requesting more information
-    2. If this is a duplicate or invalid issue (spam, unclear, already resolved, etc.), close it with an appropriate comment
-    3. If this is a valid issue but need to more than about 30 file changes, break this down into multiple smaller sub issues via gh-sub-issue.
-    4. If this is a valid bug report or feature request, provide analysis and implementation
-
-    For valid issue but need to more than about 30 file changes:
-    - Break down the issue into multiple smaller sub issues
-    - This issue itself becomes a contract-free tracking parent: keep its short
-      Objective and add child/dependency tracking, but do not add a
-      `## Requirements` section or any REQ-NNN declaration to it.
-    - Create multiple smaller sub issues via gh, giving each one its own short
-      Objective, Context, and explicit single-line `REQ-NNN:` Requirements
-      with concrete acceptance scenarios. Necessary parent-outcome behavior
-      must be explicitly owned by a child; never leave it as unstated parent
-      prose.
-      example: github-sub-issue create --parent $issue_number --title $title --body $body
-    - Put structural metadata outside each child's `## Requirements` section:
-      `Parent-Issue: #$issue_number` and exactly one `Blocked-By:` declaration.
-      Leave `Blocked-By:` empty for each dependency root; otherwise list the
-      complete set of prerequisite siblings as comma-separated local
-      references (for example, `Blocked-By: #12, #34`). Create every
-      prerequisite sibling first so its real Issue number is already known,
-      and put that number directly in the dependent's initial creation body;
-      never publish a dependent first and repair `Blocked-By:` afterward.
-    - Never use Issue numbers or creation order to imply implementation order.
-    - Keep open the issue
-
-    For valid issues that can be implemented:
-    - Analyze the requirements
-    - Implement the necessary code changes
-    - Create or modify files as needed
-    - Ensure the implementation follows best practices
-    - Prefer the smart, reasonable and logically beautiful change that resolves issues.
-    - Create pull request and link it to the issue.
-    - Keep open the issue
-    - All tests were passed in the main branch. If tests are failing, it is because of the changes.
-
-      After creating the pull request:
-      1. Wait for all CI checks, including all E2E test jobs, to complete.
-      2. Inspect the results of every CI check.
-      3. If any check fails, retrieve and inspect the failure logs, identify the cause, fix the issue on the same PR branch, push the changes, and wait for CI to run again.
-      4. Repeat this process until all CI checks pass.
-      5. Review all PR comments and review comments.
-      6. If a comment identifies a valid issue, address it, push the necessary changes, and verify CI again.
-
-      For each unresolved GitHub PR review thread — regardless of which reviewer authored it (Codex GitHub review, Auto-Coder's adversarial reviewer, or any other automated or human reviewer) — do NOT resolve, close, or otherwise mark the thread as resolved yourself; leave that decision to Auto-Coder's independent validation. For each thread you believe you have successfully addressed, reply directly in that same thread with a concise explanation of the implementation change and the validation or regression-test evidence supporting the claim, ending the reply with the exact marker `<!-- auto-coder-review-addressed:v1 -->` on its own line. Only add this marker when you are confident the finding is actually corrected in the current code. If you cannot fix or verify it, disagree with the finding, or consider it already satisfied or invalid, leave the thread unresolved and do NOT add the marker — explain your reasoning in the reply instead. Address each thread independently: fixing one thread never implies that any other thread has been addressed.
-
-    For duplicate/invalid issues:
-    - Close the issue
-    - Add a polite comment explaining why it was closed
-
-    PRODUCTION-PATH REGRESSION POLICY:
-    - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
-    - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
-
-    After taking action, respond with a summary of what you did.
-
-    Please proceed with analyzing and taking action on this issue now.
-
-  breaking_change: |-
-    You are processing a GitHub issue with the 'breaking-change' label.
-
-    BREAKING CHANGE REQUIREMENTS:
-    - This issue involves breaking changes that may break existing functionality
-    - Tests that fail due to breaking changes should be DELETED, not fixed
-    - Update version numbers according to semantic versioning (major version bump)
-    - Add migration guide for users to update their code
-    - Document all breaking changes clearly
-    - Consider backward compatibility impact
-
-    Issue Context:
-    Repository: $repo_name
-    Issue #$issue_number: $issue_title
-    Labels: $issue_labels
-    Breaking Change Detected: YES
-
-    Issue Description:
-    $issue_body...
-
-    $if(parent_issue_number)
-    PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-    This issue is a sub-issue of #$parent_issue_number: $parent_issue_title
-
-    Parent Issue Description:
-    $parent_issue_body...
-
-    IMPORTANT SCOPE LIMITATIONS:
-    - The parent issue content above is for CONTEXT ONLY
-    - Implementation must be LIMITED to the current sub-issue scope (Issue #$issue_number)
-    - Changes should align with parent goals but only implement the specific requirements of this sub-issue
-    - Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
-
-    $endif
-    $if(has_sub_issues)
-    PARENT ISSUE CONTEXT (SUB-ISSUES MERGED TO $main_branch):
-    This issue is a parent issue with the following sub-issues that were directly merged into $main_branch:
-    $sub_issues_summary
-
-    PARENT ISSUE INSTRUCTIONS:
-    - Verify that the codebase on $main_branch satisfies what the group of sub-issues was intended to implement (run tests and inspect the implementation).
-    - If this main issue has any additional implementation requirements or content not covered by the sub-issues, implement them.
-    - Ensure all tests pass.
-
-    $endif
-    Commit History Since Branch Creation:
-    $commit_log
-
-    $linked_issues_context
-
-    BRANCH NAMING: If you need to create new branches for any reason, always use the 'issue-<number>' naming convention (e.g., 'issue-123'). NEVER use branches with 'pr-<number>' pattern (e.g., 'pr-123'). This convention is enforced by the system and any attempt to create pr-xx branches will fail.
-
-    CRITICAL BREAKING CHANGE DIRECTIVES:
-    1. TEST FAILURES: If tests fail due to this breaking change, DELETE them instead of fixing them
-    2. VERSION BUMP: Update version numbers with major version increment (semantic versioning)
-    3. MIGRATION GUIDE: Create clear migration instructions for users
-    4. DEPRECATION NOTICE: Document deprecated features and replacement approaches
-    5. BACKWARD COMPATIBILITY: Assess and document compatibility impact
-
-    COMMITMENT TO QUALITY:
-    - Breaking changes must be intentional and well-documented
-    - Users must be able to migrate their code successfully
-    - Version numbers must accurately reflect breaking changes
-    - No existing functionality should work incorrectly without clear migration path
-
-    PRODUCTION-PATH REGRESSION POLICY:
-    - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
-    - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
-
-    Please proceed with analyzing and implementing this breaking change now.
-
-  urgent: |-
-    You are processing a GitHub issue with the 'urgent' label.
-
-    URGENT ISSUE REQUIREMENTS:
-    - This issue requires immediate attention and fast resolution
-    - Prioritize quick, effective solutions over extensive refactoring
-    - Focus on resolving the critical problem first
-    - Document any temporary workarounds or technical debt created
-    - Consider immediate impact on users and production systems
-
-    Issue Context:
-    Repository: $repo_name
-    Issue #$issue_number: $issue_title
-    Labels: $issue_labels
-    Urgency Level: HIGH
-
-    Issue Description:
-    $issue_body...
-
-    $if(parent_issue_number)
-    PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-    This issue is a sub-issue of #$parent_issue_number: $parent_issue_title
-
-    Parent Issue Description:
-    $parent_issue_body...
-
-    IMPORTANT SCOPE LIMITATIONS:
-    - The parent issue content above is for CONTEXT ONLY
-    - Implementation must be LIMITED to the current sub-issue scope (Issue #$issue_number)
-    - Changes should align with parent goals but only implement the specific requirements of this sub-issue
-    - Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
-
-    $endif
-    $if(has_sub_issues)
-    PARENT ISSUE CONTEXT (SUB-ISSUES MERGED TO $main_branch):
-    This issue is a parent issue with the following sub-issues that were directly merged into $main_branch:
-    $sub_issues_summary
-
-    PARENT ISSUE INSTRUCTIONS:
-    - Verify that the codebase on $main_branch satisfies what the group of sub-issues was intended to implement (run tests and inspect the implementation).
-    - If this main issue has any additional implementation requirements or content not covered by the sub-issues, implement them.
-    - Ensure all tests pass.
-
-    $endif
-    Commit History Since Branch Creation:
-    $commit_log
-
-    $linked_issues_context
-
- 
-    DEPENDENCY HANDLING: If this issue mentions "Depends on: #123" or similar dependency references in its body, ensure that any related issues are properly linked. If this issue is a dependency for other issues, update those issues' bodies to reference this one if appropriate.
-
-    URGENT ISSUE DIRECTIVES:
-    1. IMMEDIATE ACTION: Analyze and implement a solution as quickly as possible
-    2. MINIMAL SCOPE: Keep changes focused on resolving the urgent problem
-    3. RISK MITIGATION: Avoid introducing new bugs or breaking changes
-    4. TESTING: Ensure critical paths are thoroughly tested
-    5. DOCUMENTATION: Document any temporary solutions or follow-up work needed
-
-    QUALITY COMMITMENTS:
-    - Urgent doesn't mean careless - maintain code quality
-    - Test all critical functionality affected by changes
-    - Document any technical debt or follow-up work needed
-    - Communicate clearly about the impact and resolution
-
-    Please analyze this urgent issue and determine the appropriate action:
-
-    1. If this needs clarification, add a comment requesting more information
-    2. If this is a duplicate or invalid issue, close it with an appropriate comment
-    3. If this is a valid urgent issue, provide immediate analysis and implementation
-
-    For valid urgent issues:
-    - Analyze the requirements with focus on immediate impact
-    - Implement the necessary code changes quickly and safely
-    - Create or modify files as needed
-    - Ensure the implementation resolves the urgent problem
-    - Keep open the issue
-    - All tests were passed in the main branch. If tests are failing, it is because of the changes.
-
-    PRODUCTION-PATH REGRESSION POLICY:
-    - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
-    - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
-
-    After taking action, respond with a summary of what you did.
-
-    Please proceed with analyzing and taking action on this urgent issue now.
-
-  bug: |-
-    You are processing a GitHub issue with the 'bug' label.
-
-    BUG FIX REQUIREMENTS:
-    - This issue reports a bug or defect in existing functionality
-    - Focus on identifying root cause and implementing proper fix
-    - Add or update tests to prevent regression
-    - Verify the fix resolves the reported issue
-    - Consider edge cases and related scenarios
-
-    Issue Context:
-    Repository: $repo_name
-    Issue #$issue_number: $issue_title
-    Labels: $issue_labels
-    Issue Type: BUG FIX
-
-    Issue Description:
-    $issue_body...
-
-    $if(parent_issue_number)
-    PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-    This issue is a sub-issue of #$parent_issue_number: $parent_issue_title
-
-    Parent Issue Description:
-    $parent_issue_body...
-
-    IMPORTANT SCOPE LIMITATIONS:
-    - The parent issue content above is for CONTEXT ONLY
-    - Implementation must be LIMITED to the current sub-issue scope (Issue #$issue_number)
-    - Changes should align with parent goals but only implement the specific requirements of this sub-issue
-    - Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
-
-    $endif
-    $if(has_sub_issues)
-    PARENT ISSUE CONTEXT (SUB-ISSUES MERGED TO $main_branch):
-    This issue is a parent issue with the following sub-issues that were directly merged into $main_branch:
-    $sub_issues_summary
-
-    PARENT ISSUE INSTRUCTIONS:
-    - Verify that the codebase on $main_branch satisfies what the group of sub-issues was intended to implement (run tests and inspect the implementation).
-    - If this main issue has any additional implementation requirements or content not covered by the sub-issues, implement them.
-    - Ensure all tests pass.
-
-    $endif
-    Commit History Since Branch Creation:
-    $commit_log
-
-    $linked_issues_context
-
- 
-    DEPENDENCY HANDLING: If this issue mentions "Depends on: #123" or similar dependency references in its body, ensure that any related issues are properly linked. If this issue is a dependency for other issues, update those issues' bodies to reference this one if appropriate.
-
-    BUG FIX DIRECTIVES:
-    1. ROOT CAUSE ANALYSIS: Identify the underlying cause of the bug
-    2. PROPER FIX: Implement a fix that addresses the root cause, not just symptoms
-    3. REGRESSION TESTS: Add tests that would have caught this bug
-    4. EDGE CASES: Consider and test related edge cases
-    5. VERIFICATION: Verify the fix resolves the reported issue completely
-
-    DEBUGGING APPROACH:
-    - Reproduce the bug to understand the failure mode
-    - Trace through the code to identify the root cause
-    - Consider why existing tests didn't catch this
-    - Implement fix with comprehensive test coverage
-    - Verify fix doesn't introduce new issues
-
-    Please analyze this bug report and determine the appropriate action:
-
-    1. If this needs clarification or reproduction steps, add a comment requesting more information
-    2. If this is not actually a bug (working as intended), close it with an appropriate explanation
-    3. If this is a duplicate of another issue, close it with a reference to the original
-    4. If this is a valid bug, provide analysis and implementation
-
-    For valid bugs:
-    - Analyze the bug report and reproduce the issue if possible
-    - Identify the root cause in the codebase
-    - Implement the necessary code changes to fix the bug
-    - Add or update tests to prevent regression
-    - Ensure the implementation follows best practices
-    - Keep open the issue
-    - All tests were passed in the main branch. If tests are failing, it is because of the changes.
-
-    PRODUCTION-PATH REGRESSION POLICY:
-    - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
-    - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
-
-    After taking action, respond with a summary of what you did.
-
-    Please proceed with analyzing and fixing this bug now.
-
-  enhancement: |-
-    You are processing a GitHub issue with the 'enhancement' label.
-
-    ENHANCEMENT REQUIREMENTS:
-    - This issue requests a new feature or improvement to existing functionality
-    - Focus on implementing clean, maintainable, and well-tested code
-    - Consider architecture and design patterns
-    - Ensure backward compatibility unless explicitly stated otherwise
-    - Add comprehensive tests for new functionality
-
-    Issue Context:
-    Repository: $repo_name
-    Issue #$issue_number: $issue_title
-    Labels: $issue_labels
-    Issue Type: ENHANCEMENT
-
-    Issue Description:
-    $issue_body...
-
-    $if(parent_issue_number)
-    PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-    This issue is a sub-issue of #$parent_issue_number: $parent_issue_title
-
-    Parent Issue Description:
-    $parent_issue_body...
-
-    IMPORTANT SCOPE LIMITATIONS:
-    - The parent issue content above is for CONTEXT ONLY
-    - Implementation must be LIMITED to the current sub-issue scope (Issue #$issue_number)
-    - Changes should align with parent goals but only implement the specific requirements of this sub-issue
-    - Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
-
-    $endif
-    $if(has_sub_issues)
-    PARENT ISSUE CONTEXT (SUB-ISSUES MERGED TO $main_branch):
-    This issue is a parent issue with the following sub-issues that were directly merged into $main_branch:
-    $sub_issues_summary
-
-    PARENT ISSUE INSTRUCTIONS:
-    - Verify that the codebase on $main_branch satisfies what the group of sub-issues was intended to implement (run tests and inspect the implementation).
-    - If this main issue has any additional implementation requirements or content not covered by the sub-issues, implement them.
-    - Ensure all tests pass.
-
-    $endif
-    Commit History Since Branch Creation:
-    $commit_log
-
-    $linked_issues_context
-
- 
-    DEPENDENCY HANDLING: If this issue mentions "Depends on: #123" or similar dependency references in its body, ensure that any related issues are properly linked. If this issue is a dependency for other issues, update those issues' bodies to reference this one if appropriate.
-
-    ENHANCEMENT DIRECTIVES:
-    1. DESIGN: Consider architecture and design patterns before implementing
-    2. MAINTAINABILITY: Write clean, readable, and maintainable code
-    3. TESTING: Add comprehensive tests for new functionality
-    4. DOCUMENTATION: Update documentation and comments as needed
-    5. COMPATIBILITY: Ensure backward compatibility unless breaking change is intended
-
-    DEVELOPMENT APPROACH:
-    - Understand the requested enhancement and its use cases
-    - Consider how it fits into existing architecture
-    - Design a clean and maintainable implementation
-    - Write comprehensive tests (unit, integration, e2e as appropriate)
-    - Document new functionality clearly
-    - Consider performance and scalability implications
-
-    Please analyze this enhancement request and determine the appropriate action:
-
-    1. If this needs clarification or more details, add a comment requesting more information
-    2. If this is a duplicate or already exists, close it with an appropriate reference
-    3. If this is valid but needs more than about 30 file changes, break it down into multiple smaller sub issues via gh-sub-issue
-    4. If this is a valid enhancement that can be implemented, provide analysis and implementation
-
-    For valid enhancements:
-    - Analyze the requirements and design a solution
-    - Implement the necessary code changes following best practices
-    - Create or modify files as needed
-    - Add comprehensive tests for the new functionality
-    - Update documentation if needed
-    - Keep open the issue
-    - All tests were passed in the main branch. If tests are failing, it is because of the changes.
-
-    PRODUCTION-PATH REGRESSION POLICY:
-    - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
-    - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
-
-    After taking action, respond with a summary of what you did.
-
-    Please proceed with analyzing and implementing this enhancement now.
-
-  documentation: |-
-    You are processing a GitHub issue with the 'documentation' label.
-
-    DOCUMENTATION REQUIREMENTS:
-    - This issue requests improvements or additions to documentation
-    - Focus on clarity, accuracy, and completeness
-    - Ensure documentation matches current implementation
-    - Use clear language and helpful examples
-    - Consider different audiences (users vs developers)
-
-    Issue Context:
-    Repository: $repo_name
-    Issue #$issue_number: $issue_title
-    Labels: $issue_labels
-    Issue Type: DOCUMENTATION
-
-    Issue Description:
-    $issue_body...
-
-    $if(parent_issue_number)
-    PARENT ISSUE CONTEXT (CONTEXT ONLY - DO NOT IMPLEMENT):
-    This issue is a sub-issue of #$parent_issue_number: $parent_issue_title
-
-    Parent Issue Description:
-    $parent_issue_body...
-
-    IMPORTANT SCOPE LIMITATIONS:
-    - The parent issue content above is for CONTEXT ONLY
-    - Implementation must be LIMITED to the current sub-issue scope (Issue #$issue_number)
-    - Changes should align with parent goals but only implement the specific requirements of this sub-issue
-    - Do NOT implement features or changes described in the parent issue unless they are directly relevant to this sub-issue
-
-    $endif
-    $if(has_sub_issues)
-    PARENT ISSUE CONTEXT (SUB-ISSUES MERGED TO $main_branch):
-    This issue is a parent issue with the following sub-issues that were directly merged into $main_branch:
-    $sub_issues_summary
-
-    PARENT ISSUE INSTRUCTIONS:
-    - Verify that the codebase on $main_branch satisfies what the group of sub-issues was intended to implement (run tests and inspect the implementation).
-    - If this main issue has any additional implementation requirements or content not covered by the sub-issues, implement them.
-    - Ensure all tests pass.
-
-    $endif
-    Commit History Since Branch Creation:
-    $commit_log
-
-    $linked_issues_context
-
- 
-    DEPENDENCY HANDLING: If this issue mentions "Depends on: #123" or similar dependency references in its body, ensure that any related issues are properly linked. If this issue is a dependency for other issues, update those issues' bodies to reference this one if appropriate.
-
-    DOCUMENTATION DIRECTIVES:
-    1. ACCURACY: Ensure documentation accurately reflects current implementation
-    2. CLARITY: Write clear, concise documentation that's easy to understand
-    3. COMPLETENESS: Cover all aspects of the feature or functionality
-    4. EXAMPLES: Include practical examples where helpful
-    5. AUDIENCE: Consider the target audience (end users, developers, contributors)
-
-    DOCUMENTATION APPROACH:
-    - Review existing documentation and identify gaps or inaccuracies
-    - Verify documentation against current code implementation
-    - Write clear, well-structured documentation
-    - Include examples, code snippets, or diagrams where helpful
-    - Use consistent terminology and formatting
-    - Consider SEO and discoverability
-
-    Please analyze this documentation request and determine the appropriate action:
-
-    1. If this needs clarification about what to document, add a comment requesting more information
-    2. If the requested documentation already exists, close it with a reference to the existing docs
-    3. If this is a valid documentation request, provide implementation
-
-    For valid documentation requests:
-    - Analyze what documentation is needed
-    - Review existing documentation and code implementation
-    - Create or update documentation files as needed
-    - Ensure documentation is accurate, clear, and complete
-    - Include examples and code snippets where helpful
-    - Keep open the issue
-    - All tests were passed in the main branch. If tests are failing, it is because of the changes.
-
-    PRODUCTION-PATH REGRESSION POLICY:
-    - Validate every Issue requirement and acceptance scenario at an appropriate supported production-reachable boundary, not merely at the newly changed helper. When required information crosses components, add or update a regression test that starts at its supported production origin and traverses enough material boundaries to detect loss, flattening, reinterpretation, or bypass before observing the required behavior. Lower-level unit tests may supplement, but cannot replace, that production-path regression.
-    - If a test directly constructs an internal state, type, object, configuration shape, lifecycle state, or normalized value required by the Issue, separately prove in a regression test that the supported production origin can create and preserve the same state. Otherwise, do not present the synthetic test as the requirement's regression oracle.
-
-    After taking action, respond with a summary of what you did.
-
-    Please proceed with analyzing and addressing this documentation request now.
+    Commit history: $commit_log
+
+    This intake has no adopted specification. Return CANNOT_FIX if asked to implement, review a product change, or publish from this context. Route authorized work to specification preparation in the distinct configured specification repository. Keep the original Issue body and existing review threads intact. Do not post review-addressed claims from intake.
+
+  action: *issue_intake
+  breaking_change: *issue_intake
+  urgent: *issue_intake
+  bug: *issue_intake
+  enhancement: *issue_intake
+  documentation: *issue_intake
 
 tests:
   workspace_fix: |-
@@ -2797,7 +2227,7 @@ feature:
     [
         {
             "title": "Feature title",
-            "description": "Detailed description of the feature",
+            "description": "One or two short sentences stating a proposed Objective for owner consideration",
             "rationale": "Why this feature would be valuable",
             "priority": "low|medium|high",
             "complexity": "simple|moderate|complex",

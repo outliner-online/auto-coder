@@ -269,6 +269,9 @@ class CodexPRRecoveryMonitor:
                 self.store.mark_handoff(run)
                 return
             if pr.presence is PullRequestPresence.PR_PRESENT and updated and not updated.handoff_complete and not shutdown.is_set():
+                from .managed_implementation_handoff import require_cloud_issue_receipt
+
+                await asyncio.to_thread(require_cloud_issue_receipt, run, getattr(self.observations, "github", None))
                 if await self.enqueue_pr(pr.number):
                     self.store.mark_handoff(run)
             return
@@ -333,6 +336,9 @@ class CodexPRRecoveryMonitor:
             return
 
         def reserve_and_send():
+            from .managed_implementation_handoff import require_cloud_issue_receipt
+
+            require_cloud_issue_receipt(run, getattr(self.observations, "github", None))
             if not self.store.reserve_send(run, fresh.execution.assistant_turn_id, fresh.execution.user_turn_id, now):
                 return None
             return self.wham.send_follow_up(run.task_id, fresh.execution.assistant_turn_id, "Create PR", False)

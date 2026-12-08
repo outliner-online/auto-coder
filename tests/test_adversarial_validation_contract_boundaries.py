@@ -618,7 +618,7 @@ def test_advisory_semantic_pr_validation_contract_evaluation() -> None:
 
     # Rendered system prompt has prepended contract boundary policy
     assert "PR VALIDATION CONTRACT AND REVIEW CLASSIFICATION POLICY" in rendered_system_prompt
-    assert "current explicit Requirements manifest" in rendered_system_prompt
+    assert "supplied adopted specification manifest for a managed PR" in rendered_system_prompt
     assert "DOCUMENTATION DEFECT INDEPENDENCE" in rendered_system_prompt
 
     # Initial review prompt

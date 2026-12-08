@@ -355,8 +355,6 @@ legacy operation admission. Readback and reconstruction never spawn a child.
 
 For the historical Release bootstrap journal without that original typed proof,
 there is a separate offline [legacy preparation operation](legacy-release-worker-recovery.md).
-It retains the complete journal and records limited local evidence. A separate
-[explicit maintenance authorization](release-maintenance-startup.md) can retire
-local ownership and start only a pinned guidance job in a verified staged runtime.
+It retains the complete journal and records limited local evidence. Operators can [inspect or stop a retained maintenance process](release-maintenance-startup.md).
 Ordinary START remains blocked until an authoritative effect/work reconciliation;
 existing recovery operations retain their original proof requirements.

@@ -97,9 +97,13 @@ class IssueJobFinalizer:
         store; coupling that job envelope to the process user's global ledger
         leaks PR identities between otherwise independent operational stores.
         """
-        if self._store.path == default_local_job_db_path():
+        return self.publication_ledger(repository, self._store)
+
+    @staticmethod
+    def publication_ledger(repository: str, store: LocalJobStore) -> WorkflowPrBindingRepository:
+        if store.path == default_local_job_db_path():
             return WorkflowPrBindingRepository(repository)
-        return WorkflowPrBindingRepository(repository, self._store.path.parent / "workflow-pr-bindings" / repository / "workflow_pr_bindings.json")
+        return WorkflowPrBindingRepository(repository, store.path.parent / "workflow-pr-bindings" / repository / "workflow_pr_bindings.json")
 
     def resume_all(self, repository: str) -> tuple[IssuePublicationResult, ...]:
         results = []
@@ -120,6 +124,8 @@ class IssueJobFinalizer:
 
     def finalize(self, job_id: str) -> IssuePublicationResult:
         record = self._store.get(job_id)
+        if record is not None and record.kind is LocalJobKind.ISSUE_IMPLEMENTATION and (not record.adopted_specification_id or not record.specification_pair_identity):
+            return IssuePublicationResult(job_id, "pending", diagnostic="Historical Issue job has no admitted specification and repository pair")
         if record is not None and record.workspace_path:
             from .local_job_workspace_cleanup import workspace_reclamation_lock
             from .runtime_locks import ensure_lock_directory, file_lock
@@ -155,6 +161,11 @@ class IssueJobFinalizer:
             service = managed_no_change(self._github, Path(record.workspace_path) if record.workspace_path else None)
             row = service.get(key)
             historic = ""
+            if row is not None and record.state is LocalJobState.SETTLED and record.diagnostic == "no_change":
+                for name in ("commit", "publication"):
+                    effect = self._store.get_effect_strict(record.job_id, record.execution_incarnation, name)
+                    if effect is None or effect.state != "skipped":
+                        raise ValueError("Settled no-change job lacks its skipped publication receipts")
             if not authenticated and row is None:
                 historic = self._completed_evidence(record, "product_verification")
                 if not historic and record.state is not LocalJobState.SETTLED:

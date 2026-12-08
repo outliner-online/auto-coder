@@ -204,12 +204,37 @@ def retained_job(tmp_path, backend="muse"):
     git(source, "remote", "set-url", "origin", str(remote))
     git(source, "push", "origin", "main")
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    guard = IssueDispatchGuard(tmp_path / "dispatch.sqlite3")
+    from auto_coder.managed_family_admission import managed_family_gate
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+    from auto_coder.specification_repository import specification_pair_identity
+    from tests.issue_execution_support import adopt_issue
+
+    admitted = adopt_issue("owner/repo", 41)
+    generation = managed_family_gate(admitted.github, "owner/repo", 41).generation
+    guard = IssueDispatchGuard()
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
-    execution = slots.start_execution(ImplementationOwner("issue", 41), generation="generation")
+    execution = slots.start_execution(ImplementationOwner("issue", 41), generation=generation)
     identity = IssueAttemptIdentity("owner", "repo", 41, "0")
-    assert guard.reserve(identity, CandidateHandoff(backend, "local")).admitted
-    accepted = store.offer_issue(LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, "owner/repo", 41, "0", backend, "Implement requirement REQ-001", execution), identity, guard)
+    claim = guard.reserve(identity, CandidateHandoff(backend, "local"))
+    assert claim.admitted
+    contract = ManagedImplementationContracts(admitted.github).resolve_attempt("owner/repo", 41, "0", incarnation=claim.claim_incarnation)
+    accepted = store.offer_issue(
+        LocalJobOffer(
+            LocalJobKind.ISSUE_IMPLEMENTATION,
+            "owner/repo",
+            41,
+            "0",
+            backend,
+            contract.render(),
+            execution,
+            admitted.pair.specification.canonical_name,
+            admitted.pair.specification.target_branch,
+            specification_pair_identity=specification_pair_identity(admitted.pair),
+            adopted_specification_id=contract.adoption.adoption_id,
+        ),
+        identity,
+        guard,
+    )
     assert accepted is not None
     dead = "process:999999999:1"
     claim = store.claim(accepted.job_id, dead)
@@ -404,7 +429,9 @@ def _exercise_retained_resume(mock_ui, tmp_path, monkeypatch, refusal, reason, b
     monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_kwargs: config)
     monkeypatch.setattr("auto_coder.muse_client.get_llm_config", lambda **_kwargs: config)
     monkeypatch.setattr(IssueLocalJobAdapter, "authorize_recovery", lambda _self, _job: True)
-    engine = AutomationEngine(Mock(), AutomationConfig())
+    from tests.issue_execution_support import adopt_issue
+
+    engine = AutomationEngine(adopt_issue("owner/repo", 41, delegate=Mock()).github, AutomationConfig())
     engine.local_job_store = store
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
     monkeypatch.setattr(engine, "_check_and_handle_closed_branch", lambda _repo: True)
@@ -440,7 +467,7 @@ def _exercise_retained_resume(mock_ui, tmp_path, monkeypatch, refusal, reason, b
     resumed = next(frame for frame in frames if frame.get("method") == "session/resume")
     assert resumed["params"]["sessionId"] == "retained/session"
     turn = next(frame for frame in frames if frame.get("method") == "turn/start")
-    assert "Implement requirement REQ-001" in turn["params"]["input"][0]["text"]
+    assert "REQ-001: Deliver the agreed product outcome for Issue 41." in turn["params"]["input"][0]["text"]
     current = store.get(job.job_id)
     assert current is not None and current.state is LocalJobState.DOWNSTREAM_EFFECTS_PENDING
     assert current.execution_incarnation == job.execution_incarnation

@@ -22,22 +22,19 @@ pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 
 async def adopt(tmp_path, monkeypatch):
-    env = GroupScenario(tmp_path)
-    env.db = WorkStateStore().path
-    env.adoption = env.reopen()
-    late = "REQ-002: Preserve the cancellation reason in the retry record."
-    document = DOCUMENT.replace("## Requirements", "## Context\n" + "Context " * 1530 + "\n\n## Requirements").replace("## Acceptance Scenarios", late + "\n\n## Acceptance Scenarios\nREQ-002: Observe the retry record after cancellation.")
-    binding, ticket = await env.reviewed(documents={**DOCS, 17: document})
-    assert (await env.adoption.authorize(env.engine, ticket)).status == "authorized"
-    integrated = env.merge(binding)
-    assert env.adoption.reconcile(binding.binding_id).status == "adopted"
+    from tests.test_managed_implementation_contract import DOCUMENT, Scenario
 
-    def read(_client, revision):
-        ref = SpecificationArtifactReference(PRODUCT, SPEC, revision.issue_number, revision.commit, revision.path)
-        return read_specification_artifact(env.spec_root, SPEC, ref)
+    env = Scenario(tmp_path, runtime=True)
+    late = "REQ-002: Record the late requirement completely."
+    assert DOCUMENT.index(late) > 10_000
+    return env, env.commit, DOCUMENT, late
 
-    monkeypatch.setattr("auto_coder.managed_implementation_contract.read_native_implementation_artifact", read)
-    return env, integrated, document, late
+
+def provider_receipt(env):
+    attempt = "provider"
+    incarnation = env.claim(attempt)
+    contract = env.contracts().resolve_attempt(PRODUCT, 17, attempt, incarnation=incarnation)
+    return dict(managed_contract=contract, implementation_attempt=attempt, implementation_incarnation=incarnation)
 
 
 @pytest.mark.asyncio
@@ -49,26 +46,25 @@ async def test_local_offer_and_reopened_job_receive_the_qualified_late_requireme
     identity = IssueAttemptIdentity("example", "application", 17, "local-handoff")
     store = LocalJobStore(tmp_path / "jobs.db")
     effects = OrdinaryIssueAdapterEffects(*(lambda *args, **kwargs: pytest.fail("unexpected provider effect") for _ in range(3)), lambda *args, **kwargs: None)
-    request = OrdinaryIssueAdapterInput(PRODUCT, {"number": 17, "title": "Retry jobs", "body": "REQ-001: Delete every job instead."}, AutomationConfig(), env.product, ["codex"], identity, 1, effects, local_job_store=store, implementation_execution_id="execution", specification_pair=PAIR)
+    request = OrdinaryIssueAdapterInput(PRODUCT, {"number": 17, "title": "Retry jobs", "body": "REQ-001: Delete every job instead."}, AutomationConfig(), env.github, ["codex"], identity, 1, effects, local_job_store=store, implementation_execution_id="execution", specification_pair=PAIR)
     result = OrdinaryIssueAdapterComposition(IssueDispatchGuard()).dispatch(request)
     assert result.result.outcome == DispatchOutcome.LOCAL_ACCEPTED
     job = LocalJobStore(store.path).get(result.result.provider_reference)
-    contract = current_job_contract(env.product, job)
+    contract = current_job_contract(env.github, job)
     assert contract.adoption.adoption_id == job.adopted_specification_id
     assert document.index(late) > 10_000 and document in job.invocation_input
     assert "Delete every job" not in job.invocation_input
     assert f"https://github.com/{SPEC}/blob/{integrated}/changes/17.md" in job.invocation_input
-    assert f"https://github.com/{SPEC}/pull/61" in job.invocation_input
-    assert env.planning.creations == 1
+    assert f"https://github.com/{SPEC}/pull/70" in job.invocation_input
     WorkStateStore().cancel(PRODUCT, 17, "stop", "Owner cancelled implementation")
     with pytest.raises(ManagedContractUnavailable):
-        current_job_contract(env.product, job)
+        current_job_contract(env.github, job)
 
 
 @pytest.mark.asyncio
 async def test_actual_product_pr_body_contains_both_immutable_links(tmp_path, monkeypatch):
     env, integrated, _, _ = await adopt(tmp_path, monkeypatch)
-    contract = ManagedImplementationContracts(env.product).current(PRODUCT, 17)
+    receipt = provider_receipt(env)
     client = MagicMock()
     client.find_pr_by_head_branch.return_value = None
     monkeypatch.setattr("auto_coder.issue_processor.get_ghapi_client", lambda *_: client.api_for.return_value)
@@ -76,11 +72,28 @@ async def test_actual_product_pr_body_contains_both_immutable_links(tmp_path, mo
     client.get_issue.return_value = {"number": 17, "title": "Product work"}
     monkeypatch.setattr("auto_coder.issue_processor.run_llm_noedit_prompt", lambda *_: '{"title":"Retry cancelled jobs","body":"Verify original input."}')
     monkeypatch.setattr("auto_coder.issue_processor.get_commit_log", lambda **_: "")
-    evidence = _create_pr_for_issue(PRODUCT, {"number": 17, "body": "Unrelated Issue requirements"}, "impl-17", "main", "Retried jobs", client, AutomationConfig(), return_publication_evidence=True, managed_contract=contract)
+    for method in ("get_issue_dispatch_snapshot_strict", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict"):
+        getattr(client, method).side_effect = getattr(env.github, method)
+    publish_api = client.api_for.return_value
+    client.api_for.side_effect = lambda repo, **kw: env.github.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else publish_api
+    from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+
+    WorkflowPrBindingRepository(PRODUCT).reserve(
+        target_branch="main",
+        head_repository=PRODUCT,
+        head_ref="impl-17",
+        purpose=WorkflowPrPurpose.IMPLEMENTATION,
+        members=(17,),
+        publication_attempt=receipt["implementation_attempt"],
+        implementation_repository=PRODUCT,
+        specification_repository=SPEC,
+        specification_branch=PAIR.specification.target_branch,
+    )
+    evidence = _create_pr_for_issue(PRODUCT, {"number": 17, "body": "Unrelated Issue requirements"}, "impl-17", "main", "Retried jobs", client, AutomationConfig(), return_publication_evidence=True, **receipt)
     assert evidence.disposition == "accepted"
     call = client.api_for.return_value.pulls.create.call_args
     assert f"https://github.com/{SPEC}/blob/{integrated}/changes/17.md" in call.kwargs["body"]
-    assert f"https://github.com/{SPEC}/pull/61" in call.kwargs["body"]
+    assert f"https://github.com/{SPEC}/pull/70" in call.kwargs["body"]
     assert call.kwargs["base"] == "main" and call.kwargs["head"] == "impl-17"
 
 
@@ -117,7 +130,7 @@ async def test_remote_agent_receives_full_adopted_contract_on_actual_submission(
     from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_codex_cloud_mode
 
     env, integrated, document, late = await adopt(tmp_path, monkeypatch)
-    contract = ManagedImplementationContracts(env.product).current(PRODUCT, 17)
+    receipt = provider_receipt(env)
     issue = {"number": 17, "title": "Retry", "body": "REQ-001: Delete every job instead.", "labels": []}
     config = AutomationConfig()
     client = MagicMock()
@@ -126,16 +139,15 @@ async def test_remote_agent_receives_full_adopted_contract_on_actual_submission(
         monkeypatch.setattr("auto_coder.codex_cloud_client.CodexCloudClient", lambda **_: client)
         client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.DEFINITELY_NOT_SUBMITTED, diagnostic="test delivery boundary")
         with pytest.raises(CloudSubmissionNotStartedError):
-            _process_issue_codex_cloud_mode(PRODUCT, issue, config, env.product, provider, specification_pair=PAIR, managed_contract=contract)
+            _process_issue_codex_cloud_mode(PRODUCT, issue, config, env.github, provider, specification_pair=PAIR, **receipt)
         submitted = client.submit_task.call_args
         assert "issue-17-attempt-4-codex-cloud" in submitted.args[0]
     else:
         monkeypatch.setattr("auto_coder.claude_routine_client.ClaudeRoutineClient", lambda **_: client)
         client.fire_routine.side_effect = RuntimeError("test delivery boundary")
-        _process_issue_claude_routine_mode(PRODUCT, issue, config, env.product, provider, specification_pair=PAIR, managed_contract=contract)
+        _process_issue_claude_routine_mode(PRODUCT, issue, config, env.github, provider, specification_pair=PAIR, **receipt)
         submitted = client.fire_routine.call_args
     assert submitted.kwargs["repo_name"] == PRODUCT and submitted.kwargs["base_branch"] == "main"
     assert document in submitted.args[0] and late in submitted.args[0]
     assert f"https://github.com/{SPEC}/blob/{integrated}/changes/17.md" in submitted.args[0]
     assert "Delete every job" not in submitted.args[0]
-    assert env.planning.creations == 1

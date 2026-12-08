@@ -74,13 +74,6 @@ def canonical_repair(flow_env, refusal_recovery, raw_review_reader, monkeypatch)
         def entry():
             flow.client.get_pr_reviews_strict.side_effect = review_reader.get_pr_reviews_strict
             flow.client.get_pull_request_repair_metadata_strict.return_value = PullRequestRepairMetadata("feature-branch", flow.live_head or flow.head, "main")
-            metadata_reader = flow.client.get_pull_request_metadata_strict.side_effect
-
-            def full_metadata(*args, **kwargs):
-                metadata = metadata_reader(*args, **kwargs)
-                return {**metadata, "head": {**metadata["head"], "repo": {"full_name": REPO}}, "base": {**metadata["base"], "repo": {"full_name": REPO}}}
-
-            flow.client.get_pull_request_metadata_strict.side_effect = full_metadata
             if native_change is not None:
                 flow.client.get_pr_review_threads_strict.side_effect = lambda *_: native_change(list(flow.threads()))
             retry = lambda *_: retry_pending_stale_review_thread_rollbacks(scenario.client(), REPOSITORY, PR_NUMBER) if stale or settled else []

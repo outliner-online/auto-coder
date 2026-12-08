@@ -290,8 +290,8 @@ def test_engine_admission_branch_reaches_incremental_http_and_reads_are_inert(cl
     eng._process_single_candidate_unified(REPO, Candidate(type="issue", data={"number": 501, "title": "T", "body": "B", "labels": []}, priority=0), config)
     run = _run()
     body = client.get(f"/api/logs?after_sequence=0&process_run_id={run}&item_type=issue&item_number=501").json()
-    gate = next(e for e in body["events"] if e["stage_id"] == "issue.author-admission")
-    assert (gate["outcome"], gate["item_number"], gate["origin"]) == ("skipped", 501, "issue.author-admission")
+    gate = next(e for e in body["events"] if e["stage_id"] == "issue.specification-intake")
+    assert (gate["outcome"], gate["item_number"], gate["origin"]) == ("blocked", 501, "issue.specification-intake")
     assert gate["execution_id"] and body["events"][-1]["kind"] == "execution-finished"
     # Existing surfaces keep their semantics, and reads cause no operational effect.
     engine.github.reset_mock()

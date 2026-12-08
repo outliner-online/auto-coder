@@ -53,7 +53,10 @@ from auto_coder.two_tier_pr_gate import TwoTierPrGate
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.utils import bind_command_execution_cwd, reset_command_execution_cwd
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.fixtures.review_specification import ReviewSpecifications
 from tests.pr_automation_fakes import install_pr_history
+
+_audit_specifications: Optional[ReviewSpecifications] = None
 
 REPO_NAME = "owner/repo"
 PR_NUMBER = 4242
@@ -152,6 +155,8 @@ class AuditGitHubClient(MagicMock):
 def _build_github_client(head_sha: str, issue_body: str = VALID_ISSUE_BODY, *, repo: Optional[Path] = None, base_sha: Optional[str] = None) -> MagicMock:
     from auto_coder.github_controller_auth import ControllerIdentity
 
+    assert _audit_specifications is not None, "The managed audit fixture requires the audit_store fixture"
+    _audit_specifications.adopt(REPO_NAME, PR_NUMBER, ISSUE_NUMBER, issue_body)
     client = AuditGitHubClient()
     client.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=701)
     client.get_authenticated_user_login.return_value = "controller"
@@ -159,7 +164,7 @@ def _build_github_client(head_sha: str, issue_body: str = VALID_ISSUE_BODY, *, r
     client.get_pr_review_threads_strict.return_value = []
     client.get_pr_diff.return_value = PR_DIFF
     client.get_pr_changed_file_count.return_value = 1
-    client.get_issue.return_value = {"number": ISSUE_NUMBER, "title": "Add greet()", "body": issue_body, "state": "open"}
+    client.get_issue.return_value = {"number": ISSUE_NUMBER, "title": "Add greet()", "body": VALID_ISSUE_BODY.split("## Requirements")[0], "state": "open"}
     client.get_parent_issue_details.return_value = None
     client.get_pr_comments.return_value = []
     client.get_pr_reviews_strict.return_value = []
@@ -262,6 +267,7 @@ def _build_backend_manager(monkeypatch: pytest.MonkeyPatch, clients: Dict[str, M
 
 @pytest.fixture
 def audit_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(__name__ + "._audit_specifications", ReviewSpecifications(monkeypatch, tmp_path))
     """A fresh, isolated durable audit store for one test."""
     store = ReviewAuditStore(audit_root=tmp_path / "review_audit")
     monkeypatch.setattr(review_recorder, "_global_audit_store", store)
@@ -700,16 +706,10 @@ class TestReq011ReuseBypassLocalOnly:
         _wire_backend(monkeypatch, manager)
         monkeypatch.setattr("auto_coder.pr_processor.isolated_pr_head_worktree", lambda *a, **k: _static_worktree(repo))
 
-        _handle_pr_merge(client, REPO_NAME, pr_data, config, {})
-
-        records = _get_only_evaluation(audit_store, REPO_NAME)
-        assert len(records) == 1
-        record = records[0]
-        assert record.execution_mode == ExecutionMode.LOCAL_ONLY
-        assert record.native_verdict == "BLOCKED"
-        assert record.native_report is not None
-        assert record.native_report["diagnostic_category"] == "invalid_requirement_contract"
-        assert record.interactions == []
+        actions = _handle_pr_merge(client, REPO_NAME, pr_data, config, {})
+        assert any("eligibility" in action and "REQ-001" in action for action in actions), actions
+        assert audit_store.get_recent_history(REPO_NAME, limit=10).records == []
+        manager.get_current_backend_identity.assert_not_called()
 
     def test_disabled_validation_is_bypassed_with_no_verdict(self, tmp_path, monkeypatch, audit_store):
         repo, head_sha = _build_pr_repo(tmp_path)
@@ -1362,6 +1362,7 @@ class TestStaleHeadPublicationAndRestart:
                 backend_name="reviewer",
                 backend_type="codex-cloud",
                 model_name="reviewer-model",
+                adopted_specification_id=_audit_specifications.resolve(client, REPO_NAME, pr_data).managed_contract.adoption.adoption_id,
                 session_id="stale-session",
                 last_head_sha=head_sha,
                 recovered_file_evidence=[
@@ -1374,14 +1375,12 @@ class TestStaleHeadPublicationAndRestart:
         _apply_standard_merge_gates(monkeypatch, mergeable=True, merge_result=True)
         _wire_backend(monkeypatch, manager)
         monkeypatch.setattr("auto_coder.pr_processor.isolated_pr_head_worktree", lambda *a, **k: _static_worktree(repo))
-        # Change the external Issue snapshot only when the processor reaches
-        # its post-review HEAD observation. The validator's earlier recovery
-        # check sees the original contract; acceptance sees the actual changed
-        # Requirement through the real current-context builder.
-        original_issue = dict(client.get_issue.return_value)
 
+        # A newly adopted specification at the acceptance boundary invalidates
+        # a decision from the previous manifest even when the product head is fixed.
         def _advance_requirement_at_acceptance(*_args, **_kwargs):
-            client.get_issue.return_value = {**original_issue, "body": VALID_ISSUE_BODY + "REQ-002: greet() must reject a missing name.\n"}
+            assert _audit_specifications is not None
+            _audit_specifications.adopt(REPO_NAME, PR_NUMBER, ISSUE_NUMBER, VALID_ISSUE_BODY + "REQ-002: greet() must reject a missing name.\n")
             return head_sha
 
         client.get_pull_request_head_sha_strict.side_effect = _advance_requirement_at_acceptance

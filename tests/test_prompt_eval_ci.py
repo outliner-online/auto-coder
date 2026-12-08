@@ -186,7 +186,7 @@ def test_incremental_rereview_semantic_cases_use_production_prompt_and_record_ex
     assert "Previous reviewed head: accepted-head" in rendered
     assert "Current head: current-head" in rendered
     assert "TOG-original-oracle" in rendered
-    assert "Stable Issue Requirement Manifest:\nManifest mode: explicit\n- REQ-001:" in rendered
+    assert "Stable requirement manifest for the admitted work:\nManifest mode: explicit\n- REQ-001:" in rendered
     assert "Do not rely on access to a previous provider conversation" in " ".join(rendered.split())
     for case in cases:
         case_prompt = module.render({"vars": case["vars"]})

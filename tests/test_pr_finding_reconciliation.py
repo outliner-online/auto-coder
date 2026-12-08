@@ -2238,7 +2238,9 @@ def test_first_ordinary_review_retains_input_binding_without_supplying_canonical
     from auto_coder.ordinary_closure_evidence import deserialize_ordinary_result, serialize_ordinary_result
     from auto_coder.pr_review_cycle import PrReviewCycleRepository
     from auto_coder.reviewer_session_registry import ReviewerSessionRegistry
+    from tests.fixtures.review_specification import ReviewSpecifications
 
+    ReviewSpecifications(monkeypatch, tmp_path).adopt(REPO, PR_NUMBER, 5729, "## Requirements\nREQ-004: Preserve bindings to mapped physical relations.")
     finding = _incident_finding(_incident_observations()["observations"][0])
 
     class InputClient:

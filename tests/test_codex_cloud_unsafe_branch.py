@@ -9,6 +9,7 @@ from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cloud_run import CloudRun, CloudRunRepository
 from auto_coder.pr_processor import _handle_pr_merge, _process_pr_for_fixes, _process_pr_for_merge, process_pull_request
 from auto_coder.util.gh_cache import GitHubClient
+from tests.issue_execution_support import admitted_cloud_publication
 from tests.pr_automation_fakes import install_pr_history
 
 
@@ -22,7 +23,7 @@ def config() -> AutomationConfig:
 @pytest.fixture
 def github_client() -> MagicMock:
     client = MagicMock()
-    install_pr_history(client, "abc123")
+    install_pr_history(client, "a" * 40)
     client.get_issue.return_value = {"state": "open"}
     return client
 
@@ -33,11 +34,17 @@ def codex_pr(*, branch: str = "work", changed_files: int = 3) -> dict:
         "title": "Fix issue #161",
         "body": "Closes #161\n\nhttps://chatgpt.com/codex/tasks/task_e_reissue161",
         "user": {"login": "chatgpt-codex-connector[bot]"},
-        "head": {"ref": branch, "sha": "abc123", "repo": {"full_name": "owner/repo"}},
-        "base": {"ref": "main", "sha": "base123"},
+        "head": {"ref": branch, "sha": "a" * 40, "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main", "sha": "b" * 40, "repo": {"id": 1, "full_name": "owner/repo"}},
         "changed_files": changed_files,
         "state": "open",
     }
+
+
+def admit_work_pr(monkeypatch, client, data):
+    run = CloudRun("owner/repo", 161, 0, "codex-cloud", task_id="task_e_reissue161", backend_name="codex-cloud", submission_outcome="accepted", launch_identity="launch-reissue161", publication_head_repository="owner/repo", publication_head_ref=data["head"]["ref"])
+    client.get_pull_request_metadata_strict.return_value = data
+    admitted_cloud_publication(monkeypatch, client, data, run, attempt="active-implementation")
 
 
 @pytest.mark.parametrize("changed_files", [0, 22])
@@ -45,8 +52,10 @@ def test_work_pr_is_closed_and_existing_task_reissues_without_local_processing(
     config: AutomationConfig,
     github_client: MagicMock,
     changed_files: int,
+    monkeypatch,
 ) -> None:
     pr_data = codex_pr(changed_files=changed_files)
+    admit_work_pr(monkeypatch, github_client, pr_data)
 
     with (
         patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=True) as followup,
@@ -71,9 +80,11 @@ def test_work_pr_is_closed_and_existing_task_reissues_without_local_processing(
 
 
 def test_failed_reissue_delivery_advances_issue_retry_policy_without_label_release(
+    monkeypatch,
     config: AutomationConfig,
     github_client: MagicMock,
 ) -> None:
+    admit_work_pr(monkeypatch, github_client, codex_pr())
     with (
         patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=False),
         patch("auto_coder.pr_processor.increment_attempt", return_value=4) as increment,
@@ -111,9 +122,11 @@ def test_automation_engine_rejects_work_pr_before_label_and_in_progress_ci_gates
     config: AutomationConfig,
     github_client: MagicMock,
     changed_files: int,
+    monkeypatch,
 ) -> None:
     """Candidate collection and worker dispatch must not consume the PR as generically empty."""
     pr_data = codex_pr(changed_files=changed_files)
+    admit_work_pr(monkeypatch, github_client, pr_data)
     pr_data.update({"created_at": "2026-01-01T00:00:00Z", "labels": [], "mergeable": True})
     github_client.get_open_prs_json.return_value = [pr_data]
     github_client.get_open_issues_json.return_value = []
@@ -167,24 +180,18 @@ def test_lower_merge_boundary_rejects_unsafe_work_before_all_processing_side_eff
         forbidden.assert_not_called()
 
 
-def test_reduced_metadata_is_strictly_refreshed_before_processing(
-    config: AutomationConfig,
-) -> None:
+def test_reduced_metadata_is_strictly_refreshed_before_processing(config, github_client, monkeypatch) -> None:
     """A production-origin reduced PR object cannot hide Codex origin or head."""
 
     class ReducedMetadataClient:
-        def __init__(self) -> None:
-            self.close_pr = MagicMock()
-            self.get_issue = MagicMock(return_value={"state": "open"})
-            self.strict_calls = 0
+        def get_pull_request_metadata_strict(self, repo, number):
+            return github_client.get_pull_request_metadata_strict(repo, number)
 
-        def get_pull_request_metadata_strict(self, repo_name: str, pr_number: int) -> dict:
-            assert (repo_name, pr_number) == ("owner/repo", 162)
-            self.strict_calls += 1
-            return codex_pr()
+        def __getattr__(self, name):
+            return getattr(github_client, name)
 
     client = ReducedMetadataClient()
-    install_pr_history(client, "abc123")
+    admit_work_pr(monkeypatch, github_client, codex_pr())
     reduced_pr = {"number": 162, "title": "issue-like cached representation"}
 
     with (
@@ -194,7 +201,7 @@ def test_reduced_metadata_is_strictly_refreshed_before_processing(
     ):
         result = process_pull_request(client, config, "owner/repo", reduced_pr)
 
-    assert client.strict_calls == 1
+    github_client.get_pull_request_metadata_strict.assert_called_with("owner/repo", 162)
     client.close_pr.assert_called_once()
     followup.assert_called_once()
     empty_check.assert_not_called()
@@ -210,7 +217,7 @@ def test_reduced_metadata_lookup_failure_fails_closed(
             raise RuntimeError("metadata unavailable")
 
     client = FailingMetadataClient()
-    install_pr_history(client, "abc123")
+    install_pr_history(client, "a" * 40)
     with (
         patch("auto_coder.pr_processor._close_empty_pr") as empty_check,
         patch("auto_coder.pr_processor.run_adversarial_validation") as adversarial,
@@ -227,7 +234,7 @@ def test_cached_task_branch_is_rejected_when_live_head_is_work(
     config: AutomationConfig,
 ) -> None:
     client = GitHubClient(token="test")
-    install_pr_history(client, "abc123")
+    install_pr_history(client, "a" * 40)
     cached = codex_pr(branch="issue-161-stale")
     client.get_pull_request_metadata_strict = MagicMock(return_value=codex_pr(branch="work"))
     client.close_pr = MagicMock()
@@ -254,7 +261,7 @@ def test_connector_authored_work_pr_without_task_url_stops_at_lower_boundary(
 ) -> None:
     """Authoritative connector identity alone establishes Codex Cloud origin."""
     client = GitHubClient(token="test")
-    install_pr_history(client, "abc123")
+    install_pr_history(client, "a" * 40)
     authoritative = codex_pr()
     authoritative["body"] = "Closes #161"
     client.get_pull_request_metadata_strict = MagicMock(return_value=authoritative)
@@ -288,7 +295,7 @@ def test_candidate_collection_preserves_live_task_branch_when_cache_says_work(
     config: AutomationConfig,
 ) -> None:
     client = GitHubClient(token="test")
-    install_pr_history(client, "abc123")
+    install_pr_history(client, "a" * 40)
     cached = codex_pr(branch="work")
     cached.update({"created_at": "2026-01-01T00:00:00Z", "labels": [], "mergeable": True})
     live = {**cached, "head": {**cached["head"], "ref": "issue-161-fixed"}}
@@ -316,7 +323,7 @@ def test_production_wrappers_reject_before_label_or_progress(
     wrapper: str,
 ) -> None:
     client = GitHubClient(token="test")
-    install_pr_history(client, "abc123")
+    install_pr_history(client, "a" * 40)
     client.get_pull_request_metadata_strict = MagicMock(return_value=codex_pr())
     client.close_pr = MagicMock()
     client.get_issue = MagicMock(return_value={"state": "open"})

@@ -335,7 +335,7 @@ def test_changed_review_inputs_never_reuse_a_retained_result(flow_env: Env, monk
     elif change == "base":
         flow.env.base = flow.current_base = "c" * 40
     elif change == "requirements":
-        flow.requirement_text = "Preserve state and reject a missing key."
+        flow.specifications.adopt(REPO, flow.pr, 2401, "## Requirements\nREQ-001: Preserve state and reject a missing key.\n")
     elif change == "policy":
         policy.backends["reviewer"].model = "review-v2"
     else:
@@ -447,7 +447,7 @@ def test_corrupt_retained_store_blocks_new_review_and_effects_until_repaired(flo
 
 
 def test_unavailable_current_review_context_cannot_replace_retained_evidence(flow_env: Env, monkeypatch: pytest.MonkeyPatch, clock: list[float]) -> None:
-    from unittest.mock import PropertyMock
+    from auto_coder.issue_context import IssueOracleResolution
 
     flow, endpoint = _flow(flow_env, monkeypatch, 9408)
     deadline = clock[0] + 120
@@ -456,9 +456,8 @@ def test_unavailable_current_review_context_cannot_replace_retained_evidence(flo
     flow.model_responses = []
     endpoint.error = None
     clock[0] = deadline + 1
-    # The shared context producer cannot observe its current requirement text.
-    # This is unavailable evidence, not a positively observed changed contract.
-    with patch.object(Flow, "requirement_text", new_callable=PropertyMock, side_effect=ConnectionError("current requirement evidence unavailable")):
+    unavailable_contract = IssueOracleResolution(error="Current adopted specification evidence unavailable", managed_unavailable=True)
+    with patch.dict(flow.specifications.revisions, {(REPO, flow.pr): unavailable_contract}):
         unavailable = flow.run()
     assert flow.model_calls == 1, unavailable
     _assert_no_effects(flow)

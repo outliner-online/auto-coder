@@ -582,7 +582,13 @@ def test_production_entry_carries_verified_pair_into_downstream_dispatch(tmp_pat
 
     monkeypatch.setattr("auto_coder.issue_processor._process_issue_codex_cloud_mode", controlled_provider)
 
-    result = _dispatch_issue_candidates(
+    from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+    from tests.issue_execution_support import adopt_issue, invoke_adopted
+
+    verified = ResolvedSpecificationPair(ResolvedRepositoryIdentity("owner/app", 1, "main"), ResolvedRepositoryIdentity("owner/specs", 2, "trunk"), "owner/specs")
+    adopt_issue("owner/app", 27, pair=verified)
+    result = invoke_adopted(
+        _dispatch_issue_candidates,
         "owner/app",
         {"number": 27, "body": "## Requirements\nREQ-001: Do the work.\n"},
         AutomationConfig(repo_name="owner/app"),
@@ -590,7 +596,7 @@ def test_production_entry_carries_verified_pair_into_downstream_dispatch(tmp_pat
         ["codex-cloud"],
     )
 
-    assert result.result.outcome.value == "indeterminate"
+    assert result.result.outcome.value == "indeterminate", result.result.diagnostic
     assert len(observed) == 1
     assert observed[0].specification.canonical_name == "owner/specs"
     assert observed[0].specification.target_branch == "trunk"

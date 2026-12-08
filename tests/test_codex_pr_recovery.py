@@ -91,9 +91,13 @@ class Wham:
 
 def setup(tmp_path: Path, outcome: FollowUpDeliveryOutcome = FollowUpDeliveryOutcome.DELIVERED):
     run = CloudRun("owner/repo", 1864, 3, "codex-cloud", TASK, "codex-prod", "env-prod", "main")
+    from tests.issue_execution_support import admitted_cloud_run
+
+    github, run = admitted_cloud_run(run)
     runs = CloudRunRepository("owner/repo", tmp_path / "runs.json")
     runs.save(run)
     observations = Observations(run)
+    observations.github = github
     wham = Wham(outcome)
     store = CodexPRRecoveryStore(tmp_path / "recovery.sqlite3")
     clock = Clock()
@@ -258,6 +262,11 @@ def test_production_recovery_registers_before_direct_wham_send(tmp_path, monkeyp
     slots = ImplementationSlotRepository(repository, 1)
     assert slots.reserve(owner)
     run = CloudRun(repository, 1864, 3, "codex-cloud", TASK, "codex-prod", "env-prod", "main", launch_identity="attempt-3")
+    from auto_coder.util.gh_cache import GitHubClient
+    from tests.issue_execution_support import admitted_cloud_run
+
+    github, run = admitted_cloud_run(run)
+    monkeypatch.setattr(GitHubClient, "get_instance", lambda: github)
     runs = CloudRunRepository(repository)
     runs.save(run)
     observations = Observations(run)

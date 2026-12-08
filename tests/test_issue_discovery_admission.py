@@ -32,6 +32,11 @@ def _issue(number: int, *, labels: list[str] | None = None) -> dict:
         "body": "## Objective\nImplement the requested behavior.\n\n## Requirements\n- REQ-001: Implement the requested behavior.",
         "labels": labels or [],
         "created_at": "2024-02-01T00:00:00Z",
+        "id": number * 100,
+        "url": f"https://api.github.com/repos/owner/repo/issues/{number}",
+        "updated_at": "2024-02-01T00:00:00Z",
+        "state": "open",
+        "user": {"id": 7001, "login": "owner"},
         "has_open_sub_issues": False,
         "parent_issue_number": None,
         "linked_pr_numbers": [],
@@ -56,6 +61,7 @@ def collection_dependencies():
 
 
 def _collect(github: MagicMock, prs: list[dict], issues: list[dict]):
+    github.get_issue_timeline_strict.return_value = []
     github.get_open_prs_json.return_value = prs
     install_mock_pr_history(github, "a" * 40)
     github.get_open_issues_json.return_value = issues
@@ -64,7 +70,7 @@ def _collect(github: MagicMock, prs: list[dict], issues: list[dict]):
     return engine, engine._get_candidates("owner/repo")
 
 
-def test_many_waiting_prs_do_not_starve_ordinary_issue_with_free_slot(tmp_path, collection_dependencies):
+def test_many_waiting_prs_do_not_starve_intake_but_free_slot_never_admits_historical_body(tmp_path, collection_dependencies):
     """A REST-discovered ordinary Issue reaches admission despite many PRs."""
     github = MagicMock()
     engine, candidates = _collect(github, [_pr(number) for number in range(1, 5)], [_issue(1742)])
@@ -84,8 +90,8 @@ def test_many_waiting_prs_do_not_starve_ordinary_issue_with_free_slot(tmp_path, 
 
     result = engine._process_single_candidate_unified("owner/repo", issue_candidate, engine.config)
 
-    assert result.success is True
-    engine._process_single_candidate_reserved.assert_called_once()
+    assert not result.success and "submit-work" in result.target_reason
+    engine._process_single_candidate_reserved.assert_not_called()
 
 
 def test_high_priority_prs_preserve_order_without_disabling_issue_discovery(collection_dependencies):
@@ -101,7 +107,7 @@ def test_high_priority_prs_preserve_order_without_disabling_issue_discovery(coll
     github.get_open_issues_json.assert_called_once_with("owner/repo")
 
 
-def test_full_slots_defer_rest_discovered_ordinary_issue(tmp_path, collection_dependencies):
+def test_full_slots_still_report_requested_specification_intake_for_old_issue(tmp_path, collection_dependencies):
     github = MagicMock()
     engine, candidates = _collect(github, [_pr(1), _pr(2), _pr(3), _pr(4)], [_issue(1742)])
     issue_candidate = next(candidate for candidate in candidates if candidate.type == "issue")
@@ -119,5 +125,5 @@ def test_full_slots_defer_rest_discovered_ordinary_issue(tmp_path, collection_de
     result = engine._process_single_candidate_unified("owner/repo", issue_candidate, engine.config)
 
     assert result.success is False
-    assert result.actions == ["Deferred - logical implementation limit is occupied (issue:1742)"]
+    assert "submit-work" in result.target_reason
     engine._process_single_candidate_reserved.assert_not_called()

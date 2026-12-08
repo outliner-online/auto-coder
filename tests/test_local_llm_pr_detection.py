@@ -14,6 +14,7 @@ from auto_coder.issue_processor import _create_pr_for_issue
 from auto_coder.pr_processor import PRActionList, _handle_pr_merge, _is_local_llm_pr, is_local_llm_pr
 from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsStatusResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.issue_execution_support import invoke_adopted
 from tests.pr_automation_fakes import install_mock_pr_history
 from tests.test_pr_lifecycle_contract import _simulated_pr_review_worktree
 
@@ -158,7 +159,8 @@ class TestCreatePrForIssueMarker:
             patch("auto_coder.issue_processor.get_ghapi_client", return_value=mock_api),
             patch("auto_coder.issue_processor.validate_issue_references"),
         ):
-            res = _create_pr_for_issue(
+            res = invoke_adopted(
+                _create_pr_for_issue,
                 repo_name="owner/repo",
                 issue_data={"number": 10, "title": "Test Issue", "body": "Issue details"},
                 work_branch="issue-10",

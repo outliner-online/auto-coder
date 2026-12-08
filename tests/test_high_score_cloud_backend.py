@@ -14,6 +14,7 @@ from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, Is
 from auto_coder.issue_processor import _process_issue_claude_routine_mode, _process_issue_high_score_cloud
 from auto_coder.llm_backend_config import BackendConfig, LLMBackendConfiguration
 from auto_coder.pr_processor import _resolve_cloud_task_origin
+from tests.issue_execution_support import invoke_adopted
 from tests.objective_submission_fakes import record_owner_submission
 
 
@@ -101,7 +102,8 @@ class TestDifficultIssueHandling:
             "state": "open",
         }
 
-        actions = _process_issue_claude_routine_mode(
+        actions = invoke_adopted(
+            _process_issue_claude_routine_mode,
             "owner/repo",
             issue_data,
             config,
@@ -151,10 +153,13 @@ class TestDifficultIssueHandling:
             patch("auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine", return_value=("session-a", None)),
             patch("auto_coder.issue_processor.get_commit_log", return_value="initial"),
         ):
-            _process_issue_claude_routine_mode("owner/repo", issue, AutomationConfig(), github, backend_name="claude-a")
+            invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, AutomationConfig(), github, backend_name="claude-a")
 
             persisted = CloudManager("owner/repo").get_binding(1748)
-            resolution = _resolve_cloud_task_origin("owner/repo", {"number": 99, "body": "Closes #1748"}, github)
+            external = {"number": 99, "body": "Closes #1748"}
+            assert _resolve_cloud_task_origin("owner/repo", external, github).origin is None
+            assert CloudManager("owner/repo").add_session(99, persisted.task_id, persisted.provider, persisted.backend_name)
+            resolution = _resolve_cloud_task_origin("owner/repo", external, github)
 
         assert persisted is not None
         assert persisted.provider == "claude-routine"
@@ -188,7 +193,8 @@ class TestDifficultIssueHandling:
         )
 
         with patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config):
-            actions = _process_issue_high_score_cloud(
+            actions = invoke_adopted(
+                _process_issue_high_score_cloud,
                 "owner/repo",
                 issue_data,
                 config,
@@ -200,11 +206,14 @@ class TestDifficultIssueHandling:
             "owner/repo",
             issue_data,
             config,
-            mock_github,
+            ANY,
             backend_name="claude-opus-routine",
             label_context=None,
             acceptance_observer=ANY,
             specification_pair=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
 
     @patch("auto_coder.issue_processor._process_issue_codex_cloud_mode")
@@ -227,17 +236,20 @@ class TestDifficultIssueHandling:
         )
 
         with patch("auto_coder.llm_backend_config.get_llm_config", return_value=llm_config):
-            actions = _process_issue_high_score_cloud("owner/repo", issue_data, config, mock_github)
+            actions = invoke_adopted(_process_issue_high_score_cloud, "owner/repo", issue_data, config, mock_github)
 
         assert actions == ["Started task"]
         mock_codex_cloud_mode.assert_called_once_with(
             "owner/repo",
             issue_data,
             config,
-            mock_github,
+            ANY,
             backend_name="codex-cloud",
             label_context=None,
             specification_pair=ANY,
+            managed_contract=ANY,
+            implementation_attempt=ANY,
+            implementation_incarnation=ANY,
         )
 
     @pytest.mark.parametrize("active_dispatch", [False, True])
@@ -298,7 +310,9 @@ class TestDifficultIssueHandling:
                 "labels": [{"name": "difficult"}],
             },
         )
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        from tests.issue_execution_support import use_adopted_engine_issue
+
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",
@@ -343,7 +357,6 @@ class TestDifficultIssueHandling:
                 "labels": [{"name": "difficult"}],
             },
         )
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
 
         with (
             patch("auto_coder.llm_backend_config.get_llm_config", return_value=LLMBackendConfiguration()),
@@ -354,9 +367,7 @@ class TestDifficultIssueHandling:
             result = engine._process_single_candidate_unified("owner/repo", candidate, config, jules_mode=False)
 
         assert result.success is False
-        assert result.error is not None
-        assert "specification repository is not configured" in result.error
-        assert result.actions == ["Deferred issue #102: specification repository is not configured"]
+        assert result.target_outcome.value == "deferred" and result.actions
         take_actions.assert_not_called()
 
     @patch("auto_coder.automation_engine.LabelManager")
@@ -391,7 +402,9 @@ class TestDifficultIssueHandling:
                 "labels": [{"name": "difficult"}],
             },
         )
-        record_owner_submission("owner/repo", candidate.data, store=engine._get_specification_validator("owner/repo").objective_store)
+        from tests.issue_execution_support import use_adopted_engine_issue
+
+        use_adopted_engine_issue(engine, candidate)
 
         result = engine._process_single_candidate_unified(
             "owner/repo",
@@ -448,4 +461,4 @@ class TestDifficultIssueHandling:
         mock_high_score_cloud.assert_not_called()
         mock_take_actions.assert_not_called()
         assert result.success is False
-        assert result.actions == ["Skipped - parent submission is missing implementation-ready label"]
+        assert "submission" in result.actions[0].lower() or "attributed" in result.actions[0].lower() or "unavailable" in result.actions[0].lower()

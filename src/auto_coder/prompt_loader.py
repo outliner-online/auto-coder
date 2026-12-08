@@ -17,8 +17,22 @@ DEFAULT_PROMPTS_PATH = Path(__file__).resolve().parent / "prompts.yaml"
 
 _PROMPTS_CACHE: Dict[Path, Dict[str, Any]] = {}
 
+# Immutable work evidence has a dedicated template. A label may select a
+# presentation for contextual intake, but cannot replace an artifact consumer.
+_ARTIFACT_PROMPTS = frozenset(
+    {
+        "issue.adopted_implementation",
+        "issue.adopted_contract",
+        "pr.adopted_review_context",
+        "pr.adopted_repair_context",
+        "specification_candidate.assess",
+        "specification_product_verification.no_change",
+    }
+)
+
 _ISSUE_POLICY_PROMPTS = frozenset(
     {
+        "issue.adopted_implementation",
         "issue.action",
         "issue.local_implementation",
         "issue.breaking_change",
@@ -412,7 +426,7 @@ def render_prompt(
         it will fall back to the default key.
     """
     # If labels and mappings are provided, attempt label-based prompt selection
-    if labels and label_prompt_mappings and label_priorities:
+    if key not in _ARTIFACT_PROMPTS and labels and label_prompt_mappings and label_priorities:
         label_specific_key = _get_prompt_for_labels(labels, label_prompt_mappings, label_priorities)
 
         # Only use label-specific prompt if we found a valid mapping

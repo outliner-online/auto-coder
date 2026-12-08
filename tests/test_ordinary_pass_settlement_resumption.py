@@ -98,7 +98,7 @@ def test_resolved_ordinary_pass_keeps_authority_guards(flow_env: Env, monkeypatc
     elif change == "base":
         flow.current_base = "e" * 40
     elif change == "contract":
-        flow.requirement_text = "Preserve both values after every transition."
+        flow.change_requirement("Preserve both values after every transition.")
     elif change == "discussion":
         flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 100, author_login="reviewer[bot]", body="The same transition still loses the second value.", in_reply_to_id=flow.root_id))
     elif change == "newer-attempt":

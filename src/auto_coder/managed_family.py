@@ -480,6 +480,7 @@ class ManagedFamilyAuthority:
         groups: Sequence[Sequence[int]] | None = None,
         expected_plan_id: str | None = None,
         capture_submission: bool = False,
+        submission_graph: tuple[_Issue, ...] | None = None,
     ) -> FamilyPlan:
         """Accept one operator or authenticated intake request; a rescan never replaces the intended set."""
         _number(root)
@@ -501,6 +502,8 @@ class ManagedFamilyAuthority:
             self._pair(repository, pair)
             repo = pair.implementation.canonical_name
             issues = self._stable_issues(repo, root)
+            if submission_graph is not None and issues != submission_graph:
+                raise FamilyDeferred("The submitted native graph changed before admission")
             already_intended = {previous_plan.root.issue, *previous_plan.member_numbers} if previous_plan else set()
             for raw in issues:
                 if raw.number not in already_intended and raw.state != "open":

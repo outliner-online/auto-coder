@@ -23,6 +23,7 @@ from auto_coder.implementation_slots import ImplementationOwner, ImplementationS
 from auto_coder.issue_processor import _process_issue_codex_cloud_mode
 from auto_coder.issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
 from auto_coder.retry_dispatch import RetryDispatchRepository
+from tests.issue_execution_support import invoke_adopted
 
 
 def _issue_data(number: int = 100) -> dict:
@@ -49,7 +50,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         github_client = MagicMock()
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = _process_issue_codex_cloud_mode(
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -77,7 +79,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         label_context = MagicMock()
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = _process_issue_codex_cloud_mode(
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -88,8 +91,8 @@ class TestCodexCloudDispatchDuplicateProtection:
 
         client.submit_task.assert_not_called()
         github_client.add_comment_to_issue.assert_not_called()
-        label_context.keep_label.assert_called_once_with()
-        assert actions == ["Codex Cloud task 'task-A' already running for issue #100 attempt 0; skipped duplicate dispatch"]
+        label_context.keep_label.assert_not_called()
+        assert "historical run lacks" in actions[0]
 
         run = CloudRunRepository("owner/repo").get(issue_number=100, attempt=0)
         assert run.task_id == "task-A"
@@ -109,7 +112,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         issue_data["labels"] = []  # @auto-coder absent
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = _process_issue_codex_cloud_mode(
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 issue_data,
                 AutomationConfig(),
@@ -119,7 +123,7 @@ class TestCodexCloudDispatchDuplicateProtection:
             )
 
         client.submit_task.assert_not_called()
-        assert "task-A" in actions[0]
+        assert "historical run lacks" in actions[0]
 
     @patch("auto_coder.issue_processor.CloudManager")
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
@@ -135,7 +139,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         client = mock_client_type.return_value
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            actions = _process_issue_codex_cloud_mode(
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -145,7 +150,7 @@ class TestCodexCloudDispatchDuplicateProtection:
             )
 
         client.submit_task.assert_not_called()
-        assert "task-A" in actions[0]
+        assert "historical run lacks" in actions[0]
 
     @patch("auto_coder.issue_processor.CloudManager")
     @patch("auto_coder.codex_cloud_client.CodexCloudClient")
@@ -163,7 +168,8 @@ class TestCodexCloudDispatchDuplicateProtection:
         client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task-B")
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=1):
-            actions = _process_issue_codex_cloud_mode(
+            actions = invoke_adopted(
+                _process_issue_codex_cloud_mode,
                 "owner/repo",
                 _issue_data(100),
                 AutomationConfig(),
@@ -201,8 +207,8 @@ class TestCodexCloudDispatchDuplicateProtection:
             patch("auto_coder.issue_processor.get_current_attempt", return_value=2),
             patch("auto_coder.issue_processor.increment_attempt", return_value=3) as increment,
         ):
-            first = _process_issue_codex_cloud_mode("owner/repo", _issue_data(100), AutomationConfig(), MagicMock(), "codex-alias", retry_authority=retry, implementation_slots=self.slots)
-            second = _process_issue_codex_cloud_mode("owner/repo", _issue_data(100), AutomationConfig(), MagicMock(), "codex-alias", retry_authority=retry, implementation_slots=self.slots)
+            first = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(100), AutomationConfig(), MagicMock(), "codex-alias", retry_authority=retry, implementation_slots=self.slots)
+            second = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(100), AutomationConfig(), MagicMock(), "codex-alias", retry_authority=retry, implementation_slots=self.slots)
 
         client.submit_task.assert_called_once()
         increment.assert_called_once_with("owner/repo", 100, attempt_number=3)
@@ -229,8 +235,12 @@ class TestCodexCloudDispatchDuplicateProtection:
         client.environment_id = "env-production"
         client.submit_task.return_value = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task_e_123")
 
+        from tests.issue_execution_support import adopt_issue
+
+        adopt_issue("owner/repo", 100).provider("direct-provider")
+
         def dispatch() -> list[str]:
-            return _process_issue_codex_cloud_mode("owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "codex-cloud-luna", implementation_slots=self.slots)
+            return invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "codex-cloud-luna", implementation_slots=self.slots)
 
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0), ThreadPoolExecutor(max_workers=2) as executor:
             results = list(executor.map(lambda _: dispatch(), range(2)))
@@ -252,9 +262,9 @@ class TestCodexCloudDispatchDuplicateProtection:
         common = patch("auto_coder.issue_processor.get_commit_log", return_value="")
         attempt = patch("auto_coder.issue_processor.get_current_attempt", return_value=0)
         with common, attempt:
-            first = _process_issue_codex_cloud_mode("owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "named", implementation_slots=self.slots)
+            first = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "named", implementation_slots=self.slots)
         with patch("auto_coder.issue_processor.get_commit_log", return_value=""), patch("auto_coder.issue_processor.get_current_attempt", return_value=0):
-            second = _process_issue_codex_cloud_mode("owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "changed", implementation_slots=self.slots)
+            second = invoke_adopted(_process_issue_codex_cloud_mode, "owner/repo", _issue_data(), AutomationConfig(), MagicMock(), "changed", implementation_slots=self.slots)
 
         client.submit_task.assert_called_once()
         assert "indeterminate" in first[0]

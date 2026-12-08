@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
@@ -25,6 +25,8 @@ class FamilyAdmission:
     generation: str = ""
     native_id: int = 0
     adoption_id: str = ""
+    retryable: bool = False
+    failure: Exception | None = field(default=None, compare=False, repr=False)
 
     @property
     def eligible(self) -> bool:
@@ -32,7 +34,7 @@ class FamilyAdmission:
 
 
 def _failure(exc: Exception, plan_id: str = "") -> FamilyAdmission:
-    return FamilyAdmission("blocked" if isinstance(exc, FamilyBlocked) else "deferred", redact_string(str(exc) or type(exc).__name__), plan_id)
+    return FamilyAdmission("blocked" if isinstance(exc, FamilyBlocked) else "deferred", redact_string(str(exc) or type(exc).__name__), plan_id, retryable=not isinstance(exc, FamilyBlocked), failure=exc)
 
 
 def _revision_matches(work: WorkStateStore, plan: FamilyPlan, issue: int, revision: AdoptedRevision) -> bool:
@@ -58,6 +60,11 @@ def _revision_matches(work: WorkStateStore, plan: FamilyPlan, issue: int, revisi
         and issue in binding.members
         and issue in op.member_digests
     )
+
+
+def adopted_implementation_generation(plan: FamilyPlan, member: int, adopted: AdoptedRevision) -> str:
+    identity = (plan.plan_id, str(plan.member(member).native_id), adopted.adoption_id, adopted.commit, adopted.path)
+    return hashlib.sha256("\0".join(identity).encode()).hexdigest()
 
 
 class _FamilyReceipts:
@@ -131,8 +138,7 @@ class _FamilyReceipts:
             raise FamilyBlocked("The submitted implementation Issue identity has changed")
         if native.get("state") != "open":
             return FamilyAdmission("waiting", "The submitted implementation Issue is no longer open", plan.plan_id)
-        identity = (plan.plan_id, str(member.native_id), state.adopted.adoption_id, state.adopted.commit, state.adopted.path)
-        generation = hashlib.sha256("\0".join(identity).encode()).hexdigest()
+        generation = adopted_implementation_generation(plan, number, state.adopted)
         return FamilyAdmission("eligible", "Adopted child contract and prerequisite deliveries are current", plan.plan_id, generation, member.native_id, state.adopted.adoption_id)
 
 
@@ -154,6 +160,7 @@ def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | N
 
 
 def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
+    plan = None
     try:
         store = ManagedFamilyStore(work)
         plan = store.for_dispatch(github, repository, issue)
@@ -166,7 +173,7 @@ def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkS
         ManagedFamilyAuthority(github, store=store).verify(plan)
         return _FamilyReceipts(store.work, plan).gate(github, issue)
     except Exception as exc:
-        return _failure(exc)
+        return _failure(exc, plan.plan_id if plan is not None else "")
 
 
 def has_family_role(repository: str, issue: int, github: Any = None) -> bool:

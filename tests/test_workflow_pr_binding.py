@@ -349,6 +349,8 @@ def test_retired_binding_is_traceable_and_explicit_successor_can_replace_it(tmp_
     assert first.binding is not None
     confirmed = store.confirm(first.binding.binding_id, 80, repository="owner/repo", target_branch="main", head_repository="owner/repo", head_ref="issue-10-first")
     assert confirmed.disposition is WorkflowBindingDisposition.CONFIRMED
+    assert store.retire(first.binding.binding_id, require_unpublished=True).disposition is WorkflowBindingDisposition.CONFLICT
+    assert store.get_by_pr(80).binding == confirmed.binding
     retired = store.retire(first.binding.binding_id, superseded=True)
     assert retired.binding is not None and retired.binding.state == "superseded"
 
@@ -416,6 +418,9 @@ def test_cloud_publication_reconciles_role_before_attribution(tmp_path, monkeypa
         specification_repository="owner/spec",
         specification_branch="planning",
     )
+    from tests.issue_execution_support import admitted_cloud_run
+
+    _, run = admitted_cloud_run(run, monkeypatch=monkeypatch)
     runs = CloudRunRepository("owner/repo", tmp_path / "runs.json")
     assert runs.save(run)
     result = resolve_codex_pr_origin(
@@ -454,6 +459,9 @@ def test_cloud_reconciliation_rejects_retargeted_pr_and_recovers_after_restart(t
     )
     runs_path = tmp_path / "runs.json"
     attribution_path = tmp_path / "attribution.json"
+    from tests.issue_execution_support import admitted_cloud_run
+
+    _, run = admitted_cloud_run(run, monkeypatch=monkeypatch)
     runs = CloudRunRepository("owner/repo", runs_path)
     assert runs.save(run)
     pr = {

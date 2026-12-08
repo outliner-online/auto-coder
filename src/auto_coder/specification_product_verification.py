@@ -98,6 +98,7 @@ class ProductVerificationService:
             seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL,
             subject TEXT NOT NULL, adoption TEXT NOT NULL, artifact TEXT NOT NULL, target TEXT NOT NULL,
             policy TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL)""")
+        db.execute("CREATE TABLE IF NOT EXISTS product_review_verdicts(verification_id TEXT PRIMARY KEY, verdict TEXT NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS product_verification_subject ON product_verifications(repo,issue,subject,seq)")
         return db
 
@@ -114,9 +115,11 @@ class ProductVerificationService:
             )
         return identity
 
-    def _save(self, identity: str, outcome: VerificationOutcome) -> VerificationOutcome:
+    def _save(self, identity: str, outcome: VerificationOutcome, *, verdict: str | None = None) -> VerificationOutcome:
         with closing(self._db()) as db, db:
             db.execute("UPDATE product_verifications SET status=?,reason=?,evidence=? WHERE id=?", (outcome.status, outcome.reason, json.dumps([asdict(r) for r in outcome.requirements]), identity))
+            if verdict is not None:
+                db.execute("INSERT INTO product_review_verdicts VALUES(?,?)", (identity, verdict))
         return VerificationOutcome(outcome.status, outcome.reason, outcome.requirements, identity)
 
     def _latest(self, target: ProductRevision) -> sqlite3.Row | None:
@@ -129,6 +132,7 @@ class ProductVerificationService:
 
     def record_pr(self, contract: ManagedImplementationContract, pr_number: int, context: AdversarialValidationContext, result: AdversarialValidationResult) -> VerificationOutcome:
         identity = ""
+        verdict = None
         outcome = VerificationOutcome("pending")
         try:
             repo = contract.adoption.pair.implementation.canonical_name
@@ -143,12 +147,14 @@ class ProductVerificationService:
             check_product_diff(self.github, contract, target, pr)
             if product_pr(self.github, contract, pr_number)[0] != target or not self._same(contract, self.contracts.resolve_pr(repo, pr_number, require_managed=True)):
                 raise ValueError("Adoption or product revision moved while reading the implementation diff")
+            if result.result in {"NEEDS_FIX", "NEEDS_TESTS", "BLOCKED", "INCONCLUSIVE"}:
+                verdict = result.result
         except Exception as exc:
             reason = redact_string(str(exc))
             outcome = VerificationOutcome("failed" if isinstance(exc, ProductShapeError) else "pending", reason, outcome.requirements or _unverified(contract, reason))
-        return self._save(identity, outcome) if identity else outcome
+        return self._save(identity, outcome, verdict=verdict) if identity else outcome
 
-    def ordinary_verification_id(self, contract: ManagedImplementationContract, pr_number: int, head_sha: str, base_sha: str) -> str | None:
+    def _current_review(self, contract: ManagedImplementationContract, pr_number: int, head_sha: str, base_sha: str) -> sqlite3.Row | None:
         try:
             current = self.contracts.resolve_pr(contract.adoption.pair.implementation.canonical_name, pr_number, require_managed=True)
             if not self._same(contract, current):
@@ -158,12 +164,23 @@ class ProductVerificationService:
             if (target.sha, target.base_sha) != (head_sha, base_sha):
                 return None
             row = self._latest(target)
-            return str(row["id"]) if row and self._matches(row, contract, target) else None
+            return row if row and self._matches_inputs(row, contract, target) else None
         except Exception:
             return None
 
+    def ordinary_verification_id(self, contract: ManagedImplementationContract, pr_number: int, head_sha: str, base_sha: str) -> str | None:
+        row = self._current_review(contract, pr_number, head_sha, base_sha)
+        return str(row["id"]) if row and row["status"] == "pass" else None
+
     def ordinary_verdict(self, contract: ManagedImplementationContract, pr_number: int, head_sha: str, base_sha: str) -> str | None:
-        return "PASS" if self.ordinary_verification_id(contract, pr_number, head_sha, base_sha) else None
+        row = self._current_review(contract, pr_number, head_sha, base_sha)
+        if not row:
+            return None
+        if row["status"] == "pass":
+            return "PASS"
+        with closing(self._db()) as db:
+            result = db.execute("SELECT verdict FROM product_review_verdicts WHERE verification_id=?", (row["id"],)).fetchone()
+        return str(result["verdict"]) if result else None
 
     def verify_no_change(self, contract: ManagedImplementationContract, *, expected_commit: str | None = None) -> VerificationOutcome:
         identity = ""
@@ -196,8 +213,12 @@ class ProductVerificationService:
         return self._save(identity, outcome) if identity else outcome
 
     @staticmethod
-    def _matches(row: sqlite3.Row, contract: ManagedImplementationContract, target: ProductRevision) -> bool:
-        return row["status"] == "pass" and row["adoption"] == contract.adoption.adoption_id and json.loads(row["artifact"]) == asdict(contract.artifact.reference) and json.loads(row["target"]) == asdict(target) and row["policy"] == reviewer_policy()[0]
+    def _matches_inputs(row: sqlite3.Row, contract: ManagedImplementationContract, target: ProductRevision) -> bool:
+        return row["adoption"] == contract.adoption.adoption_id and json.loads(row["artifact"]) == asdict(contract.artifact.reference) and json.loads(row["target"]) == asdict(target) and row["policy"] == reviewer_policy()[0]
+
+    @classmethod
+    def _matches(cls, row: sqlite3.Row, contract: ManagedImplementationContract, target: ProductRevision) -> bool:
+        return row["status"] == "pass" and cls._matches_inputs(row, contract, target)
 
     def verification(self, verification_id: str) -> VerificationOutcome | None:
         """Read the retained disposition and evidence, including historical failures and superseded passes."""

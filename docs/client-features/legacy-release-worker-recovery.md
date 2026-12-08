@@ -2,9 +2,7 @@
 
 The separate local operation `python -m auto_coder.legacy_release_recovery`
 prepares evidence for the historical Release bootstrap worker that predates the
-typed startup-access outcome. Its default behavior is **prepared but not activated**. An explicit, separate
-[maintenance authorization](release-maintenance-startup.md) can retire only local
-ownership and activate a bounded guidance worker while global work stays suspended.
+typed startup-access outcome. Preparation retains the original bytes without activating a worker. Operators can [inspect and stop historical maintenance processes](release-maintenance-startup.md).
 It adds no MCP/HTTP operation or START override and changes neither
 `RECONCILE_STARTUP_FAILURE` nor `RECOVER_PREVIOUS`. A local operator with the same
 UID and access to the private runtime/workspace directories is the authentication
@@ -98,8 +96,7 @@ A later reviewed activation needs authoritative legacy work/effect ownership and
 an enforced quarantine/admission contract plus machine-held exclusion through
 normal staged-runtime launch. It must preserve the old receipts, resolve only
 explicitly owned local obligations, leave unrelated UNKNOWN operations blocking,
-and use the ordinary verified new-generation START. Default preparation provides no activation. The separate maintenance operation
-supplies a bounded activation without normal dispatch or bootstrap fallback.
+and use the ordinary verified new-generation START. Preparation preserves the historical suspension.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_legacy_release_recovery.py`
 for synthetic local CLI, real clean process, lock/socket, exact-shape, retry and

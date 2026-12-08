@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
-from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
+from .issue_stage_routing import ImplementationRetryRequest
 from .prompt_loader import render_prompt
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactResult, SpecificationArtifactSuccess, parse_specification_artifact, validate_artifact_reference
 from .specification_repository import ResolvedSpecificationPair
@@ -157,16 +158,24 @@ class ManagedImplementationContracts:
         from .managed_family_admission import managed_family_gate
 
         gate = managed_family_gate(self._github, repository, number, work=self.work)
-        if gate is not None and (not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption):
+        if gate is None:
+            raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
+        if not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption:
             raise ManagedContractUnavailable(f"Submitted family does not authorize this implementation: {gate.reason}")
 
     @_checked()
-    def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision | None:
+    def admitted_baseline(self, repository: str, number: int) -> AdoptedRevision:
+        state = self.work.work(repository, number)
+        if not state.adopted or state.terminal:
+            raise ManagedContractUnavailable("The Issue has no active adopted specification for implementation")
+        self._require_family(repository, number, adoption=state.adopted.adoption_id)
+        return state.adopted
+
+    @_checked()
+    def admit_execution(self, repository: str, issue_number: int, execution_id: str, generation: str, slots: ImplementationSlotRepository, *, inherited: bool) -> AdoptedRevision:
         """Pin a controller-owned slot before nested provider selection or a direct fallback can run."""
         state = self.work.work(repository, issue_number)
         self._require_family(repository, issue_number, generation=generation, adoption=state.adopted.adoption_id if state.adopted else None)
-        if not state.generation and not self.work.retained_implementation_work(repository, issue_number):
-            return None
         if not state.adopted or state.terminal:
             raise ManagedContractUnavailable("The work has no active adopted specification for implementation")
         owner = ImplementationOwner("issue", issue_number)
@@ -174,6 +183,26 @@ class ManagedImplementationContracts:
             raise ManagedContractUnavailable("The managed work does not own this exact active execution and generation")
         self.work.pin_implementation_attempt(state.adopted, "slot-execution", execution_id, require_existing=inherited)
         return state.adopted
+
+    @_checked()
+    def retained_retry(self, authority: ImplementationRetryRequest) -> DispatchResult:
+        """Read an accepted handoff after its launch slot has finished, without admitting another invocation."""
+        repo, issue = authority.repository, authority.target_number
+        if authority.status != "owned" or not authority.ownership_reference:
+            raise ManagedContractUnavailable("The retry has no owned execution")
+        adoption = self.work.implementation_attempt_adoption(repo, issue, "slot-execution", authority.ownership_reference)
+        if not adoption:
+            raise ManagedContractUnavailable("The retry execution has no recorded specification")
+        self._require_family(repo, issue, generation=authority.generation, adoption=adoption)
+        owner, name = repo.split("/", 1)
+        identity = IssueAttemptIdentity(owner, name, issue, authority.attempt_id)
+        receipt = self.dispatch_guard.inspect(identity, import_legacy=False)
+        if receipt is None or receipt.outcome not in {DispatchOutcome.LOCAL_COMPLETED, DispatchOutcome.LOCAL_ACCEPTED, DispatchOutcome.REMOTE_ACCEPTED} or not receipt.claim_incarnation:
+            raise ManagedContractUnavailable("The finished retry execution has no confirmed provider receipt")
+        if receipt.outcome in {DispatchOutcome.LOCAL_ACCEPTED, DispatchOutcome.REMOTE_ACCEPTED} and not receipt.provider_reference:
+            raise ManagedContractUnavailable("The accepted retry receipt has no provider reference")
+        self.resolve_attempt(repo, issue, authority.attempt_id, incarnation=receipt.claim_incarnation, expected_adoption_id=adoption)
+        return receipt
 
     @_checked()
     def current(self, repository: str, issue_number: int, *, expected_adoption_id: str | None = None) -> ManagedImplementationContract:
@@ -192,9 +221,7 @@ class ManagedImplementationContracts:
         return ManagedImplementationContract(adopted, artifact)
 
     @_checked()
-    def resolve_attempt(
-        self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, require_managed: bool = False, slots: ImplementationSlotRepository | None = None
-    ) -> ManagedImplementationContract | None:
+    def resolve_attempt(self, repository: str, issue_number: int, attempt_id: str, *, incarnation: str = "", expected_pair: ResolvedSpecificationPair | None = None, expected_adoption_id: str | None = None, slots: ImplementationSlotRepository | None = None) -> ManagedImplementationContract:
         """Bind a controller-admitted attempt before invocation; a restarted attempt must still own this oracle."""
         self._require_family(repository, issue_number, adoption=expected_adoption_id)
         admitted = _execution_adoption.get()
@@ -202,9 +229,6 @@ class ManagedImplementationContracts:
             if (admitted.repository.casefold(), admitted.issue_number) != (repository.casefold(), issue_number) or expected_adoption_id not in (None, admitted.adoption_id):
                 raise ManagedContractUnavailable("The provider attempt does not match the enclosing work's admitted specification")
             expected_adoption_id = admitted.adoption_id
-        state = self.work.work(repository, issue_number)
-        if not state.generation and not require_managed and expected_adoption_id is None and not self.work.retained_implementation_work(repository, issue_number):
-            return None
         if not isinstance(attempt_id, str) or not attempt_id.strip() or not isinstance(incarnation, str) or not incarnation.strip():
             raise ManagedContractUnavailable("An admitted implementation attempt and its execution incarnation are required")
         owner = ImplementationOwner("issue", issue_number)
@@ -237,6 +261,32 @@ class ManagedImplementationContracts:
             self._require_family(repository, current.adoption.issue_number, adoption=captured_id)
         return current
 
+    def _confirm_claude_publication(self, ledger: WorkflowPrBindingRepository, binding: WorkflowPrBinding, pr: dict) -> WorkflowPrBinding:
+        """Correlate native PR coordinates with the exact accepted Claude invocation."""
+        from .issue_dispatch import DispatchOutcome
+
+        _, adoption_id, incarnation, attempt = binding.publication_attempt.split(":", 3)
+        repo, issue = binding.implementation_repository, binding.members[0]
+        owner, name = repo.split("/", 1)
+        identity = IssueAttemptIdentity(owner, name, issue, attempt)
+        claim = self.dispatch_guard.inspect(identity, import_legacy=False)
+        if not claim or claim.outcome != DispatchOutcome.REMOTE_ACCEPTED or claim.provider != "claude-routine" or claim.claim_incarnation != incarnation or not claim.provider_reference:
+            raise ManagedContractUnavailable("The reserved Claude product branch lacks its accepted session receipt")
+        contract = self.resolve_attempt(repo, issue, attempt, incarnation=incarnation, expected_adoption_id=adoption_id)
+        pair = contract.adoption.pair
+        product = pair.implementation
+        base, head = pr["base"], pr["head"]
+        if product.repository_id is not None and base["repo"].get("id") != product.repository_id:
+            raise ManagedContractUnavailable("The native Claude product repository differs from the adopted target")
+        if (binding.repository, binding.target_branch, binding.specification_repository, binding.specification_branch) != (product.canonical_name, product.target_branch, pair.specification.canonical_name, pair.specification.target_branch):
+            raise ManagedContractUnavailable("The reserved Claude product target differs from the adopted repository pair")
+        _object_id(head.get("sha"))
+        confirmed = ledger.confirm(binding.binding_id, pr["number"], repository=base["repo"]["full_name"], target_branch=base["ref"], head_repository=head["repo"]["full_name"], head_ref=head["ref"])
+        if confirmed.disposition != WorkflowBindingDisposition.CONFIRMED or confirmed.binding is None:
+            raise ManagedContractUnavailable(f"The Claude product PR role could not be confirmed: {confirmed.diagnostic}")
+        self.work.retain_implementation_binding(confirmed.binding)
+        return confirmed.binding
+
     @_checked()
     def product_role(self, repository: str, pr_number: int, *, require_managed: bool = False) -> WorkflowPrBinding | None:
         """Resolve a confirmed P role before any Issue-body or independent PR fallback."""
@@ -245,6 +295,13 @@ class ManagedImplementationContracts:
         if result.disposition is WorkflowBindingDisposition.NOT_FOUND:
             if require_managed or self.work.retained_implementation_binding(repository, pr_number):
                 raise ManagedContractUnavailable("The recorded implementation PR role is missing")
+            from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
+
+            origin = CodexPrAttributionRepository(repository).get(pr_number)
+            if origin.disposition in {AttributionDisposition.UNAVAILABLE, AttributionDisposition.CONFLICT}:
+                raise ManagedContractUnavailable("Cannot resolve the recorded cloud publication origin")
+            if origin.disposition is AttributionDisposition.VERIFIED:
+                raise ManagedContractUnavailable("An Issue-origin cloud PR is missing its confirmed product role")
             pending = ledger.pending_publication_bindings()
             if pending:
                 pr = self.github.get_pull_request_metadata_strict(repository, pr_number)
@@ -254,8 +311,14 @@ class ManagedImplementationContracts:
                 if pr.get("number") != pr_number or not isinstance(base_name, str) or not isinstance(head_name, str) or not all(isinstance(value, str) and value.strip() for value in (base_name, base_ref, head_name, head_ref)) or base_name.casefold() != repository.casefold():
                     raise ManagedContractUnavailable("Native product PR identity is missing or ambiguous")
                 native = (base_ref, head_name.casefold(), head_ref)
-                if any((b.target_branch, b.head_repository.casefold(), b.head_ref) == native for b in pending):
-                    raise ManagedContractUnavailable("The native PR has a pending publication role")
+                matching = [b for b in pending if (b.target_branch, b.head_repository.casefold(), b.head_ref) == native]
+                if not matching and any(b.head_repository.casefold() == head_name.casefold() and b.head_ref == head_ref and b.publication_attempt.startswith("claude-routine:") for b in pending):
+                    raise ManagedContractUnavailable("The reserved Claude product branch targets a different base")
+                if matching:
+                    if len(matching) != 1 or not matching[0].publication_attempt.startswith("claude-routine:"):
+                        raise ManagedContractUnavailable("The native PR has a pending publication role")
+                    return self._confirm_claude_publication(ledger, matching[0], pr)
+
             return None
         b = result.binding
         if result.disposition is not WorkflowBindingDisposition.CONFIRMED or b is None or b.state != "confirmed" or b.purpose != WorkflowPrPurpose.IMPLEMENTATION.value or b.pr_number != pr_number or len(b.members) != 1 or b.repository.casefold() != repository.casefold():
