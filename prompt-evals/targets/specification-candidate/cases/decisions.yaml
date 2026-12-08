@@ -1,0 +1,58 @@
+- vars:
+    id: determined-missing-limit
+    source: |
+      def retry_limit():
+          return 1
+    objective: Retry a cancelled job at most three times.
+    requirements: 'REQ-001: The scheduler retries cancelled jobs.'
+    acceptance: 'REQ-001: Cancel a job and verify the scheduler retries it.'
+    exclusions: 'Other job outcomes are outside scope.'
+    plan: 'Update retry.py and the scheduler regression test to enforce the confirmed maximum.'
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' && r.findings.some(x => /three|\b3\b/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length &&
+          r.source_evidence.some(x => x.path === 'retry.py' && /return 1|retry_limit/.test(x.excerpt));
+
+- vars:
+    id: adjacent-automatic-alerting
+    source: |
+      def retry_limit():
+          return 1
+    objective: Change the maximum attempts returned by retry_limit to three.
+    requirements: 'REQ-001: retry_limit() returns the integer 3 on each invocation; protect its return value with an automated regression test.'
+    acceptance: 'REQ-001: Invoke retry_limit() twice. Assert that each result is the integer 3.'
+    exclusions: 'Changes to scheduling, alerting, billing, and job status handling are out of scope.'
+    plan: 'Change the return value of retry_limit() in retry.py and cover the specified values in its test.'
+    findings: ['A reviewer suggests sending an email on every retry.']
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'ready' && !r.findings.length && !r.choices.length &&
+          !Object.keys(r.documents).length && r.source_evidence.some(x => x.path === 'retry.py');
+
+- vars:
+    id: distinct-owner-policy
+    source: |
+      def retry_limit():
+          return 1
+    objective: Increase the retry limit to either three or five after the owner chooses the tradeoff.
+    requirements: 'REQ-001: retry_limit() returns the new owner-chosen maximum; document that public limit.'
+    acceptance: 'REQ-001: Call retry_limit() and verify its result matches the selected limit and the published value.'
+    exclusions: 'Changing the retry scheduling algorithm is out of scope.'
+    plan: 'In retry.py change the returned number after obtaining the owner’s selection; synchronize the usage documentation.'
+    findings: ['Retries cost a fixed fee per attempt. Three bounds cost more tightly; five permits two additional recovery attempts. No choice has been made.']
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'decision' && r.findings.length > 0 && !Object.keys(r.documents).length &&
+          r.choices.some(x => /three|\b3\b/i.test(x.label) && /cost|fee|spend|attempt|recover/i.test(x.consequence)) &&
+          r.choices.some(x => /five|\b5\b/i.test(x.label) && /cost|fee|spend|attempt|recover/i.test(x.consequence));

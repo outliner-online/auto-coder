@@ -1,0 +1,442 @@
+"""Publish and read repository-qualified, exact-revision specification candidates."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ghapi.core import GhApi
+
+from .git_info import parse_github_repo_from_url
+from .github_app_reviewer import GitHubAppReviewer, load_reviewer_app_config
+from .runtime_locks import ensure_lock_directory, file_lock, lock_path
+from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
+from .specification_repository import ResolvedSpecificationPair
+from .util.gh_cache import GitHubClient
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrMemberIdentity, WorkflowPrPurpose
+
+_COMMIT = """mutation SpecificationCandidateCommit($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) { commit { oid } }
+}"""
+
+
+class CandidateScopeError(ValueError):
+    """A deterministically invalid change or document on a verified candidate."""
+
+
+@dataclass(frozen=True)
+class CandidateSnapshot:
+    head_sha: str
+    base_sha: str
+    changed_paths: tuple[str, ...]
+    artifacts: dict[int, SpecificationArtifactSuccess]
+    invalid_contracts: tuple[str, ...] = ()
+    repair_inputs: dict[int, str] = field(default_factory=dict)
+
+    @property
+    def documents(self) -> dict[int, str]:
+        """Raw member documents for review; only artifacts have an authoritative manifest."""
+        return {**{n: artifact.text for n, artifact in self.artifacts.items()}, **self.repair_inputs}
+
+
+def _sha(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
+        raise ValueError("An exact full Git commit SHA is required")
+    return value
+
+
+def _reviewer(repository: str) -> GitHubAppReviewer:
+    return GitHubAppReviewer(load_reviewer_app_config(repo_name=repository))
+
+
+def _git(checkout: Path, *args: str) -> bytes:
+    return subprocess.run(["git", "--no-replace-objects", *args], cwd=checkout, capture_output=True, check=True).stdout
+
+
+def _native_pr(github: GitHubClient, binding: WorkflowPrBinding, number: int) -> tuple[str, str]:
+    pr = github.get_pull_request_metadata_strict(binding.repository, number)
+    head, base = pr["head"], pr["base"]
+    if (
+        pr["number"] != number
+        or pr["state"] != "open"
+        or head["repo"]["full_name"] != binding.head_repository
+        or head["ref"] != binding.head_ref
+        or base["repo"]["full_name"] != binding.repository
+        or base["ref"] != binding.target_branch
+        or (binding.pr_number is None and f"<!-- specification-binding:{binding.binding_id} -->" not in (pr.get("body") or "").splitlines())
+    ):
+        raise RuntimeError("Open specification PR identity does not match its publication reservation")
+    return _sha(head["sha"]), _sha(base["sha"])
+
+
+def _checkout_objects(checkout: Path, repository: str, *commits: str) -> None:
+    origin = parse_github_repo_from_url(_git(checkout, "remote", "get-url", "origin").decode().strip())
+    if origin is None or origin.casefold() != repository.casefold():
+        raise ValueError("Specification checkout origin does not match the recorded repository")
+    for commit in commits:
+        sha = _sha(commit)
+        try:
+            _git(checkout, "cat-file", "-e", sha + "^{commit}")
+        except subprocess.CalledProcessError:
+            _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "origin", sha)
+
+
+def _changed_paths(binding: WorkflowPrBinding, checkout: Path, base: str, head: str) -> tuple[str, ...]:
+    # A rename is a deletion and addition, even when its destination is allowed.
+    fields = _git(checkout, "diff", "--no-renames", "--name-status", "-z", base + "..." + head, "--").split(b"\0")[:-1]
+    changes = {fields[i + 1].decode(): fields[i] for i in range(0, len(fields), 2)}
+    allowed = {canonical_specification_path(n) for n in binding.members}
+    if not changes or not set(changes) <= allowed or any(status not in {b"A", b"M"} for status in changes.values()):
+        raise CandidateScopeError("Specification PR changes paths or operations outside its declared artifacts")
+    return tuple(sorted(changes))
+
+
+def _documents_at(binding: WorkflowPrBinding, checkout: Path, commit: str) -> dict[int, str]:
+    documents = {}
+    for number in binding.members:
+        path = canonical_specification_path(number)
+        entry = _git(checkout, "ls-tree", "-z", "--full-tree", commit, "--", path)
+        if not entry:
+            continue
+        metadata, name = entry.rstrip(b"\0").split(b"\t", 1)
+        mode, kind, blob = metadata.split()
+        if name != path.encode() or kind != b"blob" or mode not in {b"100644", b"100755"}:
+            raise CandidateScopeError(f"Specification artifact {path} is not a regular document")
+        text = _git(checkout, "cat-file", "blob", blob.decode()).decode("utf-8")
+        if "\x00" in text:
+            raise CandidateScopeError(f"Specification artifact {path} contains binary data")
+        documents[number] = text
+    return documents
+
+
+def _additions(documents: Mapping[int, str]) -> list[dict[str, str]]:
+    return [{"path": canonical_specification_path(n), "contents": base64.b64encode(documents[n].encode("utf-8")).decode("ascii")} for n in sorted(documents)]
+
+
+def _message(binding: WorkflowPrBinding, source_sha: str, additions: list[dict[str, str]]) -> tuple[str, str]:
+    payload_hash = hashlib.sha256(json.dumps(additions, sort_keys=True).encode()).hexdigest()
+    return f"Update specifications for {binding.implementation_repository}", f"Specification binding: {binding.binding_id}\nImplementation source: {source_sha}\nDocuments: {payload_hash}"
+
+
+def _missing_ref(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    return status == 404
+
+
+def _planned_tree(api: GhApi, owner: str, repo: str, parent: str, additions: list[dict[str, str]]) -> str:
+    base_tree = api.git.get_commit(owner, repo, parent)["tree"]["sha"]
+
+    def entries(tree: str) -> dict:
+        listing = api.git.get_tree(owner, repo, tree)
+        if listing.get("truncated") is not False:
+            raise RuntimeError("Cannot verify the paths in the specification tree")
+        return {entry["path"]: entry for entry in listing["tree"]}
+
+    directory = entries(base_tree).get("changes")
+    if directory and directory["type"] != "tree":
+        raise CandidateScopeError("A specification write would replace the changes directory's existing Git entry")
+    children = entries(directory["sha"]) if directory else {}
+    files = []
+    for item in additions:
+        prior = children.get(item["path"].split("/")[1])
+        if prior and (prior["type"] != "blob" or prior["mode"] not in {"100644", "100755"}):
+            raise CandidateScopeError("A specification write would replace a non-document Git entry")
+        files.append({"path": item["path"], "type": "blob", "mode": prior["mode"] if prior else "100644", "content": base64.b64decode(item["contents"]).decode("utf-8")})
+    return _sha(api.git.create_tree(owner, repo, tree=files, base_tree=base_tree)["sha"])
+
+
+class SpecificationCandidatePublisher:
+    """The controller owns all writes. The supplied GitHub client must have access to S."""
+
+    def __init__(
+        self,
+        github: GitHubClient,
+        *,
+        ledger_for: Callable[[str], WorkflowPrBindingRepository] = WorkflowPrBindingRepository,
+        reviewer_for: Callable[[str], GitHubAppReviewer] = _reviewer,
+    ) -> None:
+        self.github = github
+        self.ledger_for = ledger_for
+        self.reviewer_for = reviewer_for
+
+    def publish(
+        self,
+        pair: ResolvedSpecificationPair,
+        members: tuple[WorkflowPrMemberIdentity, ...],
+        publication_attempt: str,
+        source_sha: str,
+        documents: Mapping[int, str],
+        expected_head: str,
+    ) -> WorkflowPrBinding:
+        """Draft at the expected S base or repair at the expected candidate head.
+
+        A retry uses the same attempt, source, documents and expected parent.
+        Branch updates use a native server-side compare-and-swap. An ambiguous
+        result is reconciled against Git and the prior publication reservation.
+        """
+        _sha(source_sha)
+        _sha(expected_head)
+        product, spec = pair.implementation, pair.specification
+        numbers = tuple(sorted(m.issue_number for m in members))
+        if (
+            not numbers
+            or not publication_attempt.strip()
+            or len(set(numbers)) != len(numbers)
+            or set(numbers) != set(documents)
+            or any(m.implementation_repository != product.canonical_name for m in members)
+            or product.canonical_name.casefold() == spec.canonical_name.casefold()
+            or (product.repository_id is not None and product.repository_id == spec.repository_id)
+        ):
+            raise ValueError("Distinct repository pair and exact owned specification member set are required")
+        additions = _additions(documents)
+        branch = "auto-coder/specification/" + hashlib.sha256(publication_attempt.encode()).hexdigest()
+        if branch == spec.target_branch:
+            raise ValueError("Specification candidate branch must differ from the target branch")
+        ledger = self.ledger_for(spec.canonical_name)
+        if len(numbers) > 1:
+            reservation = ledger.reserve_grouped_specification(
+                target_branch=spec.target_branch,
+                head_repository=spec.canonical_name,
+                head_ref=branch,
+                selected_members=members,
+                publication_attempt=publication_attempt,
+                specification_repository=spec.canonical_name,
+                specification_branch=spec.target_branch,
+            )
+        else:
+            reservation = ledger.reserve(
+                target_branch=spec.target_branch,
+                head_repository=spec.canonical_name,
+                head_ref=branch,
+                purpose=WorkflowPrPurpose.SPECIFICATION,
+                members=numbers,
+                publication_attempt=publication_attempt,
+                implementation_repository=product.canonical_name,
+                specification_repository=spec.canonical_name,
+                specification_branch=spec.target_branch,
+            )
+        binding = reservation.binding
+        if binding is None or reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+            raise RuntimeError(reservation.diagnostic or "Could not reserve the specification PR")
+        lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
+        ensure_lock_directory(lock)
+        with file_lock(lock):
+            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions)
+
+    def _publish_reserved(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]]) -> WorkflowPrBinding:
+        repository = binding.repository
+        owner, repo = repository.split("/")
+        api = self.github.api_for(repository, required_permissions={"contents": "write", "pull_requests": "write"}, extra_headers={"Cache-Control": "no-cache"})
+        actual_repo = api.repos.get(owner, repo)
+        if actual_repo.get("full_name") != repository or (repository_id is not None and actual_repo.get("id") != repository_id):
+            raise RuntimeError("Specification repository no longer matches the recorded pair")
+        existing = self.github.find_pr_by_head_branch_strict(repository, binding.head_ref)
+        if existing is not None:
+            number = existing["number"]
+            _native_pr(self.github, binding, number)
+            if binding.pr_number is not None and binding.pr_number != number:
+                raise RuntimeError("Conflicting specification PR owns the candidate branch")
+        elif binding.pr_number is not None:
+            raise RuntimeError("Confirmed specification PR is unavailable")
+
+        branch = binding.head_ref
+        headline, message = _message(binding, source_sha, additions)
+        planned = _planned_tree(api, owner, repo, expected_head, additions)
+        try:
+            ref = api.git.get_ref(owner, repo, "heads/" + branch)
+        except Exception as exc:
+            if not _missing_ref(exc):
+                raise
+            if existing is not None or _sha(api.git.get_ref(owner, repo, "heads/" + binding.target_branch)["object"]["sha"]) != expected_head:
+                raise RuntimeError("Candidate branch is missing or the specification base changed") from exc
+            # Publish the first complete tree atomically. A branch already
+            # present at the base SHA is never adopted as ours by coincidence.
+            first = api.git.create_commit(owner, repo, message=headline + "\n\n" + message, tree=planned, parents=[expected_head])
+            ref = api.git.create_ref(owner, repo, ref="refs/heads/" + branch, sha=_sha(first["sha"]))
+        current = _sha(ref["object"]["sha"])
+        if current != expected_head:
+            # Recovery of a successful CAS whose response or subsequent PR
+            # creation was lost. Another attempt or another parent is stale.
+            commit = api.git.get_commit(owner, repo, current)
+            if commit["tree"]["sha"] != planned or [p["sha"] for p in commit["parents"]] != [expected_head] or commit["message"].rstrip("\n") != headline + "\n\n" + message:
+                raise RuntimeError("Candidate branch changed since the requested authoring revision")
+        elif existing is None:
+            raise RuntimeError("Unregistered pre-existing specification branch cannot be adopted")
+        else:
+            commit_input = {
+                "branch": {"repositoryNameWithOwner": repository, "branchName": branch},
+                "expectedHeadOid": expected_head,
+                "message": {"headline": headline, "body": message},
+                "fileChanges": {"additions": additions},
+            }
+            result = self.github.graphql_query(_COMMIT, {"input": commit_input}, repo_name=repository, required_permissions={"contents": "write"})
+            current = _sha(result["data"]["createCommitOnBranch"]["commit"]["oid"])
+        return self._confirm_pr(binding, ledger, current, number if existing is not None else None)
+
+    def _confirm_pr(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, current: str, number: int | None) -> WorkflowPrBinding:
+        repository, branch = binding.repository, binding.head_ref
+        if number is None:
+            owner, repo = repository.split("/")
+            api = self.github.api_for(repository, required_permissions={"pull_requests": "write"})
+            marker = f"<!-- specification-binding:{binding.binding_id} -->"
+            issues = ", ".join(f"{binding.implementation_repository}#{number}" for number in binding.members)
+            created = api.pulls.create(owner, repo, title=f"Change specification for {issues}", body=f"{marker}\n\nSpecification for {issues}.", head=branch, base=binding.target_branch)
+            number = created["number"]
+        observed, _ = _native_pr(self.github, binding, number)
+        if observed != current:
+            raise RuntimeError("Specification PR changed before publication could be confirmed")
+        confirmed = ledger.confirm(binding.binding_id, number, repository=repository, target_branch=binding.target_branch, head_repository=binding.head_repository, head_ref=branch)
+        if confirmed.disposition is not WorkflowBindingDisposition.CONFIRMED or confirmed.binding is None:
+            raise RuntimeError(confirmed.diagnostic or "Could not confirm the specification PR")
+        return confirmed.binding
+
+    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path) -> WorkflowPrBinding | None:
+        """Resume an attributable original publication without asking a model to recreate its bytes."""
+        _sha(source_sha)
+        product, spec = pair.implementation, pair.specification
+        if (binding.purpose, binding.implementation_repository, binding.repository, binding.head_repository, binding.target_branch) != (
+            WorkflowPrPurpose.SPECIFICATION.value,
+            product.canonical_name,
+            spec.canonical_name,
+            spec.canonical_name,
+            spec.target_branch,
+        ):
+            raise ValueError("Recorded repository pair conflicts with the specification binding")
+        ledger = self.ledger_for(binding.repository)
+        lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
+        ensure_lock_directory(lock)
+        with file_lock(lock):
+            active = ledger.get_active(binding.members[0], WorkflowPrPurpose.SPECIFICATION, implementation_repository=product.canonical_name)
+            if active.disposition not in {WorkflowBindingDisposition.CONFIRMED, WorkflowBindingDisposition.RESERVED} or active.binding is None or active.binding.binding_id != binding.binding_id:
+                raise RuntimeError("Specification reservation is no longer active")
+            binding = active.binding
+            if binding.pr_number is not None:
+                _native_pr(self.github, binding, binding.pr_number)
+                return binding
+            owner, repo = binding.repository.split("/")
+            api = self.github.api_for(binding.repository, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+            actual = api.repos.get(owner, repo)
+            if actual.get("full_name") != spec.canonical_name or (spec.repository_id is not None and actual.get("id") != spec.repository_id):
+                raise RuntimeError("Specification repository no longer matches the recorded pair")
+            existing = self.github.find_pr_by_head_branch_strict(binding.repository, binding.head_ref)
+            try:
+                ref = api.git.get_ref(owner, repo, "heads/" + binding.head_ref)
+            except Exception as exc:
+                if _missing_ref(exc) and existing is None:
+                    return None
+                raise
+            head = _sha(ref["object"]["sha"])
+            target = _sha(api.git.get_ref(owner, repo, "heads/" + spec.target_branch)["object"]["sha"])
+            _checkout_objects(checkout, binding.repository, head, target)
+            _changed_paths(binding, checkout, target, head)
+            commits = _git(checkout, "rev-list", "--first-parent", "--reverse", target + ".." + head).decode().splitlines()
+            if not commits:
+                raise RuntimeError("Specification branch has no attributable initial commit")
+            first = commits[0]
+            parents = _git(checkout, "show", "-s", "--format=%P", first).decode().split()
+            if len(parents) != 1:
+                raise RuntimeError("Original specification commit must have exactly one parent")
+            _git(checkout, "merge-base", "--is-ancestor", parents[0], target)
+            _changed_paths(binding, checkout, parents[0], first)
+            docs = _documents_at(binding, checkout, first)
+            if set(docs) != set(binding.members):
+                raise RuntimeError("Original specification publication is missing a declared member document")
+            headline, message = _message(binding, source_sha, _additions(docs))
+            if _git(checkout, "show", "-s", "--format=%B", first).decode().rstrip("\n") != headline + "\n\n" + message:
+                raise RuntimeError("Original planning commit does not match the recorded publication attempt and product source")
+            number = existing["number"] if existing is not None else None
+            if number is not None:
+                _native_pr(self.github, binding, number)
+            elif head != first:
+                raise RuntimeError("Unpublished specification branch changed after its original commit")
+            return self._confirm_pr(binding, ledger, head, number)
+
+    def previous_documents(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> dict[int, str]:
+        """Read first-parent documents verbatim, including contracts needing repair."""
+        self._current(binding, expected_head)
+        _checkout_objects(checkout, binding.repository, expected_head)
+        parents = _git(checkout, "show", "-s", "--format=%P", expected_head).decode().split()
+        if not parents:
+            raise RuntimeError("Specification candidate does not have a predecessor")
+        parent = _sha(parents[0])
+        _checkout_objects(checkout, binding.repository, parent)
+        documents = _documents_at(binding, checkout, parent)
+        self._current(binding, expected_head)
+        return documents
+
+    def _current(self, binding: WorkflowPrBinding, head: str) -> tuple[int, str]:
+        if binding.pr_number is None or binding.purpose != WorkflowPrPurpose.SPECIFICATION.value or binding.repository != binding.specification_repository:
+            raise ValueError("Confirmed specification PR required")
+        live = self.ledger_for(binding.repository).get_by_pr(binding.pr_number)
+        if live.disposition is not WorkflowBindingDisposition.CONFIRMED or live.binding != binding:
+            raise RuntimeError("Specification PR binding is no longer current")
+        observed, base = _native_pr(self.github, binding, binding.pr_number)
+        if observed != _sha(head):
+            raise RuntimeError("Specification PR head changed")
+        return binding.pr_number, base
+
+    def snapshot(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> CandidateSnapshot:
+        """Read the complete diff and every declared artifact from the two exact S commits."""
+        _, base = self._current(binding, expected_head)
+        _checkout_objects(checkout, binding.repository, base, expected_head)
+        changes = _changed_paths(binding, checkout, base, expected_head)
+        artifacts = {}
+        invalid: dict[int, str] = {}
+        for number in binding.members:
+            ref = SpecificationArtifactReference(binding.implementation_repository, binding.repository, number, expected_head, canonical_specification_path(number))
+            result = read_specification_artifact(checkout, binding.repository, ref)
+            if not isinstance(result, SpecificationArtifactSuccess):
+                if result.cause == "invalid_contract":
+                    invalid[number] = f"Invalid candidate contract {ref.path}: {result.detail}"
+                    continue
+                if result.cause in {"artifact_missing", "artifact_not_document"}:
+                    raise CandidateScopeError(f"Invalid candidate artifact {ref.path}: {result.detail}")
+                raise RuntimeError(f"Could not verify candidate artifact {ref.path}: {result.cause}")
+            artifacts[number] = result
+        repair_inputs = {}
+        if invalid:
+            raw = _documents_at(binding, checkout, expected_head)
+            repair_inputs = {number: raw[number] for number in invalid}
+        if self._current(binding, expected_head)[1] != base:
+            raise RuntimeError("Specification PR target changed during candidate inspection")
+        return CandidateSnapshot(expected_head, base, changes, artifacts, tuple(invalid.values()), repair_inputs)
+
+    def is_own_finding(self, binding: WorkflowPrBinding, review: Mapping[str, object]) -> bool:
+        """Identify this publisher's review without trusting human-copied markers."""
+        head, body = review.get("commit_id"), review.get("body")
+        if not isinstance(head, str) or not isinstance(body, str) or not body.startswith(f"<!-- specification-findings:{binding.binding_id}:{head} -->\n\n"):
+            return False
+        user = review.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if not isinstance(login, str):
+            return False
+        return self.reviewer_for(binding.repository).get_identity().matches_login(login)
+
+    def publish_findings(self, binding: WorkflowPrBinding, expected_head: str, body: str) -> int:
+        """Reconcile or publish one authenticated COMMENT review pinned to the candidate commit."""
+        number, _ = self._current(binding, expected_head)
+        body = f"<!-- specification-findings:{binding.binding_id}:{expected_head} -->\n\n{body}"
+        reviewer = self.reviewer_for(binding.repository)
+        lock = lock_path(binding.repository, self.ledger_for(binding.repository).path, "specification-publication", binding.binding_id)
+        ensure_lock_directory(lock)
+        with file_lock(lock):
+            existing = reviewer.find_exact_pr_review(binding.repository, number, expected_head, body)
+            if existing.success:
+                return int(existing.event)
+            if existing.reason != "Exact authenticated review was not found":
+                raise RuntimeError(existing.reason)
+
+            def authorize() -> bool:
+                self._current(binding, expected_head)
+                return True
+
+            published = reviewer.publish_exact_pr_review(binding.repository, number, expected_head, body, authorize)
+            if not published.success:
+                raise RuntimeError(published.reason)
+            return int(published.event)

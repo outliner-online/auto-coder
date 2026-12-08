@@ -1,0 +1,383 @@
+"""Author and review role-bound specification candidates before their adoption."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Literal
+
+from .objective_evidence import ObjectiveAnchorStore
+from .planning_pr_observer import PlanningPrObservation
+from .specification_candidate_assessment import CandidateAssessment, CandidateIntent, evaluate_candidate
+from .specification_candidate_checks import CandidateFeedback, candidate_feedback
+from .specification_candidate_publication import CandidateScopeError, SpecificationCandidatePublisher
+from .specification_candidate_state import CandidateIdentity, CandidateStore, CandidateTicket
+from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
+from .util.gh_cache import GitHubClient
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrMemberIdentity, WorkflowPrPurpose
+
+if TYPE_CHECKING:
+    from .automation_engine import AutomationEngine
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    status: str
+    detail: str = ""
+    binding: WorkflowPrBinding | None = None
+    ticket: CandidateTicket | None = None
+    options: tuple[str, ...] = ()
+    request_id: str = ""
+
+
+@dataclass(frozen=True)
+class _Work:
+    pair: ResolvedSpecificationPair
+    members: tuple[WorkflowPrMemberIdentity, ...]
+    intents: tuple[CandidateIntent, ...]
+    changed_objectives: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Draft:
+    work: _Work
+    product_sha: str
+    base_sha: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class _Review:
+    work: _Work
+    binding: WorkflowPrBinding
+    observation: PlanningPrObservation
+    documents: dict[int, str]
+    invalid_contracts: tuple[str, ...]
+    feedback: CandidateFeedback
+    ticket: CandidateTicket
+
+
+class SpecificationCandidateService:
+    """A transitional production entry point. Adoption consumes its fresh, qualified ticket."""
+
+    def __init__(
+        self,
+        implementation_repository: str,
+        product_client: GitHubClient,
+        planning_client: GitHubClient,
+        product_checkout: Path,
+        specification_checkout: Path,
+        *,
+        pair_store: SpecificationPairStore | None = None,
+        state: CandidateStore | None = None,
+        prompt_runner: Callable[[str], str] | None = None,
+    ) -> None:
+        self.repository = implementation_repository
+        self.product = product_client
+        self.planning = planning_client
+        self.product_checkout = product_checkout
+        self.specification_checkout = specification_checkout
+        self.pairs = pair_store or SpecificationPairStore()
+        self.state = state or CandidateStore()
+        self.publisher = SpecificationCandidatePublisher(self.planning)
+        self.anchors = ObjectiveAnchorStore(self.repository)
+        self.prompt_runner = prompt_runner
+
+    def _work(self, numbers: tuple[int, ...], attempt: str) -> _Work:
+        if not numbers or tuple(sorted(set(numbers))) != numbers or any(type(n) is not int or n <= 0 for n in numbers):
+            raise ValueError("Specify sorted, unique positive implementation Issue numbers")
+        pair = self.pairs.read(self.repository, numbers[0], attempt)
+        if pair is None or pair.implementation.canonical_name != self.repository:
+            raise ValueError("The implementation Issue has no recorded repository pair")
+        members, intents, changes = [], [], []
+        for number in numbers:
+            if self.pairs.read(self.repository, number, attempt) != pair:
+                raise ValueError("All candidate members must share the recorded repository pair")
+            payload = self.product.get_issue_dispatch_snapshot_strict(self.repository, number)
+            if payload.get("number") != number or "pull_request" in payload or not isinstance(payload.get("body"), str):
+                raise ValueError(f"The current Issue snapshot is unavailable for #{number}")
+            anchor = self.anchors.require_confirmed_submission(number, payload["body"])
+            if not anchor.original_text:
+                raise ValueError(f"Confirm the original Objective for #{number} before drafting")
+            if anchor.current.status != "PRESENT" or anchor.current.text != anchor.original_text:
+                changes.append(f"#{number}: confirmed Objective {anchor.original_text!r}; current Issue Objective {anchor.current.text!r}")
+            parent = self.product.get_parent_issue_number_strict(self.repository, number) if len(numbers) > 1 else None
+            members.append(WorkflowPrMemberIdentity(self.repository, number, parent))
+            intents.append(CandidateIntent(number, anchor.original_text, anchor.source_identity))
+        if len(numbers) > 1 and (parent is None or any(member.family_issue != parent for member in members)):
+            raise ValueError("Grouped specifications require Issues from the same verified tracking family")
+        return _Work(pair, tuple(members), tuple(intents), tuple(changes))
+
+    @staticmethod
+    def _branch_sha(client: GitHubClient, repository: str, branch: str) -> str:
+        api = client.api_for(repository, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+        owner, name = repository.split("/")
+        ref = api.git.get_ref(owner, name, "heads/" + branch)
+        if ref.get("ref") != "refs/heads/" + branch or ref["object"]["type"] != "commit":
+            raise ValueError("GitHub returned a different target branch")
+        return ref["object"]["sha"]
+
+    def _draft_inputs(self, numbers: tuple[int, ...], attempt: str) -> _Draft:
+        work = self._work(numbers, attempt)
+        pair_id = specification_pair_identity(work.pair)
+        source = self.state.source(pair_id, attempt)
+        if source is None:
+            sha = self._branch_sha(self.product, self.repository, work.pair.implementation.target_branch)
+            self.state.bind_source(pair_id, attempt, numbers, sha)
+        else:
+            known, sha = source
+            if known != numbers:
+                raise ValueError("Publication attempt has a different member set")
+        target = work.pair.specification
+        base_sha = self._branch_sha(self.planning, target.canonical_name, target.target_branch)
+        return _Draft(work, sha, base_sha, _digest((asdict(work), sha, base_sha)))
+
+    def author(self, numbers: tuple[int, ...], attempt: str) -> CandidateResult:
+        """Draft against the confirmed intent and pinned P source, then publish in S."""
+        try:
+            draft = self._draft_inputs(numbers, attempt)
+        except ValueError as exc:
+            return CandidateResult("decision_required", str(exc))
+        work = draft.work
+        pair_id = specification_pair_identity(work.pair)
+        target = work.pair.specification
+        ledger = WorkflowPrBindingRepository(target.canonical_name)
+        active = ledger.get_active(numbers[0], WorkflowPrPurpose.SPECIFICATION, implementation_repository=self.repository)
+        if active.binding:
+            binding = active.binding
+            if binding.members != numbers or binding.publication_attempt != attempt:
+                return CandidateResult("deferred", "A different specification publication already owns this work")
+            recovered = self.publisher.reconcile(binding, work.pair, draft.product_sha, self.specification_checkout)
+            if recovered:
+                return CandidateResult("submitted", binding=recovered)
+        if active.disposition not in {WorkflowBindingDisposition.NOT_FOUND, WorkflowBindingDisposition.RESERVED}:
+            return CandidateResult("deferred", active.diagnostic)
+        selected = self.state.draft_choice(pair_id, attempt, draft.digest)
+        pending = self.state.pending_draft(pair_id, attempt, draft.digest)
+        if selected is None and pending is not None:
+            request, details, alternatives = pending
+            return CandidateResult("decision_required", details, options=alternatives, request_id=request)
+        retain = "Keep the confirmed Objective and draft only its existing scope."
+        preflight = "Request an Objective scope preflight before drafting the changed behavior."
+        if work.changed_objectives and (not selected or selected.option != retain):
+            details = "\n".join(work.changed_objectives)
+            options: tuple[str, ...] = (retain, preflight)
+            request = self.state.offer_draft_choice(pair_id, attempt, draft.digest, details, options)
+            return CandidateResult("decision_required", details, options=options, request_id=request)
+        assessment = evaluate_candidate(
+            operation="draft",
+            source_checkout=self.product_checkout,
+            implementation_repository=self.repository,
+            source_revision=draft.product_sha,
+            specification_repository=target.canonical_name,
+            candidate_head=None,
+            intents=work.intents,
+            documents={},
+            selection=selected.option if selected else None,
+            prompt_runner=self.prompt_runner,
+        )
+        if self._draft_inputs(numbers, attempt) != draft or self.state.draft_choice(pair_id, attempt, draft.digest) != selected:
+            return CandidateResult("deferred", "Draft inputs changed during technical preflight")
+        pending = self.state.pending_draft(pair_id, attempt, draft.digest)
+        if selected is None and pending is not None:
+            request, details, alternatives = pending
+            return CandidateResult("decision_required", details, options=alternatives, request_id=request)
+        if assessment.status == "decision":
+            options = tuple(f"{item.label} — {item.consequence}" for item in assessment.choices)
+            details = "\n".join(assessment.findings)
+            request = self.state.offer_draft_choice(pair_id, attempt, draft.digest, details, options)
+            return CandidateResult("decision_required", details, options=options, request_id=request)
+        if assessment.status != "written":
+            raise ValueError("Draft assessment did not supply reviewed member documents")
+        bound = self.publisher.publish(work.pair, work.members, attempt, draft.product_sha, assessment.documents, draft.base_sha)
+        return CandidateResult("submitted", binding=bound)
+
+    def choose_draft(self, numbers: tuple[int, ...], attempt: str, request_id: str, option: str, owner_source: str) -> bool:
+        """Apply an explicit owner reply supplied by authenticated intake."""
+        draft = self._draft_inputs(numbers, attempt)
+        return self.state.choose_draft(request_id, draft.digest, option, owner_source)
+
+    def _review(self, engine: AutomationEngine, observation: PlanningPrObservation) -> _Review:
+        if observation not in engine.current_planning_pr_observations(self.repository, "specification"):
+            raise ValueError("Specification PR occurrence is no longer current")
+        if observation.role != "specification" or observation.implementation_repository != self.repository or observation.state != "open" or observation.merged:
+            raise ValueError("Specification PR is no longer open for this implementation repository")
+        record = WorkflowPrBindingRepository(observation.repository).get_by_pr(observation.pr_number)
+        binding = record.binding
+        if record.disposition is not WorkflowBindingDisposition.CONFIRMED or not binding or binding.binding_id != observation.binding_id or binding.purpose != observation.role:
+            raise ValueError("No confirmed specification role for the observed PR")
+        work = self._work(binding.members, binding.publication_attempt)
+        target = work.pair.specification
+        if len(binding.members) > 1 and tuple((item.issue_number, item.family_issue) for item in work.members) != binding.member_family_issues:
+            raise ValueError("Current tracking family differs from the recorded specification member identities")
+        if (target.canonical_name, target.target_branch, binding.head_repository, binding.head_ref) != (observation.base_repository, observation.base_branch, observation.head_repository, observation.head_ref) or binding.repository != target.canonical_name:
+            raise ValueError("The observed specification PR does not target its recorded repository and branch")
+        pair_id = specification_pair_identity(work.pair)
+        pinned = self.state.source(pair_id, binding.publication_attempt)
+        if not pinned or pinned[0] != binding.members:
+            raise ValueError("Missing identified implementation source for the specification publication")
+        snapshot = self.publisher.snapshot(binding, self.specification_checkout, observation.head_sha)
+        documents = snapshot.documents
+        human_reviews = tuple(item for item in observation.reviews if not self.publisher.is_own_finding(binding, item))
+        feedback = candidate_feedback(self.planning, replace(observation, reviews=human_reviews))
+        digest = _digest((asdict(work), snapshot.base_sha, snapshot.changed_paths, documents, asdict(feedback)))
+        identity = CandidateIdentity(binding.binding_id, pair_id, binding.repository, observation.pr_number, observation.head_sha, pinned[1], observation.revision, observation.delivery_id, tuple((intent.issue_number, intent.objective, intent.source_identity) for intent in work.intents), digest)
+        return _Review(work, binding, observation, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity))
+
+    async def _refresh(self, engine: AutomationEngine, binding_id: str) -> _Review:
+        await engine._reconcile_registered_planning_prs(self.repository)
+        fresh = next((item for item in engine.current_planning_pr_observations(self.repository, "specification") if item.binding_id == binding_id), None)
+        if fresh is None:
+            self.state.invalidate(binding_id)
+            raise ValueError("The registered specification PR is unavailable for a current decision")
+        return await asyncio.to_thread(self._review, engine, fresh)
+
+    async def ready_for_adoption(self, engine: AutomationEngine, ticket: CandidateTicket) -> bool:
+        """Return readiness only with a successful fresh read of the exact reviewed occurrence."""
+        try:
+            current = await self._refresh(engine, ticket.identity.binding_id)
+            return current.ticket == ticket and self.state.ready(ticket)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    async def choose(self, engine: AutomationEngine, ticket: CandidateTicket, option: str, owner_source: str) -> bool:
+        fresh = await self._refresh(engine, ticket.identity.binding_id)
+        return fresh.ticket == ticket and self.state.choose(ticket, option, owner_source)
+
+    def _evaluate(self, operation: Literal["review", "repair"], review: _Review, findings: tuple[str, ...], selection: str | None) -> CandidateAssessment:
+        previous = self.publisher.previous_documents(review.binding, self.specification_checkout, review.observation.head_sha)
+        prior_choices = tuple(
+            f"Prior owner selection at specification commit {entry.ticket.identity.head_sha} " f"({entry.choice.source_identity}): {entry.choice.option}. Independently assess the current revision."
+            for entry in self.state.history(review.binding.binding_id)
+            if entry.choice and entry.ticket.identity.members == review.ticket.identity.members and entry.ticket.identity.head_sha != review.observation.head_sha
+        )
+        history = self.state.history(review.binding.binding_id)
+        last = history[-1] if history else None
+        prior_findings = (f"Prior unresolved owner decision at {last.ticket.identity.head_sha}: {last.findings}",) if last and last.status == "choice" and last.ticket.identity.members == review.ticket.identity.members and last.ticket.identity.head_sha != review.observation.head_sha else ()
+        return evaluate_candidate(
+            operation=operation,
+            source_checkout=self.product_checkout,
+            implementation_repository=self.repository,
+            source_revision=review.ticket.identity.product_sha,
+            specification_repository=review.observation.repository,
+            candidate_head=review.observation.head_sha,
+            intents=review.work.intents,
+            documents=review.documents,
+            previous_documents=previous,
+            findings=(*findings, *dict.fromkeys(prior_choices), *prior_findings),
+            selection=selection,
+            prompt_runner=self.prompt_runner,
+        )
+
+    async def _publish_repair(self, engine: AutomationEngine, review: _Review) -> CandidateResult:
+        current = await self._refresh(engine, review.binding.binding_id)
+        if current.ticket != review.ticket:
+            return CandidateResult("deferred", "The repair's reviewed inputs are no longer current")
+        pending = self.state.pending_repair(current.ticket)
+        if pending is None:
+            return CandidateResult("deferred", "The repair publication payload is unavailable")
+        detail, documents = pending
+        bound = await asyncio.to_thread(
+            self.publisher.publish,
+            current.work.pair,
+            current.work.members,
+            current.binding.publication_attempt,
+            current.ticket.identity.product_sha,
+            documents,
+            current.observation.head_sha,
+        )
+        return CandidateResult("repaired", detail, bound)
+
+    async def assess(self, engine: AutomationEngine, observation: PlanningPrObservation) -> CandidateResult:
+        """Assess one registered handoff; adoption and native merge are later stages."""
+        try:
+            review = await asyncio.to_thread(self._review, engine, observation)
+        except CandidateScopeError as exc:
+            self.state.invalidate(observation.binding_id)
+            binding = WorkflowPrBindingRepository(observation.repository).get_by_pr(observation.pr_number).binding
+            if binding and binding.binding_id == observation.binding_id:
+                await asyncio.to_thread(self.publisher.publish_findings, binding, observation.head_sha, str(exc))
+            return CandidateResult("blocked", str(exc), binding)
+        except ValueError as exc:
+            return CandidateResult("decision_required", str(exc))
+        ticket = review.ticket
+        if self.state.ready(ticket):
+            if await self.ready_for_adoption(engine, ticket):
+                return CandidateResult("ready", binding=review.binding, ticket=ticket)
+            return CandidateResult("deferred", "Candidate is no longer current")
+        stored = self.state.status(ticket)
+        if stored == "repair":
+            return await self._publish_repair(engine, review)
+        if stored in {"choice", "blocked"}:
+            prior = self.state.history(review.binding.binding_id)[-1]
+            if prior.ticket == ticket:
+                return CandidateResult("decision_required" if stored == "choice" else "blocked", prior.findings, review.binding, ticket, prior.options)
+        history = self.state.history(review.binding.binding_id)
+        if history and stored is None:
+            prior = history[-1]
+            if prior.status == "choice" and prior.ticket.identity.head_sha == ticket.identity.head_sha and prior.ticket.identity.members == ticket.identity.members and prior.ticket.identity.product_sha == ticket.identity.product_sha:
+                if self.state.record(ticket, "choice", prior.findings, options=prior.options):
+                    return CandidateResult("decision_required", prior.findings, review.binding, ticket, prior.options)
+        work, feedback = review.work, review.feedback
+        choice = self.state.choice(ticket)
+        selected = choice.option if choice else None
+        options: tuple[str, ...] = ()
+        repair: CandidateAssessment | None = None
+        retain = "Keep the originally confirmed Objective for this candidate."
+        preflight = "Request fresh Objective scope preflight for the changed behavior."
+        if work.changed_objectives and selected != retain:
+            if selected == preflight:
+                return CandidateResult("decision_required", "Use the Issue Objective preflight and confirmation intake to establish the new scope.", review.binding, ticket)
+            status, findings, options = "decision", work.changed_objectives, (retain, preflight)
+        else:
+            result = await asyncio.to_thread(self._evaluate, "review", review, review.invalid_contracts + feedback.blockers + feedback.comments, selected)
+            status, findings = str(result.status), result.findings
+            if status == "ready" and review.invalid_contracts:
+                status, findings = "repair", review.invalid_contracts
+            if status == "repair":
+                repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
+                if repair.status == "decision":
+                    result = repair
+                    status, findings = "decision", result.findings
+            options = tuple(f"{item.label} — {item.consequence}" for item in result.choices)
+        if status == "ready" and (feedback.blockers or feedback.checks):
+            status, findings = "blocked", (*feedback.blockers, *("Required check pending or failed: " + name for name in feedback.checks))
+        if status not in {"ready", "repair", "decision", "blocked"}:
+            raise ValueError("Unexpected specification review response")
+        detail = "\n".join((*findings, *options))
+        body = "Specification candidate review (" + status + ")." + ("\n\n" + detail if detail else "")
+        if (await self._refresh(engine, observation.binding_id)).ticket != ticket:
+            return CandidateResult("deferred", "Candidate changed during review")
+        posted = await asyncio.to_thread(self.publisher.publish_findings, review.binding, observation.head_sha, body)
+        fresh = await self._refresh(engine, observation.binding_id)
+        # Only our authenticated finding may advance the native observation
+        # while its result is being published. Other transitions require review.
+        if fresh.ticket != ticket:
+            expected_reviews = tuple(item for item in fresh.observation.reviews if item.get("id") != posted)
+            if fresh.observation.reviews == observation.reviews or expected_reviews != observation.reviews or fresh.ticket.identity.inputs_digest != ticket.identity.inputs_digest or fresh.observation.checks != observation.checks or fresh.observation.head_sha != observation.head_sha:
+                return CandidateResult("deferred", "Candidate inputs changed during findings publication")
+        current = fresh.ticket
+        if status == "decision":
+            if not self.state.record(current, "choice", detail, options=options):
+                return CandidateResult("deferred", "The decision request was superseded")
+            return CandidateResult("decision_required", detail, review.binding, current, options)
+        if status == "repair":
+            if repair is None or repair.status != "written" or repair.documents == review.documents:
+                return CandidateResult("deferred", "Repair must produce a changed candidate for review")
+            if not self.state.record_repair(current, detail, repair.documents):
+                return CandidateResult("deferred", "A different assessment already settled this occurrence")
+            return await self._publish_repair(engine, fresh)
+        if not self.state.record(current, status, detail):
+            return CandidateResult("deferred", "A different assessment already settled this occurrence")
+        return CandidateResult(status, detail, review.binding, current)
+
+    async def assess_next(self, engine: AutomationEngine) -> CandidateResult:
+        observation = await engine.next_planning_pr_observation("specification", self.repository)
+        return await self.assess(engine, observation)

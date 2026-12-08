@@ -125,6 +125,21 @@
       "cases": [
         "prompt-evals/targets/incremental-pr-rereview/cases/*.yaml"
       ]
+    },
+    {
+      "id": "specification-candidate",
+      "prompt_dependencies": [
+        {
+          "path": "src/auto_coder/prompts.yaml",
+          "keys": [
+            "specification_candidate.assess"
+          ]
+        }
+      ],
+      "config": "prompt-evals/targets/specification-candidate/promptfooconfig.yaml",
+      "cases": [
+        "prompt-evals/targets/specification-candidate/cases/*.yaml"
+      ]
     }
   ]
 }

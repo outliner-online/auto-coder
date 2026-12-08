@@ -34,6 +34,7 @@ class PlanningPrObservation:
     checks: tuple[dict[str, object], ...]
     revision: str
     delivery_id: str = ""
+    conversation: tuple[dict[str, object], ...] = ()
 
 
 class PlanningPrObservationStore:
@@ -118,6 +119,7 @@ class PlanningPrObservationStore:
             checks=tuple(cast(Iterable[dict[str, object]], raw.get("checks", ()))),
             revision=cast(str, raw["revision"]),
             delivery_id=cast(str, raw.get("delivery_id", "")),
+            conversation=tuple(cast(Iterable[dict[str, object]], raw.get("conversation", ()))),
         )
 
     def acknowledge(self, binding_id: str, revision: str, delivery_id: str) -> bool:
@@ -260,7 +262,7 @@ class PlanningPrObserver:
         self.consumer = consumer
 
     @staticmethod
-    def _snapshot(binding: WorkflowPrBinding, payload: dict[str, Any], reviews: list[dict[str, Any]], checks_raw: list[dict[str, Any]]) -> PlanningPrObservation:
+    def _snapshot(binding: WorkflowPrBinding, payload: dict[str, Any], reviews: list[dict[str, Any]], checks_raw: list[dict[str, Any]], conversation: tuple[dict[str, object], ...]) -> PlanningPrObservation:
         head = payload.get("head")
         base = payload.get("base")
         if not isinstance(head, dict) or not isinstance(base, dict):
@@ -279,6 +281,8 @@ class PlanningPrObserver:
             "reviews": reviews,
             "checks": checks,
         }
+        if conversation:
+            revision_payload["conversation"] = conversation
         revision = hashlib.sha256(json.dumps(revision_payload, sort_keys=True, default=str).encode()).hexdigest()
         return PlanningPrObservation(
             binding.binding_id,
@@ -296,6 +300,7 @@ class PlanningPrObserver:
             tuple(reviews),
             checks,
             revision,
+            conversation=conversation,
         )
 
     def observe(self, binding: WorkflowPrBinding) -> PlanningPrObservation:
@@ -308,10 +313,11 @@ class PlanningPrObserver:
         if not isinstance(head_sha, str) or not head_sha:
             raise RuntimeError("GitHub returned incomplete planning PR head")
         checks = self.github.get_check_runs_for_ref_strict(binding.repository, head_sha)
+        conversation = tuple(self.github.get_pr_comments_strict(binding.repository, binding.pr_number)) if binding.purpose == "specification" else ()
         confirmed_payload = self.github.get_pull_request_metadata_strict(binding.repository, binding.pr_number)
         if self._authoritative_identity(payload) != self._authoritative_identity(confirmed_payload):
             raise RuntimeError("planning PR changed while its observation was being assembled")
-        observation = self._snapshot(binding, payload, reviews, checks)
+        observation = self._snapshot(binding, payload, reviews, checks, conversation)
         pending = self.store.put(observation)
         if pending is not None and self.consumer is not None and self.consumer(pending):
             self.store.acknowledge(pending.binding_id, pending.revision, pending.delivery_id)
