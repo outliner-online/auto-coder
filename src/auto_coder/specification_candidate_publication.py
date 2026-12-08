@@ -165,36 +165,19 @@ class SpecificationCandidatePublisher:
         self.ledger_for = ledger_for
         self.reviewer_for = reviewer_for
 
-    def publish(
-        self,
-        pair: ResolvedSpecificationPair,
-        members: tuple[WorkflowPrMemberIdentity, ...],
-        publication_attempt: str,
-        source_sha: str,
-        documents: Mapping[int, str],
-        expected_head: str,
-    ) -> WorkflowPrBinding:
-        """Draft at the expected S base or repair at the expected candidate head.
-
-        A retry uses the same attempt, source, documents and expected parent.
-        Branch updates use a native server-side compare-and-swap. An ambiguous
-        result is reconciled against Git and the prior publication reservation.
-        """
-        _sha(source_sha)
-        _sha(expected_head)
+    def reserve(self, pair: ResolvedSpecificationPair, members: tuple[WorkflowPrMemberIdentity, ...], publication_attempt: str) -> WorkflowPrBinding:
+        """Reserve the qualified creation intent without sending a GitHub mutation."""
         product, spec = pair.implementation, pair.specification
         numbers = tuple(sorted(m.issue_number for m in members))
         if (
             not numbers
             or not publication_attempt.strip()
             or len(set(numbers)) != len(numbers)
-            or set(numbers) != set(documents)
             or any(m.implementation_repository != product.canonical_name for m in members)
             or product.canonical_name.casefold() == spec.canonical_name.casefold()
             or (product.repository_id is not None and product.repository_id == spec.repository_id)
         ):
             raise ValueError("Distinct repository pair and exact owned specification member set are required")
-        additions = _additions(documents)
         branch = "auto-coder/specification/" + hashlib.sha256(publication_attempt.encode()).hexdigest()
         if branch == spec.target_branch:
             raise ValueError("Specification candidate branch must differ from the target branch")
@@ -224,6 +207,31 @@ class SpecificationCandidatePublisher:
         binding = reservation.binding
         if binding is None or reservation.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
             raise RuntimeError(reservation.diagnostic or "Could not reserve the specification PR")
+        return binding
+
+    def publish(
+        self,
+        pair: ResolvedSpecificationPair,
+        members: tuple[WorkflowPrMemberIdentity, ...],
+        publication_attempt: str,
+        source_sha: str,
+        documents: Mapping[int, str],
+        expected_head: str,
+    ) -> WorkflowPrBinding:
+        """Draft at the expected S base or repair at the expected candidate head.
+
+        A retry uses the same attempt, source, documents and expected parent.
+        Branch updates use a native server-side compare-and-swap. An ambiguous
+        result is reconciled against Git and the prior publication reservation.
+        """
+        _sha(source_sha)
+        _sha(expected_head)
+        if {member.issue_number for member in members} != set(documents):
+            raise ValueError("Distinct repository pair and exact owned specification member set are required")
+        additions = _additions(documents)
+        binding = self.reserve(pair, members, publication_attempt)
+        spec = pair.specification
+        ledger = self.ledger_for(binding.repository)
         lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)
         with file_lock(lock):
