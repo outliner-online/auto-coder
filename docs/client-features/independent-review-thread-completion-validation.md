@@ -30,6 +30,12 @@ only settlement. Once settlement is confirmed, the same attempt publishes its
 final PASS and eligible approval once; changed substantive discussion revokes
 reuse and follows normal independent reassessment.
 
+With optional Strong review disabled, the ordinary retained assessment remains
+the recovery source after native resolution is confirmed and until final
+publication is confirmed. Resolution alone never admits a replacement reviewer.
+Recovery preserves the original head/base, contract/policy, and registered latest
+attempt checks; incomplete discussion readback still defers publication.
+
 ## Current-head review after acknowledged cloud repairs
 
 A current head with no applicable verdict can proceed to its first independent

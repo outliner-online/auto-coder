@@ -3756,6 +3756,14 @@ unresolved_thread_reuses_semantic_pass_until_authoritative_resolution` for the
 production coordinator, durable assessment reuse, pending visibility, final
 publication, and merge-boundary regression.
 
+The ordinary-only recovery path also retains its original assessment after
+native resolution becomes authoritative, even when optional Strong review is
+disabled. It uses the existing deferred thread-settlement and completed PASS
+events; no schema, origin, or dashboard projection change is required. Run
+`tests/test_ordinary_pass_settlement_resumption.py` for mocked unconfirmed/failed
+settlement, reconstruction, incomplete readback, once-only publication, existing
+authority guards, and the deferred-to-completed production trace assertions.
+
 ### Recorded open-target enumeration
 
 `AutomationEngine._reconcile_open_github_entities` supplies the dashboard's
