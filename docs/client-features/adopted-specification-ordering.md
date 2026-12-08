@@ -60,3 +60,5 @@ retained open-PR approval all agree and the work remained eligible. An unrelated
 merge, missing approval, or an unprovable integration leaves a diagnostic and
 keeps managed completion pending. Product settlement and specification cleanup
 consume the confirmed work decision separately.
+
+The [terminal specification cleanup](terminal-specification-cleanup.md) records the separate planning PR and its integration after delivery or cancellation.

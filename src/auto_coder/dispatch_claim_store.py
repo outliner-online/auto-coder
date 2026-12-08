@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -108,6 +109,17 @@ class DispatchClaimStore:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(dispatch_claims)")}
         if "holder_id" not in columns:
             conn.execute("ALTER TABLE dispatch_claims ADD COLUMN holder_id TEXT NOT NULL DEFAULT ''")
+
+    def get_outcome(self, identity: DispatchIdentity) -> DispatchOutcome | None:
+        """Read the suppressing outcome without acquiring a claim or creating a store."""
+        try:
+            self._db_path.stat()
+        except FileNotFoundError:
+            return None
+        uri = self._db_path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
+            row = conn.execute("SELECT state FROM dispatch_claims WHERE claim_key=?", (identity.key(),)).fetchone()
+        return DispatchOutcome(row[0]) if row else None
 
     def try_acquire_claim(self, identity: DispatchIdentity) -> ClaimResult:
         """Attempt to durably acquire the dispatch-suppressing claim for identity.
