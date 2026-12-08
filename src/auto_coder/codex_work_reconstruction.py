@@ -156,7 +156,7 @@ def production_codex_reconstructor(repository: str, issue_number: int) -> CodexW
         selected = [run for run in runs.list_all() if run.issue_number == issue_number and run.provider == "codex-cloud"]
         operations = []
         for run in selected:
-            request = run.launch_identity or f"{repository}#{issue_number}:attempt:{run.attempt}"
+            request = run.publication_attempt or run.launch_identity or f"{repository}#{issue_number}:attempt:{run.attempt}"
             phase = CodexWorkPhase.ACCEPTED if run.task_id and run.submission_outcome == "accepted" else (CodexWorkPhase.DELIVERY_UNKNOWN if run.submission_outcome == "indeterminate" else CodexWorkPhase.RESERVED)
             recovery_record = recovery.get(repository, run.task_id) if run.task_id else None
             handoff_complete = bool(recovery_record and recovery_record.pr_number and recovery_record.handoff_complete)

@@ -113,7 +113,12 @@ class ManagedIssueIntake:
         created = _time(snapshot.get("created_at"))
         if since < created == updated:
             return f"{native_id}:opened:{actor}", created
-        names = {label.get("name") if isinstance(label, dict) else label for label in snapshot.get("labels") or []}
+        labels = snapshot.get("labels")
+        if not isinstance(labels, list):
+            raise FamilyDeferred("The native Issue label collection is unavailable")
+        names = [label.get("name") if isinstance(label, Mapping) else label for label in labels]
+        if not all(isinstance(name, str) and name for name in names):
+            raise FamilyDeferred("The native Issue contains an unidentified label")
         current_labels = SUBMISSION_LABELS.intersection(names)
         if not current_labels:
             raise _OwnerSubmissionRequired(SUBMIT_AGAIN)
@@ -127,12 +132,19 @@ class ManagedIssueIntake:
         ambiguous: set[str] = set()
         topology_change: datetime | None = None
         for event in events:
-            if event.get("event") in {"sub_issue_added", "sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
+            kind = event.get("event")
+            if not isinstance(kind, str) or not kind:
+                raise FamilyDeferred("The native submission timeline contains an unidentified event")
+            if kind in {"sub_issue_added", "sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
                 change = _time(event.get("created_at"))
                 topology_change = max(change, topology_change) if topology_change else change
+            if kind not in {"labeled", "unlabeled"}:
+                continue
             label = event.get("label")
-            name = label.get("name") if isinstance(label, dict) else None
-            if name not in current_labels or event.get("event") not in {"labeled", "unlabeled"}:
+            name = label.get("name") if isinstance(label, Mapping) else None
+            if not isinstance(name, str) or not name:
+                raise FamilyDeferred("The native label event is missing its label")
+            if name not in current_labels:
                 continue
             event_id = event.get("id")
             if type(event_id) is not int or event_id <= 0:

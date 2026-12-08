@@ -9,13 +9,13 @@ discovered even though the two spellings are lookup-equivalent.
 """
 
 from typing import Any, Dict, List
-from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, patch
 
 from src.auto_coder.automation_config import AutomationConfig
 from src.auto_coder.cloud_manager import CloudManager, claude_session_alias
 from src.auto_coder.issue_processor import _process_issue_claude_routine_mode
 from src.auto_coder.pr_processor import _find_issue_by_session_id_in_comments, _link_supported_provider_pr_to_issue
+from tests.issue_execution_support import invoke_adopted
 
 
 class _FakePull:

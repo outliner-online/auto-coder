@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
-from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+from .issue_dispatch import DispatchOutcome, DispatchResult, IssueAttemptIdentity, IssueDispatchGuard
+from .issue_stage_routing import ImplementationRetryRequest
 from .prompt_loader import render_prompt
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactResult, SpecificationArtifactSuccess, parse_specification_artifact, validate_artifact_reference
 from .specification_repository import ResolvedSpecificationPair
@@ -182,6 +183,26 @@ class ManagedImplementationContracts:
             raise ManagedContractUnavailable("The managed work does not own this exact active execution and generation")
         self.work.pin_implementation_attempt(state.adopted, "slot-execution", execution_id, require_existing=inherited)
         return state.adopted
+
+    @_checked()
+    def retained_retry(self, authority: ImplementationRetryRequest) -> DispatchResult:
+        """Read an accepted handoff after its launch slot has finished, without admitting another invocation."""
+        repo, issue = authority.repository, authority.target_number
+        if authority.status != "owned" or not authority.ownership_reference:
+            raise ManagedContractUnavailable("The retry has no owned execution")
+        adoption = self.work.implementation_attempt_adoption(repo, issue, "slot-execution", authority.ownership_reference)
+        if not adoption:
+            raise ManagedContractUnavailable("The retry execution has no recorded specification")
+        self._require_family(repo, issue, generation=authority.generation, adoption=adoption)
+        owner, name = repo.split("/", 1)
+        identity = IssueAttemptIdentity(owner, name, issue, authority.attempt_id)
+        receipt = self.dispatch_guard.inspect(identity, import_legacy=False)
+        if receipt is None or receipt.outcome not in {DispatchOutcome.LOCAL_COMPLETED, DispatchOutcome.LOCAL_ACCEPTED, DispatchOutcome.REMOTE_ACCEPTED} or not receipt.claim_incarnation:
+            raise ManagedContractUnavailable("The finished retry execution has no confirmed provider receipt")
+        if receipt.outcome in {DispatchOutcome.LOCAL_ACCEPTED, DispatchOutcome.REMOTE_ACCEPTED} and not receipt.provider_reference:
+            raise ManagedContractUnavailable("The accepted retry receipt has no provider reference")
+        self.resolve_attempt(repo, issue, authority.attempt_id, incarnation=receipt.claim_incarnation, expected_adoption_id=adoption)
+        return receipt
 
     @_checked()
     def current(self, repository: str, issue_number: int, *, expected_adoption_id: str | None = None) -> ManagedImplementationContract:

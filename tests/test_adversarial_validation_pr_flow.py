@@ -1154,7 +1154,7 @@ class TestAdversarialValidationCodexFeedback:
 
     def test_provider_initialization_failure_reports_non_delivery_without_fallback(self, tmp_path):
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
-        assert manager.add_session(1677, "jules-session", provider="jules")
+        assert manager.add_session(1676, "jules-session", provider="jules")
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
         resolver_error = RuntimeError("Jules configuration unavailable")
         pr_data = {"number": 1676, "body": "Fixes #1677"}
@@ -1190,11 +1190,11 @@ class TestAdversarialValidationCodexFeedback:
             actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head", "report", MagicMock())
 
         resolver.assert_not_called()
-        assert actions == ["Adversarial feedback was not delivered for PR #1676: multiple conflicting cloud task associations were found"]
+        assert actions == ["Adversarial feedback was not delivered for PR #1676: no provider-owned cloud task association was found"]
 
     def test_receipt_is_scoped_by_provider_when_raw_task_id_is_reused(self, tmp_path):
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
-        assert manager.add_session(99, "shared-id", provider="codex-cloud")
+        assert manager.add_session(100, "shared-id", provider="codex-cloud")
         manager = CloudManager("owner/repo", tmp_path / "cloud.csv")
         finding = "### Auto-Coder adversarial finding\n\nShared finding"
         thread = ReviewThread(id="PRRT_shared", comments=[ReviewThreadComment(database_id=301, body=finding)])
@@ -1224,7 +1224,7 @@ class TestAdversarialValidationCodexFeedback:
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", side_effect=lambda provider, _repo: {"codex-cloud": codex, "jules": jules}[provider]) as resolver,
         ):
             first_actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github, [finding])
-            assert manager.add_session(99, "shared-id", provider="jules")
+            assert manager.add_session(100, "shared-id", provider="jules")
             second_actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github, [finding])
 
         assert resolver.call_count == 2
@@ -1233,7 +1233,10 @@ class TestAdversarialValidationCodexFeedback:
         assert "codex-cloud task 'shared-id'" in first_actions[0]
         assert "jules task 'shared-id'" in second_actions[0]
 
-    def test_invalid_metadata_falls_back_to_pr_body_task_for_delivery(self, tmp_path):
+    def test_invalid_metadata_falls_back_to_corroborated_pr_body_task_for_delivery(self, tmp_path, monkeypatch):
+        from auto_coder.cloud_run import CloudRun
+        from tests.issue_execution_support import admitted_cloud_publication
+
         finding = "### Auto-Coder adversarial finding\n\nConcrete counterexample"
         github_client = controller_github_mock()
         github_client.get_pr_comments.return_value = []
@@ -1246,15 +1249,19 @@ class TestAdversarialValidationCodexFeedback:
             "number": 1670,
             "body": "Fixes #99\n\nhttps://chatgpt.com/codex/tasks/task_e_real123",
             "_codex_task_id": "task_fake",
-            "head": {"ref": "codex/issue-99", "sha": "head123"},
-            "base": {"ref": "main"},
+            "head": {"ref": "codex/issue-99", "sha": "a" * 40, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "sha": "b" * 40, "repo": {"id": 1, "full_name": "owner/repo"}},
         }
+
+        github_client.get_pull_request_metadata_strict.return_value = pr_data
+        run = CloudRun("owner/repo", 99, 0, "codex-cloud", task_id="task_e_real123", backend_name="codex-cloud", launch_identity="initial-provider-attempt", publication_head_repository="owner/repo", publication_head_ref=pr_data["head"]["ref"])
+        admitted_cloud_publication(monkeypatch, github_client, pr_data, run)
 
         with (
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=tmp_path / "delivery.json"),
             patch("auto_coder.codex_cloud_client.CodexCloudClient", return_value=cloud_client),
         ):
-            actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head123", finding, github_client, [finding])
+            actions = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, pr_data["head"]["sha"], finding, github_client, [finding])
 
         assert cloud_client.send_followup.call_args.args[0] == "task_e_real123"
         assert all("task_fake" not in action for action in actions)

@@ -147,9 +147,9 @@ def test_actual_ordinary_unknown_then_native_ci_continuation_uses_verified_subje
         prompt = build_existing_pr_repair_prompt(target, "Existing authorized CI continuation")
     except ManagedContractUnavailable:
         assert control in {"same_pr_new_head", "same_pr_reopened", "same_head_different_base"}
-        assert wham.send_follow_up.call_count == 1
-        return
-    accepted = client.continue_if_paused(TASK if control == "same_head_different_base" else SECOND_TASK, prompt=prompt, repair_target=None if control == "missing_target" else target, force=force)
+        accepted = False
+    else:
+        accepted = client.continue_if_paused(TASK if control == "same_head_different_base" else SECOND_TASK, prompt=prompt, repair_target=None if control == "missing_target" else target, force=force)
     assert accepted is (control == "different_pr")
     assert wham.send_follow_up.call_count == (2 if control == "different_pr" else 1)
     retained = operations(incarnation)

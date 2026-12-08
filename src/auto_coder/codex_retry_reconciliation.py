@@ -26,10 +26,12 @@ class CodexRetryReconciler:
         repository: str,
         slots: ImplementationSlotRepository,
         defer: Callable[[str, int], None],
+        github: object | None = None,
     ) -> None:
         self.repository = repository
         self.slots = slots
         self._defer = defer
+        self.github = github
 
     def reconcile(self, request_id: str) -> tuple[ExplicitTargetOutcome, str]:
         """Repair and confirm one accepted receipt across durable projections."""
@@ -125,6 +127,7 @@ class CodexRetryReconciler:
                     submission_outcome="accepted",
                     task_url=canonical_codex_cloud_task_url(handoff.external_id) or handoff.external_url or "",
                     launch_identity=handoff.request_id,
+                    publication_attempt=str(retained_config.get("publication_attempt", "")),
                     publication_head_repository=str(retained_config.get("publication_head_repository", "")),
                     publication_head_ref=str(retained_config.get("publication_head_ref", "")),
                     specification_repository=str(retained_config.get("specification_repository", "")),
@@ -135,11 +138,11 @@ class CodexRetryReconciler:
                 )
                 from .managed_implementation_handoff import require_cloud_issue_receipt
 
-                require_cloud_issue_receipt(restored)
+                require_cloud_issue_receipt(restored, self.github)
                 run = run_repository.repair_accepted(restored)
             from .managed_implementation_handoff import require_cloud_issue_receipt
 
-            require_cloud_issue_receipt(run)
+            require_cloud_issue_receipt(run, self.github)
             if (run.provider, run.task_id, run.backend_name, run.submission_outcome) != ("codex-cloud", handoff.external_id, handoff.backend_name, "accepted"):
                 raise ValueError("matching accepted CloudRun is contradictory")
         except Exception as exc:

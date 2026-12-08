@@ -349,6 +349,8 @@ def test_retired_binding_is_traceable_and_explicit_successor_can_replace_it(tmp_
     assert first.binding is not None
     confirmed = store.confirm(first.binding.binding_id, 80, repository="owner/repo", target_branch="main", head_repository="owner/repo", head_ref="issue-10-first")
     assert confirmed.disposition is WorkflowBindingDisposition.CONFIRMED
+    assert store.retire(first.binding.binding_id, require_unpublished=True).disposition is WorkflowBindingDisposition.CONFLICT
+    assert store.get_by_pr(80).binding == confirmed.binding
     retired = store.retire(first.binding.binding_id, superseded=True)
     assert retired.binding is not None and retired.binding.state == "superseded"
 

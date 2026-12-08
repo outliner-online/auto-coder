@@ -50,7 +50,7 @@ from .specification_repository import PairResolution, SpecificationRepositoryAdm
 from .trace_logger import get_trace_logger
 from .util.gh_cache import GitHubClient
 from .utils import CommandExecutor
-from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
 from .worktree_utils import LocalPreparationNotStartedError
 
 if TYPE_CHECKING:
@@ -340,6 +340,15 @@ def _take_issue_actions(
     return actions
 
 
+def _release_unsubmitted_publication(repository: str, reservation: WorkflowBindingResult) -> None:
+    """Release only the unpublished role of a definitely rejected provider submission."""
+    if reservation.binding is None:
+        raise RuntimeError("The rejected provider submission has no publication reservation")
+    result = WorkflowPrBindingRepository(repository).retire(reservation.binding.binding_id, require_unpublished=True)
+    if result.disposition is not WorkflowBindingDisposition.CONFIRMED:
+        raise RuntimeError(f"The rejected provider submission could not release its reservation: {result.diagnostic}")
+
+
 def _process_issue_claude_routine_mode(
     repo_name: str,
     issue_data: Dict[str, Any],
@@ -433,8 +442,6 @@ def _process_issue_claude_routine_mode(
                     return [f"Claude Routine session '{handoff.external_id}' already accepted for retry {retry_authority.attempt_id}; skipped duplicate dispatch"]
                 return [f"Deferred Claude Routine session for issue #{issue_number}: retry creation is {handoff.outcome}; no replacement work was started"]
 
-        from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
-
         publication = WorkflowPrBindingRepository(repo_name).reserve(
             target_branch=specification_pair.implementation.target_branch,
             head_repository=repo_name,
@@ -459,6 +466,7 @@ def _process_issue_claude_routine_mode(
             revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation)
             session_id, session_url = routine_client.fire_routine(action_prompt, repo_name=repo_name, base_branch=base_branch, title=session_title)
         except AutoCoderUsageLimitError:
+            _release_unsubmitted_publication(repo_name, publication)
             if retry_dispatch is not None and retry_authority is not None:
                 retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic="usage limit before routine submission")
             _record_dispatch_stage(issue_number, "issue.dispatch.claude-routine", f"issue#{issue_number} Claude Routine dispatch", Outcome.DEFERRED, {"backend": "claude-routine", "reason": "usage limit"})
@@ -652,6 +660,7 @@ def _process_issue_codex_cloud_mode(
                         "adoption_id": managed_contract.adoption.adoption_id,
                         "implementation_attempt": implementation_attempt or "",
                         "implementation_incarnation": implementation_incarnation,
+                        "publication_attempt": f"codex-cloud:{issue_number}:{attempt}:{retry_authority.request_id}:{implementation_incarnation}",
                         "publication_head_repository": repo_name,
                         "publication_head_ref": f"issue-{issue_number}-attempt-{attempt}-codex-cloud",
                         "specification_repository": specification_repository,
@@ -692,6 +701,7 @@ def _process_issue_codex_cloud_mode(
                     implementation_attempt=implementation_attempt or "",
                     implementation_incarnation=implementation_incarnation,
                     launch_identity=retry_authority.request_id,
+                    publication_attempt=str(retained_config.get("publication_attempt", "")),
                     publication_head_repository=str(retained_config.get("publication_head_repository", "")),
                     publication_head_ref=str(retained_config.get("publication_head_ref", "")),
                     specification_repository=str(retained_config.get("specification_repository", "")),
@@ -798,25 +808,24 @@ def _process_issue_codex_cloud_mode(
         implementation_attempt=implementation_attempt or "",
         implementation_incarnation=implementation_incarnation,
         launch_identity=launch_identity,
+        publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}:{implementation_incarnation}",
         publication_head_repository=repo_name,
         publication_head_ref=publication_head_ref,
         specification_repository=specification_repository,
         specification_branch=specification_branch,
     )
-    from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
-
     publication_role = WorkflowPrBindingRepository(repo_name).reserve(
         target_branch=implementation_branch,
         head_repository=repo_name,
         head_ref=publication_head_ref,
         purpose=WorkflowPrPurpose.IMPLEMENTATION,
         members=(issue_number,),
-        publication_attempt=f"codex-cloud:{issue_number}:{attempt}:{launch_identity}",
+        publication_attempt=claim.product_publication_attempt,
         implementation_repository=repo_name,
         specification_repository=specification_repository,
         specification_branch=specification_branch,
     )
-    if publication_role.disposition not in {WorkflowBindingDisposition.RESERVED, WorkflowBindingDisposition.CONFIRMED}:
+    if publication_role.disposition is not WorkflowBindingDisposition.RESERVED:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: workflow PR role is unavailable: {publication_role.diagnostic}"]
     from .codex_work_fence import production_codex_issue_fence
 
@@ -826,7 +835,7 @@ def _process_issue_codex_cloud_mode(
         owner = ImplementationOwner("issue", issue_number)
         if implementation_slots.owner_incarnation(owner) is None and not implementation_slots.reserve(owner):
             raise RuntimeError("implementation capacity is unavailable")
-        fence, work_identity = production_codex_issue_fence(repo_name, issue_number, "submission", launch_identity, implementation_slots)
+        fence, work_identity = production_codex_issue_fence(repo_name, issue_number, "submission", claim.product_publication_attempt, implementation_slots)
     except Exception as exc:
         return [f"Deferred Codex Cloud task for issue #{issue_number}: retirement accounting is unavailable: {exc}"]
 
@@ -845,6 +854,7 @@ def _process_issue_codex_cloud_mode(
             retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic="usage limit before submission")
         claim.submission_outcome = "definitely-not-submitted"
         cloud_run_repo.update_claim(claim)
+        _release_unsubmitted_publication(repo_name, publication_role)
         cloud_run_repo.release_definitely_not_submitted(issue_number, attempt)
         fence.record_delivery(work_identity, accepted=False, indeterminate=False, evidence_id="usage-limit-before-submission")
         _record_dispatch_stage(issue_number, "issue.dispatch.codex-cloud", f"issue#{issue_number} Codex Cloud dispatch", Outcome.DEFERRED, {"backend": "codex-cloud", "reason": "usage limit"})
@@ -883,6 +893,7 @@ def _process_issue_codex_cloud_mode(
     if submission.outcome is CodexSubmissionOutcome.DEFINITELY_NOT_SUBMITTED:
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic=submission.diagnostic)
+        _release_unsubmitted_publication(repo_name, publication_role)
         cloud_run_repo.release_definitely_not_submitted(issue_number, attempt)
         _record_dispatch_stage(issue_number, "issue.dispatch.codex-cloud", f"issue#{issue_number} Codex Cloud dispatch", Outcome.FAILED, {"backend": "codex-cloud", "reason": "definitely not submitted"})
         raise CloudSubmissionNotStartedError(f"Codex Cloud task for issue #{issue_number} definitely not submitted: {submission.diagnostic}")

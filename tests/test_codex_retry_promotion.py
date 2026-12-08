@@ -38,7 +38,7 @@ from auto_coder.local_job_runner import LocalJobRunner
 from auto_coder.local_pr_repair_recovery import LOCAL_PR_REPAIR_FINALIZATION_EFFECT, finalization_identity, rediscover_pr_repair_finalizations
 from auto_coder.local_review_repair import LocalReviewRepairStore
 from auto_coder.retry_dispatch import RetryDispatchRepository
-from auto_coder.util.gh_cache import OpenGitHubEntities
+from auto_coder.util.gh_cache import GitHubClient, OpenGitHubEntities
 from auto_coder.util.github_request_outcome import GitHubApiOutcome
 from tests.issue_execution_support import invoke_adopted
 
@@ -74,7 +74,6 @@ def _authority(request_id: str = "request-1", attempt_id: str = "logical-1") -> 
 
 def accepted_retry_authority(authority, monkeypatch, config, numeric=5):
     from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
-    from auto_coder.util.gh_cache import GitHubClient
     from tests.issue_execution_support import admitted_cloud_run
 
     repo = authority.repository
@@ -87,6 +86,31 @@ def accepted_retry_authority(authority, monkeypatch, config, numeric=5):
     native, run = admitted_cloud_run(source, pair=pair, attempt=authority.attempt_id)
     monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(lambda: native))
     return {**config, **{key: getattr(run, key) for key in ("adoption_id", "implementation_attempt", "implementation_incarnation", "publication_head_repository", "publication_head_ref", "specification_repository", "specification_branch")}}
+
+
+def retry_controller_github(github=None):
+    """Expose the accepted cloud Issue on the same authenticated client used by the restarted controller."""
+    native = GitHubClient.get_instance()
+    if github is None:
+        github = MagicMock()
+    prior_api = github.api_for.side_effect
+
+    def read_api(repo, **kwargs):
+        if prior_api is not None and repo != native.pair.specification.canonical_name:
+            return prior_api(repo, **kwargs)
+        return native.api_for(repo, **kwargs)
+
+    github.api_for.side_effect = read_api
+    for method in ("get_issue_dispatch_snapshot_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_parent_issue_details_strict"):
+        prior = getattr(github, method).side_effect
+
+        def read(repo, number, *, method=method, prior=prior):
+            if number == native.number or prior is None:
+                return getattr(native, method)(repo, number)
+            return prior(repo, number)
+
+        getattr(github, method).side_effect = read
+    return github
 
 
 def accepted_retry_run(authority, monkeypatch, run):
@@ -290,7 +314,7 @@ def test_run_mismatch_schedules_live_handoff_and_next_turn_repairs(mock_client_t
     store.mark_tracking_complete(authority.request_id)
     slots = ImplementationSlotRepository("owner/repo", 2)
     assert slots.reserve(ImplementationOwner("issue", 2223))
-    engine = AutomationEngine(MagicMock(), config=AutomationConfig())
+    engine = AutomationEngine(retry_controller_github(), config=AutomationConfig())
     engine.implementation_slots = slots
     pending = PendingWorkStore(tmp_path / "pending.db")
     monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: pending)
@@ -372,7 +396,7 @@ def test_startup_rediscovers_unfinished_receipt_through_ordinary_scheduler(mock_
     # Reopen every durable authority behind a fresh production controller.
     pending = PendingWorkStore(tmp_path / "pending.db")
     monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: pending)
-    github = MagicMock()
+    github = retry_controller_github()
     github.get_open_entities_strict.return_value = OpenGitHubEntities()
     engine = AutomationEngine(github, config=AutomationConfig())
     engine.pending_work_scheduler = None
@@ -458,7 +482,7 @@ def test_startup_rediscovery_preserves_retained_retry_deadline(mock_client_type,
         return original_reconcile(reconciler, request_id)
 
     monkeypatch.setattr(CodexRetryReconciler, "reconcile", counted_reconcile)
-    github = MagicMock()
+    github = retry_controller_github()
     github.get_open_entities_strict.return_value = OpenGitHubEntities()
     engine = AutomationEngine(github, config=AutomationConfig())
     producer_entered = asyncio.Event()
@@ -615,7 +639,7 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
             assert release_checkpoint.wait(5)
             return OpenGitHubEntities()
 
-    github = retained_engine.github
+    github = retry_controller_github(retained_engine.github)
     github.get_open_entities_strict.side_effect = CheckpointGithub().get_open_entities_strict
     engine = AutomationEngine(github, config=AutomationConfig())
     engine.local_job_store = reopened
@@ -794,7 +818,7 @@ def test_pending_reconciliation_cannot_reclaim_pointer_after_newer_acceptance_at
     pending = PendingWorkStore(tmp_path / "pending.db")
     monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: pending)
     slots = ImplementationSlotRepository("owner/repo", 2)
-    engine = AutomationEngine(MagicMock(), config=AutomationConfig())
+    engine = AutomationEngine(retry_controller_github(), config=AutomationConfig())
     engine.implementation_slots = slots
     engine._schedule_codex_retry_handoff("owner/repo", first.request_id, 2223)
     engine._bind_pending_work_scheduler("owner/repo")
@@ -866,7 +890,7 @@ def test_pending_reconciliation_retries_failed_handoff_persistence(mock_client_t
     assert manager.add_session(2223, "task-persistence", "codex-cloud", "codex-alias")
     pending = PendingWorkStore(tmp_path / "pending.db")
     monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: pending)
-    engine = AutomationEngine(MagicMock(), config=AutomationConfig())
+    engine = AutomationEngine(retry_controller_github(), config=AutomationConfig())
     engine._schedule_codex_retry_handoff("owner/repo", authority.request_id, 2223)
     engine._bind_pending_work_scheduler("owner/repo")
 
@@ -980,7 +1004,7 @@ def test_pending_reconciliation_preserves_exact_retired_session_history(mock_cli
     pending_path = tmp_path / "pending.db"
     pending = PendingWorkStore(pending_path)
     monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repository: pending)
-    restarted = AutomationEngine(MagicMock(), config=AutomationConfig())
+    restarted = AutomationEngine(retry_controller_github(), config=AutomationConfig())
     restarted.implementation_slots = ImplementationSlotRepository("owner/repo", 2)
     restarted._schedule_codex_retry_handoff("owner/repo", authority.request_id, 2223)
     restarted._bind_pending_work_scheduler("owner/repo")
@@ -1452,7 +1476,7 @@ def test_reconciler_repairs_indeterminate_run_claim_without_resubmission(mock_cl
             ),
         )
     )
-    engine = AutomationEngine(MagicMock(), config=AutomationConfig())
+    engine = AutomationEngine(retry_controller_github(), config=AutomationConfig())
 
     outcome, _ = engine._codex_retry_reconciler("owner/repo").reconcile(authority.request_id)
 

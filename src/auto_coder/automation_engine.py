@@ -3840,7 +3840,7 @@ class AutomationEngine:
         _record_issue_stage_result(number, "issue.specification-intake", f"issue#{number} specification intake", result, {"admission": admission.status, "reason": admission.reason, "plan_id": admission.plan_id})
         return admission
 
-    def _route_registered_issue(self, repo_name: str, number: int) -> bool:
+    def _route_registered_issue(self, repo_name: str, number: int) -> FamilyAdmission:
         from .managed_family import ManagedFamilyStore
         from .managed_specification_workflow import route_managed_family
 
@@ -3849,7 +3849,7 @@ class AutomationEngine:
             plan = ManagedFamilyStore().for_issue(repo_name, number)
             if plan is not None:
                 route_managed_family(self, plan, repo_name)
-        return True
+        return outcome
 
     def _route_standalone_issue(self, repo_name: str, issue: Dict[str, Any]) -> None:
         self._route_registered_issue(repo_name, int(issue["number"]))
@@ -3880,7 +3880,10 @@ class AutomationEngine:
 
     def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> None:
         with self._issue_routing_lock(repo_name, issue_number):
-            self._route_registered_issue(repo_name, issue_number)
+            outcome = self._route_registered_issue(repo_name, issue_number)
+            # Closed candidates do not reach the ordinary processing retry path.
+            if snapshot.get("state") == "closed" and outcome.plan_id and outcome.retryable and outcome.failure is not None:
+                raise outcome.failure
 
     def _route_issue_stages_after_validation_if_admitted(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> bool:
         """Enter post-validation routing only while lifecycle admission is open."""
@@ -6699,6 +6702,7 @@ class AutomationEngine:
                     {"slot_released": released, "reason": "Cloud submission did not start"},
                 ),
                 bind_validation_identity=lambda _execution_id: slots.record_validation_identity(owner, family_admission.generation),
+                reconcile_retry_receipt=lambda request_id: self._reconcile_recorded_codex_retry(repo_name, request_id),
             )
             try:
                 return service.execute(request, ports)
@@ -7311,11 +7315,9 @@ class AutomationEngine:
                         # receipt, never from action wording or whether an
                         # arbitrary CSV pointer happened to change.
                         assert retry_authority is not None
-                        from .retry_dispatch import RetryDispatchRepository
-
-                        retry_handoff = RetryDispatchRepository(repo_name).get(retry_authority.request_id)
-                        if retry_handoff is not None and retry_handoff.route == "codex-cloud":
-                            outcome, reason = self._codex_retry_reconciler(repo_name).reconcile(retry_authority.request_id)
+                        classification = self._reconcile_recorded_codex_retry(repo_name, retry_authority.request_id)
+                        if classification is not None:
+                            outcome, reason = classification
                             result.target_outcome = outcome
                             result.target_reason = reason
                             result.actions.append(reason)
@@ -7614,12 +7616,21 @@ class AutomationEngine:
             pending_store.schedule_reevaluation(identity, (CODEX_RETRY_HANDOFF_EFFECT,))
         self._wake_pending_work()
 
+    def _reconcile_recorded_codex_retry(self, repo_name: str, request_id: str) -> tuple[ExplicitTargetOutcome, str] | None:
+        from .retry_dispatch import RetryDispatchRepository
+
+        handoff = RetryDispatchRepository(repo_name).get(request_id)
+        if handoff is None or handoff.route != "codex-cloud":
+            return None
+        return self._codex_retry_reconciler(repo_name).reconcile(request_id)
+
     def _codex_retry_reconciler(self, repo_name: str) -> CodexRetryReconciler:
         """Wire accepted-retry reconciliation to this controller's stores."""
         return CodexRetryReconciler(
             repo_name,
             self._get_implementation_slots(repo_name),
             lambda request_id, issue_number: self._schedule_codex_retry_handoff(repo_name, request_id, issue_number),
+            self.github,
         )
 
     def get_implementation_slot_snapshot(self, repo_name: str) -> ImplementationSlotObservation:

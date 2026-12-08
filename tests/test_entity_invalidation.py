@@ -1699,6 +1699,7 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     monkeypatch.setenv("AUTO_CODER_SPECIFICATION_VALIDATION_ROOT", str(tmp_path / "validation"))
     from auto_coder.managed_family import ManagedFamilyAuthority
     from auto_coder.specification_repository import ResolvedRepositoryIdentity, ResolvedSpecificationPair
+    from auto_coder.specification_work_state import WorkStateStore
     from tests.issue_execution_support import adopt_issue
     from tests.test_managed_family import FamilyNative
 
@@ -1762,11 +1763,58 @@ def test_real_github_worker_revokes_closed_child_before_relationship_failure(tmp
     assert engine.issue_stage_routing.get("owner/repo", REVIEW_STAGE, 11) is None
     assert engine.issue_stage_routing.get("owner/repo", IMPLEMENTATION_STAGE, 11) is None
     assert dispatches == [11]
-    assert adopted.adoption == adopt_issue("owner/repo", 11, pair=pair).adoption
-    assert engine.invalidations.pending_count("owner/repo") == 0
+    assert WorkStateStore().work("owner/repo", 11).adopted == adopted.adoption
+    assert engine.invalidations.pending_count("owner/repo") == int(parent_unavailable)
     github.add_sub_issue_strict.assert_not_called()
     github.remove_labels.assert_not_called()
     github.add_comment_to_issue.assert_not_called()
+
+
+@pytest.mark.parametrize("observation", ["complete", "timeout", "cooldown", "missing-labels", "malformed-event"])
+def test_worker_distinguishes_unsubmitted_issue_from_incomplete_native_intake(tmp_path: Path, monkeypatch, observation):
+    from tests.test_managed_family import FamilyNative
+    from tests.test_specification_work_state import PAIR, PRODUCT
+
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+    native = FamilyNative(PAIR, 7)
+    snapshot = native.issues[7]
+    snapshot.update(created_at="2020-01-01T00:00:00Z", labels=[{"name": "review-ready"}])
+    native.get_issue_details = lambda value: dict(value)
+    native.get_issue_timeline_strict = MagicMock(return_value=[])
+    deadline = time.time() + 500
+    if observation == "timeout":
+        native.get_issue_timeline_strict.side_effect = httpx.ReadTimeout("issue timeline unavailable")
+    elif observation == "cooldown":
+        native.get_issue_timeline_strict.side_effect = _github_deferral("rate_limit_cooldown", deadline)
+    elif observation == "missing-labels":
+        del snapshot["labels"]
+    elif observation == "malformed-event":
+        native.get_issue_timeline_strict.return_value = [{"event": "labeled", "id": 1}]
+    engine = AutomationEngine(native, AutomationConfig(repo_name=PRODUCT))
+
+    async def run():
+        await engine.invalidate_entity(PRODUCT, "issue", 7, "timeline-observation")
+        worker = asyncio.create_task(engine._worker_loop(PRODUCT, 0))
+        await asyncio.wait_for(engine.queue.join(), 3)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    with patch.object(engine, "_process_single_candidate_reserved") as dispatch:
+        asyncio.run(run())
+    dispatch.assert_not_called()
+    assert native.get_issue_timeline_strict.called is (observation != "missing-labels")
+    retained = engine.invalidations.get_deferred(EntityIdentity(PRODUCT, "issue", 7))
+    if observation == "complete":
+        assert retained is None
+        assert engine.invalidations.pending_count(PRODUCT) == 0
+    else:
+        assert retained is not None
+        assert retained.retry_not_before > time.time()
+        if observation == "cooldown":
+            assert retained.reason == "rate_limit_cooldown" and retained.retry_not_before >= deadline
+        if observation == "timeout":
+            assert "timeline unavailable" in retained.reason
 
 
 def test_closed_revocation_failure_recovers_across_engine_reconstruction(tmp_path: Path, monkeypatch):

@@ -7,7 +7,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from tests.issue_execution_support import invoke_adopted
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -23,6 +22,7 @@ from auto_coder.issue_processor import _apply_issue_actions_directly, _process_i
 from auto_coder.pr_processor import _apply_github_actions_fix, _apply_local_test_fix, _send_codex_cloud_error_feedback
 from auto_coder.shutdown_context import new_work_allowed
 from auto_coder.utils import CommandExecutor
+from tests.issue_execution_support import invoke_adopted
 from tests.objective_submission_fakes import record_owner_submission
 
 
@@ -473,13 +473,15 @@ def test_cancelled_async_wrapper_does_not_release_running_thread(monkeypatch, tm
         release.set()
 
 
-def test_stale_parent_and_refill_do_not_schedule_historical_validation(monkeypatch, tmp_path):
-    repository = "owner/repo"
-    parent = {"id": 100, "number": 1, "state": "open", "labels": [{"name": "implementation-ready"}], "body": "## Objective\nCoordinate child work."}
-    child = {"id": 220, "number": 22, "state": "open", "body": "## Objective\nComplete the child work."}
-    github = MagicMock()
-    github.get_direct_sub_issues_strict.return_value = [child]
-    github.get_issue_dispatch_snapshot_strict.return_value = child
+def test_stale_parent_and_refill_do_not_schedule_historical_validation(monkeypatch):
+    from auto_coder.managed_issue_intake import SUBMIT_AGAIN
+    from tests.test_managed_family import PAIR, PRODUCT, FamilyNative
+
+    repository = PRODUCT
+    github = FamilyNative(PAIR, 1, (22,))
+    parent, child = github.issues[1], github.issues[22]
+    parent.update(labels=[{"name": "implementation-ready"}], created_at="2020-01-01T00:00:00Z")
+    child.update(labels=[], created_at="2020-01-01T00:00:00Z")
     engine = AutomationEngine(github, AutomationConfig())
     record_owner_submission(repository, parent, child, store=engine._get_specification_validator(repository).objective_store)
     legacy = MagicMock()
@@ -490,7 +492,7 @@ def test_stale_parent_and_refill_do_not_schedule_historical_validation(monkeypat
     assert engine._authorize_stale_jules_dispatch(repository, 1, parent) is None
     candidate = Candidate("issue", child, 0, issue_number=22)
     result = engine._process_single_candidate_unified(repository, candidate, engine.config, generation_serialized=True, authoritative_parent_number=1, origin="capacity-refill")
-    assert not result.success
+    assert result.target_reason == SUBMIT_AGAIN and not result.success
     legacy.assert_not_called()
     dispatch.assert_not_called()
 
@@ -519,10 +521,22 @@ def test_refill_drains_an_adopted_issue_before_implementation_ownership(monkeypa
     candidate = Candidate("issue", dict(github.issues[number]), 0, issue_number=number)
 
     async def scenario():
-        refill = asyncio.create_task(engine._run_local_critical(
-            "capacity refill issue #22", engine._process_single_candidate_unified,
-            repository, candidate, engine.config, False, False, False, False, False, True, 1,
-        ))
+        refill = asyncio.create_task(
+            engine._run_local_critical(
+                "capacity refill issue #22",
+                engine._process_single_candidate_unified,
+                repository,
+                candidate,
+                engine.config,
+                False,
+                False,
+                False,
+                False,
+                False,
+                True,
+                1,
+            )
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             assert engine.request_graceful_shutdown("SIGTERM")

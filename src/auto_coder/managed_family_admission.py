@@ -160,6 +160,7 @@ def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | N
 
 
 def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
+    plan = None
     try:
         store = ManagedFamilyStore(work)
         plan = store.for_dispatch(github, repository, issue)
@@ -172,7 +173,7 @@ def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkS
         ManagedFamilyAuthority(github, store=store).verify(plan)
         return _FamilyReceipts(store.work, plan).gate(github, issue)
     except Exception as exc:
-        return _failure(exc)
+        return _failure(exc, plan.plan_id if plan is not None else "")
 
 
 def has_family_role(repository: str, issue: int, github: Any = None) -> bool:

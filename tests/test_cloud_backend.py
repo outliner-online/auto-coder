@@ -947,3 +947,32 @@ backend_type = "codex-cloud"
         assert result.success is True
         assert result.actions == ["Cloud action"]
         assert result.dispatch_result == dispatch_result
+
+
+@pytest.mark.parametrize("first_provider", ["claude-routine", "codex-cloud"])
+@pytest.mark.usefixtures("admitted_specification_repository_pair")
+def test_definitive_cloud_rejection_releases_the_product_role_for_ranked_fallback(tmp_path, monkeypatch, first_provider):
+    from auto_coder.cloud_run import CloudRunRepository
+    from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = LLMBackendConfiguration.load_from_dict({"backends": {"primary": {"backend_type": first_provider}, "secondary": {"backend_type": "codex-cloud"}}})
+    accepted = CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, "task_fallback")
+    rejected = CodexSubmissionResult(CodexSubmissionOutcome.DEFINITELY_NOT_SUBMITTED, diagnostic="definitive rejection")
+    codex = MagicMock(environment_id="env-test")
+    codex.submit_task.side_effect = [rejected, accepted] if first_provider == "codex-cloud" else [accepted]
+    with (
+        patch("auto_coder.llm_backend_config.get_llm_config", return_value=config),
+        patch("auto_coder.codex_cloud_client.CodexCloudClient", return_value=codex),
+        patch("auto_coder.claude_routine_client.ClaudeRoutineClient") as claude,
+    ):
+        claude.return_value.fire_routine.side_effect = AutoCoderUsageLimitError("quota rejected initial submission")
+        dispatch = invoke_adopted(_dispatch_issue_candidates, "owner/repo", {"number": 2078, "title": "Repair"}, AutomationConfig(), MagicMock(), ["primary", "secondary"])
+    assert dispatch.result.outcome is DispatchOutcome.REMOTE_ACCEPTED, dispatch.actions
+    assert dispatch.result.backend_name == "secondary"
+    assert dispatch.result.provider_reference == "task_fallback"
+    role = WorkflowPrBindingRepository("owner/repo").get_active(2078, WorkflowPrPurpose.IMPLEMENTATION).binding
+    run = CloudRunRepository("owner/repo").get(2078, 0)
+    assert run.task_id == "task_fallback"
+    assert role.publication_attempt == run.product_publication_attempt
+    assert run.implementation_incarnation == dispatch.result.claim_incarnation

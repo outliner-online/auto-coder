@@ -153,7 +153,7 @@ def test_named_claude_dispatch_survives_restart_through_conflict_delivery(tmp_pa
         patch("src.auto_coder.cloud_manager.Path.home", return_value=tmp_path),
         patch("src.auto_coder.pr_processor.Path.home", return_value=tmp_path),
         patch("src.auto_coder.claude_routine_client.get_llm_config", return_value=llm_config),
-        patch("src.auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine", return_value=("session-a", None)),
+        patch("src.auto_coder.claude_routine_client.ClaudeRoutineClient.fire_routine", return_value=("session-a", None)) as fire,
         patch(
             "src.auto_coder.claude_routine_client.observe_claude_usage_strict",
             return_value=ClaudeStrictUsageObservation(available=True, detail="eligible"),
@@ -174,10 +174,10 @@ def test_named_claude_dispatch_survives_restart_through_conflict_delivery(tmp_pa
         actions = invoke_adopted(_process_issue_claude_routine_mode, "owner/repo", issue, config, github, backend_name="claude-a", acceptance_observer=outcomes.append)
         assert len(outcomes) == 1, actions
         guard = IssueDispatchGuard()
-        guard.finalize(guard.inspect(identity), outcomes[0])
         ledger = WorkflowPrBindingRepository("owner/repo")
         binding = ledger.get_active(1748, WorkflowPrPurpose.IMPLEMENTATION).binding
         assert binding is not None and binding.state == "reserved"
+        assert binding.head_ref in fire.call_args.args[0]
         pull_request["head"]["ref"] = binding.head_ref
         adoption = WorkStateStore().work("owner/repo", 1748).adopted
         native = adopt_issue("owner/repo", 1748, pair=adoption.pair).github
@@ -187,6 +187,16 @@ def test_named_claude_dispatch_survives_restart_through_conflict_delivery(tmp_pa
         api = MagicMock()
         api.pulls.get.return_value = pull_request
         github.api_for.side_effect = lambda repo, **kw: native.api_for(repo, **kw) if kw.get("required_permissions") == {"contents": "read"} else api
+        github.get_pull_request_metadata_strict.return_value = pull_request
+        from src.auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
+
+        contracts = ManagedImplementationContracts(github)
+        with pytest.raises(ManagedContractUnavailable, match="accepted session receipt"):
+            contracts.resolve_pr("owner/repo", 1589)
+        guard.finalize(guard.inspect(identity), outcomes[0])
+        github.get_pull_request_metadata_strict.return_value = {**pull_request, "base": {**pull_request["base"], "ref": "unrelated"}}
+        with pytest.raises(ManagedContractUnavailable, match="different base"):
+            contracts.resolve_pr("owner/repo", 1589)
         github.get_pull_request_metadata_strict.return_value = pull_request
         actions = _start_mergeability_remediation(1589, "DIRTY", "owner/repo", github)
         result = actions.repair_result
@@ -402,10 +412,14 @@ def test_production_conflict_path_reports_confirmed_followup_in_actions_and_pr(t
 
 def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path, monkeypatch) -> None:
     """A failed API merge must expose acceptance before deferring cloud repair."""
+    from src.auto_coder.cloud_manager import CloudManager
     from src.auto_coder.merge_operation_state import MergeOperationStore
     from src.auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance
 
     cloud_client = FollowupClient()
+    cloud_client.backend_name = "claude-routine"
+    session = "session_direct1588"
+    assert CloudManager("owner/repo").add_session(1588, session, provider="claude-routine", backend_name="claude-routine")
     github = _conflict_github(token="token")
     github.get_pr_comments.return_value = []
     api = Mock()
@@ -420,8 +434,8 @@ def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path
     github.get_pull_request_metadata_strict.return_value = conflicting_pr
     install_pr_history(github, "a" * 40)
     conflicting_pr["user"] = {"login": "contributor"}
-    conflicting_pr["head"]["ref"] = "work/repair"
-    conflicting_pr["body"] = "<!-- auto-coder:local-llm -->\nRepair the reported failure."
+    conflicting_pr["head"]["ref"] = "claude/repair"
+    conflicting_pr["body"] = f"Closes #1588\nhttps://claude.ai/code/{session}"
     conflicting_pr["head"]["repo"] = {"full_name": "owner/repo"}
     conflicting_pr["mergeable"] = False
     api.pulls.get.return_value = conflicting_pr
@@ -434,7 +448,7 @@ def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path
         patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=store),
         patch("src.auto_coder.pr_processor._get_review_thread_gate_state", return_value=Mock(lookup_error=None, has_unresolved=False)),
         patch("src.auto_coder.pr_processor._get_allowed_merge_methods", return_value=[]),
-        patch("src.auto_coder.pr_processor._resolve_cloud_conflict_origin", return_value=(cloud_client, "task_e_direct")),
+        patch("src.auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=cloud_client),
         patch("src.auto_coder.pr_processor._cloud_conflict_state_path", return_value=tmp_path / "repairs.json"),
         patch("src.auto_coder.pr_processor._resolve_pr_merge_conflicts") as local_resolution,
         patch("src.auto_coder.pr_processor.log_action") as action_sink,
@@ -443,7 +457,7 @@ def test_direct_merge_path_propagates_confirmed_followup_to_action_sink(tmp_path
 
     assert merged is False
     assert len(cloud_client.messages) == 1, action_sink.call_args_list
-    action_sink.assert_any_call("Codex Cloud task 'task_e_direct' accepted merge-conflict-repair follow-up for PR #1589 at head " + "a" * 40)
+    action_sink.assert_any_call(f"claude-routine task '{session}' accepted merge-conflict-repair follow-up for PR #1589 at head " + "a" * 40)
     action_sink.assert_any_call("Delegated merge-conflict repair for PR #1589 to its existing cloud session")
     local_resolution.assert_not_called()
 

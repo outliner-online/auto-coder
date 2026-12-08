@@ -243,7 +243,7 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
         if workflow_binding.disposition in {WorkflowBindingDisposition.UNAVAILABLE, WorkflowBindingDisposition.NOT_FOUND}:
             return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic or "The recorded product publication role is missing")
         if role is None or (role.publication_attempt, role.members, role.target_branch, role.head_repository, role.head_ref, role.specification_repository, role.specification_branch) != (
-            f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
+            run.product_publication_attempt,
             (run.issue_number,),
             run.base_branch,
             run.publication_head_repository,

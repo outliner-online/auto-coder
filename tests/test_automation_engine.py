@@ -704,8 +704,8 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
         monkeypatch.setattr(slots, "reconcile", lambda *_a, **_kw: None)
         current = engine._managed_dispatch_snapshot
 
-        def withdraw_after_read(*args):
-            result = current(*args)
+        def withdraw_after_read(*args, **kwargs):
+            result = current(*args, **kwargs)
             if withdrawn:
                 env.github.issues[7]["labels"] = []
             return result

@@ -93,7 +93,7 @@ def require_cloud_issue_receipt(run, github=None) -> None:
     if role is None or (role.members, role.target_branch, role.publication_attempt, role.head_repository, role.head_ref, role.specification_repository, role.specification_branch) != (
         (run.issue_number,),
         run.base_branch,
-        f"codex-cloud:{run.issue_number}:{run.attempt}:{run.launch_identity}",
+        run.product_publication_attempt,
         run.publication_head_repository,
         run.publication_head_ref,
         run.specification_repository,
