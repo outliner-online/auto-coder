@@ -1,5 +1,16 @@
 # Dashboard observability verification
 
+Ordinary Codex review repair's current fence-construction refusal releases only
+its authenticated invocation's fresh reservation. The existing
+`pr.repair-delegation` producer reports the unsuccessful attempt as `FAILED`;
+a later independently admitted delivery reports `ACCEPTED_HANDOFF`, and receipt
+reuse remains `DEFERRED`. Historical or concurrent unknown claims still produce
+no accepted delivery. No schema, renderer, processing origin or completion
+meaning changes. Run `bash scripts/test.sh --ci-tests-only tests/test_codex_app_review_repair.py`
+for the controlled native refusal/recovery, authority-loss, concurrent reservation,
+generic-false and persisted-unknown controls. The dashboard continues to display
+those existing outcome facts.
+
 Observation-sized adversarial-review progress is durable controller input but
 does not add a dashboard event or change the existing
 `pr.adversarial-validation` outcome. Accepted facts are projected into the next

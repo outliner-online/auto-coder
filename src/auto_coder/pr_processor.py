@@ -11879,7 +11879,14 @@ def _deliver_cloud_review_thread_feedback(
         )
     with _cloud_review_delivery_lock:
         try:
-            _record_review_feedback_state(state_path, delivered, pending_identities)
+            from .pr_no_commit_recovery import review_repair_state_lock
+
+            with review_repair_state_lock(state_path):
+                # Recheck under the same cross-process lock as reservation. A
+                # concurrent invocation may have claimed these IDs since observation.
+                if provider == "codex-cloud" and pending_identities & (_load_pending_review_feedback(state_path) | _load_delivered_review_feedback(state_path)):
+                    return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a concurrent follow-up holds the delivery reservation"], wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+                _record_review_feedback_state(state_path, delivered, pending_identities)
         except OSError as exc:
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a durable delivery reservation could not be recorded: {exc}"])
 
@@ -11967,6 +11974,8 @@ def _deliver_cloud_review_thread_feedback(
         # An admission failure before entering the native sender must not consume
         # a one-use receipt left by an earlier invocation of the same request.
         client.consume_followup_rejection(task_id, tuple(sorted(pending_identities)))
+    from .codex_cloud_client import CodexFollowupFenceNotSent
+
     try:
         attribution_error = _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
         if attribution_error:
@@ -11975,6 +11984,15 @@ def _deliver_cloud_review_thread_feedback(
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
         with _pr_automation_client_scope(github_client):
             accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider)
+    except CodexFollowupFenceNotSent as exc:
+        if provider != "codex-cloud" or exc.task_id != task_id or exc.identities != tuple(sorted(pending_identities)):
+            raise
+        # Only this invocation's freshly acquired claim is releasable. Failed
+        # authentication leaves it untouched for reconciliation by its owner.
+        with _cloud_review_delivery_lock:
+            assert_active_controller_authority()
+            _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
+        return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: Codex retirement fence construction stopped before transport: {exc}"])
     except ClaudeFollowupHoldActive as exc:
         with _cloud_review_delivery_lock:
             _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)

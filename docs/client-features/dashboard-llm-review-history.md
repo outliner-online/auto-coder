@@ -1,5 +1,14 @@
 # Dashboard LLM review history
 
+Ordinary Codex review repair stopped during current fence construction remains
+an unsuccessful `pr.repair-delegation` attempt (`FAILED`). After its authenticated
+coordinator releases that invocation's fresh claim, a later admitted same-task
+delivery appears as `ACCEPTED_HANDOFF`; receipt reuse remains `DEFERRED`. The
+existing outcome view makes no execution or completion claim from that release.
+Historical, uncertain and concurrent claims remain guarded. Controlled coverage
+is in `tests/test_codex_app_review_repair.py`; event schema and rendering are
+unchanged.
+
 Cloud unresolved-review receipt waits expose a fixed `reason` and the evaluated
 snapshot's `head_sha` in the existing repair-delegation detail facts. Reasons
 distinguish unclassified same-author discussion, already-delivered actionable

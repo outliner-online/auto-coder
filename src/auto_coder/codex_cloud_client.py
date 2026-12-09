@@ -36,6 +36,19 @@ logger = get_logger(__name__)
 _followup_state_lock = threading.Lock()
 
 
+class CodexFollowupFenceNotSent(RuntimeError):
+    """Current-call proof that fence construction stopped before native transport.
+
+    This exception travels on the sender's call stack, never through retained
+    client state or historical journal inference.
+    """
+
+    def __init__(self, task_id: str, identities: tuple[str, ...], reason: str):
+        super().__init__(reason)
+        self.task_id = task_id
+        self.identities = tuple(sorted(identities))
+
+
 class CodexSubmissionOutcome(str, Enum):
     ACCEPTED = "accepted"
     DEFINITELY_NOT_SUBMITTED = "definitely-not-submitted"
@@ -1590,6 +1603,8 @@ class CodexCloudClient(CloudTaskClientBase):
             work_identity = None
         except Exception as exc:
             logger.warning(f"Cannot establish Codex retirement fence; request was not sent: {exc}")
+            if repair_target is not None:
+                raise CodexFollowupFenceNotSent(task_id, identities, str(exc)) from exc
             return False
 
         if fence is not None and work_identity is not None:

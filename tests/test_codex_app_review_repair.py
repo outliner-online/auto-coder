@@ -1,5 +1,6 @@
 """Ordinary review repair retains App authority through the native owner fence."""
 
+import json
 from dataclasses import dataclass, replace
 from unittest.mock import Mock, patch
 
@@ -8,9 +9,10 @@ import pytest
 
 from auto_coder import managed_implementation_handoff, pr_processor
 from auto_coder.automation_config import AutomationConfig
-from auto_coder.codex_cloud_client import _codex_followup_state_path, _load_pending_followups
+from auto_coder.codex_cloud_client import CodexCloudClient, PendingCodexFollowUp, _codex_followup_state_path, _load_pending_followups, _save_pending_followups
 from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDeliveryResult
 from auto_coder.codex_work_fence import CodexWorkFence
+from auto_coder.controller_identity_history import ControllerIdentityHistoryError
 from auto_coder.execution_trace import Outcome
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.util.gh_cache import GitHubClient, ReviewThread
@@ -159,6 +161,10 @@ def test_app_review_repair_checks_same_authority_and_delivers_once(app_review, m
 @pytest.mark.parametrize("change", ["head-ref", "repository", "adoption", "missing-admission", "owner", "refused"])
 def test_app_review_repair_final_changes_never_post(app_review, monkeypatch, change):
     case = app_review
+    with patch("auto_coder.codex_work_fence.production_codex_fence", side_effect=ValueError("Controlled construction refusal")):
+        refused = case.submit()
+    assert not refused.delivered, refused
+    assert not pr_processor._load_pending_review_feedback(pr_processor._cloud_review_repair_state_path(REPO))
     execute = CodexWorkFence.execute
     entered = []
 
@@ -201,9 +207,122 @@ def test_app_review_repair_unknown_history_never_replays_or_sends_new_work(app_r
     assert len(records) == 1
     assert next(iter(records.values())).status == "indeterminate"
     before = journal.read_bytes()
+    outer = pr_processor._cloud_review_repair_state_path(REPO)
+    outer_before = outer.read_bytes()
     case.wham.reconcile_follow_up.return_value = None
     for threads in ((case.old,), (case.old, case.new), (case.new,)):
         result = case.submit(threads)
         assert not result.delivered, result
         case.wham.send_follow_up.assert_called_once()
         assert journal.read_bytes() == before
+        assert outer.read_bytes() == outer_before
+
+
+def test_app_review_fence_refusal_retries_same_owner_and_preserves_peer(app_review, monkeypatch):
+    case = app_review
+    outer = pr_processor._cloud_review_repair_state_path(REPO)
+    peer = "owner/repo#999:codex-cloud:other-task:concurrent"
+
+    def refuse(*args, **kwargs):
+        # A distinct writer reserves while this invocation is in the sender.
+        pr_processor._record_review_feedback_state(outer, set(), {peer})
+        raise ValueError("Controlled fence construction refusal")
+
+    with monkeypatch.context() as refusal:
+        refusal.setattr("auto_coder.codex_work_fence.production_codex_fence", refuse)
+        result = case.submit()
+    assert not result.delivered, result
+    assert "stopped before transport" in " ".join(result)
+    case.wham.send_follow_up.assert_not_called()
+    assert not _load_pending_followups(_codex_followup_state_path(REPO))
+    assert json.loads(outer.read_text())["pending_feedback"] == [peer]
+
+    before = case.checks.call_count
+    recovered = case.submit()
+    assert recovered.delivered, recovered
+    assert case.checks.call_count >= before + 2
+    assert all(call.args[1] is case.github for call in case.checks.call_args_list)
+    run = case.checks.call_args.args[0]
+    assert (run.repo_name, run.issue_number, run.task_id) == (REPO, 9, TASK)
+    case.wham.send_follow_up.assert_called_once()
+    assert case.wham.send_follow_up.call_args.kwargs["task_id"] == TASK
+    assert json.loads(outer.read_text())["pending_feedback"] == [peer]
+    receipt = next(iter(_load_pending_followups(_codex_followup_state_path(REPO)).values()))
+    assert (receipt.status, receipt.repair_pr_number, receipt.repair_head_sha) == ("delivered", PR, HEAD)
+    assert not case.submit().delivered
+    case.wham.send_follow_up.assert_called_once()
+    delegations = [call.args for call in case.stages.call_args_list if call.args[1] == "pr.repair-delegation"]
+    assert [call[3] for call in delegations] == [Outcome.FAILED, Outcome.ACCEPTED_HANDOFF, Outcome.DEFERRED]
+    assert all(call[4]["effect"] == "review-thread-repair" for call in delegations)
+
+
+def test_app_review_fence_refusal_without_authority_retains_claim(app_review, monkeypatch):
+    case = app_review
+    outer = pr_processor._cloud_review_repair_state_path(REPO)
+    retained = []
+
+    def unavailable():
+        raise ControllerIdentityHistoryError("Controlled unavailable authority")
+
+    def refuse(*args, **kwargs):
+        retained.append(outer.read_bytes())
+        monkeypatch.setattr(pr_processor, "assert_active_controller_authority", unavailable)
+        raise ValueError("Controlled fence construction refusal")
+
+    monkeypatch.setattr("auto_coder.codex_work_fence.production_codex_fence", refuse)
+    result = case.submit()
+    assert not result.delivered, result
+    assert result.diagnostic_reason == "controller_authority_unavailable"
+    assert len(retained) == 1
+    assert outer.read_bytes() == retained[0]
+    assert len(json.loads(outer.read_text())["pending_feedback"]) == 1
+    case.wham.send_follow_up.assert_not_called()
+
+
+def test_app_review_concurrent_same_finding_claim_is_not_owned(app_review, monkeypatch):
+    outer = pr_processor._cloud_review_repair_state_path(REPO)
+    original = pr_processor.get_claude_followup_wait_store
+    retained = []
+
+    def reserve_concurrently():
+        identity = pr_processor._review_feedback_identity(f"{REPO}#{PR}:codex-cloud:{TASK}:", app_review.old, 0)
+        pr_processor._record_review_feedback_state(outer, set(), {identity})
+        retained.append(outer.read_bytes())
+        return original()
+
+    monkeypatch.setattr(pr_processor, "get_claude_followup_wait_store", reserve_concurrently)
+    result = app_review.submit()
+    assert not result.delivered, result
+    assert result.diagnostic_reason == "unconfirmed_delivery_receipt"
+    assert retained
+    assert outer.read_bytes() == retained[-1]
+    app_review.wham.send_follow_up.assert_not_called()
+
+
+def test_app_review_historical_claim_without_native_entry_stays_unknown(app_review):
+    outer = pr_processor._cloud_review_repair_state_path(REPO)
+    own = pr_processor._review_feedback_identity(f"{REPO}#{PR}:codex-cloud:{TASK}:", app_review.old, 0)
+    unrelated = f"{REPO}#{PR}:codex-cloud:{TASK}:unrelated"
+    pr_processor._record_review_feedback_state(outer, {unrelated}, {own})
+    journal = _codex_followup_state_path(REPO)
+    _save_pending_followups(journal, {"unrelated": PendingCodexFollowUp(task_id=TASK, logical_identity=unrelated, status="delivered")})
+    before = (outer.read_bytes(), journal.read_bytes())
+    result = app_review.submit()
+    assert not result.delivered, result
+    assert result.diagnostic_reason == "unconfirmed_delivery_receipt"
+    assert (outer.read_bytes(), journal.read_bytes()) == before
+    app_review.wham.send_follow_up.assert_not_called()
+
+
+def test_app_review_generic_false_does_not_release_claim(app_review, monkeypatch):
+    monkeypatch.setattr(CodexCloudClient, "send_existing_pr_followup", lambda *args, **kwargs: False)
+    result = app_review.submit()
+    assert not result.delivered, result
+    outer = pr_processor._cloud_review_repair_state_path(REPO)
+    before = outer.read_bytes()
+    assert len(pr_processor._load_pending_review_feedback(outer)) == 1
+    repeated = app_review.submit()
+    assert not repeated.delivered, repeated
+    assert repeated.diagnostic_reason == "unconfirmed_delivery_receipt"
+    assert outer.read_bytes() == before
+    app_review.wham.send_follow_up.assert_not_called()
