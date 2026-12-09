@@ -608,7 +608,7 @@ def test_native_parent_transport_failure_defers_candidate_without_dispatch(tmp_p
     assert obligation.reason is PendingReason.INDETERMINATE
     assert obligation.throttle_attempts == 0
     engine.pending_work_scheduler.wake.assert_called_once_with()
-    engine.github.get_parent_issue_details_strict.assert_called_once_with("owner/repo", 7)
+    engine.github.get_parent_issue_details_strict.assert_called_once_with("owner/repo", 7, fresh=True)
     implementation.assert_not_called()
 
 
@@ -1197,7 +1197,7 @@ def test_due_resumption_preserves_effects_after_later_snapshot_failure(tmp_path,
     assert store.manual_retry(identity, now=time.time() - 1) is not None
     calls = 0
 
-    def strict_snapshot(_repo_name, _item_number):
+    def strict_snapshot(_repo_name, _item_number, *, fresh=False):
         nonlocal calls
         calls += 1
         if calls == 4:

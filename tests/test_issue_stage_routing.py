@@ -280,10 +280,10 @@ def _routing_engine(tmp_path, monkeypatch, snapshots, children, config):
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setenv("AUTO_CODER_ISSUE_STAGE_ROUTING_DB", str(tmp_path / "routing.sqlite3"))
     github = MagicMock()
-    github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number: dict(snapshots[number])
+    github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, number, *, fresh=False: dict(snapshots[number])
     github.get_issue_details.side_effect = lambda issue: dict(issue)
-    github.get_parent_issue_details_strict.side_effect = lambda _repo, number: dict(snapshots[10]) if number in {11, 12} and snapshots[number].get("parent_issue_number") == 10 else None
-    github.get_direct_sub_issues_strict.side_effect = lambda _repo, number: [{"number": child} for child in children] if number == 10 else []
+    github.get_parent_issue_details_strict.side_effect = lambda _repo, number, *, fresh=False: dict(snapshots[10]) if number in {11, 12} and snapshots[number].get("parent_issue_number") == 10 else None
+    github.get_direct_sub_issues_strict.side_effect = lambda _repo, number, *, fresh=False: [{"number": child} for child in children] if number == 10 else []
     engine = AutomationEngine(github, config)
     monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _issue: True)
     monkeypatch.setattr(engine, "_process_single_candidate", lambda *_args, **_kwargs: CandidateProcessingResult(type="issue", number=1))

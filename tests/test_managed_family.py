@@ -223,8 +223,9 @@ def test_double_collection_rejects_membership_race_before_any_anchor_or_pair(tmp
     strict = env.github.get_direct_sub_issues_strict
     calls = []
 
-    def changes(repo, n):
-        result = strict(repo, n)
+    def changes(repo, n, *, fresh=False):
+        assert fresh is True
+        result = strict(repo, n, fresh=fresh)
         if n == 7:
             calls.append(n)
             if len(calls) == 2:
@@ -232,8 +233,9 @@ def test_double_collection_rejects_membership_race_before_any_anchor_or_pair(tmp
         return result
 
     env.github.get_direct_sub_issues_strict = changes
-    with pytest.raises(FamilyDeferred):
+    with pytest.raises(FamilyDeferred, match="native family or a submitted revision changed"):
         env.submit()
+    assert calls == [7, 7]
     assert not env.anchors.has_confirmed_submission(7)
     assert env.pairs.read(PRODUCT, 17, "poll") is None
 

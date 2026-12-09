@@ -104,10 +104,10 @@ def retry_controller_github(github=None):
     for method in ("get_issue_dispatch_snapshot_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_parent_issue_details_strict"):
         prior = getattr(github, method).side_effect
 
-        def read(repo, number, *, method=method, prior=prior):
+        def read(repo, number, *, fresh=False, method=method, prior=prior):
             if number == native.number or prior is None:
-                return getattr(native, method)(repo, number)
-            return prior(repo, number)
+                return getattr(native, method)(repo, number, fresh=fresh)
+            return prior(repo, number, fresh=fresh)
 
         getattr(github, method).side_effect = read
     return github

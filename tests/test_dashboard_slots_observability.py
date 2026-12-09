@@ -558,7 +558,7 @@ def test_real_controller_admission_origin_reaches_mounted_page(mock_ui, tmp_path
     github.token = "test-token"
     github.api_for.side_effect = admitted.github.api_for
     github.get_blocked_by_strict.return_value = []
-    github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_: dict(issue)
+    github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, _number, *, fresh=False: dict(issue)
     github.get_parent_issue_details_strict.return_value = None
     github.get_direct_sub_issues_strict.return_value = []
     github.get_open_sub_issues_strict.return_value = []
