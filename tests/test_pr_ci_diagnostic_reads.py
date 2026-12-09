@@ -155,9 +155,7 @@ def test_ordinary_pending_ci_has_only_required_wire_cycles(ordinary_ci, control)
     assert observations[-1]["facts"]["examined_head"] == head
     assert observations[-1]["facts"]["availability"] == ("unavailable" if state.unavailable else "known")
     assert observations[-1]["outcome"].value == ("unknown" if state.unavailable else "deferred")
-    ci_logs = [call for call in trace.log.call_args_list if call.args[0] == "CI Status"]
-    assert len(ci_logs) == 1
-    assert ci_logs[0].kwargs["details"] == {"success": False, "in_progress": not state.unavailable}
+    assert not [call for call in trace.log.call_args_list if call.args[0] == "CI Status"]
     assert any(("Could not determine CI status" if state.unavailable else "checks are still in progress") in action for action in result.actions_taken)
 
 

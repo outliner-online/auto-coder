@@ -33,10 +33,11 @@ policy consumer which freshly revalidates the run attempt and pending environmen
 set before submitting an approval, and remembers confirmed or indeterminate delivery.
 
 Ordinary PR processing does not collect a complete CI observation solely for
-its entry trace. The handler's `CI Status` diagnostic describes its existing
-decision-grade observation, alongside that observer's structured
-`pr.ci-observation` event. A path that stops before this decision emits no
-`CI Status` summary; absence of that summary does not mean CI passed or failed.
+its entry trace. The existing decision-grade observer emits the best-effort
+structured `pr.ci-observation` event; no duplicate legacy `CI Status` summary
+is emitted. A diagnostic recording failure does not prevent an authorized
+action. A path that stops before this decision has no decision observation;
+absence of an observation does not mean CI passed or failed.
 The independent waiting-deployment policy read and all later fresh effect
 guards remain separate. No observation is shared across those boundaries.
 

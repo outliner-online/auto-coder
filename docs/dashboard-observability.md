@@ -1565,14 +1565,18 @@ regression `test_new_nonpassing_ci_observation_after_validation_blocks_merge` in
 replacement observation is applied again at the outer merge gate.
 
 Ordinary entry no longer emits a diagnostic-only CI observation (#3125).
-`CI Status` now accompanies the handler's actual decision evidence; stopping
-before that decision leaves the summary absent. The retained production
+The duplicate legacy `CI Status` summary is also absent. The retained production
 observer still emits `pr.ci-observation` with exact head, cycle, invalidation
 epoch, availability and outcome for every required observation. Pending remains
 `deferred`, and unavailable evidence remains `unknown`; neither authorizes an
 effect. The independent waiting-deployment policy and its fresh pre-effect
 checks remain intact. This removes an observation occurrence without changing
 the event schema, processing origin, provider route, or dashboard projection.
+The dashboard renders structured stage events and their facts, without requiring
+the legacy summary. Missing observations remain absent evidence. The observer's
+existing best-effort recorder cannot block an authorized action when tracing
+fails. `bash scripts/test.sh --ci-tests-only tests/test_ci_repair_focused_verification.py`
+retains the production trace-failure oracle and exact `Update Base` records.
 `bash scripts/test.sh --ci-tests-only tests/test_pr_ci_diagnostic_reads.py`
 verifies the ordinary entry, governed wire counts, production diagnostic facts,
 and no effects for pending, changed-head, unavailable and pre-decision-stop

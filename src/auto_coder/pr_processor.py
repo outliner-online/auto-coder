@@ -9292,9 +9292,6 @@ def _handle_pr_merge(
             _record_pr_stage(pr_number, "pr.mergeability-remediation", f"pr#{pr_number} mergeability remediation", Outcome.SKIPPED, {"merge_state_status": merge_state_status or "unknown", "reason": "mergeability remediation is disabled"})
 
         github_checks = _check_github_actions_status(repo_name, pr_data, config, github_client)
-        # Diagnose the evidence used by this decision, without a trace-only
-        # pre-observation or reuse across the deployment/mergeability boundary.
-        get_trace_logger().log("CI Status", f"CI Status for PR #{pr_number}: {'Success' if github_checks.success else 'Failure/Pending'}", item_type="pr", item_number=pr_number, details={"success": github_checks.success, "in_progress": github_checks.in_progress})
         progress = select_pr_progress(
             PRProgressInputs(
                 scope=PRProgressScope(repo_name, pr_number, watched_head),
