@@ -12820,7 +12820,7 @@ def _send_codex_cloud_error_feedback(
                             return False
                         return not _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
 
-                    continuation = client.continue_ci_repair(task_id, recovery_effect_authorizer=authorize_ci_recovery, **kwargs)
+                    continuation = client.continue_ci_repair(task_id, github=github_client, recovery_effect_authorizer=authorize_ci_recovery, **kwargs)
                     resumed = continuation.delivered
                 else:
                     resumed = client.continue_if_paused(task_id, **kwargs)

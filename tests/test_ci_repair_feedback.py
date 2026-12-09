@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -121,6 +121,83 @@ def native_ci_repair(ordinary, monkeypatch) -> NativeCIRepairHarness:
 
     monkeypatch.setattr(CodexCloudClient, "__init__", capture_client)
     return NativeCIRepairHarness(github, wham, api, factory_calls, clients, incarnation)
+
+
+@pytest.fixture
+def scoped_ci_receipts(native_ci_repair, monkeypatch):
+    """Exercise real adopted receipts while forbidding legacy authentication."""
+    from auto_coder import managed_implementation_handoff
+    from auto_coder.util.gh_cache import GitHubClient
+
+    def legacy_client():
+        pytest.fail("Ordinary CI repair must retain its repository-scoped client")
+
+    monkeypatch.setattr(GitHubClient, "get_instance", staticmethod(legacy_client))
+    receipt = managed_implementation_handoff.require_cloud_issue_receipt
+    with patch.object(managed_implementation_handoff, "require_cloud_issue_receipt", wraps=receipt) as checks:
+        yield native_ci_repair, checks, receipt
+
+
+def test_ordinary_ci_repair_retains_scoped_client_through_both_receipt_checks(scoped_ci_receipts):
+    harness, checks, _receipt = scoped_ci_receipts
+    result = harness.submit()
+
+    assert result.delivered, result.actions
+    # Attribution checks first, then fence creation and its retained pre-send check.
+    assert checks.call_count == 3
+    attribution, first, immediate = checks.call_args_list
+    assert attribution.args[1] is harness.github
+    assert first.args == immediate.args
+    run, github = first.args
+    assert github is harness.github
+    assert (run.repo_name, run.issue_number, run.task_id) == (REPO, 9, TASK)
+    harness.wham.send_follow_up.assert_called_once()
+    assert harness.wham.send_follow_up.call_args.kwargs["task_id"] == TASK
+    retained = harness.journal.read_bytes()
+    operations = harness.operations()
+    followups = [operation for operation in operations if operation.kind == "follow-up"]
+    assert len(followups) == 1
+    assert followups[0].task_id == TASK
+    assert followups[0].accepted is True
+
+    assert harness.submit().delivered
+    harness.wham.send_follow_up.assert_called_once()
+    assert checks.call_count == 4  # Replay revalidates attribution without another send.
+    assert checks.call_args.args[1] is harness.github
+    assert harness.journal.read_bytes() == retained
+    assert harness.operations() == operations
+
+
+@pytest.mark.parametrize("refusal_at", [2, 3])
+def test_ordinary_ci_repair_receipt_mismatch_refuses_before_transport(scoped_ci_receipts, refusal_at):
+    harness, checks, receipt = scoped_ci_receipts
+    operations = harness.operations()
+    observed = []
+
+    def check(run, github):
+        assert github is harness.github
+        observed.append(run)
+        # A changed retained adoption must fail even at the last pre-send read.
+        current = replace(run, adoption_id="revoked-adoption") if len(observed) == refusal_at else run
+        return receipt(current, github)
+
+    checks.side_effect = check
+    result = harness.submit()
+
+    assert not result.delivered
+    assert checks.call_count == refusal_at
+    harness.wham.send_follow_up.assert_not_called()
+    assert not harness.journal.exists()
+    if refusal_at == 2:
+        assert harness.operations() == operations
+    else:
+        # Fence creation reconstructs the existing submission before rechecking.
+        reconstructed = harness.operations()
+        assert len(reconstructed) == 1
+        submission = reconstructed[0]
+        assert (submission.kind, submission.source_request_id, submission.task_id) == ("submission", "launch-9", TASK)
+        assert submission.accepted is True
+    harness.github.add_comment_to_pr.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["attempt", "check"])

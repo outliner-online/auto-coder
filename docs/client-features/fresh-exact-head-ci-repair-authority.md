@@ -58,6 +58,13 @@ keeps the same identity across process restarts, reordered facts, renamed checks
 and fresh observation cycles. Presentation changes and diagnostic text do not
 create new work.
 
+Ordinary Codex CI repair carries the controller's existing repository-scoped
+GitHub client through continuation to the work fence. Both fence creation and
+the retained immediate pre-send adopted-receipt check use that same client;
+App-only workers do not need legacy singleton authentication. Receipt mismatch
+or revocation still refuses transport, and accepted repeats retain their receipts.
+Callers without an explicit client keep their existing default behavior.
+
 The existing native follow-up journal and owner accounting remain authoritative.
 No receipt is cleared or backfilled: older generic deliveries do not prove receipt
 of the new evidence, while indeterminate wildcard work still blocks overlapping
