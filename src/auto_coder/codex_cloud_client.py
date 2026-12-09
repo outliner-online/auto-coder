@@ -36,6 +36,19 @@ logger = get_logger(__name__)
 _followup_state_lock = threading.Lock()
 
 
+class CodexFollowupFenceNotSent(RuntimeError):
+    """Current-call proof that fence construction stopped before native transport.
+
+    This exception travels on the sender's call stack, never through retained
+    client state or historical journal inference.
+    """
+
+    def __init__(self, task_id: str, identities: tuple[str, ...], reason: str):
+        super().__init__(reason)
+        self.task_id = task_id
+        self.identities = tuple(sorted(identities))
+
+
 class CodexSubmissionOutcome(str, Enum):
     ACCEPTED = "accepted"
     DEFINITELY_NOT_SUBMITTED = "definitely-not-submitted"
@@ -1453,8 +1466,15 @@ class CodexCloudClient(CloudTaskClientBase):
         strong_revision: Optional[str] = None,
         new_effect_authorizer: Optional[Callable[[], bool]] = None,
         github: Optional["GitHubClient"] = None,
+        ordinary_review_no_send_proof: bool = False,
     ) -> bool:
-        """Carry the existing-PR producer contract into the durable sender journal."""
+        """Carry the existing-PR producer contract into the durable sender journal.
+
+        The ordinary coordinator opts in to current-call no-send proof. This
+        changes refusal reporting only and grants no admission or send authority.
+        """
+        if ordinary_review_no_send_proof:
+            return self.send_followup(task_id, message, logical_identities, repair_target=target, final_authority_check=final_authority_check, strong_source=strong_source, strong_revision=strong_revision, new_effect_authorizer=new_effect_authorizer, github=github, ordinary_review_no_send_proof=True)
         if final_authority_check is not None or new_effect_authorizer is not None:
             return self.send_followup(task_id, message, logical_identities, repair_target=target, final_authority_check=final_authority_check, strong_source=strong_source, strong_revision=strong_revision, new_effect_authorizer=new_effect_authorizer, github=github)
         return self.send_followup(task_id, message, logical_identities, repair_target=target, github=github)
@@ -1489,6 +1509,7 @@ class CodexCloudClient(CloudTaskClientBase):
         expected_pre_send_turn_id: Optional[str] = None,
         failed_ci_execution: Optional[CodexFailedCIExecutionProof] = None,
         github: Optional["GitHubClient"] = None,
+        ordinary_review_no_send_proof: bool = False,
     ) -> bool:
         """Send work once, reconciling any prior ambiguous POST before retrying."""
         self._last_followup_new_delivery = False
@@ -1590,6 +1611,10 @@ class CodexCloudClient(CloudTaskClientBase):
             work_identity = None
         except Exception as exc:
             logger.warning(f"Cannot establish Codex retirement fence; request was not sent: {exc}")
+            # Only the ordinary review coordinator owns the matching release
+            # protocol. CI, conflict and Strong callers retain their False result.
+            if ordinary_review_no_send_proof and repair_target is not None:
+                raise CodexFollowupFenceNotSent(task_id, identities, str(exc)) from exc
             return False
 
         if fence is not None and work_identity is not None:

@@ -2863,6 +2863,7 @@ class _NativeFollowupAuthority(TypedDict, total=False):
     final_authority_check: Callable[[], bool]
     strong_source: Optional[str]
     strong_revision: Optional[str]
+    ordinary_review_no_send_proof: bool
 
 
 def _send_followup_with_quota_admission(
@@ -2878,11 +2879,14 @@ def _send_followup_with_quota_admission(
     final_authority_check: Optional[Callable[[], bool]] = None,
     strong_source: Optional[str] = None,
     strong_revision: Optional[str] = None,
+    ordinary_review_no_send_proof: bool = False,
 ) -> bool:
     """Keep accepted PR correction checkpoints on the normal authenticated sender."""
     from .pr_no_commit_recovery import SUPPORTED_PROVIDERS
 
     authority: _NativeFollowupAuthority = {}
+    if ordinary_review_no_send_proof:
+        authority["ordinary_review_no_send_proof"] = True
     if final_authority_check is not None:
         authority["final_authority_check"] = final_authority_check
     if strong_source is not None:
@@ -2930,7 +2934,17 @@ def _send_followup_with_quota_admission(
 
 
 def _send_followup_with_quota_admission_impl(
-    client: Any, repository: str, task_id: str, message: str, identities: tuple[str, ...] = (), *, repair_target: Optional[ExistingPrRepairTarget] = None, final_authority_check: Optional[Callable[[], bool]] = None, strong_source: Optional[str] = None, strong_revision: Optional[str] = None
+    client: Any,
+    repository: str,
+    task_id: str,
+    message: str,
+    identities: tuple[str, ...] = (),
+    *,
+    repair_target: Optional[ExistingPrRepairTarget] = None,
+    final_authority_check: Optional[Callable[[], bool]] = None,
+    strong_source: Optional[str] = None,
+    strong_revision: Optional[str] = None,
+    ordinary_review_no_send_proof: bool = False,
 ) -> bool:
     """Serialize Claude usage rechecks and fence final provider assignment."""
     github = (_controller_feedback_client.get() or GitHubClient.get_instance()) if repair_target is not None else None
@@ -2956,6 +2970,7 @@ def _send_followup_with_quota_admission_impl(
                 identities,
                 new_effect_authorizer=guard_current,
                 **({"github": github} if isinstance(client, CodexCloudClient) else {}),
+                **({"ordinary_review_no_send_proof": True} if ordinary_review_no_send_proof and isinstance(client, CodexCloudClient) else {}),
                 **({"final_authority_check": final_authority_check} if final_authority_check is not None else {}),
                 **({"strong_source": strong_source, "strong_revision": strong_revision} if strong_source is not None else {}),
             )
@@ -10989,15 +11004,20 @@ def _record_review_feedback_state(
     *,
     remove_pending: Optional[set[str]] = None,
     observed_additions: Optional[set[str]] = None,
+    require_current_authority: bool = False,
 ) -> None:
-    """Merge receipts and reservations without settling under changed authority."""
+    """Merge receipts and reservations without settling under changed authority.
+
+    An exact ordinary no-send claim release opts into both in-lock authority
+    checks even when it adds no delivery receipt.
+    """
     from .pr_no_commit_recovery import review_repair_state_lock
 
     with review_repair_state_lock(state_path):
         # A caller's snapshot can predate another PR's confirmed POST. Receipt
         # identities are monotonic; a stale write cannot erase or re-pend them.
         previous_delivered = _load_delivered_review_feedback(state_path)
-        if delivered - previous_delivered:
+        if require_current_authority or delivered - previous_delivered:
             assert_active_controller_authority()
         delivered = delivered | previous_delivered
         observed = (_load_observed_review_feedback(state_path) | (observed_additions or set())) - delivered
@@ -11023,7 +11043,7 @@ def _record_review_feedback_state(
             ),
             encoding="utf-8",
         )
-        if delivered - previous_delivered:
+        if require_current_authority or delivered - previous_delivered:
             assert_active_controller_authority()
         os.replace(temporary, state_path)
 
@@ -11879,7 +11899,14 @@ def _deliver_cloud_review_thread_feedback(
         )
     with _cloud_review_delivery_lock:
         try:
-            _record_review_feedback_state(state_path, delivered, pending_identities)
+            from .pr_no_commit_recovery import review_repair_state_lock
+
+            with review_repair_state_lock(state_path):
+                # Recheck under the same cross-process lock as reservation. A
+                # concurrent invocation may have claimed these IDs since observation.
+                if provider == "codex-cloud" and pending_identities & (_load_pending_review_feedback(state_path) | _load_delivered_review_feedback(state_path)):
+                    return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a concurrent follow-up holds the delivery reservation"], wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+                _record_review_feedback_state(state_path, delivered, pending_identities)
         except OSError as exc:
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: a durable delivery reservation could not be recorded: {exc}"])
 
@@ -11967,6 +11994,8 @@ def _deliver_cloud_review_thread_feedback(
         # An admission failure before entering the native sender must not consume
         # a one-use receipt left by an earlier invocation of the same request.
         client.consume_followup_rejection(task_id, tuple(sorted(pending_identities)))
+    from .codex_cloud_client import CodexFollowupFenceNotSent
+
     try:
         attribution_error = _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
         if attribution_error:
@@ -11974,7 +12003,16 @@ def _deliver_cloud_review_thread_feedback(
                 _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
         with _pr_automation_client_scope(github_client):
-            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider)
+            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, ordinary_review_no_send_proof=provider == "codex-cloud")
+    except CodexFollowupFenceNotSent as exc:
+        if provider != "codex-cloud" or exc.task_id != task_id or exc.identities != tuple(sorted(pending_identities)):
+            raise
+        # Only this invocation's freshly acquired claim is releasable. Failed
+        # authentication leaves it untouched for reconciliation by its owner.
+        with _cloud_review_delivery_lock:
+            assert_active_controller_authority()
+            _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities, require_current_authority=True)
+        return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: Codex retirement fence construction stopped before transport: {exc}"])
     except ClaudeFollowupHoldActive as exc:
         with _cloud_review_delivery_lock:
             _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)

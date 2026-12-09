@@ -23,6 +23,27 @@ admitted failure identities. Its `ACCEPTED_HANDOFF` outcome and explicit unknown
 they do not assert a new execution or green CI. The existing generic dashboard
 projection exposes these facts without a renderer or schema change.
 
+Ordinary Codex review repair distinguishes a current fence-construction refusal
+from uncertain delivery using an exception on that invocation's native sender
+stack, bound to the task and exact feedback identities. Only the ordinary review
+coordinator explicitly opts in for that call; a repair target alone does not
+enable the proof. Native CI, conflict and Strong paths retain their normal false
+result on fence-construction refusal, including concurrent calls on the same
+client. The opt-in is carried in call arguments, never shared client state.
+Its authenticated coordinator releases only the fresh outer reservation acquired atomically by that
+invocation. A later evaluation repeats all normal owner, adoption, head, quota
+and automation checks before delivering to the existing task. Concurrent claims
+are rechecked under the reservation's cross-process lock and never adopted by
+the losing invocation. The exact ordinary no-send claim release revalidates the
+pinned controller authority after acquiring the feedback-state lock and again
+immediately before atomic replacement, including remove-only writes. Authority
+loss while waiting or preparing the temporary file retains the original state
+byte for byte, including unrelated pending and confirmed evidence.
+Generic false results, provider uncertainty and historical claims remain guarded;
+missing native journal entries or unrelated confirmed receipts grant no replay.
+No existing claim is migrated or cleared on startup. Controlled production-path
+coverage lives in `tests/test_codex_app_review_repair.py`.
+
 A failed CI execution may admit one separate recovery request for the same
 canonical CI request. Its retained receipt must match the current owner and
 repair target, and complete native evidence must identify that request as the
