@@ -225,7 +225,10 @@ selector following the separator:
 Native history remains usable only with its original validated complete
 configuration/Python identity, including compatible partial profiles. Neither
 source estimate type is a test-selection, cached-outcome or PASS authority.
-The source profile's eighteen-shard contiguous allocation, 420-second target, fixed
+The source profile's eighteen-shard contiguous allocation uses a 300-second
+estimated-work target. This rebalances independent work more evenly after
+Actions evidence showed that test-command time, rather than queue or setup,
+dominated the slowest complete-source jobs. The fixed
 current-attempt plan and native receipt aggregate remain unchanged. Estimated
 pytest work excludes runner queue, fixture/browser setup, external stalls and
 observed critical path. Prior timing improvements are projections until verified
