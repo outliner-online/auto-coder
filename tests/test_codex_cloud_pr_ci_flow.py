@@ -189,7 +189,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-            mock_cont.assert_called_once_with("task_e_cloudmgr999", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
+            mock_cont.assert_called_once_with("task_e_cloudmgr999", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY, github=mock_github_client)
             assert result.delivered is True
             assert any("Confirmed continuation delivery to Codex Cloud task 'task_e_cloudmgr999'" in a for a in result.actions)
 
@@ -214,7 +214,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-            mock_cont.assert_called_once_with("task_e_nonresumable", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
+            mock_cont.assert_called_once_with("task_e_nonresumable", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY, github=mock_github_client)
             assert result.delivered is False
             assert result.retryable is True
             assert any("could not be resumed" in a for a in result.actions)
@@ -241,7 +241,7 @@ class TestCodexCloudPRCIFlow:
                 github_client=mock_github_client,
             )
 
-        mock_cont.assert_called_once_with("task_e_real123", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY)
+        mock_cont.assert_called_once_with("task_e_real123", prompt=ANY, repair_target=ANY, logical_identities=ANY, new_effect_authorizer=ANY, github=mock_github_client)
         assert result.delivered is True
         assert all("task_fake" not in action for action in result.actions)
 

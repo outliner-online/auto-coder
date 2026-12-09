@@ -15,7 +15,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .cloud_task_client_base import CloudTask, CloudTaskClientBase, CloudTaskState
 from .codex_cloud_task import canonical_codex_cloud_task_url, extract_codex_cloud_task_id, is_valid_codex_cloud_task_id
@@ -27,6 +27,9 @@ from .logger_config import get_logger
 from .pr_repair import ExistingPrRepairTarget, build_existing_pr_repair_prompt
 from .prompt_loader import render_prompt
 from .utils import CommandExecutor
+
+if TYPE_CHECKING:
+    from .util.gh_cache import GitHubClient
 
 logger = get_logger(__name__)
 
@@ -779,6 +782,7 @@ class CodexCloudClient(CloudTaskClientBase):
         final_authority_check: Optional[Callable[[], bool]] = None,
         expected_pre_send_turn_id: Optional[str] = None,
         failed_ci_execution: Optional[CodexFailedCIExecutionProof] = None,
+        github: Optional["GitHubClient"] = None,
     ) -> bool:
         """Attempt to continue a paused or waiting Codex Cloud task via WHAM follow-up.
 
@@ -822,6 +826,7 @@ class CodexCloudClient(CloudTaskClientBase):
             final_authority_check=final_authority_check,
             expected_pre_send_turn_id=expected_pre_send_turn_id,
             failed_ci_execution=failed_ci_execution,
+            github=github,
         )
         if sent:
             self.last_continued_at[task_id] = now
@@ -1019,6 +1024,7 @@ class CodexCloudClient(CloudTaskClientBase):
         new_effect_authorizer: Optional[Callable[[], bool]] = None,
         recovery_effect_authorizer: Optional[Callable[[], bool]] = None,
         force: bool = False,
+        github: Optional["GitHubClient"] = None,
     ) -> CodexCIRepairContinuation:
         """Recover one proven failed execution without replaying its consumed send.
 
@@ -1054,6 +1060,7 @@ class CodexCloudClient(CloudTaskClientBase):
 
                     delivered = self.continue_if_paused(
                         task_id,
+                        github=github,
                         prompt=prompt,
                         force=force,
                         logical_identities=logical_identities,
@@ -1085,6 +1092,7 @@ class CodexCloudClient(CloudTaskClientBase):
 
                     delivered = self.continue_if_paused(
                         task_id,
+                        github=github,
                         prompt=prompt,
                         force=force,
                         logical_identities=logical_identities,
@@ -1095,9 +1103,9 @@ class CodexCloudClient(CloudTaskClientBase):
                     )
                     return CodexCIRepairContinuation(delivered, canonical, new_request_sent=self._last_followup_new_delivery)
                 if force:
-                    delivered = self.continue_if_paused(task_id, prompt=prompt, force=True, logical_identities=logical_identities, repair_target=repair_target, new_effect_authorizer=new_effect_authorizer)
+                    delivered = self.continue_if_paused(task_id, github=github, prompt=prompt, force=True, logical_identities=logical_identities, repair_target=repair_target, new_effect_authorizer=new_effect_authorizer)
                 else:
-                    delivered = self.continue_if_paused(task_id, prompt=prompt, logical_identities=logical_identities, repair_target=repair_target, new_effect_authorizer=new_effect_authorizer)
+                    delivered = self.continue_if_paused(task_id, github=github, prompt=prompt, logical_identities=logical_identities, repair_target=repair_target, new_effect_authorizer=new_effect_authorizer)
                 return CodexCIRepairContinuation(delivered, canonical, new_request_sent=self._last_followup_new_delivery)
             except Exception as exc:
                 logger.warning("New CI request cannot preserve its failed predecessor for task {}: {}", task_id, type(exc).__name__)
@@ -1169,6 +1177,7 @@ class CodexCloudClient(CloudTaskClientBase):
             delivered = self.continue_if_paused(
                 task_id,
                 recovery_prompt,
+                github=github,
                 logical_identities=(recovery,),
                 repair_target=repair_target,
                 new_effect_authorizer=authorize_ci_effect,
@@ -1478,6 +1487,7 @@ class CodexCloudClient(CloudTaskClientBase):
         new_effect_authorizer: Optional[Callable[[], bool]] = None,
         expected_pre_send_turn_id: Optional[str] = None,
         failed_ci_execution: Optional[CodexFailedCIExecutionProof] = None,
+        github: Optional["GitHubClient"] = None,
     ) -> bool:
         """Send work once, reconciling any prior ambiguous POST before retrying."""
         self._last_followup_new_delivery = False
@@ -1563,6 +1573,7 @@ class CodexCloudClient(CloudTaskClientBase):
                 "follow-up",
                 source_request_id,
                 turn_id,
+                github=github,
             )
         except CodexWorkOutsideScope:
             from .strong_correction_scope import has_registered_task
