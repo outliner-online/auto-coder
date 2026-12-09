@@ -3696,13 +3696,20 @@ unresolved_thread_reuses_semantic_pass_until_authoritative_resolution` for the
 production coordinator, durable assessment reuse, pending visibility, final
 publication, and merge-boundary regression.
 
-The ordinary-only recovery path also retains its original assessment after
-native resolution becomes authoritative, even when optional Strong review is
-disabled. It uses the existing deferred thread-settlement and completed PASS
-events; no schema, origin, or dashboard projection change is required. Run
-`tests/test_ordinary_pass_settlement_resumption.py` for mocked unconfirmed/failed
-settlement, reconstruction, incomplete readback, once-only publication, existing
-authority guards, and the deferred-to-completed production trace assertions.
+The ordinary coordinator preserves the producing assessment on a repeated
+settlement pass with Strong disabled or configured without accepted findings.
+Replays keep the original attempt identity on the existing pending stage.
+Incomplete readback withholds final publication, and a changed contract or a
+newer registered attempt still requires reassessment. Confirmed publication uses
+the existing completed PASS event. For a configured Strong policy, the
+independent Strong merge gate can still defer merge after ordinary publication.
+The dashboard continues to render the existing stages and facts.
+
+Run `bash scripts/test.sh --ci-tests-only
+tests/test_ordinary_pass_settlement_resumption.py` for unconfirmed and failed
+settlement, store reconstruction, incomplete readback, changed authority,
+once-only publication, and the deferred-to-completed production trace
+assertions.
 
 ### Recorded open-target enumeration
 

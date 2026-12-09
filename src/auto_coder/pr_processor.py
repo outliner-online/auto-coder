@@ -1460,10 +1460,9 @@ def _resume_closure_before_admission(
         and retained.publication == PUBLICATION_PENDING
         and retained.ordinary_correction is not None
         # Strong closure records have a separate accepted-publication recovery
-        # path once native settlement is confirmed. Ordinary-only assessments
-        # must retain this carrier through publication as well: the Strong path
-        # cannot recover them, and resolution does not require a new reviewer.
-        and (settlement_pending or not retained.ordinary_correction.requires_strong_policy)
+        # path once native settlement is confirmed. Assessments without an
+        # accepted Strong round or sources keep this carrier through publication.
+        and (settlement_pending or not retained.ordinary_correction.requires_strong_policy or (not retained.ordinary_correction.strong_round_id and not retained.ordinary_correction.accepted_sources))
     ):
         ordinary = retained.ordinary_correction
         try:
@@ -6244,6 +6243,12 @@ def _retain_effective_decision(
     """Durably retain the accepted decision and its outstanding work before any dependent effect."""
     base_sha = str((pr_data.get("base") or {}).get("sha") or "")
     ordinary = ordinary_evidence or retain_ordinary_correction(application.ordinary_result or application.result, application.projection, closure_input, ordinary_authority)
+    if ordinary_authority is not None and ordinary_authority.payload:
+        # Settlement replay retains the producing payload after checking the
+        # current target, attempt and projection against its captured authority.
+        if ordinary.accepted_sources != ordinary_authority.accepted_sources:
+            raise DecisionRetentionError("Accepted sources differ from the retained ordinary assessment")
+        ordinary = ordinary_authority
     EffectiveDecisionStore(repo_name).retain(build_retained_record(application.decision, application.projection, head_sha, base_sha, ordinary))
 
 
@@ -7796,8 +7801,11 @@ def _coordinate_pr_review(
                             {"effect": "validation-result-resumed", "attempt_id": attempt.attempt_id, "attempt_sequence": attempt.sequence, "examined_head": head_sha, **verification_trace_facts(val_result)},
                         )
                     elif retained_reuse is not None:
-                        # The accepted closure's own ordinary result is consumed without a reviewer.
-                        val_result = retained_reuse.restore() if isinstance(retained_reuse, OrdinaryCorrectionEvidence) else restore_ordinary_result(retained_reuse)
+                        if isinstance(retained_reuse, OrdinaryCorrectionEvidence):
+                            ordinary_authority = retained_reuse
+                            val_result = retained_reuse.restore()
+                        else:
+                            val_result = restore_ordinary_result(retained_reuse)
                         active_review_id = record_reused(
                             review_target,
                             policy_identity=review_policy_identity,
