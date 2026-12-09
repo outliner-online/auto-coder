@@ -266,10 +266,10 @@ def write_report(path: Path, report: dict[str, object]) -> None:
     path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _resolved_promptfoo_version(npx: str, repo: Path) -> str:
-    """Resolve latest once so comparison and execution cannot observe two releases."""
+def _resolved_promptfoo_version(npm: str, repo: Path) -> str:
+    """Resolve latest from package metadata without launching Promptfoo."""
     result = subprocess.run(
-        [npx, "--yes", PROMPTFOO_PACKAGE, "--version"],
+        [npm, "view", PROMPTFOO_PACKAGE, "version", "--json"],
         cwd=repo,
         text=True,
         capture_output=True,
@@ -277,7 +277,13 @@ def _resolved_promptfoo_version(npx: str, repo: Path) -> str:
     )
     if result.returncode or not result.stdout.strip():
         raise SelectionError(result.stderr.strip() or "could not resolve the latest Promptfoo version")
-    return result.stdout.strip().splitlines()[-1].strip().lstrip("v")
+    try:
+        version = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise SelectionError("npm returned invalid Promptfoo package metadata") from exc
+    if not isinstance(version, str) or not version.strip():
+        raise SelectionError("npm returned no Promptfoo package version")
+    return version.strip().lstrip("v")
 
 
 def _target_fingerprint(repo: Path, target: dict[str, object], files: list[str], version: str) -> str:
@@ -398,6 +404,7 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
     repository, pr_number = identity.get("repository"), identity.get("pr_number")
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     current_run = int(identity.get("run_id", 0))
+    current_attempt = int(identity.get("run_attempt", 0))
     if not token or not repository or not pr_number or not current_run:
         return []
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
@@ -408,11 +415,17 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
         runs = _github_json(f"{api}/repos/{repository}/actions/workflows/prompt-regression.yml/runs?event=pull_request&per_page=100", token)
         histories = []
         for run in runs.get("workflow_runs", []) if isinstance(runs, dict) else []:
-            if int(run.get("id", 0)) == current_run:
-                continue
             pulls = run.get("pull_requests")
-            if run.get("status") != "completed" or run.get("path") != ".github/workflows/prompt-regression.yml" or run.get("repository", {}).get("full_name") != repository or not isinstance(pulls, list) or len(pulls) != 1 or pulls[0].get("number") != pr_number:
+            if run.get("path") != ".github/workflows/prompt-regression.yml" or run.get("repository", {}).get("full_name") != repository or not isinstance(pulls, list) or len(pulls) != 1 or pulls[0].get("number") != pr_number:
                 continue
+            run_id = int(run.get("id", 0))
+            run_attempt = int(run.get("run_attempt", 0))
+            if run_id == current_run and run_attempt == current_attempt:
+                continue
+            if run.get("status") != "completed":
+                # Applicability cannot be authenticated until the associated
+                # run finishes and publishes its report.  Never fall back.
+                return []
             artifacts = _github_json(f"{api}/repos/{repository}/actions/runs/{run['id']}/artifacts?per_page=100", token)
             name = f"prompt-regression-report-{run.get('run_attempt')}"
             artifact = next((a for a in artifacts.get("artifacts", []) if a.get("name") == name and not a.get("expired")), None) if isinstance(artifacts, dict) else None
@@ -436,7 +449,7 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
         return []
 
 
-def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = None, trusted: bool = True, require_credentials: bool = False, identity: dict[str, object] | None = None, history: list[dict[str, object]] | None = None) -> int:
+def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = None, trusted: bool = True, require_credentials: bool = False, identity: dict[str, object] | None = None, history: list[dict[str, object]] | None = None, npm: str = "npm") -> int:
     report: dict[str, object] = {"schema_version": 1, "base_sha": "", "head_sha": "", "selected_targets": [], "targets": [], "identity": identity or {}, "promptfoo_package": PROMPTFOO_PACKAGE}
     records: list[TargetRecord] = []
     exit_code = 0
@@ -466,10 +479,10 @@ def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = N
                 if not trusted:
                     record.reason = "Credentialed evaluation is not authorized for an untrusted fork pull request."
                     continue
-                if resolved_version is None:
-                    resolved_version = _resolved_promptfoo_version(npx, repo)
                 if require_credentials and not os.environ.get("OPENAI_API_KEY", "").strip():
                     raise SelectionError("OPENAI_API_KEY is missing for selected work.")
+                if resolved_version is None:
+                    resolved_version = _resolved_promptfoo_version(npm, repo)
                 config = repo / str(target["config"])
                 if not config.is_file():
                     raise SelectionError(f"selected target {record.id} has no config: {target['config']}")
@@ -537,6 +550,7 @@ def main() -> int:
     parser.add_argument("--head", required=True)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--npx", default="npx")
+    parser.add_argument("--npm", default="npm")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--untrusted", action="store_true")
     parser.add_argument("--require-credentials", action="store_true")
@@ -546,7 +560,7 @@ def main() -> int:
     parser.add_argument("--run-attempt", type=int, default=0)
     args = parser.parse_args()
     identity = {"repository": args.repository, "pr_number": args.pr_number, "run_id": args.run_id, "run_attempt": args.run_attempt}
-    return run(args.repo.resolve(), args.base, args.head, args.npx, args.report, not args.untrusted, args.require_credentials, identity)
+    return run(args.repo.resolve(), args.base, args.head, args.npx, args.report, not args.untrusted, args.require_credentials, identity, npm=args.npm)
 
 
 if __name__ == "__main__":
