@@ -1445,7 +1445,7 @@ def build_adversarial_validation_context(
 
     # Extract linked issues context (from body, title, branch name, session)
     resolution = resolve_issue_oracles(client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=bypass_cache)
-    issue_context = get_linked_issues_context(client, repo_name, pr_body=pr_body, pr_data=pr_data, resolution=resolution, strict=strict_issue_context)
+    issue_context = get_linked_issues_context(client, repo_name, pr_body=pr_body, pr_data=pr_data, resolution=resolution, strict=strict_issue_context, bypass_cache=bypass_cache)
     manifest = build_issue_requirement_manifest(resolution)
     if not bypass_cache:
         # A cache-bypassing call only reconfirms a snapshot; the first construction is what the reviewer consumes.

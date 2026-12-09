@@ -347,6 +347,17 @@ def _strict_parent_issue_context(github_client: Any, repo_name: str, issue: Veri
     return {"number": parent_number, "title": title or "Unknown", "body": body or ""}
 
 
+def _ordinary_parent_issue_context(github_client: Any, repo_name: str, issue: VerifiedIssueOracle, bypass_cache: bool) -> Optional[dict]:
+    from .util.gh_cache import parse_parent_issue_number
+
+    review_getter = getattr(type(github_client), "get_review_parent_issue_details", None)
+    # Leave forced validation and the existing metadata promotion/fallback path
+    # with their current readers. Only ordinary standalone context may reuse absence.
+    if not bypass_cache and issue.retrieval_mode != "strict_snapshot" and callable(review_getter) and parse_parent_issue_number(issue.body, current_issue_number=issue.number) is None:
+        return github_client.get_review_parent_issue_details(repo_name, issue.number, issue.updated_at)
+    return github_client.get_parent_issue_details(repo_name, issue.number)
+
+
 def get_linked_issues_context(
     github_client: Any,
     repo_name: str,
@@ -355,6 +366,7 @@ def get_linked_issues_context(
     resolution: Optional[IssueOracleResolution] = None,
     *,
     strict: bool = False,
+    bypass_cache: bool = False,
 ) -> str:
     """Extract linked Issue descriptions and their background parent context.
 
@@ -362,6 +374,8 @@ def get_linked_issues_context(
     partial context. Parent metadata fallback remains read-only, and native
     parent absence must be observed successfully before using that fallback.
     Existing callers keep the best-effort behavior unless they opt in.
+    ``bypass_cache`` excludes ordinary parent-absence reuse during forced
+    validation, even when complete strict parent prose is not requested.
     """
     if not github_client:
         if strict:
@@ -370,7 +384,7 @@ def get_linked_issues_context(
 
     linked_issues_context = ""
     try:
-        resolution = resolution or resolve_issue_oracles(github_client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=strict)
+        resolution = resolution or resolve_issue_oracles(github_client, repo_name, pr_data=pr_data, pr_body=pr_body, bypass_cache=strict or bypass_cache)
         if resolution.error:
             if strict:
                 raise RuntimeError(resolution.error)
@@ -385,7 +399,7 @@ def get_linked_issues_context(
                 context_parts.append(f"Issue Description:\n{verified_issue.body}")
 
                 try:
-                    parent_details = _strict_parent_issue_context(github_client, repo_name, verified_issue) if strict else github_client.get_parent_issue_details(repo_name, issue_number)
+                    parent_details = _strict_parent_issue_context(github_client, repo_name, verified_issue) if strict else _ordinary_parent_issue_context(github_client, repo_name, verified_issue, bypass_cache)
                     if parent_details:
                         parent_number = parent_details.get("number")
                         parent_body = parent_details["body"] if strict else github_client.get_parent_issue_body(repo_name, issue_number)
