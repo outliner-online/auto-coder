@@ -16,7 +16,7 @@ from scripts.plan_ci_shards import _collect
 from auto_coder.ci_duration_profile import BatchOrigin, DurationSample, ExecutionOrigin, ProfileIdentity
 from auto_coder.ci_duration_profile import _digest as native_digest
 from auto_coder.ci_duration_profile import _utc
-from auto_coder.ci_shard_plan import SOURCE_SHARD_CAP, SOURCE_TARGET_MS, ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
+from auto_coder.ci_shard_plan import SOURCE_SHARD_CAP, SOURCE_TARGET_MS, TARGET_MS, ShardContext, ShardPlanError, _digest, allocate, build_plan, duration_estimates, read_plan, verify_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -210,6 +210,47 @@ def test_source_target_rebalances_independent_work_across_eighteen_shards() -> N
     assert len(source_shards) == SOURCE_SHARD_CAP
     assert capacity == SOURCE_TARGET_MS and not limited
     assert Counter(node for group in source_shards for node in group["nodeids"]) == Counter(inventory)
+
+
+def test_source_plan_verification_replays_only_bound_policy_targets(tmp_path: Path) -> None:
+    project, context_path, context = _project(tmp_path)
+    snapshot, provenance = _bootstrap_snapshot(tmp_path, {})
+    plan_path = tmp_path / "source-plan.json"
+    completed = _run(
+        project,
+        str(ROOT / "scripts/plan_ci_shards.py"),
+        "--context",
+        str(context_path),
+        "--duration-policy",
+        "source-required-v1",
+        "--bootstrap-duration-snapshot",
+        str(snapshot),
+        "--bootstrap-duration-provenance",
+        str(provenance),
+        "--output",
+        str(plan_path),
+        "--log-dir",
+        str(tmp_path / "logs"),
+        "--",
+        *context.pytest_args,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    payload = json.loads(plan_path.read_text(encoding="utf-8"))
+    semantic = payload["semantic"]
+    semantic["budget_ms"] = TARGET_MS
+    estimates = semantic["estimates"]
+    shards, capacity, limited = allocate(tuple(semantic["inventory"]), estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=TARGET_MS)
+    semantic["shards"] = shards
+    semantic["effective_capacity_ms"] = capacity
+    semantic["capacity_limited"] = limited
+    payload["digest_sha256"] = _digest(semantic)
+    assert verify_plan(payload).inventory == tuple(semantic["inventory"])
+
+    semantic["budget_ms"] = 360_000
+    payload["digest_sha256"] = _digest(semantic)
+    with pytest.raises(ShardPlanError, match="plan budget/cap altered"):
+        verify_plan(payload)
 
 
 def test_external_control_paths_preserve_fresh_unsharded_config_and_selection(tmp_path: Path) -> None:

@@ -22,6 +22,10 @@ INVENTORY_SCHEMA = "ci-shard-inventory-v1"
 PLAN_SCHEMA = "ci-shard-plan-v1"
 TARGET_MS = 420_000
 SOURCE_TARGET_MS = 300_000
+# ``source-required-v1`` plans are immutable evidence.  The policy originally
+# used the generic target before source-specific rebalancing was introduced,
+# so verification must remain able to replay plans bound to that exact target.
+SOURCE_PLAN_TARGETS_MS = (TARGET_MS, SOURCE_TARGET_MS)
 SHARD_CAP = 12
 SOURCE_SHARD_CAP = 18
 PLUGIN = "scripts.ci_shard_plugin"
@@ -549,9 +553,11 @@ def verify_plan(data: dict[str, object]) -> VerifiedPlan:
     source_policy = semantic.get("duration_policy") == SOURCE_POLICY
     shard_cap = semantic.get("shard_cap")
     allowed_caps = (SHARD_CAP, SOURCE_SHARD_CAP) if source_policy else (SHARD_CAP,)
-    target_ms = SOURCE_TARGET_MS if source_policy else TARGET_MS
-    if semantic.get("budget_ms") != target_ms or shard_cap not in allowed_caps:
+    budget_ms = semantic.get("budget_ms")
+    allowed_targets = SOURCE_PLAN_TARGETS_MS if source_policy else (TARGET_MS,)
+    if budget_ms not in allowed_targets or shard_cap not in allowed_caps:
         raise ShardPlanError("plan budget/cap altered")
+    target_ms = cast(int, budget_ms)
     estimates_raw = semantic.get("estimates")
     if not isinstance(estimates_raw, list):
         raise ShardPlanError("plan estimates missing")
