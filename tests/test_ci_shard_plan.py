@@ -190,19 +190,19 @@ def test_more_than_twelve_groups_binary_searches_smallest_capacity() -> None:
     assert Counter(node for group in shards for node in group["nodeids"]) == Counter(inventory)
 
 
-def test_source_cap_allows_eighteen_groups_without_changing_generic_plans() -> None:
-    inventory = tuple(f"test.py::test_{position}" for position in range(18))
+def test_source_cap_allows_twenty_eight_groups_without_changing_generic_plans() -> None:
+    inventory = tuple(f"test.py::test_{position}" for position in range(SOURCE_SHARD_CAP))
     estimates = [{"nodeid": node, "estimated_ms": 420_000} for node in inventory]
 
     source_shards, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP)
 
-    assert len(source_shards) == 18
+    assert len(source_shards) == SOURCE_SHARD_CAP
     assert capacity == 420_000 and not limited
     assert Counter(node for group in source_shards for node in group["nodeids"]) == Counter(inventory)
 
 
-def test_source_target_rebalances_independent_work_across_eighteen_shards() -> None:
-    inventory = tuple(f"test.py::test_{position}" for position in range(18))
+def test_source_target_rebalances_independent_work_across_twenty_eight_shards() -> None:
+    inventory = tuple(f"test.py::test_{position}" for position in range(SOURCE_SHARD_CAP))
     estimates = [{"nodeid": node, "estimated_ms": 300_000} for node in inventory]
 
     source_shards, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=SOURCE_TARGET_MS)
@@ -210,6 +210,21 @@ def test_source_target_rebalances_independent_work_across_eighteen_shards() -> N
     assert len(source_shards) == SOURCE_SHARD_CAP
     assert capacity == SOURCE_TARGET_MS and not limited
     assert Counter(node for group in source_shards for node in group["nodeids"]) == Counter(inventory)
+
+
+def test_source_cap_splits_the_observed_cap_limited_critical_work() -> None:
+    """The raised cap must change a workload for which eighteen was ineffective."""
+    inventory = tuple(f"test.py::test_{position}" for position in range(28))
+    estimates = [{"nodeid": node, "estimated_ms": 300_000} for node in inventory]
+
+    previous, previous_capacity, previous_limited = allocate(inventory, estimates, shard_cap=18, target_ms=SOURCE_TARGET_MS)
+    rebalanced, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=SOURCE_TARGET_MS)
+
+    assert previous_limited and previous_capacity == 600_000
+    assert len(previous) == 14
+    assert not limited and capacity == SOURCE_TARGET_MS
+    assert len(rebalanced) == SOURCE_SHARD_CAP
+    assert [node for shard in rebalanced for node in shard["nodeids"]] == list(inventory)
 
 
 def test_source_plan_verification_replays_only_bound_policy_targets(tmp_path: Path) -> None:
@@ -684,7 +699,8 @@ def test_source_policy_actual_cli_full_collection_and_native_outcomes(tmp_path: 
     assert payload["budget_ms"] == SOURCE_TARGET_MS
     assert payload["snapshot_source"]["status"] == "matched"
     assert payload["duration_source"]["status"] == "unavailable"
-    assert set(payload["inventory"]) == set(selected) and len(verified.shards) <= 18
+    assert payload["shard_cap"] == SOURCE_SHARD_CAP
+    assert set(payload["inventory"]) == set(selected) and len(verified.shards) <= SOURCE_SHARD_CAP
     assert payload["estimates"][2]["estimated_ms"] == 800000
     assert any(shard["over_budget_nodes"] for shard in payload["shards"])
     assert Counter(node for shard in verified.shards for node in shard) == Counter(selected)

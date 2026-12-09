@@ -27,7 +27,10 @@ SOURCE_TARGET_MS = 300_000
 # so verification must remain able to replay plans bound to that exact target.
 SOURCE_PLAN_TARGETS_MS = (TARGET_MS, SOURCE_TARGET_MS)
 SHARD_CAP = 12
-SOURCE_SHARD_CAP = 18
+SOURCE_SHARD_CAP = 28
+# Immutable source plans exist with both earlier caps. Verification replays the
+# cap bound into each plan instead of rewriting historical evidence.
+SOURCE_PLAN_SHARD_CAPS = (SHARD_CAP, 18, SOURCE_SHARD_CAP)
 PLUGIN = "scripts.ci_shard_plugin"
 MANDATORY_ENVIRONMENT = ("PYTEST_ADDOPTS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_PLUGINS")
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -552,7 +555,7 @@ def verify_plan(data: dict[str, object]) -> VerifiedPlan:
         raise ShardPlanError("plan inventory digest mismatch")
     source_policy = semantic.get("duration_policy") == SOURCE_POLICY
     shard_cap = semantic.get("shard_cap")
-    allowed_caps = (SHARD_CAP, SOURCE_SHARD_CAP) if source_policy else (SHARD_CAP,)
+    allowed_caps = SOURCE_PLAN_SHARD_CAPS if source_policy else (SHARD_CAP,)
     budget_ms = semantic.get("budget_ms")
     allowed_targets = SOURCE_PLAN_TARGETS_MS if source_policy else (TARGET_MS,)
     if budget_ms not in allowed_targets or shard_cap not in allowed_caps:

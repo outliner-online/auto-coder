@@ -225,7 +225,7 @@ selector following the separator:
 Native history remains usable only with its original validated complete
 configuration/Python identity, including compatible partial profiles. Neither
 source estimate type is a test-selection, cached-outcome or PASS authority.
-The source profile's eighteen-shard contiguous allocation uses a 300-second
+The source profile's twenty-eight-shard contiguous allocation uses a 300-second
 estimated-work target. This rebalances independent work more evenly after
 Actions evidence showed that test-command time, rather than queue or setup,
 dominated the slowest complete-source jobs. The fixed
