@@ -43,3 +43,58 @@ matches its native merge commit to the approved files for all members. An
 incomplete or contradictory result keeps the group pending. A confirmed
 integration adopts the specification and leaves the product Issues open for
 implementation.
+
+## Local authoring candidate for #3109
+
+This operator-authorized iteration is a local candidate before independent
+specification adoption; it does not record formal review or adoption.
+On draft and repair, the controller builds the published Objective from each
+confirmed `CandidateIntent`, which carries the previously recorded original.
+The [owner's presentation decision](https://app.slack.com/archives/D0CDN4XEAUE/p1796801858776629)
+is implemented by one content-only authoring response: each member's `documents`
+value contains exactly four nonempty string fields, `requirements`,
+`acceptance_scenarios`, `non_goals` and `implementation_guidance`. The controller
+renders the Objective, Requirements, Acceptance Scenarios, Non-goals and Initial
+Implementation Prompt headings in a fixed order. It inserts only the exact
+confirmed original Objective. The model reads confirmed intent for reasoning,
+but does not transcribe it or supply source annotations. There is no Objective
+or authoring-notes output field; extra fields are rejected. The genuine source
+identity remains controller evidence. Current Issue text and parent text do not
+supply replacement intent. Missing durable anchors and unresolved owner decisions
+retain their existing gates.
+
+Content fields contain section bodies rather than Markdown section structure.
+Paragraphs, lists, inline code and fenced examples are supported; real Markdown
+headings at any nesting level are rejected so a field cannot create a different
+section or add an Objective/Requirements section. The controller validates the
+complete rendered document with the existing Requirement, scenario coverage,
+stable-ID and pinned source citation checks. Semantic scope and false-success
+findings still belong to the existing independent review phase. Rendering a draft
+never supplies a passing review.
+
+The old #3107 response shape (five single-hash headings, copied exact Objective
+and an inline source-note paragraph) is no longer an authoring protocol. A
+Markdown string in a `documents` value fails closed without guessing or another
+model call. Bounded regressions show that equivalent content-only fields produce
+the valid canonical five-section document, without the copied source note, and
+that the actual runtime prompt invites only the content protocol. No second
+Markdown-to-content conversion path is retained.
+
+Review of an already-published artifact still examines its exact bytes and
+enforces the confirmed Objective verbatim or its immutable source reference.
+It never normalizes headings or replaces a changed Objective to approve that
+artifact. Determined repair renders a new candidate from content fields and
+confirmed intent, and the new head requires its own independent review phase.
+
+Non-goals: JSON repair, extra model calls, retry or persistence changes,
+configuration, rollout and other features. JSON parsing remains strict, and a
+malformed draft cannot reach publication. Existing generation and publication
+guards remain in place. Focused regressions live in
+`tests/test_specification_candidate_assessment.py` and
+`tests/test_specification_candidates.py` and use inert local fixtures.
+
+Observability assessment: this only shapes returned authoring document bytes
+before existing validation and publication. It adds no processing origin,
+provider route, durable resumption path, outcome or structured trace field;
+the existing candidate service still owns decisions and publication guards.
+No production trace or dashboard projection change is required.

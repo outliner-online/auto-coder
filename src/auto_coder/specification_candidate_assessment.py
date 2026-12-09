@@ -74,6 +74,25 @@ def _sections(document: str) -> dict[str, str]:
     return result
 
 
+def _author_document(intent: CandidateIntent, content: object) -> str:
+    """Render named authoring content with controller-owned intent and headings."""
+    titles = {
+        "requirements": "Requirements",
+        "acceptance_scenarios": "Acceptance Scenarios",
+        "non_goals": "Non-goals",
+        "implementation_guidance": "Initial Implementation Prompt",
+    }
+    if not isinstance(content, dict) or set(content) != set(titles) or not all(isinstance(value, str) and value.strip() for value in content.values()):
+        raise ValueError("Authoring requires exactly four nonempty named section bodies")
+    bodies = {key: value.strip() for key, value in content.items()}
+    for key, body in bodies.items():
+        # Section values are bodies, never independently authored structure.
+        # Check the exact text that will be rendered, including nested headings.
+        if any(token.type == "heading_open" for token in MarkdownIt("commonmark").parse(body)):
+            raise ValueError(f"Authoring section {key} must contain body content without headings")
+    return "\n\n".join(["## Objective\n" + intent.objective, *("## " + title + "\n" + bodies[key] for key, title in titles.items())]) + "\n"
+
+
 def _document_findings(intent: CandidateIntent, document: str, previous: str | None) -> list[str]:
     issues = []
     try:
@@ -214,9 +233,9 @@ def _parse_assessment(response: str, operation: str, intents: tuple[CandidateInt
         structural = [f"#{item.issue_number}: {message}" for item in intents for message in _document_findings(item, documents[item.issue_number], previous.get(item.issue_number))]
         combined = tuple(dict.fromkeys([*findings, *structural]))
         return CandidateAssessment("repair", findings=combined, family_review=family_review) if combined else CandidateAssessment("ready", family_review=family_review)
-    if status != "written" or findings or set(updates) != {str(item.issue_number) for item in intents} or not all(isinstance(text, str) and text.strip() for text in updates.values()):
+    if status != "written" or findings or set(updates) != {str(item.issue_number) for item in intents}:
         raise ValueError("Authoring must return exactly the declared members' complete documents")
-    written = {int(key): text for key, text in updates.items()}
+    written = {intent.issue_number: _author_document(intent, updates[str(intent.issue_number)]) for intent in intents}
     for intent in intents:
         errors = _document_findings(intent, written[intent.issue_number], documents.get(intent.issue_number) or previous.get(intent.issue_number))
         if errors:

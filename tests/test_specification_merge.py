@@ -15,7 +15,7 @@ from auto_coder.specification_merge import SpecificationMergeService
 from auto_coder.specification_work_state import WorkStateStore
 from auto_coder.util.gh_cache import PullRequestMergeRoutes
 from auto_coder.util.github_request_outcome import DiagnosticTransport
-from tests.test_specification_adoption import DOCS, MEMBERS, GroupScenario, switch_to_amendment
+from tests.test_specification_adoption import MEMBERS, SECTION_CONTENTS, GroupScenario, switch_to_amendment
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, git
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("_use_real_commands")]
@@ -29,8 +29,8 @@ class MergeScenario(GroupScenario):
             prior_sha = self.merge(previous)
             self.previous = self.adoption.reconcile(previous.binding_id).revisions
             switch_to_amendment(self, monkeypatch, prior_sha)
-            docs = {n: text + "\nRevised requirements for this member.\n" for n, text in DOCS.items()}
-            binding, ticket = await self.reviewed("formal-amendment", docs)
+            contents = {n: {**content, "implementation_guidance": content["implementation_guidance"] + "\n\nRevised requirements for this member."} for n, content in SECTION_CONTENTS.items()}
+            binding, ticket = await self.reviewed("formal-amendment", contents)
         else:
             binding, ticket = await self.reviewed()
         self.binding = binding

@@ -31,7 +31,7 @@ from auto_coder.specification_work_state import WorkStateStore
 from auto_coder.util.gh_cache import PullRequestMergeRoutes
 from tests.test_managed_family import FamilyNative
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, git, make_repo
-from tests.test_specification_candidates import DOCUMENT, OBJECTIVE, Planning
+from tests.test_specification_candidates import CONTENT, Planning
 from tests.test_specification_product_verification import ProductGit
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -161,9 +161,11 @@ class FamilyScenario:
         answer = {"status": "written", "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "README.md", "excerpt": "Original contents"}]}
         if data["operation"] == "draft":
             answer["documents"] = {
-                str(m["issue_number"]): DOCUMENT.replace(OBJECTIVE, m["objective"])
-                .replace("Retry a cancelled job and preserve its original input.", f"Expose OUTCOME_{m['issue_number']} with value {m['issue_number']} in outcomes.py.")
-                .replace("Cancel an admitted job and verify that its retry receives the initial input.", f"Import outcomes and check OUTCOME_{m['issue_number']} equals {m['issue_number']}.")
+                str(m["issue_number"]): {
+                    **CONTENT,
+                    "requirements": f"REQ-001: Expose OUTCOME_{m['issue_number']} with value {m['issue_number']} in outcomes.py.",
+                    "acceptance_scenarios": f"REQ-001: Import outcomes and check OUTCOME_{m['issue_number']} equals {m['issue_number']}.",
+                }
                 for m in data["members"]
             }
         else:

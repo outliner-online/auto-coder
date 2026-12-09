@@ -10,7 +10,7 @@ from auto_coder.specification_work_state import FinalTarget, WorkConflict, WorkS
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository
 from tests.test_specification_adoption import GroupScenario
 from tests.test_specification_candidate_publication import PAIR, SPEC
-from tests.test_specification_candidates import ATTEMPT, DOCUMENT, PRODUCT, Scenario
+from tests.test_specification_candidates import ATTEMPT, CONTENT, PRODUCT, Scenario
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
@@ -27,7 +27,7 @@ def test_registration_survives_before_external_publication_and_attaches_one_pr(t
 
     reopened = WorkStateStore(tmp_path / "ordering.db")
     env.restart()
-    env.expect("draft", "written", documents={"17": DOCUMENT})
+    env.expect("draft", "written", documents={"17": CONTENT})
     submitted = env.service.author_registered(reopened, intent.binding.binding_id)
     assert submitted.binding.pr_number == 61
     assert state.specification(intent.binding.binding_id).binding.pr_number == 61
@@ -43,7 +43,7 @@ def test_withdrawal_during_draft_cannot_publish_or_recreate_request(tmp_path):
     state = WorkStateStore(tmp_path / "ordering.db")
     intent = env.service.register_formal_change(state, (17,), ATTEMPT, {17: 0})
     binding = intent.binding
-    env.expect("draft", "written", documents={"17": DOCUMENT})
+    env.expect("draft", "written", documents={"17": CONTENT})
 
     def withdraw_before_return(prompt):
         drafted = env.answer(prompt)

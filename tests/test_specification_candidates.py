@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from auto_coder.automation_engine import AutomationEngine
-from auto_coder.objective_evidence import ObjectiveAnchorStore, ObjectiveScopeSelection
+from auto_coder.objective_evidence import ObjectiveAnchorStore, ObjectiveScopeSelection, extract_objective
 from auto_coder.specification_candidate_publication import SpecificationCandidatePublisher
 from auto_coder.specification_candidates import SpecificationCandidateService
 from auto_coder.specification_repository import SpecificationPairStore
@@ -35,6 +35,13 @@ Changing the retry policy for failed jobs.
 ## Initial Implementation Prompt
 Extend the cancellation path in jobs.py and check the retried input.
 """
+CONTENT = {
+    "requirements": "REQ-001: Retry a cancelled job and preserve its original input.",
+    "acceptance_scenarios": "REQ-001: Cancel an admitted job and verify that its retry receives the initial input.",
+    "non_goals": "Changing the retry policy for failed jobs.",
+    "implementation_guidance": "Extend the cancellation path in jobs.py and check the retried input.",
+}
+
 ALTERNATIVES = [
     {"label": "Retry once", "consequence": "A second cancellation ends the job."},
     {"label": "Retry twice", "consequence": "A second cancellation schedules one more attempt."},
@@ -149,7 +156,7 @@ class Scenario:
 
     def author(self):
         self.confirm()
-        self.expect("draft", "written", documents={"17": DOCUMENT})
+        self.expect("draft", "written", documents={"17": CONTENT})
         submitted = self.service.author((17,), ATTEMPT)
         assert submitted.status == "submitted" and submitted.binding.repository == SPEC and submitted.binding.members == (17,)
         self.spec_ref = "refs/heads/" + submitted.binding.head_ref
@@ -186,12 +193,106 @@ def test_missing_or_edited_objective_cannot_become_draft_authority(scenario):
     assert choice.status == "decision_required" and OBJECTIVE in choice.detail and "Retry all failed jobs." in choice.detail
     assert choice.request_id and not env.prompts and env.planning.pr is None
     assert env.service.choose_draft((17,), ATTEMPT, choice.request_id, choice.options[0], "owner-comment:keep-original")
-    env.expect("draft", "written", documents={"17": DOCUMENT})
+    env.expect("draft", "written", documents={"17": CONTENT})
     submitted = env.service.author((17,), ATTEMPT)
     assert submitted.status == "submitted"
     assert env.prompts[-1]["owner_selection"] == choice.options[0]
     assert OBJECTIVE in git(env.spec_root, "show", submitted.binding.head_ref + ":changes/17.md")
     assert git(env.product_root, "rev-parse", "main") == env.source
+
+
+@pytest.mark.asyncio
+async def test_content_authoring_and_repair_publish_only_original_objective_with_all_sections(scenario):
+    env = scenario
+    env.confirm()
+    env.expect("draft", "written", documents={"17": CONTENT})
+    submitted = env.service.author((17,), ATTEMPT)
+    assert submitted.status == "submitted"
+    env.spec_ref = "refs/heads/" + submitted.binding.head_ref
+    published = git(env.spec_root, "show", env.spec_ref + ":changes/17.md")
+    assert published == DOCUMENT.strip()
+    assert extract_objective(published).text == OBJECTIVE
+    assert SOURCE not in published and "Authoring notes" not in published
+    # The #3107 H1/copied-Objective/source-note shape is an invalid published
+    # artifact. Independent review must inspect those bytes, without shaping.
+    source_note = "Source note: the Objective comes from the recorded owner submission."
+    observed = DOCUMENT.replace(OBJECTIVE, OBJECTIVE + "\n\n" + source_note).replace("## ", "# ")
+    assert sum(line.startswith("# ") for line in observed.splitlines()) == 5
+    changed = env.edit_spec("changes/17.md", observed)
+    env.expect("review", "ready")
+    env.expect("repair", "written", documents={"17": CONTENT})
+    result = await env.service.assess(env.engine, await env.current())
+    assert result.status == "repaired"
+    repaired = git(env.spec_root, "show", env.spec_ref + ":changes/17.md")
+    assert repaired == DOCUMENT.strip() and extract_objective(repaired).text == OBJECTIVE
+    assert source_note not in repaired and SOURCE not in repaired
+    assert env.prompts[-2]["documents"]["17"] == observed
+    assert any("confirmed Objective" in finding for finding in env.prompts[-1]["findings"])
+    assert [(r.ticket.identity.head_sha, r.status) for r in env.service.state.history(submitted.binding.binding_id)] == [(changed, "repair")]
+    assert [p["operation"] for p in env.prompts] == ["draft", "review", "repair"]
+
+
+@pytest.mark.asyncio
+async def test_changed_published_objective_is_rejected_and_repaired_from_confirmed_intent(scenario):
+    env = scenario
+    binding = env.author().binding
+    changed = env.edit_spec("changes/17.md", DOCUMENT.replace(OBJECTIVE, "Retry all failed jobs."))
+    env.expect("review", "ready")
+    env.expect("repair", "written", documents={"17": CONTENT})
+    result = await env.service.assess(env.engine, await env.current())
+    assert result.status == "repaired"
+    assert git(env.spec_root, "show", env.spec_ref + ":changes/17.md") == DOCUMENT.strip()
+    assert "Retry all failed jobs." in env.prompts[-2]["documents"]["17"]
+    assert env.prompts[-1]["members"][0]["objective"] == OBJECTIVE
+    assert any("confirmed Objective" in finding for finding in env.prompts[-1]["findings"])
+    assert [(r.ticket.identity.head_sha, r.status) for r in env.service.state.history(binding.binding_id)] == [(changed, "repair")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requirement,finding", [("REQ-001: Retry all failed jobs.", "REQ-001 expands the confirmed cancellation-only scope to failed jobs."), ("REQ-001: Retry a cancelled job.", "REQ-001 permits false success by discarding the original input on retry.")])
+async def test_rendered_content_still_requires_independent_semantic_review(scenario, requirement, finding):
+    env = scenario
+    env.confirm()
+    env.expect("draft", "written", documents={"17": {**CONTENT, "requirements": requirement}})
+    submitted = env.service.author((17,), ATTEMPT)
+    assert submitted.status == "submitted"
+    env.spec_ref = "refs/heads/" + submitted.binding.head_ref
+    published = git(env.spec_root, "show", env.spec_ref + ":changes/17.md")
+    assert requirement in published and extract_objective(published).text == OBJECTIVE
+    assert not env.service.state.history(submitted.binding.binding_id)
+    env.expect("review", "repair", findings=[finding])
+    env.expect("repair", "written", documents={"17": CONTENT})
+    result = await env.service.assess(env.engine, await env.current())
+    assert result.status == "repaired"
+    assert finding in env.prompts[-1]["findings"]
+    assert git(env.spec_root, "show", env.spec_ref + ":changes/17.md") == DOCUMENT.strip()
+    assert all(record.status == "repair" for record in env.service.state.history(submitted.binding.binding_id))
+
+
+def test_malformed_json_draft_is_not_published_or_retried(scenario):
+    env = scenario
+    env.confirm()
+    calls = []
+
+    def malformed(prompt):
+        calls.append(prompt)
+        return '{"status":"written","documents":'
+
+    env.service.prompt_runner = malformed
+    with pytest.raises(json.JSONDecodeError):
+        env.service.author((17,), ATTEMPT)
+    assert len(calls) == 1
+    assert env.planning.pr is None and env.planning.creations == 0 and env.planning.cas_writes == 0
+    assert git(env.spec_root, "rev-parse", "planned") == env.base
+
+
+def test_missing_anchor_still_gates_authoring_after_restart(scenario):
+    env = scenario
+    for _ in range(2):
+        env.restart()
+        result = env.service.author((17,), ATTEMPT)
+        assert result.status == "decision_required"
+        assert not env.prompts and env.planning.pr is None
 
 
 @pytest.mark.asyncio
@@ -204,7 +305,7 @@ async def test_registered_candidate_repairs_then_reviews_exact_new_head_from_pin
     git(env.product_root, "commit", "-qam", "Change product after submission")
     later = git(env.product_root, "rev-parse", "main")
     env.expect("review", "ready")
-    env.expect("repair", "written", documents={"17": DOCUMENT})
+    env.expect("repair", "written", documents={"17": CONTENT})
     result = await env.service.assess(env.engine, await env.current())
     assert result.status == "repaired"
     corrected = git(env.spec_root, "rev-parse", env.spec_ref)
@@ -289,7 +390,7 @@ def test_scope_expansion_resumes_only_after_explicit_fresh_scope_preflight(scena
     assert confirmed.original_text == revised and confirmed.source_identity != SOURCE
     env.confirmed = (revised, confirmed.source_identity)
     env.restart()
-    env.expect("draft", "written", documents={"17": DOCUMENT.replace(OBJECTIVE, revised).replace("Retry a cancelled job", "Retry a cancelled or failed job").replace("Changing the retry policy for failed jobs.", "Changing how jobs are admitted.")})
+    env.expect("draft", "written", documents={"17": {**CONTENT, "requirements": CONTENT["requirements"].replace("Retry a cancelled job", "Retry a cancelled or failed job"), "non_goals": "Changing how jobs are admitted."}})
     assert env.service.author((17,), ATTEMPT).status == "submitted"
     assert env.prompts[-1]["owner_selection"] is None
 
@@ -327,7 +428,7 @@ def test_unanswered_draft_choice_survives_restart_without_a_new_model_decision(s
     env.restart()
     # A subsequent model might assume the first option and produce a valid
     # document. No model call or planning publication may occur without a reply.
-    env.expect("draft", "written", documents={"17": DOCUMENT})
+    env.expect("draft", "written", documents={"17": CONTENT})
     pending = env.service.author((17,), ATTEMPT)
     assert pending == offered
     assert env.planning.pr is None and len(env.prompts) == 1
@@ -385,7 +486,7 @@ def _expect_correcting_review(env):
     bad = env.edit_spec("changes/17.md", DOCUMENT.replace("REQ-001: Cancel", "REQ-009: Cancel"))
     corrected_text = DOCUMENT + "\nExercise retry with an input that changes after its first dispatch.\n"
     env.expect("review", "ready")
-    env.expect("repair", "written", documents={"17": corrected_text})
+    env.expect("repair", "written", documents={"17": {**CONTENT, "implementation_guidance": CONTENT["implementation_guidance"] + "\n\nExercise retry with an input that changes after its first dispatch."}})
     return bad, corrected_text
 
 
