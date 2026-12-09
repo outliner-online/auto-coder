@@ -1979,7 +1979,7 @@ class GitHubClient:
         return "pr" if "pull_request" in item else "issue"
 
     @retry_with_backoff()
-    def get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int) -> Dict[str, Any]:
+    def get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int, *, fresh: bool = False) -> Dict[str, Any]:
         """Return a validated, cache-aware Issue API snapshot for dispatch gates.
 
         Fresh HTTP responses are reused; expired responses are revalidated using
@@ -1987,14 +1987,14 @@ class GitHubClient:
         Keeping type and body together also prevents them from being observed from
         different Issue revisions between separate requests.
         """
-        return self._get_issue_dispatch_snapshot_strict(repo_name, item_number)
+        return self._get_issue_dispatch_snapshot_strict(repo_name, item_number, fresh=fresh)
 
     def invalidate_issue_reads_for_adjudication(self, repo_name: str) -> None:
         """Force the next contributing-Issue reads to revalidate with GitHub."""
         self._invalidate_issue_reads(repo_name)
 
-    def _get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int) -> Dict[str, Any]:
-        item = self._read_issue_resource(repo_name, item_number)
+    def _get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int, *, fresh: bool = False) -> Dict[str, Any]:
+        item = self._read_issue_resource(repo_name, item_number, fresh=fresh)
         if not isinstance(item, dict) or item.get("number") != item_number:
             raise ValueError(f"GitHub returned an ambiguous item for {repo_name}#{item_number}")
         return item
@@ -2013,18 +2013,19 @@ class GitHubClient:
         finally:
             self._invalidate_issue_reads(repo_name)
 
-    def _read_issue_resource(self, repo_name: str, issue_number: int, relation: str = "", *, paginated: bool = False, absent_on_404: bool = False) -> Any:
+    def _read_issue_resource(self, repo_name: str, issue_number: int, relation: str = "", *, paginated: bool = False, absent_on_404: bool = False, fresh: bool = False) -> Any:
         """Reuse fresh HTTP evidence; revalidate expired or locally changed data.
 
         Strict readers preserve errors and payload validation. Strictness does
         not require sending the same GET again while its HTTP cache is fresh.
-        A mutation invalidates every page, including reverse dependency edges.
+        Fresh reads revalidate each requested page independently of the repository
+        generation. A mutation invalidates every page, including reverse dependency edges.
         """
         owner, repo = repo_name.split("/")
         key = (repo_name, issue_number, relation)
         with self._issue_read_lock:
             generation = self._issue_read_generation.get(repo_name, 0)
-            revalidate = self._issue_read_observed.get(key, 0) != generation
+            revalidate = fresh or self._issue_read_observed.get(key, 0) != generation
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -3853,13 +3854,13 @@ class GitHubClient:
             logger.error(f"Failed to get all sub-issues for issue #{issue_number}: {e}")
             return []
 
-    def get_direct_sub_issues_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
+    def get_direct_sub_issues_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> List[Dict[str, Any]]:
         """Return complete direct-child membership using valid HTTP cache entries.
 
         Closed children are deliberately retained because execution state is not
         part of a submitted specification generation.
         """
-        items = self._read_issue_resource(repo_name, issue_number, "sub_issues", paginated=True)
+        items = self._read_issue_resource(repo_name, issue_number, "sub_issues", paginated=True, fresh=fresh)
         for item in items:
             if not isinstance(item, dict) or isinstance(item.get("number"), bool) or not isinstance(item.get("number"), int):
                 raise ValueError(f"GitHub returned an invalid direct child for {repo_name}#{issue_number}")
@@ -3867,9 +3868,9 @@ class GitHubClient:
                 raise ValueError(f"GitHub returned self-referential direct-child membership for {repo_name}#{issue_number}")
         return items
 
-    def get_parent_issue_details_strict(self, repo_name: str, issue_number: int) -> Optional[Dict[str, Any]]:
+    def get_parent_issue_details_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> Optional[Dict[str, Any]]:
         """Return the native parent relationship using valid HTTP cache entries."""
-        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True)
+        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True, fresh=fresh)
         if payload is None:
             return None
         if isinstance(payload, dict) and isinstance(payload.get("parent"), dict):
@@ -3878,18 +3879,18 @@ class GitHubClient:
             raise ValueError(f"GitHub returned an ambiguous parent for {repo_name}#{issue_number}")
         return payload
 
-    def _get_issue_dependencies_strict(self, repo_name: str, issue_number: int, relation: str) -> List[Dict[str, Any]]:
+    def _get_issue_dependencies_strict(self, repo_name: str, issue_number: int, relation: str, *, fresh: bool = False) -> List[Dict[str, Any]]:
         """Return one complete native Issue dependency relation through the HTTP cache."""
         if relation not in {"blocked_by", "blocking"}:
             raise ValueError("unsupported Issue dependency relation")
-        items = self._read_issue_resource(repo_name, issue_number, f"dependencies/{relation}", paginated=True)
+        items = self._read_issue_resource(repo_name, issue_number, f"dependencies/{relation}", paginated=True, fresh=fresh)
         for item in items:
             if not isinstance(item, dict) or isinstance(item.get("number"), bool) or not isinstance(item.get("number"), int) or isinstance(item.get("id"), bool) or not isinstance(item.get("id"), int):
                 raise ValueError("GitHub returned a malformed Issue dependency")
         return items
 
-    def get_blocked_by_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
-        return self._get_issue_dependencies_strict(repo_name, issue_number, "blocked_by")
+    def get_blocked_by_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> List[Dict[str, Any]]:
+        return self._get_issue_dependencies_strict(repo_name, issue_number, "blocked_by", fresh=fresh)
 
     def get_blocking_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
         return self._get_issue_dependencies_strict(repo_name, issue_number, "blocking")

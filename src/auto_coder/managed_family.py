@@ -372,15 +372,14 @@ class ManagedFamilyAuthority:
                 raise FamilyBlocked("The native target branch differs from the admitted repository pair")
 
     def _read(self, repo: str, root: int) -> tuple[_Issue, ...]:
-        self.github.invalidate_issue_reads_for_adjudication(repo)
-        members = _links(repo, self.github.get_direct_sub_issues_strict(repo, root))
+        members = _links(repo, self.github.get_direct_sub_issues_strict(repo, root, fresh=True))
         if root in members:
             raise FamilyBlocked("A tracking parent cannot be its own direct child")
         known_ids: dict[int, int] = {}
         issues = []
         evidence: dict[int, IssueEvidence] = {}
         for number in (root, *sorted(members)):
-            raw = self.github.get_issue_dispatch_snapshot_strict(repo, number)
+            raw = self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
             n, issue_id = _link(repo, raw)
             if n != number or issue_id in known_ids.values() or (number in members and members[number] != issue_id):
                 raise FamilyBlocked("A native member has conflicting Issue numbers or stable IDs")
@@ -388,7 +387,7 @@ class ManagedFamilyAuthority:
             body, updated = raw.get("body"), raw.get("updated_at")
             if not isinstance(body, str) or not isinstance(updated, str) or not updated or raw.get("state") not in {"open", "closed"}:
                 raise FamilyDeferred(f"Current Issue text, revision or state is unavailable for #{n}")
-            parent = self.github.get_parent_issue_details_strict(repo, n)
+            parent = self.github.get_parent_issue_details_strict(repo, n, fresh=True)
             parent_declaration = parse_parent_declaration(body)
             if parent_declaration.status is ParentDeclarationStatus.INVALID:
                 raise FamilyBlocked(parent_declaration.reason or f"Malformed parent declaration for #{n}")
@@ -403,9 +402,9 @@ class ManagedFamilyAuthority:
                     raise FamilyDeferred(f"Direct child #{n} has no reciprocal native parent observation")
                 if _link(repo, parent) != (root, known_ids[root]) or parent_declaration.parent_number not in (None, root):
                     raise FamilyBlocked(f"Child #{n} identifies a different native or declared tracking parent")
-                if _links(repo, self.github.get_direct_sub_issues_strict(repo, n)):
+                if _links(repo, self.github.get_direct_sub_issues_strict(repo, n, fresh=True)):
                     raise FamilyBlocked("A tracking member cannot also be an implementation child")
-            native = _links(repo, self.github.get_blocked_by_strict(repo, n))
+            native = _links(repo, self.github.get_blocked_by_strict(repo, n, fresh=True))
             declared = parse_blocked_by_declaration(body, parent_declaration.status, standalone=n == root)
             if declared.status is BlockedByDeclarationStatus.INVALID:
                 raise FamilyBlocked(declared.reason or f"Malformed prerequisites for #{n}")
@@ -415,7 +414,7 @@ class ManagedFamilyAuthority:
                 if target not in members:
                     if target not in native and target != root:
                         # An unreadable edge target is not proof of an unrelated work.
-                        target_raw = self.github.get_issue_dispatch_snapshot_strict(repo, target)
+                        target_raw = self.github.get_issue_dispatch_snapshot_strict(repo, target, fresh=True)
                         target_number, _ = _link(repo, target_raw)
                         if target_number != target:
                             raise FamilyDeferred("An external prerequisite could not be identified")

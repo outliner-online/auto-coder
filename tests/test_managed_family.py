@@ -59,7 +59,7 @@ class FamilyNative:
     def invalidate_issue_reads_for_adjudication(self, repo):
         assert repo == self.pair.implementation.canonical_name
 
-    def get_issue_dispatch_snapshot_strict(self, repo, n):
+    def get_issue_dispatch_snapshot_strict(self, repo, n, *, fresh=False):
         assert repo == self.pair.implementation.canonical_name
         self.reads.append(n)
         if n in self.offline:
@@ -69,14 +69,14 @@ class FamilyNative:
     def _link(self, n):
         return {k: self.issues[n][k] for k in ("id", "number", "url", "repository_url")}
 
-    def get_parent_issue_details_strict(self, repo, n):
+    def get_parent_issue_details_strict(self, repo, n, *, fresh=False):
         parent = self.parents[n]
         return self._link(parent) if parent is not None else None
 
-    def get_direct_sub_issues_strict(self, repo, n):
+    def get_direct_sub_issues_strict(self, repo, n, *, fresh=False):
         return [self._link(child) for child in self.children[n]]
 
-    def get_blocked_by_strict(self, repo, n):
+    def get_blocked_by_strict(self, repo, n, *, fresh=False):
         return [self._link(prerequisite) for prerequisite in self.dependencies[n]]
 
 
@@ -172,9 +172,9 @@ def test_incomplete_ambiguous_and_positive_invalid_graphs_are_distinguished(tmp_
         elif fault == "foreign-child":
             row["url"] = "https://api.github.com/repos/foreign/app/issues/17"
         normal = gh.get_direct_sub_issues_strict
-        gh.get_direct_sub_issues_strict = lambda repo, n: [*normal(repo, n), row] if n == 7 else normal(repo, n)
+        gh.get_direct_sub_issues_strict = lambda repo, n, *, fresh=False: [*normal(repo, n, fresh=fresh), row] if n == 7 else normal(repo, n, fresh=fresh)
     elif fault == "same-number-foreign-dependency":
-        gh.get_blocked_by_strict = lambda repo, n: [{**gh._link(17), "url": "https://api.github.com/repos/foreign/app/issues/17"}] if n == 23 else []
+        gh.get_blocked_by_strict = lambda repo, n, *, fresh=False: [{**gh._link(17), "url": "https://api.github.com/repos/foreign/app/issues/17"}] if n == 23 else []
     elif fault in {"wrong-parent", "missing-parent"}:
         gh.parents[19] = 17 if fault == "wrong-parent" else None
     elif fault in {"cycle", "self"}:
@@ -223,8 +223,9 @@ def test_double_collection_rejects_membership_race_before_any_anchor_or_pair(tmp
     strict = env.github.get_direct_sub_issues_strict
     calls = []
 
-    def changes(repo, n):
-        result = strict(repo, n)
+    def changes(repo, n, *, fresh=False):
+        assert fresh is True
+        result = strict(repo, n, fresh=fresh)
         if n == 7:
             calls.append(n)
             if len(calls) == 2:
@@ -232,8 +233,9 @@ def test_double_collection_rejects_membership_race_before_any_anchor_or_pair(tmp
         return result
 
     env.github.get_direct_sub_issues_strict = changes
-    with pytest.raises(FamilyDeferred):
+    with pytest.raises(FamilyDeferred, match="native family or a submitted revision changed"):
         env.submit()
+    assert calls == [7, 7]
     assert not env.anchors.has_confirmed_submission(7)
     assert env.pairs.read(PRODUCT, 17, "poll") is None
 
