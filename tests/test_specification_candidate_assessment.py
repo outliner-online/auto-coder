@@ -10,31 +10,28 @@ import yaml
 from auto_coder import specification_candidate_assessment as candidate
 from auto_coder.prompt_loader import render_prompt
 from auto_coder.utils import CommandExecutor
+from tests.specification_candidate_fixtures import author_content
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 INTENT = candidate.CandidateIntent(42, "Retry cancelled jobs up to three times.", "owner-submission-at-42")
 HEAD = "b" * 40
 SRC = "def retry_limit():\n    return 1\n"
 DOC = f"""## Objective
-
 {INTENT.objective}
 
 ## Requirements
-
 REQ-001: A cancelled job is retried at most three times.
 
 ## Acceptance Scenarios
-
 REQ-001: After four cancellations, no fourth retry is issued.
 
 ## Non-goals
-
 New treatment of failed jobs.
 
 ## Initial Implementation Prompt
-
 Update retry_limit in retry.py. Exercise the scheduler after the third retry.
 """
+CONTENT = author_content("A cancelled job is retried at most three times.", "After four cancellations, no fourth retry is issued.", non_goals="New treatment of failed jobs.", guidance="Update retry_limit in retry.py. Exercise the scheduler after the third retry.")
 
 
 def git(path, *args):
@@ -83,7 +80,7 @@ def test_shipped_read_only_model_runs_in_private_product_tree_at_named_revision(
         assert git(root, "rev-parse", "HEAD") == subject["source_revision"]
         assert (root / "retry.py").read_text() == SRC
         calls.append(root)
-        return response("written", documents={"42": DOC})
+        return response("written", documents={"42": CONTENT})
 
     monkeypatch.setattr(backend_manager, "run_llm_prompt", run)
     result = candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, **subject)
@@ -98,7 +95,7 @@ def test_current_documents_and_previous_findings_reach_model(subject):
 
     def run(prompt):
         prompts.append(json.loads(prompt.split("Exact candidate input:\n")[1]))
-        return response("written", documents={"42": DOC})
+        return response("written", documents={"42": CONTENT})
 
     invalid = DOC.replace("REQ-001: After", "REQ-002: After")
     result = candidate.evaluate_candidate(operation="repair", candidate_head=HEAD, documents={42: invalid}, findings=("Scenario names the wrong requirement.",), selection="Take the confirmed three-retry path", previous_documents={42: DOC}, prompt_runner=run, **subject)
@@ -108,6 +105,184 @@ def test_current_documents_and_previous_findings_reach_model(subject):
     assert prompts[0]["previous_documents"] == {"42": DOC}
     assert prompts[0]["findings"] == ["Scenario names the wrong requirement."]
     assert prompts[0]["owner_selection"] == "Take the confirmed three-retry path"
+
+
+@pytest.mark.parametrize("operation", ["draft", "repair"])
+def test_content_only_authoring_uses_confirmed_original_and_controller_layout(subject, operation):
+    prompts = []
+
+    def run(prompt):
+        prompts.append(prompt)
+        # Field order and surrounding whitespace do not control presentation.
+        content = {key: "\n" + value + "\n\n" if isinstance(value, str) else value for key, value in reversed(CONTENT.items())}
+        return response("written", documents={"42": content})
+
+    current = DOC.replace(INTENT.objective, "Changed artifact Objective.")
+    result = candidate.evaluate_candidate(operation=operation, candidate_head=HEAD if operation == "repair" else None, documents={42: current} if operation == "repair" else {}, prompt_runner=run, **subject)
+    assert result.status == "written" and result.documents == {42: DOC}
+    assert candidate.extract_objective(result.documents[42]).text == INTENT.objective
+    assert len(prompts) == 1
+    assert "return content only" in prompts[0]
+    assert "exactly these level-two Markdown headings" not in prompts[0]
+    data = json.loads(prompts[0].split("Exact candidate input:\n")[1])
+    assert data["members"][0] == {"issue_number": 42, "objective": INTENT.objective, "source_identity": INTENT.source_identity}
+    assert INTENT.source_identity not in result.documents[42]
+
+
+@pytest.mark.parametrize("operation", ["draft", "repair"])
+def test_3107_h1_copied_objective_source_note_is_replaced_by_content_only_protocol(subject, operation):
+    source_note = "Source note: recorded owner submission."
+    legacy = DOC.replace(INTENT.objective, INTENT.objective + "\n\n" + source_note).replace("## ", "# ")
+    assert sum(line.startswith("# ") for line in legacy.splitlines()) == 5
+    kwargs = dict(operation=operation, candidate_head=HEAD if operation == "repair" else None, documents={42: legacy} if operation == "repair" else {}, **subject)
+    with pytest.raises(ValueError, match="four named content fields"):
+        candidate.evaluate_candidate(prompt_runner=lambda _: response("written", documents={"42": legacy}), **kwargs)
+    result = candidate.evaluate_candidate(prompt_runner=lambda _: response("written", documents={"42": CONTENT}), **kwargs)
+    assert result.status == "written" and result.documents == {42: DOC}
+    assert source_note not in result.documents[42] and "Authoring notes" not in result.documents[42]
+    assert set(candidate._sections(result.documents[42])) == {"objective", "requirements", "acceptance scenarios", "non-goals", "initial implementation prompt"}
+
+
+@pytest.mark.parametrize("key,value", [("objective", "Retry all jobs."), ("objective", INTENT.objective), ("source_identity", INTENT.source_identity), ("authoring_notes", "Source note: unverified owner statement.")])
+def test_authoring_rejects_model_objective_and_unverified_source_fields(subject, key, value):
+    with pytest.raises(ValueError, match="four named content fields"):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": {**CONTENT, key: value}}), **subject)
+
+
+@pytest.mark.parametrize("key", list(CONTENT))
+@pytest.mark.parametrize("heading", ["# Objective\nOther purpose.", "## Requirements\nREQ-099: Extra obligation.", "### Objective\nOther purpose.", "> ## Requirements\n> REQ-099: Extra obligation.", "- ## Objective\n  Other purpose.", "Objective\n========="])
+def test_typed_section_headings_cannot_escape_or_add_hidden_sections(subject, key, heading):
+    value = heading
+    if key == "requirements":
+        value = [{"id": "REQ-001", "text": heading}]
+    elif key == "acceptance_scenarios":
+        value = [{"requirement_ids": ["REQ-001"], "text": heading}]
+    with pytest.raises(ValueError, match="single-line content|body content without headings"):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": {**CONTENT, key: value}}), **subject)
+
+
+@pytest.mark.parametrize("value", [None, False, 3, [], {}, "", " "])
+def test_typed_authoring_sections_require_nonempty_strings(subject, value):
+    with pytest.raises(ValueError, match="nonempty string"):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": {**CONTENT, "non_goals": value}}), **subject)
+
+
+def test_missing_content_field_is_not_guessed(subject):
+    content = {key: value for key, value in CONTENT.items() if key != "non_goals"}
+    with pytest.raises(ValueError, match="four named content fields"):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": content}), **subject)
+
+
+@pytest.mark.parametrize("operation", ["draft", "repair"])
+def test_typed_lists_separate_false_success_analysis_without_changing_contract(subject, operation):
+    analysis = "Permitted false-success exposure: a limit-only unit check could miss the scheduler issuing an extra retry."
+    content = {**CONTENT, "implementation_guidance": CONTENT["implementation_guidance"] + "\n\n" + analysis}
+    prompts = []
+
+    def run(prompt):
+        prompts.append(prompt)
+        return response("written", documents={"42": content})
+
+    current = DOC.replace(INTENT.objective, "Changed Objective.")
+    result = candidate.evaluate_candidate(operation=operation, candidate_head=HEAD if operation == "repair" else None, documents={42: current} if operation == "repair" else {}, prompt_runner=run, **subject)
+    assert result.status == "written" and result.documents == {42: DOC + "\n" + analysis + "\n"}
+    sections = candidate._sections(result.documents[42])
+    assert sections["requirements"] == "REQ-001: A cancelled job is retried at most three times."
+    assert sections["acceptance scenarios"] == "REQ-001: After four cancellations, no fourth retry is issued."
+    assert sections["non-goals"] == "New treatment of failed jobs."
+    assert sections["initial implementation prompt"].endswith(analysis)
+    manifest = candidate.build_normative_issue_manifest(42, "", candidate._artifact_contract_body(result.documents[42]))
+    assert manifest.explicit_contract_valid
+    assert manifest.requirements == (candidate.NormativeRequirement("REQ-001", "A cancelled job is retried at most three times."),)
+    assert candidate._document_findings(INTENT, result.documents[42], DOC) == []
+    assert len(prompts) == 1 and "Put meaningful false-success analysis" in prompts[0]
+
+
+def test_prose_in_freeform_requirements_is_not_stripped_or_recovered(subject):
+    content = {**CONTENT, "requirements": "REQ-001: A cancelled job is retried at most three times.\nPermitted false-success exposure: none in this example."}
+    calls = []
+
+    def run(prompt):
+        calls.append(prompt)
+        return response("written", documents={"42": content})
+
+    with pytest.raises(ValueError, match="nonempty typed lists"):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=run, **subject)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("identifier", ["REQ-1", "req-001", "REQ-001 ", "REQ-1000", None, 1])
+def test_requirement_ids_are_explicit_and_exact(subject, identifier):
+    content = {**CONTENT, "requirements": [{"id": identifier, "text": "Keep the retry limit."}]}
+    with pytest.raises(ValueError, match="explicit REQ-NNN"):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": content}), **subject)
+
+
+@pytest.mark.parametrize(
+    "field,value,expected",
+    [
+        ("requirements", ["Permitted false-success exposure: none in this example."], "explicit REQ-NNN"),
+        ("requirements", [{"id": "REQ-001", "text": "Keep inputs.", "analysis": "Check lost input."}], "explicit REQ-NNN"),
+        ("requirements", [{"id": "REQ-001", "text": "Keep inputs.\nREQ-002: Retry failed jobs."}], "single-line"),
+        ("requirements", [{"id": "REQ-001", "text": "Keep inputs. <!-- author explanation -->"}], "exactly preserve"),
+        ("requirements", [], "nonempty typed lists"),
+        ("acceptance_scenarios", "REQ-001: Check retry.", "nonempty typed lists"),
+        ("acceptance_scenarios", [{"text": "Check retry."}], "requirement_ids"),
+        ("acceptance_scenarios", [{"requirement_ids": [], "text": "Check retry."}], "declared REQ IDs"),
+        ("acceptance_scenarios", [{"requirement_ids": ["REQ-099"], "text": "Check retry."}], "declared REQ IDs"),
+        ("acceptance_scenarios", [{"requirement_ids": ["REQ-001", "REQ-001"], "text": "Check retry."}], "duplicate IDs"),
+        ("acceptance_scenarios", [{"requirement_ids": ["REQ-001"], "text": "Check retry.\n## Objective\nOther scope."}], "single-line"),
+        ("acceptance_scenarios", CONTENT["acceptance_scenarios"] * 2, "Duplicate acceptance"),
+    ],
+)
+def test_typed_lists_reject_ambiguous_unknown_or_lost_material(subject, field, value, expected):
+    with pytest.raises(ValueError, match=expected):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": {**CONTENT, field: value}}), **subject)
+
+
+def test_each_typed_obligation_requires_explicit_scenario_coverage(subject):
+    content = {**CONTENT, "requirements": CONTENT["requirements"] + [{"id": "REQ-003", "text": "Preserve the original input."}]}
+    with pytest.raises(ValueError, match="cover every declared REQ ID"):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": content}), **subject)
+    # Stable IDs can have historical numeric gaps. They are never renumbered to
+    # conceal missing coverage; associations must name the actual declarations.
+    content["acceptance_scenarios"] = [{"requirement_ids": ["REQ-001", "REQ-003"], "text": "After four cancellations check the limit and original input."}]
+    result = candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents={"42": content}), **subject)
+    manifest = candidate.build_normative_issue_manifest(42, "", candidate._artifact_contract_body(result.documents[42]))
+    assert manifest.requirements == (candidate.NormativeRequirement("REQ-001", "A cancelled job is retried at most three times."), candidate.NormativeRequirement("REQ-003", "Preserve the original input."))
+    assert "REQ-001, REQ-003: After four cancellations check the limit and original input." in result.documents[42]
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ({**CONTENT, "acceptance_scenarios": [{"requirement_ids": ["REQ-099"], "text": "Check a different job."}]}, "declared REQ IDs"),
+        ({**CONTENT, "requirements": CONTENT["requirements"] + [{"id": "REQ-001", "text": "Retry every job."}]}, "duplicate IDs"),
+        ({**CONTENT, "requirements": [{"id": "REQ-002", "text": "A cancelled job is retried at most three times."}], "acceptance_scenarios": [{"requirement_ids": ["REQ-002"], "text": "After four cancellations, no fourth retry is issued."}]}, "Retain REQ-001"),
+    ],
+)
+def test_rendered_authoring_still_validates_req_semantics_coverage_and_ids(subject, content, expected):
+    with pytest.raises(ValueError, match=expected):
+        candidate.evaluate_candidate(operation="repair", candidate_head=HEAD, documents={42: DOC.replace("REQ-001: After", "REQ-099: After")}, previous_documents={42: DOC}, prompt_runner=lambda _: response("written", documents={"42": content}), **subject)
+
+
+def test_review_does_not_normalize_published_h1_artifact(subject):
+    document = DOC.replace("## ", "# ")
+    result = candidate.evaluate_candidate(operation="review", candidate_head=HEAD, documents={42: document}, prompt_runner=lambda _: response("ready"), **subject)
+    assert result.status == "repair" and not result.documents
+    assert any("confirmed Objective" in finding for finding in result.findings)
+
+
+def test_authoring_preserves_strict_json_parsing(subject):
+    calls = []
+
+    def run(prompt):
+        calls.append(prompt)
+        return response("written", documents={"42": CONTENT})[:-1]
+
+    with pytest.raises(json.JSONDecodeError):
+        candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=run, **subject)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -153,7 +328,7 @@ def test_malformed_or_ungrounded_model_responses_cannot_yield_readiness(subject,
 def test_writes_must_own_the_complete_declared_set_and_not_write_outside_it(subject):
     other = replace(INTENT, issue_number=43)
     subject["intents"] = (INTENT, other)
-    for updates in ({"42": DOC}, {"42": DOC, "43": DOC, "44": DOC}):
+    for updates in ({"42": CONTENT}, {"42": CONTENT, "43": CONTENT, "44": CONTENT}):
         with pytest.raises(ValueError, match="declared members"):
             candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents=updates), **subject)
 

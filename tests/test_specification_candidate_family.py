@@ -13,7 +13,7 @@ from auto_coder.specification_work_state import WorkStateStore
 from tests.test_managed_family import FamilyNative
 from tests.test_specification_adoption import GroupScenario
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, git
-from tests.test_specification_candidates import DOCUMENT, OBJECTIVE, Planning, Scenario
+from tests.test_specification_candidates import CONTENT, Planning, Scenario
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("_use_real_commands")]
 
@@ -86,7 +86,7 @@ class SubmittedGroup(Scenario):
         group = data["family"]["selected"]
         response = {"status": "written", "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "jobs.py", "excerpt": "return job.input"}]}
         if data["operation"] == "draft":
-            response["documents"] = {str(n): DOCUMENT.replace(OBJECTIVE, self.plan.member(n).objective) for n in group}
+            response["documents"] = {str(n): CONTENT for n in group}
         else:
             assert data["operation"] == "review"
             response.update(status=self.result, findings=self.findings, family_review={**validated_family_review(data), **self.verdict})

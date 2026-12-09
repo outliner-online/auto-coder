@@ -12,11 +12,12 @@ from auto_coder.specification_repository import SpecificationPairStore
 from auto_coder.specification_work_state import WorkStateStore
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrMemberIdentity, WorkflowPrPurpose
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, git
-from tests.test_specification_candidates import ATTEMPT, DOCUMENT, OBJECTIVE, Scenario
+from tests.test_specification_candidates import ATTEMPT, CONTENT, DOCUMENT, OBJECTIVE, Scenario
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("_use_real_commands")]
 MEMBERS = (17, 19)
 DOCS = {number: DOCUMENT + f"\nInspect the behavior for Issue {number}.\n" for number in MEMBERS}
+SECTION_CONTENTS = {number: {**CONTENT, "implementation_guidance": CONTENT["implementation_guidance"] + f"\n\nInspect the behavior for Issue {number}."} for number in MEMBERS}
 
 
 class GroupScenario(Scenario):
@@ -41,10 +42,10 @@ class GroupScenario(Scenario):
         assert data["operation"] == operation
         return json.dumps(response)
 
-    async def reviewed(self, attempt=ATTEMPT, documents=DOCS):
+    async def reviewed(self, attempt=ATTEMPT, contents=SECTION_CONTENTS):
         expected = {n: self.adoption.store.work(PRODUCT, n).generation for n in MEMBERS}
         registered = self.service.register_formal_change(self.adoption.store, MEMBERS, attempt, expected)
-        self.expect("draft", "written", documents={str(n): text for n, text in documents.items()})
+        self.expect("draft", "written", documents={str(n): content for n, content in contents.items()})
         binding = self.service.author_registered(self.adoption.store, registered.binding.binding_id).binding
         assert binding is not None and binding.member_family_issues == ((17, 7), (19, 7))
         self.planning.pr["head"]["repo"]["id"] = PAIR.specification.repository_id
@@ -214,7 +215,7 @@ async def test_group_amendment_replaces_history_without_reviving_an_old_adoption
     assert original.status == "adopted"
 
     switch_to_amendment(env, monkeypatch, first_sha)
-    amended = {n: text + "\nUse the revised implementation instructions.\n" for n, text in DOCS.items()}
+    amended = {n: {**content, "implementation_guidance": content["implementation_guidance"] + "\n\nUse the revised implementation instructions."} for n, content in SECTION_CONTENTS.items()}
     replacement, review = await env.reviewed("formal-amendment", amended)
     assert replacement.binding_id != binding.binding_id and review.identity.pr_number == 62
     assert (await env.adoption.authorize(env.engine, review)).status == "authorized"
