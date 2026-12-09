@@ -1,0 +1,9 @@
+{
+  "artifact": "source-test-plan-48342478537-1",
+  "gzip_sha256": "800d2f349d554dad1e659cae914e880216960f7c85eccfacefdef9ded2c690e3",
+  "job_url": "https://github.com/outliner-online/auto-coder/actions/runs/48342478537/job/148441711172",
+  "repository": "outliner-online/auto-coder",
+  "run_attempt": 1,
+  "run_id": 48342478537,
+  "timing_artifact": "source-test-shard-48342478537-1-11"
+}

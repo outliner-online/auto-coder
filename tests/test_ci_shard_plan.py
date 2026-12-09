@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -225,6 +227,43 @@ def test_source_cap_splits_the_observed_cap_limited_critical_work() -> None:
     assert not limited and capacity == SOURCE_TARGET_MS
     assert len(rebalanced) == SOURCE_SHARD_CAP
     assert [node for shard in rebalanced for node in shard["nodeids"]] == list(inventory)
+
+
+def test_recorded_source_plan_rebalances_the_observed_native_critical_shard() -> None:
+    evidence_path = ROOT / "tests/data/complete-source-cap-rebalance-48342478537.json.gz"
+    provenance_path = ROOT / "tests/data/complete-source-cap-rebalance-48342478537.provenance.json"
+    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    assert hashlib.sha256(evidence_path.read_bytes()).hexdigest() == provenance["gzip_sha256"]
+    evidence = json.loads(gzip.decompress(evidence_path.read_bytes()))
+    assert evidence["source_run"] == {
+        "repository": provenance["repository"],
+        "run_id": provenance["run_id"],
+        "run_attempt": provenance["run_attempt"],
+        "artifact": provenance["artifact"],
+        "timing_artifact": provenance["timing_artifact"],
+    }
+
+    plan = evidence["plan"]
+    verified = verify_plan(plan)
+    semantic = plan["semantic"]
+    inventory = verified.inventory
+    estimates = semantic["estimates"]
+    previous_420, capacity_420, limited_420 = allocate(inventory, estimates, shard_cap=18, target_ms=TARGET_MS)
+    previous_300, capacity_300, limited_300 = allocate(inventory, estimates, shard_cap=18, target_ms=SOURCE_TARGET_MS)
+    rebalanced, capacity, limited = allocate(inventory, estimates, shard_cap=SOURCE_SHARD_CAP, target_ms=SOURCE_TARGET_MS)
+
+    assert limited_420 and limited_300
+    assert capacity_420 == capacity_300 == 565_985
+    assert previous_420 == previous_300 == semantic["shards"]
+    assert limited and capacity < capacity_300
+    assert rebalanced != previous_300
+    assert Counter(node for shard in rebalanced for node in shard["nodeids"]) == Counter(inventory)
+
+    observed = evidence["observed_shard"]["native_duration_ms"]
+    assert set(observed) == set(previous_300[evidence["observed_shard"]["id"] - 1]["nodeids"])
+    prior_critical_ms = sum(observed.values())
+    rebalanced_observed_ms = [sum(observed.get(node, 0.0) for node in shard["nodeids"]) for shard in rebalanced if any(node in observed for node in shard["nodeids"])]
+    assert max(rebalanced_observed_ms) <= prior_critical_ms * 0.60
 
 
 def test_source_plan_verification_replays_only_bound_policy_targets(tmp_path: Path) -> None:
