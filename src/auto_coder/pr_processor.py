@@ -3912,9 +3912,6 @@ def _process_pull_request_impl(
                 processed_pr.actions_taken = [*([projection_action] if projection_action else []), "Skipped - already being processed (@auto-coder label present)"]
                 return processed_pr
 
-        # Obtain one current, read-only CI observation for ordinary eligibility.
-        github_checks = _check_github_actions_status(repo_name, pr_data, config, github_client)
-
         # Extract PR information
         branch_name = pr_data.get("head", {}).get("ref")
         pr_body = pr_data.get("body", "")
@@ -3932,12 +3929,6 @@ def _process_pull_request_impl(
         ):
             try:
                 get_trace_logger().log("PR Processing", f"Processing PR #{pr_number}", item_type="pr", item_number=pr_number, details={"branch": branch_name})
-
-                # GitHub Actions status was already obtained above to gate the
-                # legacy Jules CI-wait; reuse it here rather than issuing a
-                # second read for the same head (Issue #2275).
-
-                get_trace_logger().log("CI Status", f"CI Status for PR #{pr_number}: {'Success' if github_checks.success else 'Failure/Pending'}", item_type="pr", item_number=pr_number, details={"success": github_checks.success, "in_progress": github_checks.in_progress})
 
                 mergeable = pr_data.get("mergeable", True)
                 get_trace_logger().log("Merge Check", f"Mergeable status for PR #{pr_number}: {mergeable}", item_type="pr", item_number=pr_number, details={"mergeable": mergeable})
@@ -9301,6 +9292,9 @@ def _handle_pr_merge(
             _record_pr_stage(pr_number, "pr.mergeability-remediation", f"pr#{pr_number} mergeability remediation", Outcome.SKIPPED, {"merge_state_status": merge_state_status or "unknown", "reason": "mergeability remediation is disabled"})
 
         github_checks = _check_github_actions_status(repo_name, pr_data, config, github_client)
+        # Diagnose the evidence used by this decision, without a trace-only
+        # pre-observation or reuse across the deployment/mergeability boundary.
+        get_trace_logger().log("CI Status", f"CI Status for PR #{pr_number}: {'Success' if github_checks.success else 'Failure/Pending'}", item_type="pr", item_number=pr_number, details={"success": github_checks.success, "in_progress": github_checks.in_progress})
         progress = select_pr_progress(
             PRProgressInputs(
                 scope=PRProgressScope(repo_name, pr_number, watched_head),
