@@ -19,6 +19,7 @@ class TraceIssues:
         self.comments = []
         self.state = "open"
         self.notification_decision = threading.Event()
+        self.lose_comment_response = False
         self.lose_close_response = False
 
     def list_comments(self, owner, repo, issue, per_page=100):
@@ -29,6 +30,8 @@ class TraceIssues:
     def create_comment(self, owner, repo, issue, body):
         self.trace.append(("POST comment", issue, body))
         self.comments.append({"id": 7310742850, "body": body, "user": {"login": "auto-coder[bot]"}})
+        if self.lose_comment_response:
+            raise TimeoutError("comment response lost after acceptance")
         return {"id": 7310742850}
 
     def get(self, owner, repo, issue):
@@ -62,6 +65,16 @@ def run_close(store, client):
 
 def run_finalizer(client):
     assert _finalize_merge_success(REPOSITORY, PR_NUMBER, "squash", client)
+
+
+def finalize_with_store(store, client):
+    result = SimpleNamespace(permitted_to_finalize=True, status="unmanaged", decision=None)
+    policy = SimpleNamespace(reconcile=lambda *_: result)
+    with (
+        patch("src.auto_coder.linked_issue_closure.LinkedIssueClosureStore", return_value=store),
+        patch("src.auto_coder.specification_product_merge.product_merge_policy", return_value=policy),
+    ):
+        run_finalizer(client)
 
 
 class PausingReservationStore(LinkedIssueClosureStore):
@@ -114,27 +127,38 @@ def test_production_merge_finalizer_fences_overlap_before_first_post_and_restart
     assert record.close_state is CloseState.CLOSED
 
 
-def test_lost_comment_response_stays_unknown_until_exact_native_receipt(tmp_path):
+def test_production_lost_comment_response_reconstructs_until_exact_native_receipt(tmp_path):
     store = LinkedIssueClosureStore(tmp_path / "closure.db")
     issues = TraceIssues()
+    issues.lose_comment_response = True
     client = TraceClient(issues)
-    assert store.reserve_notification(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)
 
+    # GitHub accepts the production finalizer's POST, but its native response is lost.
+    finalize_with_store(store, client)
+    accepted = issues.comments[0]
+    record = store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)
+    assert record.state is NotificationState.DELIVERY_UNKNOWN
+    assert record.close_state is CloseState.CLOSED
+    assert [entry for entry in issues.trace if entry[0] == "POST comment"] == [("POST comment", ISSUE_NUMBER, "Closed by PR #2967")]
+
+    # Reconstructed production reentry cannot infer non-delivery from missing or
+    # wrong-author readback and must not replay the accepted notification.
+    issues.lose_comment_response = False
     issues.comments = []
-    run_close(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
+    finalize_with_store(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
     assert store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER).state is NotificationState.DELIVERY_UNKNOWN
-    issues.comments = [{"id": 1, "body": "Closed by PR #2967", "user": {"login": "somebody-else"}}]
-    run_close(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
+    issues.comments = [{**accepted, "user": {"login": "somebody-else"}}]
+    finalize_with_store(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
     assert store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER).state is NotificationState.DELIVERY_UNKNOWN
-    assert not [entry for entry in issues.trace if entry[0] == "POST comment"]
 
     fixture = json.loads((Path(__file__).parent / "fixtures/linked_issue_closure/native_comment_receipt.json").read_text())
     issues.comments = [fixture]
-    run_close(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
+    finalize_with_store(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
     record = store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)
     assert record.state is NotificationState.DELIVERED
     assert record.comment_id == "7310742850"
-    assert not [entry for entry in issues.trace if entry[0] == "POST comment"]
+    writes = [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue", "POST approval", "PUT merge"}]
+    assert writes == [("POST comment", ISSUE_NUMBER, "Closed by PR #2967"), ("PATCH issue", ISSUE_NUMBER, "closed")]
 
 
 def delivered_store(tmp_path):
