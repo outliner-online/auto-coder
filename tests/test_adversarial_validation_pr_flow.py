@@ -28,7 +28,7 @@ from auto_coder.cloud_task_client_base import CloudTask, CloudTaskState
 from auto_coder.codex_cloud_client import CodexCloudClient
 from auto_coder.codex_wham_client import CodexWhamClient, FollowUpDeliveryOutcome, FollowUpDeliveryResult, WhamTurn
 from auto_coder.github_app_reviewer import ReviewPublicationResult
-from auto_coder.github_ci_observer import accept_and_fence_ci_delivery, fence_active_ci_observations, observe_ci
+from auto_coder.github_ci_observer import accept_and_fence_ci_delivery, ci_read_phase, fence_active_ci_observations, observe_ci
 from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.pr_processor import (
     AdversarialValidationEligibility,
@@ -3338,6 +3338,19 @@ class TestAdversarialValidationPRFlow:
         config.AUTO_MERGE = True
         config.ENABLE_ADVERSARIAL_VALIDATION = True
 
+        def validate_current_head(*args, **kwargs):
+            read_initial_ci_status = kwargs["read_initial_ci_status"]
+            assert callable(read_initial_ci_status)
+            reads_before = mock_checks.call_count
+            with ci_read_phase("initial-review-evidence-test"):
+                initial_status = read_initial_ci_status()
+            assert mock_checks.call_count == reads_before + 1
+            mock_checks.assert_called_with("owner/repo", pr_data, config, client)
+            subject = initial_status.observation.subject
+            assert (subject.repository, subject.pr_number, subject.head_sha) == ("owner/repo", 100, current_sha)
+            return mock_run_validation.return_value
+
+        mock_run_validation.side_effect = validate_current_head
         _handle_pr_merge(client, "owner/repo", pr_data, config, {})
 
         mock_worktree.assert_called_once_with("owner/repo", 100, current_sha)
@@ -3351,6 +3364,7 @@ class TestAdversarialValidationPRFlow:
             execution_cwd=mock_worktree.return_value.__enter__.return_value,
             defer_session_persistence=True,
             ci_status=ANY,
+            read_initial_ci_status=ANY,
             refresh_ci_status=ANY,
             closure_input=None,
         )
