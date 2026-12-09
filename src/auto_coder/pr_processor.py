@@ -10597,7 +10597,7 @@ def _link_supported_provider_pr_to_issue(repo_name: str, pr_data: Dict[str, Any]
 
 def _close_linked_issues(repo_name: str, pr_number: int, github_client: Optional[Any] = None) -> None:
     """Finish linked-Issue closure through a durable notification fence."""
-    from .linked_issue_closure import LinkedIssueClosureStore, NotificationState, native_comment_receipt
+    from .linked_issue_closure import CloseState, LinkedIssueClosureStore, NotificationState, native_comment_receipt
 
     try:
         client = github_client or GitHubClient.get_instance()
@@ -10648,15 +10648,28 @@ def _close_linked_issues(repo_name: str, pr_number: int, github_client: Optional
                     except Exception as exc:
                         logger.warning(f"Closure notification for issue #{issue_num} has uncertain delivery: {exc}")
                 record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
-                if not record.issue_closed and store.reserve_close(repo_name, pr_number, merge_commit_sha, issue_num):
+                if record.close_state is CloseState.DELIVERY_UNKNOWN:
+                    try:
+                        issue = write_api.issues.get(owner, repo, issue_num)
+                        if isinstance(issue, dict) and issue.get("state") == "closed":
+                            store.record_closed(repo_name, pr_number, merge_commit_sha, issue_num)
+                        elif isinstance(issue, dict) and issue.get("state") == "open":
+                            store.release_close(repo_name, pr_number, merge_commit_sha, issue_num)
+                    except Exception as exc:
+                        logger.warning(f"Could not reconcile Issue #{issue_num} close delivery: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.close_state is CloseState.OUTSTANDING and store.reserve_close(repo_name, pr_number, merge_commit_sha, issue_num):
                     try:
                         write_api.issues.update(owner, repo, issue_num, state="closed")
                         store.record_closed(repo_name, pr_number, merge_commit_sha, issue_num)
-                    except Exception:
-                        store.release_close(repo_name, pr_number, merge_commit_sha, issue_num)
-                        raise
-                logger.info(f"Closed issue #{issue_num} linked from PR #{pr_number}")
-                log_action(f"Closed issue #{issue_num} (linked from PR #{pr_number})")
+                    except Exception as exc:
+                        logger.warning(f"Issue #{issue_num} close delivery is uncertain: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.issue_closed:
+                    logger.info(f"Closed issue #{issue_num} linked from PR #{pr_number}")
+                    log_action(f"Closed issue #{issue_num} (linked from PR #{pr_number})")
+                else:
+                    logger.warning(f"Issue #{issue_num} linked from PR #{pr_number} still has unfinished close delivery")
             except Exception as exc:
                 logger.warning(f"Error closing issue #{issue_num}: {exc}")
     except Exception as exc:

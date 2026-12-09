@@ -11,6 +11,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
+class CloseState(int, Enum):
+    OUTSTANDING = 0
+    CLOSED = 1
+    DELIVERY_UNKNOWN = 2
+
+
 class NotificationState(str, Enum):
     NOT_ATTEMPTED = "not_attempted"
     DELIVERY_UNKNOWN = "delivery_unknown"
@@ -21,7 +27,11 @@ class NotificationState(str, Enum):
 class ClosureRecord:
     state: NotificationState
     comment_id: str = ""
-    issue_closed: bool = False
+    close_state: CloseState = CloseState.OUTSTANDING
+
+    @property
+    def issue_closed(self) -> bool:
+        return self.close_state is CloseState.CLOSED
 
 
 def default_linked_issue_closure_path() -> Path:
@@ -106,7 +116,7 @@ class LinkedIssueClosureStore:
             ).fetchone()
         if row is None:
             return ClosureRecord(NotificationState.NOT_ATTEMPTED)
-        return ClosureRecord(NotificationState(row[0]), row[1], row[2] == 1)
+        return ClosureRecord(NotificationState(row[0]), row[1], CloseState(row[2]))
 
 
 def native_comment_receipt(comments: Iterable[Any], body: str, sender_login: str) -> str:
@@ -127,4 +137,4 @@ def native_comment_receipt(comments: Iterable[Any], body: str, sender_login: str
 
 def dump_record(record: ClosureRecord) -> str:
     """Stable representation used by diagnostics and regression traces."""
-    return json.dumps({"notification_state": record.state.value, "comment_id": record.comment_id, "issue_closed": record.issue_closed}, sort_keys=True)
+    return json.dumps({"notification_state": record.state.value, "comment_id": record.comment_id, "issue_closed": record.issue_closed, "close_state": record.close_state.name.lower()}, sort_keys=True)
