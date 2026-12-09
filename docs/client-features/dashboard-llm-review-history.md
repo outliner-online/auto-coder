@@ -8,6 +8,9 @@ existing outcome view makes no execution or completion claim from that release.
 Historical, uncertain and concurrent claims remain guarded. Controlled coverage
 is in `tests/test_codex_app_review_repair.py`; event schema and rendering are
 unchanged.
+The refusal proof is enabled only by the ordinary coordinator for its current
+call. CI, conflict and Strong paths keep their existing status behavior even
+when running concurrently on the same client; no dashboard event changes.
 
 Cloud unresolved-review receipt waits expose a fixed `reason` and the evaluated
 snapshot's `head_sha` in the existing repair-delegation detail facts. Reasons

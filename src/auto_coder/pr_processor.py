@@ -2863,6 +2863,7 @@ class _NativeFollowupAuthority(TypedDict, total=False):
     final_authority_check: Callable[[], bool]
     strong_source: Optional[str]
     strong_revision: Optional[str]
+    ordinary_review_no_send_proof: bool
 
 
 def _send_followup_with_quota_admission(
@@ -2878,11 +2879,14 @@ def _send_followup_with_quota_admission(
     final_authority_check: Optional[Callable[[], bool]] = None,
     strong_source: Optional[str] = None,
     strong_revision: Optional[str] = None,
+    ordinary_review_no_send_proof: bool = False,
 ) -> bool:
     """Keep accepted PR correction checkpoints on the normal authenticated sender."""
     from .pr_no_commit_recovery import SUPPORTED_PROVIDERS
 
     authority: _NativeFollowupAuthority = {}
+    if ordinary_review_no_send_proof:
+        authority["ordinary_review_no_send_proof"] = True
     if final_authority_check is not None:
         authority["final_authority_check"] = final_authority_check
     if strong_source is not None:
@@ -2930,7 +2934,17 @@ def _send_followup_with_quota_admission(
 
 
 def _send_followup_with_quota_admission_impl(
-    client: Any, repository: str, task_id: str, message: str, identities: tuple[str, ...] = (), *, repair_target: Optional[ExistingPrRepairTarget] = None, final_authority_check: Optional[Callable[[], bool]] = None, strong_source: Optional[str] = None, strong_revision: Optional[str] = None
+    client: Any,
+    repository: str,
+    task_id: str,
+    message: str,
+    identities: tuple[str, ...] = (),
+    *,
+    repair_target: Optional[ExistingPrRepairTarget] = None,
+    final_authority_check: Optional[Callable[[], bool]] = None,
+    strong_source: Optional[str] = None,
+    strong_revision: Optional[str] = None,
+    ordinary_review_no_send_proof: bool = False,
 ) -> bool:
     """Serialize Claude usage rechecks and fence final provider assignment."""
     github = (_controller_feedback_client.get() or GitHubClient.get_instance()) if repair_target is not None else None
@@ -2956,6 +2970,7 @@ def _send_followup_with_quota_admission_impl(
                 identities,
                 new_effect_authorizer=guard_current,
                 **({"github": github} if isinstance(client, CodexCloudClient) else {}),
+                **({"ordinary_review_no_send_proof": True} if ordinary_review_no_send_proof and isinstance(client, CodexCloudClient) else {}),
                 **({"final_authority_check": final_authority_check} if final_authority_check is not None else {}),
                 **({"strong_source": strong_source, "strong_revision": strong_revision} if strong_source is not None else {}),
             )
@@ -11983,7 +11998,7 @@ def _deliver_cloud_review_thread_feedback(
                 _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
         with _pr_automation_client_scope(github_client):
-            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider)
+            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, ordinary_review_no_send_proof=provider == "codex-cloud")
     except CodexFollowupFenceNotSent as exc:
         if provider != "codex-cloud" or exc.task_id != task_id or exc.identities != tuple(sorted(pending_identities)):
             raise

@@ -1,7 +1,9 @@
 """Ordinary review repair retains App authority through the native owner fence."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from threading import get_ident
 from unittest.mock import Mock, patch
 
 import httpx
@@ -9,9 +11,10 @@ import pytest
 
 from auto_coder import managed_implementation_handoff, pr_processor
 from auto_coder.automation_config import AutomationConfig
+from auto_coder.cloud_run import CloudRunRepository
 from auto_coder.codex_cloud_client import CodexCloudClient, PendingCodexFollowUp, _codex_followup_state_path, _load_pending_followups, _save_pending_followups
 from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDeliveryResult
-from auto_coder.codex_work_fence import CodexWorkFence
+from auto_coder.codex_work_fence import CodexWorkFence, production_codex_fence
 from auto_coder.controller_identity_history import ControllerIdentityHistoryError
 from auto_coder.execution_trace import Outcome
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
@@ -326,3 +329,50 @@ def test_app_review_generic_false_does_not_release_claim(app_review, monkeypatch
     assert repeated.diagnostic_reason == "unconfirmed_delivery_receipt"
     assert outer.read_bytes() == before
     app_review.wham.send_follow_up.assert_not_called()
+
+
+@pytest.mark.parametrize("other_path", ["ci", "ci-force", "conflict", "strong"])
+def test_app_review_missing_identity_proof_does_not_escape_to_concurrent_paths(app_review, monkeypatch, other_path):
+    case = app_review
+    bounded_sender = CodexCloudClient.send_existing_pr_followup
+    ordinary_thread = get_ident()
+    observed = []
+
+    def interleaved_sender(client, task_id, message, target, identities=(), **kwargs):
+        assert kwargs["ordinary_review_no_send_proof"] is True
+
+        def unrelated():
+            # The parallel route must have its own App scope, not inherit the
+            # ordinary review call context or its optional no-send proof.
+            with pr_processor._pr_automation_client_scope(case.github):
+                if other_path in {"ci", "ci-force"}:
+                    return client.continue_if_paused(task_id, prompt=message, repair_target=target, logical_identities=("ci-repair:" + "a" * 64,), force=other_path == "ci-force", github=case.github)
+                if other_path == "strong":
+                    return bounded_sender(client, task_id, message, target, ("strong:peer",), final_authority_check=lambda: True, strong_source="peer", strong_revision="revision", github=case.github)
+                return bounded_sender(client, task_id, message, target, ("conflict:peer",), github=case.github)
+
+        def missing_identity(*args, **fence_kwargs):
+            if get_ident() == ordinary_thread:
+                path = CloudRunRepository(REPO).storage_path
+                document = json.loads(path.read_text())
+                document["9:1"]["publication_head_repository"] = ""
+                path.write_text(json.dumps(document))
+                # The ordinary call is already inside its native sender with
+                # proof enabled. The same client's other thread must not inherit it.
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    observed.append(executor.submit(unrelated).result(timeout=20))
+            return production_codex_fence(*args, **fence_kwargs)
+
+        with monkeypatch.context() as boundary:
+            boundary.setattr("auto_coder.codex_work_fence.production_codex_fence", missing_identity)
+            return bounded_sender(client, task_id, message, target, identities, **kwargs)
+
+    monkeypatch.setattr(CodexCloudClient, "send_existing_pr_followup", interleaved_sender)
+    result = case.submit()
+    assert not result.delivered, result
+    assert observed == [False]
+    assert "no matching retained product publication role" in " ".join(result)
+    assert "stopped before transport" in " ".join(result)
+    assert not pr_processor._load_pending_review_feedback(pr_processor._cloud_review_repair_state_path(REPO))
+    assert not _load_pending_followups(_codex_followup_state_path(REPO))
+    case.wham.send_follow_up.assert_not_called()

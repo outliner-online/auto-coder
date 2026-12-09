@@ -25,8 +25,12 @@ projection exposes these facts without a renderer or schema change.
 
 Ordinary Codex review repair distinguishes a current fence-construction refusal
 from uncertain delivery using an exception on that invocation's native sender
-stack, bound to the task and exact feedback identities. Its authenticated
-coordinator releases only the fresh outer reservation acquired atomically by that
+stack, bound to the task and exact feedback identities. Only the ordinary review
+coordinator explicitly opts in for that call; a repair target alone does not
+enable the proof. Native CI, conflict and Strong paths retain their normal false
+result on fence-construction refusal, including concurrent calls on the same
+client. The opt-in is carried in call arguments, never shared client state.
+Its authenticated coordinator releases only the fresh outer reservation acquired atomically by that
 invocation. A later evaluation repeats all normal owner, adoption, head, quota
 and automation checks before delivering to the existing task. Concurrent claims
 are rechecked under the reservation's cross-process lock and never adopted by

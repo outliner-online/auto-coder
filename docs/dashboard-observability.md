@@ -9,7 +9,12 @@ no accepted delivery. No schema, renderer, processing origin or completion
 meaning changes. Run `bash scripts/test.sh --ci-tests-only tests/test_codex_app_review_repair.py`
 for the controlled native refusal/recovery, authority-loss, concurrent reservation,
 generic-false and persisted-unknown controls. The dashboard continues to display
-those existing outcome facts.
+those existing outcome facts. The proof is an explicit ordinary-only call option;
+concurrent CI, conflict and Strong refusals retain their existing status behavior.
+`test_app_review_missing_identity_proof_does_not_escape_to_concurrent_paths`
+checks that split using missing retained publication identity on the same client.
+The existing `tests/test_codex_subject_separation.py::test_actual_ordinary_unknown_then_native_ci_continuation_uses_verified_subject`
+`missing_new_head_identity` variants retain their CI expectations unchanged.
 
 Observation-sized adversarial-review progress is durable controller input but
 does not add a dashboard event or change the existing
