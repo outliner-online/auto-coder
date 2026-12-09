@@ -3978,6 +3978,16 @@ trace facts; they do not claim production deployment or runtime progress.
 
 ## Shared-account review guidance delivery
 
+Ordinary Codex review repair preserves the repository's scoped GitHub authority
+through the native fence. This authority handoff retains the existing
+`pr.repair-delegation` producer, schema and dashboard projection: fresh confirmed
+delivery is `ACCEPTED_HANDOFF`, while receipt-only repeats remain `DEFERRED`.
+`bash scripts/test.sh --ci-tests-only tests/test_codex_app_review_repair.py`
+exercises the ordinary PR coordinator, both adopted-receipt checks, these trace
+outcomes, final authority refusals and indeterminate no-POST controls using only
+local transport. No new processing origin, provider selection or resumption
+path is introduced.
+
 The generic cloud `pr.repair-delegation` stage now reports `DEFERRED` for a poll
 whose actionable feedback already has delivery receipts, instead of implying a
 fresh `ACCEPTED_HANDOFF`. A new explicit same-account guidance reply uses the

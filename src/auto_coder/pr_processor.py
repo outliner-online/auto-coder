@@ -2932,11 +2932,11 @@ def _send_followup_with_quota_admission_impl(
     client: Any, repository: str, task_id: str, message: str, identities: tuple[str, ...] = (), *, repair_target: Optional[ExistingPrRepairTarget] = None, final_authority_check: Optional[Callable[[], bool]] = None, strong_source: Optional[str] = None, strong_revision: Optional[str] = None
 ) -> bool:
     """Serialize Claude usage rechecks and fence final provider assignment."""
+    github = (_controller_feedback_client.get() or GitHubClient.get_instance()) if repair_target is not None else None
 
     def guard_current() -> bool:
         if repair_target is None:
             return True
-        github = _controller_feedback_client.get() or GitHubClient.get_instance()
         return _pr_automation_decision(github, repository, repair_target.pr_number).allowed
 
     if not guard_current():
@@ -2945,6 +2945,8 @@ def _send_followup_with_quota_admission_impl(
     if not callable(context):
         bounded_sender = getattr(type(client), "send_existing_pr_followup", None)
         if repair_target is not None and callable(bounded_sender):
+            from .codex_cloud_client import CodexCloudClient
+
             return bounded_sender(
                 client,
                 task_id,
@@ -2952,6 +2954,7 @@ def _send_followup_with_quota_admission_impl(
                 repair_target,
                 identities,
                 new_effect_authorizer=guard_current,
+                **({"github": github} if isinstance(client, CodexCloudClient) else {}),
                 **({"final_authority_check": final_authority_check} if final_authority_check is not None else {}),
                 **({"strong_source": strong_source, "strong_revision": strong_revision} if strong_source is not None else {}),
             )
