@@ -309,10 +309,12 @@ Ordinary semantic PASS awaiting native review-thread settlement appears as
 original attempt identity and `VALIDATED — THREAD RESOLUTION PENDING`
 disposition. Repeated settlement of an unchanged assessment keeps that attempt
 and its producing binding, including when Strong policy is configured without
-an accepted round or findings. Incomplete readback remains pending. Authoritative
-resolution can resume the same assessment through final publication. The
-existing completed PASS event and separate merge stages report their own
-outcomes.
+an accepted round or findings. A confirmed change in applicable Strong
+authority, including an empty accepted round, routes to the existing saved
+reassessment event. Incomplete readback or mismatched accepted authority keeps
+the review pending. Authoritative resolution can resume an unchanged assessment
+through final publication. The existing completed PASS event and separate
+merge stages report their own outcomes.
 
 A completed reviewer interaction can remain unaccepted while current HEAD or
 other required input evidence is unavailable. The existing Decision Log then

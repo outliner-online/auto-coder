@@ -10,9 +10,10 @@ from auto_coder.automation_config import AutomationConfig, PRProcessingOutcome
 from auto_coder.cli_helpers import AdversarialValidationAvailability
 from auto_coder.effective_decision_application import EffectiveDecisionStore
 from auto_coder.llm_backend_config import LLMBackendConfiguration
-from auto_coder.pr_processor import _record_pr_stage, _resume_closure_before_admission
-from auto_coder.util.gh_cache import ReviewThreadComment
-from tests.test_accepted_finding_bridge import REPO, Env, env  # noqa: F401
+from auto_coder.pr_processor import TwoTierGateInputs, _record_pr_stage, _resume_closure_before_admission
+from auto_coder.two_tier_pr_gate import TwoTierPrGate
+from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
+from tests.test_accepted_finding_bridge import CONTRACT, POLICY, REPO, Env, accept_strong, env, finding_json, published_roots  # noqa: F401
 from tests.test_effective_decision_pr_flow import Flow, flow_env, make_flow, ordinary_response  # noqa: F401
 
 
@@ -170,3 +171,63 @@ def test_pending_strong_policy_assessment_requires_fresh_review_on_change(flow_e
         assert replacement.contract_identity != source.contract_identity
     assert retained.publication == "PENDING" and attempts.latest_published_sequence(flow.pr, flow.head) == 0
     assert flow.reviews == [] and flow.merge.call_count == 0
+
+
+@pytest.mark.parametrize("accepted", ["findings", "empty-round", "missing-root", "mismatched-round"])
+def test_pending_pass_rechecks_newly_accepted_strong_authority(flow_env: Env, monkeypatch: pytest.MonkeyPatch, accepted: str) -> None:
+    flow = _ordinary_flow(flow_env, monkeypatch, strong_policy=True)
+
+    policy = replace(POLICY, strong_route="other-policy") if accepted == "mismatched-round" else POLICY
+
+    def current_inputs(_client, repository, pr_data):
+        return TwoTierGateInputs(TwoTierPrGate(repository, flow.env.cycle), CONTRACT, policy, pr_data["head"]["sha"], pr_data["base"]["sha"])
+
+    monkeypatch.setattr("auto_coder.pr_processor._two_tier_gate_inputs", current_inputs)
+    flow.run()
+    source = flow.retained().ordinary_correction
+    assert source is not None and flow.retained().publication == "PENDING"
+    assert (source.strong_round_id, source.accepted_sources) == ("", ())
+    assert flow.model_calls == 1 and flow.reviews == [] and flow.merge.call_count == 0
+
+    findings = [finding_json("finding-race")] if accepted in {"findings", "missing-root"} else []
+    accept_strong(flow.env, flow.pr, findings)
+    snapshot = flow.env.cycle.snapshot(flow.pr)
+    strong = snapshot.accepted_strong_round
+    assert strong is not None
+    assert (strong.head_sha, strong.base_sha, strong.contract_identity) == (source.head_sha, source.base_sha, source.contract_identity)
+    assert (strong.policy_identity == source.policy_identity) is (accepted != "mismatched-round")
+    assert bool(strong.finding_ids) == bool(findings)
+    if accepted == "empty-round":
+        assert snapshot.finding_set_revision == source.finding_set_revision
+    flow.env.cycle.acknowledge_publication(flow.pr, strong.round_id)
+    attempts = AdversarialValidationAttemptRepository(REPO)
+    assert attempts.latest_sequence(flow.pr, flow.head) == source.attempt_sequence
+
+    if accepted == "findings":
+        observation = published_roots(flow.env, flow.pr, monkeypatch)
+        (root,) = observation.roots
+        flow.extra_threads = (ReviewThread(id="PRRT_strong", is_resolved=False, comments=[ReviewThreadComment(database_id=root.comment_id, body=root.body, author_login="auto-coder-reviewer[bot]", author_id=4765828)]),)
+
+    flow.env = flow.env.reconstructed()
+    with patch("auto_coder.pr_processor._record_pr_stage", wraps=_record_pr_stage) as stages:
+        actions = flow.run()
+    if accepted in {"missing-root", "mismatched-round"}:
+        assert flow.status.outcome is PRProcessingOutcome.DEFERRED, actions
+        assert any("waiting for reconciliation evidence" in action for action in actions)
+        assert flow.model_calls == 1 and flow.reviews == []
+        assert flow.retained().publication == "PENDING"
+        assert flow.retained().ordinary_correction == source
+        assert attempts.latest_sequence(flow.pr, flow.head) == source.attempt_sequence
+    else:
+        assert flow.model_calls == 2, actions
+        replacement = flow.retained().ordinary_correction
+        assert replacement is not None
+        assert replacement.attempt_sequence == source.attempt_sequence + 1
+        assert replacement.attempt_id != source.attempt_id
+        assert (replacement.strong_round_id, replacement.finding_set_revision) == (strong.round_id, snapshot.finding_set_revision)
+        assert replacement.accepted_sources == tuple(f"{strong.round_id}:{finding_id}" for finding_id in strong.finding_ids)
+        assert any(call.args[4].get("effect") == "saved-discussion-reassessment" and call.args[4]["requires_reassessment"] is True for call in stages.call_args_list)
+    assert not any(call.args[1] == "pr.adversarial-validation" and call.args[3].value == "completed" and call.args[4].get("result") == "PASS" for call in stages.call_args_list)
+    assert all(review["event"] != "APPROVE" for review in flow.reviews)
+    assert attempts.latest_published_sequence(flow.pr, flow.head) != source.attempt_sequence
+    assert flow.merge.call_count == 0

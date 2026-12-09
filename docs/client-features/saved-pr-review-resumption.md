@@ -8,11 +8,13 @@ policy and discussion bindings must still match, and the producing attempt must
 remain the latest attempt. Each unchanged replay preserves the producing
 binding, including accepted-source and substantive-discussion evidence, across
 store reloads. This applies with Strong disabled and when Strong policy is
-configured without an accepted round or findings. Changed evidence requires
-reassessment, while missing or ambiguous authority keeps the pending result
-non-authorizing. After authoritative settlement, the same applicable assessment
-can complete final PASS/APPROVE publication once through the existing review
-and publication checks. Merge still requires its independent checks, including
+configured without an accepted round or findings. Before reuse, the coordinator
+checks the current accepted Strong round, finding-set revision and source
+identities. An applicable new round requires independent reassessment even
+when it has no findings. If current accepted authority is incomplete or
+mismatched, the saved result stays pending and authorizes no effects. After
+authoritative settlement, the same applicable assessment can complete final
+PASS/APPROVE publication once through the existing review and publication checks. Merge still requires its independent checks, including
 Strong completion when applicable.
 
 The service is orchestration rather than a new authority. Existing review-attempt, accepted-finding, review-cycle, publication, and corrective-delivery owners remain authoritative, while `pr_processor` retains the caller-owned review runtime and every final merge gate. Its ports are bound at call time so controlled production-boundary substitutions remain available to regression tests.

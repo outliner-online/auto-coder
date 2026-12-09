@@ -3700,8 +3700,12 @@ The ordinary coordinator preserves the producing assessment on a repeated
 settlement pass with Strong disabled or configured without accepted findings.
 Replays keep the original attempt identity on the existing pending stage.
 Incomplete readback withholds final publication, and a changed contract or a
-newer registered attempt still requires reassessment. Confirmed publication uses
-the existing completed PASS event. For a configured Strong policy, the
+newer registered attempt still requires reassessment. A confirmed change in
+applicable accepted Strong authority also uses the existing
+`saved-discussion-reassessment` deferred event, including when the new round
+has no findings. Incomplete or mismatched accepted authority emits the
+existing reconciliation wait. Confirmed publication uses the existing
+completed PASS event. For a configured Strong policy, the
 independent Strong merge gate can still defer merge after ordinary publication.
 The dashboard continues to render the existing stages and facts.
 
@@ -3709,7 +3713,8 @@ Run `bash scripts/test.sh --ci-tests-only
 tests/test_ordinary_pass_settlement_resumption.py` for unconfirmed and failed
 settlement, store reconstruction, incomplete readback, changed authority,
 once-only publication, and the deferred-to-completed production trace
-assertions.
+assertions. The accepted-authority cases exercise newly accepted findings, an
+empty accepted round, a missing published root, and a mismatched policy.
 
 ### Recorded open-target enumeration
 

@@ -1476,6 +1476,33 @@ def _resume_closure_before_admission(
                 raise DecisionRetentionError("the retained semantic assessment attempt is unavailable")
             if attempts.latest_sequence(pr_number, head_sha) != ordinary.attempt_sequence:
                 raise _OrdinaryCorrectionInputsChanged("a newer independent assessment exists")
+            bridge, target = _accepted_state_inputs(repo_name, pr_data, head_sha)
+            target = replace(target, contract_identity=ordinary.contract_identity, policy_identity=ordinary.policy_identity)
+            state = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config)
+            if state.lookup_error:
+                raise DecisionRetentionError(state.lookup_error)
+            projection = project_accepted_findings(bridge, target, _authentic_root_threads(repo_name, state))
+            snapshot = bridge.cycle.snapshot(pr_number)
+            strong = snapshot.accepted_strong_round
+            if snapshot.closed or projection.source_revision != snapshot.transition_version or not closure_projection_readable(projection):
+                raise DecisionRetentionError("the current accepted finding set could not be confirmed")
+            if strong is not None and (strong.open_epoch, strong.base_sha, strong.contract_identity, strong.policy_identity) != (
+                snapshot.open_epoch,
+                target.base_sha,
+                target.contract_identity,
+                target.policy_identity,
+            ):
+                raise DecisionRetentionError("the accepted Strong round does not match the current target authority")
+            if (ordinary.open_epoch, ordinary.finding_set_revision, ordinary.strong_round_id, ordinary.audited_head_sha, ordinary.accepted_sources) != (
+                snapshot.open_epoch,
+                snapshot.finding_set_revision,
+                strong.round_id if strong is not None else "",
+                strong.head_sha if strong is not None else "",
+                tuple(sorted(record.source_identity for record in projection.records)),
+            ):
+                selected = tuple(item.thread_id for item in ordinary.restore().thread_dispositions if item.status == "ADDRESSED")
+                _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)
+                return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=selected, reason="the retained semantic assessment's accepted Strong authority changed"), False
         except _OrdinaryDiscussionChanged:
             selected = tuple(item.thread_id for item in ordinary.restore().thread_dispositions if item.status == "ADDRESSED")
             _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)

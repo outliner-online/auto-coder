@@ -173,7 +173,7 @@ def accept_strong(env: Env, pr: int, findings: list[dict[str, Any]], *, head: Op
             "contract_identity": review_input.contract.identity,
             "policy_identity": review_input.policy.identity,
             "finding_set_revision": review_input.finding_set_revision,
-            "result": "FINDINGS",
+            "result": "FINDINGS" if findings else "PASS",
             "findings": findings,
         }
         return parse_review_result(json.dumps(payload), review_input, "strong/codex/model")
