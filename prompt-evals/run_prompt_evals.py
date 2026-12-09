@@ -331,24 +331,40 @@ def _verified_reuse(record: TargetRecord, history: list[dict[str, object]], iden
     repository, pr_number = identity.get("repository"), identity.get("pr_number")
     if not repository or not isinstance(pr_number, int) or pr_number <= 0:
         return None
-    candidates = []
-    for report in history:
+    candidate = None
+    ordered_history = sorted(
+        history,
+        key=lambda item: (
+            int(item.get("identity", {}).get("run_id", 0)) if isinstance(item, dict) and isinstance(item.get("identity"), dict) else 0,
+            int(item.get("identity", {}).get("run_attempt", 0)) if isinstance(item, dict) and isinstance(item.get("identity"), dict) else 0,
+        ),
+        reverse=True,
+    )
+    for report in ordered_history:
         supplied = report.get("identity") if isinstance(report, dict) else None
         targets = report.get("targets") if isinstance(report, dict) else None
-        if not isinstance(supplied, dict) or not isinstance(targets, list):
+        if not isinstance(report, dict) or not isinstance(supplied, dict):
             continue
-        if supplied.get("repository") != repository or supplied.get("pr_number") != pr_number:
+        if report.get("_history_blocks_unknown_targets"):
+            return None
+        if supplied.get("repository") != repository or supplied.get("pr_number") != pr_number or not isinstance(targets, list):
             continue
         matching = next((item for item in targets if isinstance(item, dict) and item.get("id") == record.id), None)
         if matching is not None:
-            candidates.append((report, supplied, matching))
-    if not candidates:
+            candidate = (report, supplied, matching)
+            break
+        selected = report.get("selected_targets")
+        positively_excluded = isinstance(selected, list) and record.id not in selected and not report.get("error")
+        selected_but_missing = isinstance(selected, list) and record.id in selected
+        if not positively_excluded and (report.get("error") or report.get("_github_run_conclusion") != "success" or selected_but_missing):
+            return None
+    if candidate is None:
         return None
-    report, supplied, matching = max(candidates, key=lambda item: (int(item[1].get("run_id", 0)), int(item[1].get("run_attempt", 0))))
+    report, supplied, matching = candidate
     source = matching.get("source")
     original_report = (
         next(
-            (item for item in history if isinstance(item, dict) and isinstance(item.get("identity"), dict) and item["identity"].get("run_id") == source.get("run_id") and item["identity"].get("run_attempt") == source.get("run_attempt") and item.get("head_sha") == source.get("head_sha")),
+            (item for item in ordered_history if isinstance(item, dict) and isinstance(item.get("identity"), dict) and item["identity"].get("run_id") == source.get("run_id") and item["identity"].get("run_attempt") == source.get("run_attempt") and item.get("head_sha") == source.get("head_sha")),
             None,
         )
         if isinstance(source, dict)
@@ -414,7 +430,8 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
             return []
         runs = _github_json(f"{api}/repos/{repository}/actions/workflows/prompt-regression.yml/runs?event=pull_request&per_page=100", token)
         histories = []
-        for run in runs.get("workflow_runs", []) if isinstance(runs, dict) else []:
+        workflow_runs = runs.get("workflow_runs", []) if isinstance(runs, dict) else []
+        for run in sorted(workflow_runs, key=lambda item: (int(item.get("id", 0)), int(item.get("run_attempt", 0))), reverse=True):
             pulls = run.get("pull_requests")
             if run.get("path") != ".github/workflows/prompt-regression.yml" or run.get("repository", {}).get("full_name") != repository or not isinstance(pulls, list) or len(pulls) != 1 or pulls[0].get("number") != pr_number:
                 continue
@@ -425,22 +442,36 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
             if run.get("status") != "completed":
                 # Applicability cannot be authenticated until the associated
                 # run finishes and publishes its report.  Never fall back.
-                return []
+                histories.append(
+                    {
+                        "identity": {"repository": repository, "pr_number": pr_number, "run_id": run_id, "run_attempt": run_attempt},
+                        "_history_blocks_unknown_targets": True,
+                    }
+                )
+                continue
             artifacts = _github_json(f"{api}/repos/{repository}/actions/runs/{run['id']}/artifacts?per_page=100", token)
             name = f"prompt-regression-report-{run.get('run_attempt')}"
             artifact = next((a for a in artifacts.get("artifacts", []) if a.get("name") == name and not a.get("expired")), None) if isinstance(artifacts, dict) else None
             if artifact is None:
-                # A newer canceled or artifact-less attempt makes provenance
-                # unverifiable.  It must block fallback to every older PASS.
-                return []
+                histories.append(
+                    {
+                        "identity": {"repository": repository, "pr_number": pr_number, "run_id": run_id, "run_attempt": run_attempt},
+                        "_history_blocks_unknown_targets": True,
+                    }
+                )
+                continue
             request = urllib.request.Request(artifact["archive_download_url"], headers={"Authorization": f"Bearer {token}"})
             with urllib.request.urlopen(request, timeout=30) as response, zipfile.ZipFile(io.BytesIO(response.read())) as archive:
                 report = json.loads(archive.read("report.json"))
             supplied = report.get("identity", {})
             if report.get("head_sha") != run.get("head_sha") or supplied.get("repository") != repository or supplied.get("pr_number") != pr_number or supplied.get("run_id") != run.get("id") or supplied.get("run_attempt") != run.get("run_attempt"):
-                # A newer associated artifact with inconsistent embedded
-                # identity is unverifiable and blocks every older success.
-                return []
+                histories.append(
+                    {
+                        "identity": {"repository": repository, "pr_number": pr_number, "run_id": run_id, "run_attempt": run_attempt},
+                        "_history_blocks_unknown_targets": True,
+                    }
+                )
+                continue
             supplied["head_sha"] = run.get("head_sha")
             report["_github_run_conclusion"] = run.get("conclusion")
             histories.append(report)
