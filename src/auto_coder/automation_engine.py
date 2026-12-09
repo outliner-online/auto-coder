@@ -8604,6 +8604,7 @@ class AutomationEngine:
                         force_adversarial_validation=force_adversarial_validation,
                         adversarial_validation_scheduler=self.adversarial_validation_scheduler,
                         stage_routing=self.issue_stage_routing,
+                        ci_watch_queue=self.invalidations,
                         implementation_slots=self._get_implementation_slots(repo_name),
                         local_repair_context=LocalPRRepairContext(
                             self._get_local_job_store(),

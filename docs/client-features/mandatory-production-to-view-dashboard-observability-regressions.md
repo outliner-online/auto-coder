@@ -257,3 +257,11 @@ before any new durable boundary emission; it introduces no success event or
 dashboard schema. Required original-history Docker acceptance is mapped in
 `management-original-attempt-provenance.md`, separately from these structured
 trace regressions.
+
+Initialized CI-watch queue reuse retains `pr.ci-watch-registration` and
+`pr.manual-ci-dispatch` storage-failure events with `DEFERRED` and the original
+SQLite error reason. Explicit dispatch-watch failures now also return that same
+structured deferred PR result, so completion does not imply successful registration.
+No origin, event schema, provider route or dashboard projection changes. Real-SQLite
+producer assertions and the bounded command are recorded in
+`docs/dashboard-observability.md`.

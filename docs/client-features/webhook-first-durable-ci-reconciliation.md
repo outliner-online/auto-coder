@@ -81,3 +81,22 @@ the original owner/repository URL. Invalid links or PR targets, partial reads, a
 shared governor deferrals retain the existing durable unresolved obligation;
 complete empty results remain distinct. No additional lookup or watch clock is
 introduced. See `tests/test_ci_commit_correlation_credentials.py`.
+
+Engine-backed ordinary PR processing reuses the engine's initialized durable
+invalidation queue, bound to the repository of that processing call. It does not
+reopen the environment-selected database or repeat schema/legacy correlation
+recovery during current-head watch registration. The retained explicit manual
+workflow-dispatch executor uses that same queue for its workflow-specific watch.
+Standalone PR processing still explicitly initializes its configured database;
+startup/restart legacy recovery remains unchanged. A repository binding mismatch
+or failed exact retirement/registration defers processing before dispatch or merge.
+SQLite write contention remains an error; queue reuse does not waive persistence,
+change retry clocks, or establish CI success. Dispatch-watch persistence failures
+also propagate the existing structured `DEFERRED` result.
+
+`tests/test_ci_watch_registration_queue.py` drives `process_pull_request` and the
+engine's reserved PR entry with isolated real SQLite and controlled CI adapters.
+SQL capture distinguishes startup recovery from exact steady-state watch writes;
+writer reservations exercise retirement, current-head ensure and explicit
+workflow ensure failures. The retained explicit executor is selected in its test
+because the ordinary known-empty policy currently waits for CI evidence.
