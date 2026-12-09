@@ -214,6 +214,49 @@ def test_source_target_rebalances_independent_work_across_twenty_eight_shards() 
     assert Counter(node for group in source_shards for node in group["nodeids"]) == Counter(inventory)
 
 
+def test_source_cli_produces_twenty_eight_complete_assignments(tmp_path: Path) -> None:
+    source = """\
+import pytest
+
+@pytest.mark.parametrize("value", range(28))
+def test_parameterized(value):
+    assert value >= 0
+"""
+    project, context_path, context = _project(tmp_path, source=source)
+    inventory = tuple(f"tests/test_sample.py::test_parameterized[{position}]" for position in range(SOURCE_SHARD_CAP))
+    snapshot, provenance = _bootstrap_snapshot(tmp_path, {node: 300.0 for node in inventory})
+    plan_path = tmp_path / "source-plan.json"
+    completed = _run(
+        project,
+        str(ROOT / "scripts/plan_ci_shards.py"),
+        "--context",
+        str(context_path),
+        "--duration-policy",
+        "source-required-v1",
+        "--bootstrap-duration-snapshot",
+        str(snapshot),
+        "--bootstrap-duration-provenance",
+        str(provenance),
+        "--output",
+        str(plan_path),
+        "--log-dir",
+        str(tmp_path / "logs"),
+        "--",
+        *context.pytest_args,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    verified, raw_plan = read_plan(plan_path)
+    payload = json.loads(raw_plan)
+    semantic = payload["semantic"]
+    assert verified.inventory == inventory
+    assert semantic["budget_ms"] == SOURCE_TARGET_MS
+    assert semantic["shard_cap"] == SOURCE_SHARD_CAP
+    assert semantic["effective_capacity_ms"] == SOURCE_TARGET_MS
+    assert not semantic["capacity_limited"]
+    assert verified.shards == tuple((node,) for node in inventory)
+
+
 def test_source_cap_splits_the_observed_cap_limited_critical_work() -> None:
     """The raised cap must change a workload for which eighteen was ineffective."""
     inventory = tuple(f"test.py::test_{position}" for position in range(28))
