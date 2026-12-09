@@ -10,9 +10,11 @@ import pytest
 
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.objective_evidence import ObjectiveAnchorStore, ObjectiveScopeSelection, extract_objective
+from auto_coder.requirement_contract import NormativeRequirement
 from auto_coder.specification_candidate_publication import SpecificationCandidatePublisher
 from auto_coder.specification_candidates import SpecificationCandidateService
 from auto_coder.specification_repository import SpecificationPairStore
+from tests.specification_candidate_fixtures import author_content
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, PlanningGitHub, Reviewer, git, make_repo
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -35,12 +37,7 @@ Changing the retry policy for failed jobs.
 ## Initial Implementation Prompt
 Extend the cancellation path in jobs.py and check the retried input.
 """
-CONTENT = {
-    "requirements": "REQ-001: Retry a cancelled job and preserve its original input.",
-    "acceptance_scenarios": "REQ-001: Cancel an admitted job and verify that its retry receives the initial input.",
-    "non_goals": "Changing the retry policy for failed jobs.",
-    "implementation_guidance": "Extend the cancellation path in jobs.py and check the retried input.",
-}
+CONTENT = author_content("Retry a cancelled job and preserve its original input.", "Cancel an admitted job and verify that its retry receives the initial input.", non_goals="Changing the retry policy for failed jobs.", guidance="Extend the cancellation path in jobs.py and check the retried input.")
 
 ALTERNATIVES = [
     {"label": "Retry once", "consequence": "A second cancellation ends the job."},
@@ -201,6 +198,46 @@ def test_missing_or_edited_objective_cannot_become_draft_authority(scenario):
     assert git(env.product_root, "rev-parse", "main") == env.source
 
 
+def test_typed_draft_publishes_exact_contract_with_false_success_analysis_only_in_guidance(scenario):
+    env = scenario
+    env.confirm()
+    analysis = "Permitted false-success exposure: none in this example."
+    env.expect("draft", "written", documents={"17": {**CONTENT, "implementation_guidance": CONTENT["implementation_guidance"] + "\n\n" + analysis}})
+    submitted = env.service.author((17,), ATTEMPT)
+    assert submitted.status == "submitted"
+    head = git(env.spec_root, "rev-parse", submitted.binding.head_ref)
+    snapshot = env.service.publisher.snapshot(submitted.binding, env.spec_root, head)
+    assert snapshot.invalid_contracts == () and snapshot.changed_paths == ("changes/17.md",)
+    artifact = snapshot.artifacts[17]
+    assert artifact.text == DOCUMENT + "\n" + analysis + "\n"
+    assert artifact.manifest.explicit_contract_valid
+    assert artifact.manifest.requirements == (NormativeRequirement("REQ-001", "Retry a cancelled job and preserve its original input."),)
+    assert artifact.text.split("## Acceptance Scenarios\n")[1].split("\n\n## Non-goals")[0] == "REQ-001: Cancel an admitted job and verify that its retry receives the initial input."
+    assert artifact.text.split("## Initial Implementation Prompt\n")[1].endswith(analysis + "\n")
+    assert not env.service.state.history(submitted.binding.binding_id)
+    assert not env.planning.reviewer.history
+
+
+@pytest.mark.asyncio
+async def test_typed_repair_keeps_legacy_prose_evidence_but_renders_analysis_outside_contract(scenario):
+    env = scenario
+    binding = env.author().binding
+    analysis = "Permitted false-success exposure: none in this example."
+    invalid = DOCUMENT.replace("\n\n## Acceptance Scenarios", "\n" + analysis + "\n\n## Acceptance Scenarios")
+    bad = env.edit_spec("changes/17.md", invalid)
+    env.expect("review", "ready")
+    env.expect("repair", "written", documents={"17": {**CONTENT, "implementation_guidance": CONTENT["implementation_guidance"] + "\n\n" + analysis}})
+    repaired = await env.service.assess(env.engine, await env.current())
+    assert repaired.status == "repaired"
+    head = git(env.spec_root, "rev-parse", env.spec_ref)
+    snapshot = env.service.publisher.snapshot(binding, env.spec_root, head)
+    assert snapshot.artifacts[17].text == DOCUMENT + "\n" + analysis + "\n"
+    assert snapshot.artifacts[17].manifest.requirements == (NormativeRequirement("REQ-001", "Retry a cancelled job and preserve its original input."),)
+    assert env.prompts[-2]["documents"]["17"] == invalid and env.prompts[-1]["documents"]["17"] == invalid
+    assert env.service.publisher.previous_documents(binding, env.spec_root, head) == {17: invalid}
+    assert [(record.ticket.identity.head_sha, record.status) for record in env.service.state.history(binding.binding_id)] == [(bad, "repair")]
+
+
 @pytest.mark.asyncio
 async def test_content_authoring_and_repair_publish_only_original_objective_with_all_sections(scenario):
     env = scenario
@@ -253,7 +290,7 @@ async def test_changed_published_objective_is_rejected_and_repaired_from_confirm
 async def test_rendered_content_still_requires_independent_semantic_review(scenario, requirement, finding):
     env = scenario
     env.confirm()
-    env.expect("draft", "written", documents={"17": {**CONTENT, "requirements": requirement}})
+    env.expect("draft", "written", documents={"17": {**CONTENT, "requirements": [{"id": "REQ-001", "text": requirement.removeprefix("REQ-001: ")}]}})
     submitted = env.service.author((17,), ATTEMPT)
     assert submitted.status == "submitted"
     env.spec_ref = "refs/heads/" + submitted.binding.head_ref
@@ -390,7 +427,7 @@ def test_scope_expansion_resumes_only_after_explicit_fresh_scope_preflight(scena
     assert confirmed.original_text == revised and confirmed.source_identity != SOURCE
     env.confirmed = (revised, confirmed.source_identity)
     env.restart()
-    env.expect("draft", "written", documents={"17": {**CONTENT, "requirements": CONTENT["requirements"].replace("Retry a cancelled job", "Retry a cancelled or failed job"), "non_goals": "Changing how jobs are admitted."}})
+    env.expect("draft", "written", documents={"17": {**CONTENT, "requirements": [{"id": "REQ-001", "text": "Retry a cancelled or failed job and preserve its original input."}], "non_goals": "Changing how jobs are admitted."}})
     assert env.service.author((17,), ATTEMPT).status == "submitted"
     assert env.prompts[-1]["owner_selection"] is None
 

@@ -163,8 +163,8 @@ class FamilyScenario:
             answer["documents"] = {
                 str(m["issue_number"]): {
                     **CONTENT,
-                    "requirements": f"REQ-001: Expose OUTCOME_{m['issue_number']} with value {m['issue_number']} in outcomes.py.",
-                    "acceptance_scenarios": f"REQ-001: Import outcomes and check OUTCOME_{m['issue_number']} equals {m['issue_number']}.",
+                    "requirements": [{"id": "REQ-001", "text": f"Expose OUTCOME_{m['issue_number']} with value {m['issue_number']} in outcomes.py."}],
+                    "acceptance_scenarios": [{"requirement_ids": ["REQ-001"], "text": f"Import outcomes and check OUTCOME_{m['issue_number']} equals {m['issue_number']}."}],
                 }
                 for m in data["members"]
             }

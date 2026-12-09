@@ -52,25 +52,47 @@ On draft and repair, the controller builds the published Objective from each
 confirmed `CandidateIntent`, which carries the previously recorded original.
 The [owner's presentation decision](https://app.slack.com/archives/D0CDN4XEAUE/p1796801858776629)
 is implemented by one content-only authoring response: each member's `documents`
-value contains exactly four nonempty string fields, `requirements`,
-`acceptance_scenarios`, `non_goals` and `implementation_guidance`. The controller
-renders the Objective, Requirements, Acceptance Scenarios, Non-goals and Initial
-Implementation Prompt headings in a fixed order. It inserts only the exact
-confirmed original Objective. The model reads confirmed intent for reasoning,
-but does not transcribe it or supply source annotations. There is no Objective
-or authoring-notes output field; extra fields are rejected. The genuine source
-identity remains controller evidence. Current Issue text and parent text do not
-supply replacement intent. Missing durable anchors and unresolved owner decisions
-retain their existing gates.
+value contains exactly four fields:
 
-Content fields contain section bodies rather than Markdown section structure.
-Paragraphs, lists, inline code and fenced examples are supported; real Markdown
-headings at any nesting level are rejected so a field cannot create a different
-section or add an Objective/Requirements section. The controller validates the
-complete rendered document with the existing Requirement, scenario coverage,
-stable-ID and pinned source citation checks. Semantic scope and false-success
-findings still belong to the existing independent review phase. Rendering a draft
-never supplies a passing review.
+* `requirements`: a nonempty list of objects with exactly `id` (a stable
+  `REQ-NNN`) and `text` (a nonempty single-line obligation).
+* `acceptance_scenarios`: a nonempty list of objects with exactly
+  `requirement_ids` (distinct declared IDs) and `text` (a nonempty single-line
+  concrete scenario). Every declared requirement needs an explicit association.
+* `non_goals`: nonempty scope-exclusion body text.
+* `implementation_guidance`: nonempty, non-normative initial-plan body text,
+  including meaningful false-success analysis when applicable.
+
+The controller renders the fixed section headings, canonical single-line
+requirement entries and scenario associations in a fixed order. It inserts
+only the exact confirmed original Objective. The model reads confirmed intent for
+reasoning but does not transcribe it or supply source annotations. There is no
+Objective or authoring-notes field; extra fields or unexplained material inside
+list entries are rejected. The genuine source identity remains controller
+evidence. Current Issue text and parent text do not supply replacement intent.
+Missing durable anchors and unresolved owner decisions retain their existing
+gates.
+
+The author never supplies Requirements or Acceptance Markdown bodies. ID syntax,
+unique requirement IDs, distinct scenario associations, declared-ID membership
+and complete coverage are checked without guessing or numbering entries. Stable
+historical IDs need not be consecutive; missing scenario coverage is an error,
+never a reason to renumber. The rendered contract must parse with the existing
+exact artifact/manifest oracle and reproduce every typed obligation unchanged,
+so comments or formatting cannot silently hide or alter one. A repair still
+retains continuing IDs and is reviewed against its previous documents.
+
+Non-goals and guidance contain section bodies rather than Markdown section
+structure. Paragraphs, lists, inline code and fenced examples are supported
+there; real headings at any nesting level are rejected. False-success prose
+belongs in guidance, not among normative entries. A freeform Requirements string
+containing `Permitted false-success exposure: ...` is rejected as the wrong type;
+Auto-Coder never strips that line or guesses that it can be moved. The equivalent
+typed response can preserve the analysis in guidance while producing an unchanged
+valid contract and acceptance case. Actual new obligations require their own IDs.
+The Beta formatting rejection is not evidence that the early draft's substantive
+behavior is correct. Scope, omitted obligations and false-success findings still
+belong to independent review of the published bytes; rendering is not approval.
 
 The old #3107 response shape (five single-hash headings, copied exact Objective
 and an inline source-note paragraph) is no longer an authoring protocol. A

@@ -16,7 +16,7 @@ from markdown_it import MarkdownIt
 from .git_info import parse_github_repo_from_url
 from .objective_evidence import extract_objective
 from .prompt_loader import render_prompt
-from .requirement_contract import build_normative_issue_manifest
+from .requirement_contract import NormativeRequirement, build_normative_issue_manifest
 from .specification_artifact import _artifact_contract_body, canonical_specification_path
 from .specification_candidate_family import CandidateFamilyEvidence
 from .specification_candidate_publication import _checkout_objects
@@ -74,23 +74,68 @@ def _sections(document: str) -> dict[str, str]:
     return result
 
 
+def _author_text(value: object, *, single_line: bool = False) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Authoring text must be a nonempty string")
+    text = value.strip()
+    if single_line and len(text.splitlines()) != 1:
+        raise ValueError("Requirement and scenario text must be single-line content")
+    if any(token.type == "heading_open" for token in MarkdownIt("commonmark").parse(text)):
+        raise ValueError("Authoring text must contain body content without headings")
+    return text
+
+
 def _author_document(intent: CandidateIntent, content: object) -> str:
-    """Render named authoring content with controller-owned intent and headings."""
+    """Render typed authoring content, retaining exact contract-parser semantics."""
     titles = {
         "requirements": "Requirements",
         "acceptance_scenarios": "Acceptance Scenarios",
         "non_goals": "Non-goals",
         "implementation_guidance": "Initial Implementation Prompt",
     }
-    if not isinstance(content, dict) or set(content) != set(titles) or not all(isinstance(value, str) and value.strip() for value in content.values()):
-        raise ValueError("Authoring requires exactly four nonempty named section bodies")
-    bodies = {key: value.strip() for key, value in content.items()}
-    for key, body in bodies.items():
-        # Section values are bodies, never independently authored structure.
-        # Check the exact text that will be rendered, including nested headings.
-        if any(token.type == "heading_open" for token in MarkdownIt("commonmark").parse(body)):
-            raise ValueError(f"Authoring section {key} must contain body content without headings")
-    return "\n\n".join(["## Objective\n" + intent.objective, *("## " + title + "\n" + bodies[key] for key, title in titles.items())]) + "\n"
+    if not isinstance(content, dict) or set(content) != set(titles):
+        raise ValueError("Authoring requires exactly four named content fields")
+    requirements = content["requirements"]
+    scenarios = content["acceptance_scenarios"]
+    if not isinstance(requirements, list) or not requirements or not isinstance(scenarios, list) or not scenarios:
+        raise ValueError("Requirements and acceptance scenarios must be nonempty typed lists")
+    entries: list[NormativeRequirement] = []
+    ids: set[str] = set()
+    for entry in requirements:
+        if not isinstance(entry, dict) or set(entry) != {"id", "text"} or not isinstance(entry["id"], str) or not re.fullmatch(r"REQ-[0-9]{3}", entry["id"]):
+            raise ValueError("Each requirement needs an explicit REQ-NNN id and obligation text")
+        if entry["id"] in ids:
+            raise ValueError("Requirements contain duplicate IDs")
+        ids.add(entry["id"])
+        entries.append(NormativeRequirement(entry["id"], _author_text(entry["text"], single_line=True)))
+    acceptance = []
+    covered: set[str] = set()
+    for scenario in scenarios:
+        if not isinstance(scenario, dict) or set(scenario) != {"requirement_ids", "text"}:
+            raise ValueError("Each scenario needs requirement_ids and scenario text")
+        references = scenario["requirement_ids"]
+        if not isinstance(references, list) or not references or not all(isinstance(value, str) and value in ids for value in references):
+            raise ValueError("Scenario associations must name declared REQ IDs")
+        if len(set(references)) != len(references):
+            raise ValueError("Scenario associations contain duplicate IDs")
+        covered.update(references)
+        line = ", ".join(references) + ": " + _author_text(scenario["text"], single_line=True)
+        if line in acceptance:
+            raise ValueError("Duplicate acceptance scenario")
+        acceptance.append(line)
+    if covered != ids:
+        raise ValueError("Acceptance scenarios must cover every declared REQ ID")
+    bodies = {
+        "requirements": "\n".join(f"{entry.requirement_id}: {entry.text}" for entry in entries),
+        "acceptance_scenarios": "\n".join(acceptance),
+        "non_goals": _author_text(content["non_goals"]),
+        "implementation_guidance": _author_text(content["implementation_guidance"]),
+    }
+    document = "\n\n".join(["## Objective\n" + intent.objective, *("## " + title + "\n" + bodies[key] for key, title in titles.items())]) + "\n"
+    manifest = build_normative_issue_manifest(intent.issue_number, "", _artifact_contract_body(document) or "")
+    if not manifest.explicit_contract_valid or manifest.requirements != tuple(entries):
+        raise ValueError("Rendered contract does not exactly preserve the typed obligations")
+    return document
 
 
 def _document_findings(intent: CandidateIntent, document: str, previous: str | None) -> list[str]:
