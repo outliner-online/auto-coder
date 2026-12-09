@@ -1068,6 +1068,21 @@ and `tests/test_pr_processor.py::TestPRMergeChecksInProgress` cover cache evicti
 durable fallback, coalesced webhook wakes and fresh CI reads at `_handle_pr_merge`;
 run `bash scripts/test.sh tests/test_pr_processor.py::TestPRMergeChecksInProgress tests/test_ci_watch_own_batch.py tests/test_pr_worker_observation_status.py`.
 
+Initialized CI-watch queue reuse (#3127) retains the existing registration and
+manual-dispatch storage-failure producers. `pr.ci-watch-registration` and
+`pr.manual-ci-dispatch` emit `DEFERRED` with the actual persistence error in
+`reason`; explicit dispatch-watch failure also propagates `PRProcessingOutcome.DEFERRED`
+to the ordinary processing result. The generic timeline and completion projection
+already consume these stages/outcomes; no new origin, schema, route or renderer
+is needed. Queue reuse changes only the storage initialization boundary, leaving
+watch clocks and all dispatch/merge admission gates intact.
+`tests/test_ci_watch_registration_queue.py::test_target_write_busy_defers_before_effects`
+asserts the actual producer calls, exact `database is locked` reason, deferred
+result and absent effects under real target-write contention. The same file
+verifies native engine queue identity, exact watch writes without startup SQL,
+and positive standalone legacy recovery. Run
+`bash scripts/test.sh --ci-tests-only tests/test_ci_watch_registration_queue.py`.
+
 The generation-aware Issue routing store is a pre-worker durability boundary:
 it classifies and orders Review and Implementation lane records but does not yet
 execute either lane or emit a processing result. Consequently it introduces no

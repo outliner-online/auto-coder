@@ -276,6 +276,34 @@ def local_pr_repair_context(context: Optional[LocalPRRepairContext]):
 _local_pr_repair_scope = local_pr_repair_context
 
 
+@dataclass(frozen=True)
+class PRCIWatchContext:
+    repository: str
+    queue: DurableInvalidationQueue
+
+
+_pr_ci_watch_context: ContextVar[Optional[PRCIWatchContext]] = ContextVar("pr_ci_watch_context", default=None)
+
+
+@contextmanager
+def _pr_ci_watch_scope(repository: str, queue: Optional[DurableInvalidationQueue]):
+    token = _pr_ci_watch_context.set(PRCIWatchContext(repository, queue) if queue is not None else None)
+    try:
+        yield
+    finally:
+        _pr_ci_watch_context.reset(token)
+
+
+def _get_pr_ci_watch_queue(repository: str) -> DurableInvalidationQueue:
+    context = _pr_ci_watch_context.get()
+    if context is not None:
+        if context.repository != repository:
+            raise RuntimeError("CI watch queue repository binding mismatch")
+        return context.queue
+    # A standalone entry owns explicit initialization of its configured store.
+    return DurableInvalidationQueue(Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser())
+
+
 # Pending-work stage for a PR evaluation interrupted by a GitHub operational
 # failure (local admission deferral, throttle, authentication, or forbidden
 # response). Registered with the process-wide PendingWorkScheduler so a
@@ -3811,9 +3839,10 @@ def process_pull_request(
     stage_routing: Optional[IssueStageRoutingStore] = None,
     implementation_slots: Optional[ImplementationSlotRepository] = None,
     local_repair_context: Optional[LocalPRRepairContext] = None,
+    ci_watch_queue: Optional[DurableInvalidationQueue] = None,
 ) -> ProcessedPRResult:
     """Process a single pull request through ordinary provider-neutral gates."""
-    with _local_pr_repair_scope(local_repair_context):
+    with _local_pr_repair_scope(local_repair_context), _pr_ci_watch_scope(repo_name, ci_watch_queue):
         return _process_pull_request_impl(
             github_client,
             config,
@@ -9133,9 +9162,10 @@ def _handle_pr_merge(
             return actions
 
         watched_head = str(pr_data.get("head", {}).get("sha") or "")
+        ci_watch_store: Optional[DurableInvalidationQueue] = None
         if watched_head:
             try:
-                ci_watch_store = DurableInvalidationQueue(Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser())
+                ci_watch_store = _get_pr_ci_watch_queue(repo_name)
                 ci_watch_store.retire_ci_watches(repo_name, pr_number, watched_head)
                 if not ci_watch_store.ensure_ci_watch(repo_name, pr_number, watched_head):
                     raise RuntimeError("invalid CI watch identity")
@@ -9151,7 +9181,7 @@ def _handle_pr_merge(
         # successful test/merge verdict, and ordinary review/check gates still
         # decide every later action from freshly observed native results.
         recovery_policies = getattr(config, "CI_CANCELLATION_RECOVERY", ())
-        if watched_head and recovery_policies:
+        if watched_head and recovery_policies and ci_watch_store is not None:
             from .ci_cancellation_recovery import RecoveryResult, recover_cancelled_jobs
 
             try:
@@ -9353,17 +9383,21 @@ def _handle_pr_merge(
                     actions.append(f"Skipped triggering {workflow_id} for PR #{pr_number}: dispatch already claimed ({claim.reason})")
                     _record_pr_stage(pr_number, "pr.manual-ci-dispatch", f"pr#{pr_number} manual CI dispatch", Outcome.SKIPPED, {"workflow": workflow_id, "reason": claim.reason})
                     return actions
-                invalidation_path = Path(os.environ.get("AUTO_CODER_INVALIDATION_DB", "~/.auto-coder/entity-invalidations.sqlite3")).expanduser()
                 try:
-                    watch_store = DurableInvalidationQueue(invalidation_path)
-                    watch_created = watch_store.ensure_ci_watch(repo_name, pr_number, head_sha or "", workflow_id)
+                    if ci_watch_store is None:
+                        raise RuntimeError("invalid CI watch identity")
+                    watch_created = ci_watch_store.ensure_ci_watch(repo_name, pr_number, head_sha or "", workflow_id)
                 except Exception as exc:
                     logger.error(f"CI watch persistence blocked dispatch {dispatch_identity.key()}: {exc}")
                     actions.append(f"Blocked triggering {workflow_id} for PR #{pr_number}: durable CI watch unavailable")
+                    if processing_status is not None:
+                        processing_status.outcome = PRProcessingOutcome.DEFERRED
                     _record_pr_stage(pr_number, "pr.manual-ci-dispatch", f"pr#{pr_number} manual CI dispatch", Outcome.DEFERRED, {"workflow": workflow_id, "reason": str(exc)})
                     return actions
                 if not watch_created:
                     actions.append(f"Blocked triggering {workflow_id} for PR #{pr_number}: durable CI watch unavailable")
+                    if processing_status is not None:
+                        processing_status.outcome = PRProcessingOutcome.DEFERRED
                     _record_pr_stage(pr_number, "pr.manual-ci-dispatch", f"pr#{pr_number} manual CI dispatch", Outcome.DEFERRED, {"workflow": workflow_id, "reason": "invalid CI watch identity"})
                     return actions
                 dispatch_result = trigger_workflow_dispatch(repo_name, workflow_id, head_branch, github_client, new_effect_guard=lambda: _pr_automation_decision(github_client, repo_name, pr_number))
