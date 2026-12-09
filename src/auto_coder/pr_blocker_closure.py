@@ -910,11 +910,15 @@ def _execute_durable_thread_closures(
             errors.append(f"{thread_id}|resolve-confirmation|Could not inspect retained authorization refusal: {exc}")
             continue
         if retained_refusal is not None:
-            same_refusal = retained_refusal.receipt_operation_key == closure_refusal_key and retained_refusal.refused_sender == _rollback_sender(author_set)
+            same_obligation = retained_refusal.receipt_operation_key == closure_refusal_key
+            same_refusal = same_obligation and retained_refusal.refused_sender == _rollback_sender(author_set)
             if same_refusal and not observation.thread.is_resolved:
                 errors.append(f"{thread_id}|resolve-confirmation|GitHub authorization refusal remains active for this closure")
                 continue
-            if same_refusal and observation.thread.is_resolved:
+            if same_obligation and observation.thread.is_resolved:
+                # Native receipt observation already verifies current/prior
+                # attribution. Settlement uses the current controller's normal
+                # write authority, not a reconstructed prior sender credential.
                 if not _head_is_still_current():
                     errors.append(f"{thread_id}|head-verification|PR head changed while settling the confirmed resolution")
                     continue

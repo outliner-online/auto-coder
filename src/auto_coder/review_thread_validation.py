@@ -308,7 +308,7 @@ class StaleReviewThreadRegistry:
         return {record.thread_id: record.receipt_operation_key for record in self._records_for_pr(repository, pr_number) if record.receipt_operation_key}
 
 
-def _find_github_stale_blockers(github_client: Any, repo_name: str, pr_number: int, *, author_set: Optional[ControllerAuthorSet] = None) -> tuple[dict[str, Optional[int]], List[str], List[ReviewThread]]:
+def _find_github_stale_blockers(github_client: Any, repo_name: str, pr_number: int, *, author_set: Optional[ControllerAuthorSet] = None, refused_resolution_thread_ids: frozenset[str] = frozenset()) -> tuple[dict[str, Optional[int]], List[str], List[ReviewThread]]:
     """Scan resolved threads for pending receipts and legacy risk events.
 
     Returns ``(pending, incomplete_thread_ids, threads)``. ``pending`` maps a
@@ -395,7 +395,11 @@ def _find_github_stale_blockers(github_client: Any, repo_name: str, pr_number: i
                     # head. This is not an unresolved completion PATCH, and an
                     # already-unresolved effect still needs receipt cleanup.
                     pending[thread.id] = root_comment_database_id
-                elif thread.is_resolved and receipt.phase == "PENDING" and receipt.validated_head_sha != _current_head():
+                elif thread.id not in refused_resolution_thread_ids and thread.is_resolved and receipt.phase == "PENDING" and receipt.validated_head_sha != _current_head():
+                    # A definitive ordinary refusal proves no controller
+                    # resolve effect. Rotation cannot convert its pending
+                    # receipt into stale-effect evidence. Independent required
+                    # rollbacks and trusted markers still take their own paths.
                     pending[thread.id] = root_comment_database_id
         if not thread.is_resolved:
             continue
@@ -554,7 +558,7 @@ def _retry_pending_stale_review_thread_rollbacks(
     rollback_transitions = registry.rollback_transitions_for_pr(repo_name, pr_number)
     receipt_operation_keys = registry.receipt_operation_keys_for_pr(repo_name, pr_number)
     try:
-        github_pending, incomplete_thread_ids, github_threads = _find_github_stale_blockers(github_client, repo_name, pr_number, author_set=author_set)
+        github_pending, incomplete_thread_ids, github_threads = _find_github_stale_blockers(github_client, repo_name, pr_number, author_set=author_set, refused_resolution_thread_ids=frozenset(resolution_refusals))
     except StaleReviewThreadRegistryError:
         raise
     except Exception as exc:
@@ -573,16 +577,10 @@ def _retry_pending_stale_review_thread_rollbacks(
 
     all_pending: dict[str, Optional[int]] = dict.fromkeys(local_pending, None)
     all_pending.update(github_pending)
-    protected_resolution_refusals: set[str] = set()
-    for thread_id, resolution_refusal in resolution_refusals.items():
-        # A PENDING receipt associated with an ordinary resolve refusal is not
-        # stale-rollback authority.  A head change alone must not let this
-        # earlier startup phase unresolve the external effect or overwrite the
-        # refusal before ordinary closure can perform native settlement.
-        changed_sender = bool(sender and resolution_refusal.refused_sender and sender != resolution_refusal.refused_sender)
-        if not changed_sender:
-            all_pending.pop(thread_id, None)
-            protected_resolution_refusals.add(thread_id)
+    # Ordinary closure owns refusal settlement under both current and rotated
+    # verified senders. Do not infer completion from its PENDING receipt here.
+    # all_pending still contains independently established rollback work.
+    protected_resolution_refusals = set(resolution_refusals)
     for thread_id, root_id in tuple(all_pending.items()):
         matches = [thread for thread in github_threads if thread.id == thread_id]
         if root_id is None and len(matches) == 1 and matches[0].comments:

@@ -342,15 +342,16 @@ def test_real_thread_closure_reuses_reply_after_pr_publication_failure(receipt_s
     assert any(f"Successfully merged PR #{PR_NUMBER}" in action for action in second_actions), second_actions
 
 
-@pytest.mark.parametrize("response_kind", ["definitive", "uncertain", "positive"])
+@pytest.mark.parametrize("response_kind", ["definitive", "uncertain", "positive", "rotation-allowed", "rotation-denied", "rotation-unresolved", "rotation-stale"])
 def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_scenario, monkeypatch, tmp_path, response_kind):
     """#3129 REQ-001..003: measure effects through the ordinary PR entry."""
     from auto_coder.adversarial_validator import ReviewThreadDisposition
+    from auto_coder.controller_identity_history import ControllerAttribution
     from auto_coder.execution_trace import Outcome
     from auto_coder.review_thread_closure_receipt import observe_closure_receipt
     from auto_coder.review_thread_validation import StaleReviewThreadRegistry
     from auto_coder.util import gh_cache
-    from tests.test_review_thread_closure_receipt import REVIEWER_ID, ROOT_ID
+    from tests.test_review_thread_closure_receipt import NEXT_HEAD, REVIEWER_ID, ROOT_ID, STALE_BLOCKER_MARKER, _migrate_controller
 
     scenario = receipt_scenario
     registry_path = tmp_path / "ordinary-resolve-refusals.json"
@@ -396,6 +397,7 @@ def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_s
     validation.thread_dispositions[0].discussion_evidence_digest = scenario.claimed()[0].discussion_evidence_digest
 
     resolves = []
+    unresolves = []
     readbacks = []
     merges = []
     fail_refusal_clear = {"armed": False}
@@ -412,11 +414,13 @@ def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_s
         query = kwargs["json"]["query"]
         if "reviewThreads" in query:
             readbacks.append(kwargs["json"]["variables"])
+        if "unresolveReviewThread" in query:
+            unresolves.append(kwargs["json"]["variables"]["threadId"])
         if "resolveReviewThread" in query and "unresolveReviewThread" not in query:
             resolves.append(kwargs["json"]["variables"]["threadId"])
-            if response_kind == "positive":
+            if response_kind == "positive" or response_kind == "rotation-unresolved" and len(resolves) > 1:
                 return base_request(transport, method, url, **kwargs)
-            errors = [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}] if response_kind == "definitive" else [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}, {"type": "INTERNAL", "path": ["resolveReviewThread"]}]
+            errors = [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}] if response_kind != "uncertain" else [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}, {"type": "INTERNAL", "path": ["resolveReviewThread"]}]
             return scenario.transport._response(url, {"data": {"resolveReviewThread": None}, "errors": errors})
         return base_request(transport, method, url, **kwargs)
 
@@ -461,6 +465,75 @@ def test_ordinary_pr_processor_retains_only_definitive_resolve_refusal(receipt_s
         assert receipt is not None
         assert receipt.phase == "PENDING"
         prior_readbacks = len(readbacks)
+
+        if response_kind.startswith("rotation-"):
+            from dataclasses import replace
+
+            before_refusal = reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID]
+            assert registry_path.is_file()
+            _migrate_controller(scenario)
+            client = scenario.client()
+            # Still-unresolved work can reuse its exact current-head operation;
+            # external resolution and independent stale work advance to H1.
+            if response_kind != "rotation-unresolved":
+                pr_data["head"]["sha"] = NEXT_HEAD
+                scenario.transport.head = NEXT_HEAD
+                scenario.transport.resolved = True
+            install_pr_history(client, scenario.transport.head)
+            observed = observe_closure_receipt(client, REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID)
+            assert observed.receipt == receipt
+            assert observed.author_set is not None
+            assert observed.author_set.current.account_id == 801
+            assert observed.author_set.classify(observed.publisher_account_id, observed.publisher_login, relevant=True) is ControllerAttribution.PRIOR
+            assert observed.publisher_account_id == 701
+            scenario.transport.reject_patches = response_kind == "rotation-denied"
+            if response_kind == "rotation-stale":
+                # This independent trusted marker, not the ordinary refusal,
+                # supplies genuine rollback authority even on the same thread.
+                scenario.transport.append_comment(f"{STALE_BLOCKER_MARKER}\nhead_sha={HEAD}")
+                stop = patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", side_effect=RuntimeError("controlled stop after genuine rollback"))
+            else:
+                stop = nullcontext()
+            with stop:
+                rotated_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
+            print(f"{response_kind}: resolve/unresolve/readback/patch/merge={len(resolves)}/{len(unresolves)}/{len(readbacks)}/{len(scenario.transport.patches)}/{len(merges)}")
+            if response_kind == "rotation-stale":
+                assert resolves == [THREAD_ID]
+                assert unresolves == [THREAD_ID]
+                assert scenario.transport.resolved is False
+                assert merges == []
+                assert any("controlled stop after genuine rollback" in action for action in rotated_actions)
+                return
+            assert unresolves == []
+            assert len(readbacks) > prior_readbacks
+            if response_kind == "rotation-unresolved":
+                assert resolves == [THREAD_ID, THREAD_ID]
+                assert merges == [PR_NUMBER]
+                assert scenario.transport.resolved is True
+                return
+            assert resolves == [THREAD_ID]
+            assert scenario.transport.resolved is True
+            settled = observe_closure_receipt(client, REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt
+            if response_kind == "rotation-denied":
+                assert settled == receipt
+                assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID] == before_refusal
+                assert merges == []
+                assert any("Review-thread closure incomplete" in action and "historical closure receipt" in action for action in rotated_actions)
+                closure_stages = [call for call in stages.call_args_list if call.args[1] == "pr.review-thread-closure"]
+                assert closure_stages[-1].args[3] == Outcome.BLOCKED
+                assert closure_stages[-1].args[4]["unfinished_count"] == 1
+                assert closure_stages[-1].args[4]["confirmed_count"] == 0
+                repeated_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
+                assert any("Review-thread closure incomplete" in action for action in repeated_actions)
+                assert resolves == [THREAD_ID] and unresolves == [] and merges == []
+                assert scenario.transport.resolved is True
+                assert observe_closure_receipt(client, REPOSITORY, PR_NUMBER, THREAD_ID, ROOT_ID).receipt == receipt
+                assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER)[THREAD_ID] == before_refusal
+            else:
+                assert settled == replace(receipt, phase="RESOLVED")
+                assert reopened_registry().resolution_refusals_for_pr(REPOSITORY, PR_NUMBER) == {}
+                assert merges == [PR_NUMBER]
+            return
 
         second_actions = _handle_pr_merge(client, REPOSITORY, pr_data, config, {})
         print(f"{response_kind} reopened: resolve/readback/merge={len(resolves)}/{len(readbacks)}/{len(merges)}; store_exists={registry_path.exists()}")

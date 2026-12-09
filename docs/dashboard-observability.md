@@ -4928,6 +4928,16 @@ settlement, two-grant credentials and stale rollback controls. See
 [dashboard review history](client-features/dashboard-llm-review-history.md) and
 [ordinary resolve refusal](client-features/durable-ordinary-review-thread-resolve-refusal.md).
 
+The same production-entry regression includes verified A-to-B rotation with
+historical A attribution, an unrelated head and synthetic external resolution.
+Authorized terminal receipt settlement emits the normal completion; a denied
+historical receipt update retains `pr.review-thread-closure` / `BLOCKED`,
+`confirmed_count=0`, `unfinished_count=1` and its permission diagnostic across
+reentry. Neither case sends resolve or unresolve after the historical denial.
+Still-unresolved rotated work and an independent stale-marker rollback are
+separate controls. These assertions exercise the existing production emissions;
+no trace schema, renderer or dashboard field changes are needed.
+
 Independent current review repair under a stale blocker retains
 `pr.review-thread-gate` / `BLOCKED`. Its separate `pr.repair-delegation` event
 uses the normal `effect=adversarial-feedback-replay`,
