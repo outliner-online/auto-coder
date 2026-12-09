@@ -702,17 +702,17 @@ def test_linked_issue_cleanup_uses_injected_scoped_read_and_write_apis(tmp_path)
     client = Mock()
     read_api = Mock()
     write_api = Mock()
-    read_api.pulls.get.return_value = {"body": "Closes #42", "merge_commit_sha": "e" * 40}
+    read_api.pulls.get.return_value = {"body": "Closes #42", "merge_commit_sha": "e" * 40, "merged": True}
     write_api.issues.create_comment.return_value = {"id": 1003}
     client.api_for.side_effect = [read_api, write_api]
 
     from auto_coder.linked_issue_closure import LinkedIssueClosureStore
 
     with patch("auto_coder.linked_issue_closure.LinkedIssueClosureStore", return_value=LinkedIssueClosureStore(tmp_path / "closure.db")):
-        _close_linked_issues("owner/repo", 9, client)
+        _close_linked_issues("owner/repo", 9, client, confirmed_merge_commit_sha="e" * 40)
 
     assert client.api_for.call_args_list == [
-        __import__("unittest.mock").mock.call("owner/repo", required_permissions={"pull_requests": "read"}),
+        __import__("unittest.mock").mock.call("owner/repo", required_permissions={"pull_requests": "read"}, extra_headers={"Cache-Control": "no-cache"}),
         __import__("unittest.mock").mock.call("owner/repo", required_permissions={"issues": "write"}),
     ]
     read_api.pulls.get.assert_called_once_with("owner", "repo", 9)

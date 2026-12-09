@@ -10595,24 +10595,47 @@ def _link_supported_provider_pr_to_issue(repo_name: str, pr_data: Dict[str, Any]
     return _update_supported_provider_pr_body(repo_name, pr_data, issue_number, github_client)
 
 
-def _close_linked_issues(repo_name: str, pr_number: int, github_client: Optional[Any] = None) -> None:
+def _confirmed_merge_commit_sha(repo_name: str, pr_number: int) -> str:
+    """Return only the merge result correlated by the durable operation receipt."""
+    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
+
+    operation = get_merge_operation_store().get(MergeOperationIdentity("https://api.github.com", repo_name, pr_number))
+    if operation is None:
+        return ""
+    effect = operation.effect(EffectName.MERGE)
+    if effect.state is not EffectState.CONFIRMED_COMPLETE or effect.receipt is None:
+        return ""
+    return effect.receipt.merge_commit_sha
+
+
+def _close_linked_issues(
+    repo_name: str,
+    pr_number: int,
+    github_client: Optional[Any] = None,
+    *,
+    confirmed_merge_commit_sha: Optional[str] = None,
+) -> None:
     """Finish linked-Issue closure through a durable notification fence."""
     from .linked_issue_closure import CloseState, LinkedIssueClosureStore, NotificationState, native_comment_receipt
 
     try:
         client = github_client or GitHubClient.get_instance()
         owner, repo = repo_name.split("/")
-        read_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"})
+        read_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}, extra_headers={"Cache-Control": "no-cache"})
         write_api = client.api_for(repo_name, required_permissions={"issues": "write"})
         try:
             pr_info = read_api.pulls.get(owner, repo, pr_number)
             pr_body = pr_info.get("body", "") or ""
-            merge_commit_sha = str(pr_info.get("merge_commit_sha") or "")
+            observed_merge_sha = str(pr_info.get("merge_commit_sha") or "")
         except Exception as e:
             logger.debug(f"Could not retrieve PR #{pr_number} body for issue linking: {e}")
             return
+        merge_commit_sha = confirmed_merge_commit_sha or _confirmed_merge_commit_sha(repo_name, pr_number)
         if not merge_commit_sha:
             logger.warning(f"Confirmed merge receipt for PR #{pr_number} has no merge commit SHA; skipping linked-Issue effects")
+            return
+        if pr_info.get("merged") is not True or observed_merge_sha != merge_commit_sha:
+            logger.warning(f"Fresh PR state for #{pr_number} does not corroborate confirmed merge {merge_commit_sha}; skipping linked-Issue effects")
             return
 
         linked_issues = extract_linked_issues_from_pr_body(pr_body)
@@ -13663,7 +13686,7 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     log_action(f"Successfully merged PR #{pr_number} (method: {method})")
     _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
     if result.status == "unmanaged":
-        _close_linked_issues(repo_name, pr_number, github_client)
+        _close_linked_issues(repo_name, pr_number, github_client, confirmed_merge_commit_sha=_confirmed_merge_commit_sha(repo_name, pr_number))
     elif result.decision is not None:
         from .managed_work_settlement import reconcile_managed_delivery
 

@@ -1,10 +1,18 @@
 import json
 import threading
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.auto_coder.linked_issue_closure import CloseState, LinkedIssueClosureStore, NotificationState
+from src.auto_coder.merge_operation_state import (
+    ConfirmationSource,
+    EffectName,
+    EffectReceipt,
+    MergeOperationIdentity,
+    MergeOperationStore,
+)
 from src.auto_coder.pr_processor import _close_linked_issues, _finalize_merge_success
 
 REPOSITORY = "outliner-online/auto-coder"
@@ -47,9 +55,16 @@ class TraceIssues:
 
 
 class TraceClient:
-    def __init__(self, issues):
+    def __init__(self, issues, snapshots=None):
         self.issues = issues
-        self.pulls = SimpleNamespace(get=lambda *_: {"body": "Closes #2914", "merge_commit_sha": MERGE_SHA})
+        self._snapshots = list(snapshots or [{"body": "Closes #2914", "merge_commit_sha": MERGE_SHA, "merged": True}])
+        self._snapshot_index = 0
+        self.pulls = SimpleNamespace(get=self._get_pull)
+
+    def _get_pull(self, *_):
+        index = min(self._snapshot_index, len(self._snapshots) - 1)
+        self._snapshot_index += 1
+        return self._snapshots[index]
 
     def api_for(self, *_args, **_kwargs):
         return self
@@ -60,7 +75,7 @@ class TraceClient:
 
 def run_close(store, client):
     with patch("src.auto_coder.linked_issue_closure.LinkedIssueClosureStore", return_value=store):
-        _close_linked_issues(REPOSITORY, PR_NUMBER, client)
+        _close_linked_issues(REPOSITORY, PR_NUMBER, client, confirmed_merge_commit_sha=MERGE_SHA)
 
 
 def run_finalizer(client):
@@ -73,6 +88,7 @@ def finalize_with_store(store, client):
     with (
         patch("src.auto_coder.linked_issue_closure.LinkedIssueClosureStore", return_value=store),
         patch("src.auto_coder.specification_product_merge.product_merge_policy", return_value=policy),
+        patch("src.auto_coder.pr_processor._confirmed_merge_commit_sha", return_value=MERGE_SHA),
     ):
         run_finalizer(client)
 
@@ -104,6 +120,7 @@ def test_production_merge_finalizer_fences_overlap_before_first_post_and_restart
     with (
         patch("src.auto_coder.linked_issue_closure.LinkedIssueClosureStore", return_value=store),
         patch("src.auto_coder.specification_product_merge.product_merge_policy", return_value=policy),
+        patch("src.auto_coder.pr_processor._confirmed_merge_commit_sha", return_value=MERGE_SHA),
     ):
         first = threading.Thread(target=run_finalizer, args=(client,))
         first.start()
@@ -119,13 +136,66 @@ def test_production_merge_finalizer_fences_overlap_before_first_post_and_restart
         second.join(1)
         assert not first.is_alive() and not second.is_alive()
 
+    writes_before_reentry = [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue", "POST approval", "PUT merge"}]
+    expected_writes = Counter({("POST comment", ISSUE_NUMBER, "Closed by PR #2967"): 1, ("PATCH issue", ISSUE_NUMBER, "closed"): 1})
+    assert Counter(writes_before_reentry) == expected_writes
+
     reconstructed = LinkedIssueClosureStore(tmp_path / "closure.db")
     finalize_with_store(reconstructed, client)
-    writes = [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue", "POST approval", "PUT merge"}]
-    assert writes == [("POST comment", ISSUE_NUMBER, "Closed by PR #2967"), ("PATCH issue", ISSUE_NUMBER, "closed")]
+    writes_after_reentry = [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue", "POST approval", "PUT merge"}]
+    assert writes_after_reentry == writes_before_reentry
+    assert Counter(writes_after_reentry) == expected_writes
     record = reconstructed.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)
     assert record.state is NotificationState.DELIVERED
     assert record.close_state is CloseState.CLOSED
+
+
+def test_finalizer_rejects_speculative_merge_sha_then_uses_durable_receipt_key(tmp_path):
+    issues = TraceIssues()
+    client = TraceClient(
+        issues,
+        snapshots=[
+            {"body": "Closes #2914", "merge_commit_sha": "f" * 40, "merged": False},
+            {"body": "Closes #2914", "merge_commit_sha": MERGE_SHA, "merged": True},
+        ],
+    )
+    closure_path = tmp_path / "closure.db"
+    merge_store = MergeOperationStore(tmp_path / "merge.db")
+    identity = MergeOperationIdentity("https://api.github.com", REPOSITORY, PR_NUMBER)
+    merge_store.get_or_create(
+        identity,
+        expected_head_sha="h" * 40,
+        merge_method="squash",
+        approval_credential_role="controller",
+        reviewer_identity="reviewer",
+        needs_approval=False,
+    )
+    attempt = merge_store.reserve_attempt(identity, EffectName.MERGE)
+    assert attempt.granted
+    assert merge_store.record_confirmed_complete(
+        identity,
+        EffectName.MERGE,
+        attempt.attempt_id,
+        attempt.generation,
+        EffectReceipt(ConfirmationSource.OWN_RESPONSE, target_head_sha="h" * 40, merge_commit_sha=MERGE_SHA),
+    )
+    result = SimpleNamespace(permitted_to_finalize=True, status="unmanaged", decision=None)
+    policy = SimpleNamespace(reconcile=lambda *_: result)
+
+    with (
+        patch("src.auto_coder.merge_operation_state.get_merge_operation_store", return_value=merge_store),
+        patch("src.auto_coder.specification_product_merge.product_merge_policy", return_value=policy),
+        patch("src.auto_coder.linked_issue_closure.LinkedIssueClosureStore", side_effect=lambda: LinkedIssueClosureStore(closure_path)),
+    ):
+        run_finalizer(client)
+        assert not [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue"}]
+        run_finalizer(client)
+
+    reconstructed = LinkedIssueClosureStore(closure_path)
+    writes = [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue", "POST approval", "PUT merge"}]
+    assert Counter(writes) == Counter({("POST comment", ISSUE_NUMBER, "Closed by PR #2967"): 1, ("PATCH issue", ISSUE_NUMBER, "closed"): 1})
+    assert reconstructed.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER).state is NotificationState.DELIVERED
+    assert reconstructed.get(REPOSITORY, PR_NUMBER, "f" * 40, ISSUE_NUMBER).state is NotificationState.NOT_ATTEMPTED
 
 
 def test_production_lost_comment_response_reconstructs_until_exact_native_receipt(tmp_path):
