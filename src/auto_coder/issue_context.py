@@ -320,7 +320,8 @@ def _strict_parent_issue_context(github_client: Any, repo_name: str, issue: Veri
     getter = getattr(type(github_client), "get_parent_issue_details_strict", None)
     if not callable(getter):
         raise RuntimeError("Strict parent Issue lookup is unavailable")
-    parent = github_client.get_parent_issue_details_strict(repo_name, issue.number)
+    review_getter = getattr(type(github_client), "get_review_parent_issue_details_strict", None)
+    parent = github_client.get_review_parent_issue_details_strict(repo_name, issue.number, issue.updated_at) if callable(review_getter) else github_client.get_parent_issue_details_strict(repo_name, issue.number)
     if parent is None:
         parent_number = parse_parent_issue_number(issue.body, current_issue_number=issue.number)
         if parent_number is None:

@@ -91,3 +91,43 @@ the Decision Log regression checks the facts emitted by production processing.
 Strict parent-context regressions distinguish unavailable retrieval from
 confirmed absence, preserve typed retry reasons and deadlines, and verify that
 metadata fallback only reads the existing relationship.
+
+## Read-only parent absence reuse
+
+Strict linked-Issue review-context assembly retains at most one process-local
+native-parent absence observation per client for 30 seconds. A successful strict
+child read matching the verified Issue revision and a native parent 404 under
+the same pinned credential establish the observation, even when that 404 has no
+HTTP freshness or ETag. Repeated context reads preserve the same rendered text
+and continue validating any declared legacy `Parent-Issue` description.
+
+The observation is bound to repository, Issue number, revision, credential and
+hierarchy-read generation. Expiry, changed bindings and existing Issue-read
+invalidations require another native observation. Missing or unverifiable
+children, denied reads, throttling, transport failures and malformed responses
+never establish reusable absence. Unknown revisions keep the general strict
+read behavior. Nothing is persisted or added to the shared HTTP negative cache.
+Dispatch and hierarchy readers never consume this observation; their existing
+strict reads also discard it. A client-local invalidation epoch fences pending
+absence writes when a strict read starts or completes, or when a review-context
+read observes an attached parent. An older in-flight context keeps its own
+observed result but cannot reinstall absence after those observations. This adds
+no wire reads on reuse and no persistent state. This context-only optimization
+grants no action authority and changes no dispatch or mutation policy.
+
+`tests/test_issue_context_parent_reuse.py` captures the transport beneath the real
+client and HTTP cache with an isolated HOME. For three identical contexts, the
+original strict route sends three parent GETs and the review-only route sends
+one; including the verified child, total wire GETs fall from four to two. Tests
+also cover fallback text, expiry, invalidation, changed bindings, genuine read
+failures and an independent hierarchy admission read while the observation is
+warm. Synchronized threaded regressions pause an actual native 404 before absence
+is stored, observe a newly attached parent through a second strict or ordinary
+context read, and verify that the older context cannot hide that known parent
+from the next context read.
+
+This is observability-neutral: it changes only read-only context acquisition,
+with no processing origin, admission decision, outcome, provider routing,
+resumption path or structured event schema changes. Actual transport reads retain
+their existing wire diagnostics; reusing the local observation emits no invented
+wire response. Existing dashboard traces and views retain their contract.
