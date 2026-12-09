@@ -104,6 +104,7 @@ def native_ci_repair(ordinary, monkeypatch) -> NativeCIRepairHarness:
     wham.send_follow_up.return_value = FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200)
     wham.get_task.return_value = WhamTask(id=TASK, status="completed", latest_turn_status="completed", current_assistant_turn=WhamTurn(id=TASK + "~assttrn_1", role="assistant", status="completed"))
     github.token = "controlled-github-token"
+    github.authority_key_for.return_value = "fixture-controller-authority"
     api = NativeCITransport()
     factory_calls: list[tuple[str, str, dict[str, str]]] = []
 

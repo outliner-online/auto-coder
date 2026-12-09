@@ -5008,3 +5008,31 @@ delivery adds no dashboard event or outcome. `tests/test_planning_pr_observer.py
 repository routing, current head/review/check/terminal observations, unavailable
 transport retention, restart refresh, and revision-fenced acknowledgement. The
 existing dashboard event schema and renderer are therefore unchanged.
+
+## Refused ordinary Codex CI status notifications
+
+`process_pull_request` retains the existing `pr.ci-repair-request` event with
+`ACCEPTED_HANDOFF` when native delivery is confirmed. A separate
+`pr.ci-repair-notification` event emits `BLOCKED` for a correlated ordinary
+forbidden comment POST, including `native_request_identity`,
+`delivery_confirmed=true`, `notification_outcome=forbidden` and `retained`
+(false for the received refusal, true when replay consumes the stored result).
+The generic detail view renders both stages and facts. A refused optional notice
+does not change CI success, repair admission, merge gates or provider delivery.
+
+The existing repository `github_pending_work.db` retains the
+`codex-ci-status-notification` obligation with `publish-status-comment` unfinished
+and no retry deadline. Its revision binds task, native accepted request and
+stable reporting authority. Ordinary invalidations consult it after confirming
+provider delivery; reconstructing state preserves the same block. No scheduler
+or new provider execution origin is added. Throttled 403s and indeterminate or
+other publication failures keep their existing treatment.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_codex_ci_status_notification.py`.
+`test_forbidden_notice_survives_ordinary_reconciliation_and_reconstruction`
+checks the production public entry, exact write/send counts, durable refusal,
+reconstructed state, token renewal, a distinct new delivery and mounted detail
+projection. `test_non_forbidden_notice_keeps_existing_publication_retry` covers
+primary and secondary 403 throttles and non-forbidden HTTP failures using local
+fixed transports. These fixtures provide no evidence about deployed App grants
+or the cause of a live denial.
