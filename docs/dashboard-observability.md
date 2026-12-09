@@ -2723,6 +2723,17 @@ task-lifecycle outcomes. The existing PR processing stage remains the runnable
 dashboard observation boundary; attribution-specific diagnostics stay in the
 durable attribution registry until a dedicated operator surface is introduced.
 
+Issue #3105 preserves native head/base repository names in PR detail normalization
+so strict invalidation observations reach that existing attribution boundary
+intact. The ingress fence still emits `pr.speculative-jules-authority` with
+`DEFERRED` for UNKNOWN artifacts, while verified unrelated publication can pass
+the same fence. This repairs evidence transport without changing trace schemas,
+processing origins, provider delivery emissions or the generic dashboard renderer;
+verification is not task completion. The strict-fetch/actual-formatter/ingress
+regressions verify durable attribution, missing/deleted/conflicting coordinates
+and exactly one PR read. Run
+`bash scripts/test.sh --ci-tests-only tests/test_managed_codex_app_pr_attribution.py tests/test_github_client.py tests/test_github_author_allowlist.py::TestGitHubClientAuthorIdExtraction tests/test_retired_jules_pr_noninterference.py tests/test_retired_competition_fence_regression.py`.
+
 ## Explicit-local unresolved-review routing observability
 
 Issue #2298 reuses the existing `pr.repair-delegation` stage for explicit-local

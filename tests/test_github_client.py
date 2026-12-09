@@ -4,6 +4,7 @@ Tests for GitHub client functionality.
 
 import json
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -27,6 +28,23 @@ class AttrDict(dict):
 
 class TestGitHubClient:
     """Test cases for GitHubClient class."""
+
+    @pytest.mark.parametrize("record", [dict, AttrDict, SimpleNamespace])
+    @pytest.mark.parametrize("repository", [None, "fork/repo"])
+    def test_pr_details_preserve_only_native_repository_name(self, mock_github_token, record, repository):
+        client = GitHubClient.get_instance(mock_github_token)
+        head_repo = record(full_name=repository, id=7) if repository is not None else None
+        pr = record(
+            number=456,
+            head=record(ref="feature", sha="abc", repo=head_repo),
+            base=record(ref="main", sha="def", repo=record(full_name="test/repo", id=8)),
+        )
+
+        result = client.get_pr_details(pr)
+
+        assert result["head"] == {"ref": "feature", "sha": "abc", "repo": {"full_name": repository}}
+        assert result["base"] == {"ref": "main", "sha": "def", "repo": {"full_name": "test/repo"}}
+        assert (result["head_branch"], result["head_sha"], result["base_branch"]) == ("feature", "abc", "main")
 
     def test_init(self, mock_github_token):
         """Test GitHubClient initialization."""
@@ -424,8 +442,8 @@ class TestGitHubClient:
                 "updated_at": "2024-01-01T00:00:00Z",
                 "html_url": "https://github.com/test/repo/pull/456",
                 "user": AttrDict({"login": "author"}),
-                "head": AttrDict({"ref": "feature-branch", "sha": "abcdef1234567890"}),
-                "base": AttrDict({"ref": "main"}),
+                "head": AttrDict({"ref": "feature-branch", "sha": "abcdef1234567890", "repo": AttrDict({"full_name": "fork/repo", "id": 7})}),
+                "base": AttrDict({"ref": "main", "repo": AttrDict({"full_name": "test/repo", "id": 8})}),
                 "mergeable": True,
                 "draft": False,
                 "comments": 2,
@@ -452,8 +470,8 @@ class TestGitHubClient:
             "author": "author",
             "author_id": None,
             "user": {"login": "author", "id": None},
-            "head": {"ref": "feature-branch", "sha": "abcdef1234567890"},
-            "base": {"ref": "main", "sha": None},
+            "head": {"ref": "feature-branch", "sha": "abcdef1234567890", "repo": {"full_name": "fork/repo"}},
+            "base": {"ref": "main", "sha": None, "repo": {"full_name": "test/repo"}},
             "head_branch": "feature-branch",
             "head_sha": "abcdef1234567890",
             "base_branch": "main",
