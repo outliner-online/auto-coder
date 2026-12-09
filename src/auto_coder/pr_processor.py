@@ -7851,6 +7851,7 @@ def _coordinate_pr_review(
                                             execution_cwd=validation_worktree,
                                             defer_session_persistence=True,
                                             ci_status=github_checks,
+                                            read_initial_ci_status=lambda: _check_github_actions_status(repo_name, pr_data, config, github_client),
                                             refresh_ci_status=lambda: _refresh_adversarial_ci_status(repo_name, pr_data, config, github_client),
                                             closure_input=closure_input,
                                         )

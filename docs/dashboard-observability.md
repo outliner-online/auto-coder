@@ -2095,6 +2095,17 @@ Canonical-suite evidence reuse consumes the existing `pr.ci-observation`
 decision without changing its trace schema or the production CI gate. Rejected
 dynamic targets are validator protocol diagnostics, not implementation defects.
 
+On unscoped ordinary PR entry, the initial reviewer packet uses an exact-head
+read scoped to evidence collection. The read uses the existing
+`pr.ci-observation` stage and cycle ID. The existing validation prompt and
+attempt evidence record the packet's collection disposition. The phase closes
+before reviewer dispatch, and final CI and review gates read independently. The
+dashboard continues to render the existing stages and outcomes.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_effective_decision_pr_flow.py -k public_pr_collects_current_native_ci`
+to exercise the initial packet, approved read-only transport, mismatched and
+unavailable logs, newer attempts, and a delivery fence on public PR entry.
+
 
 An explicit `--only` lookup deferred before candidate creation reports `deferred`
 with the governor reason and retry deadline in the CLI result. There is no

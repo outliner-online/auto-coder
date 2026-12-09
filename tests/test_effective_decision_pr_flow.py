@@ -165,6 +165,7 @@ class Flow:
     attempts_started: int = 0
     activity: dict[str, str] = field(default_factory=dict)
     model_calls: int = 0
+    review_prompts: list[str] = field(default_factory=list)
     validation_sections: list[str] = field(default_factory=list)
     origin_available: bool = True
     exhausted: bool = False
@@ -345,8 +346,12 @@ class Flow:
             context.requirement_manifest_identity = _requirement_manifest_identity(context.issue_requirements)
             return context
 
+        def capture_prompt(prompt: str, **kwargs: object) -> str:
+            self.review_prompts.append(prompt)
+            return next_response(prompt, **kwargs)
+
         def real_validation(*args: Any, **kwargs: Any):
-            with patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=next_response):
+            with patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=capture_prompt):
                 section = kwargs.pop("claimed_review_threads_section", "")
                 self.validation_sections.append(section)
                 kwargs.pop("execution_cwd", None)  # the controlled worktree is not a git checkout
@@ -2216,3 +2221,92 @@ def test_unverified_coverage_does_not_strand_saved_independent_test_correction(f
     assert flow.merge.call_count == 0 and all(review["event"] != "APPROVE" for review in flow.reviews)
     assert flow.env.cycle.snapshot(flow.pr).accepted_closure is None
     flow.client.resolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "condition,disposition,downloads,run_reads",
+    [
+        ("stable", "complete", [100], 2),
+        ("new-attempt", "superseded", [100], 2),
+        ("fenced", "superseded", [100], 1),
+        ("wrong-head", "partial", [], 2),
+        ("unavailable", "partial", [100], 2),
+    ],
+)
+def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: Env, monkeypatch: pytest.MonkeyPatch, condition: str, disposition: str, downloads: list[int], run_reads: int) -> None:
+    from auto_coder.github_ci_observer import fence_active_ci_observations, has_ci_read_phase, is_current_ci_observation
+    from auto_coder.util.github_action import _check_github_actions_status
+    from tests.test_ci_review_evidence import NativeCI, _payload
+
+    flow = make_flow(flow_env, monkeypatch, 7, "cloud", saved_status=None, auto_status=True)
+    flow.model_responses = [
+        json.dumps(
+            {
+                "result": "INCONCLUSIVE",
+                "summary": "CI output does not establish requirement coverage",
+                "decision_critical_evidence_gaps": [{"requirement_id": "#2401/REQ-001", "evidence_needed": "Independent proof of behavior", "recovery_attempts": ["Inspected the available CI execution evidence."]}],
+                "requirement_coverage": [{"requirement_id": "#2401/REQ-001", "status": "UNVERIFIED", "evidence": "No semantic proof in native logs"}],
+            }
+        )
+    ]
+    native = NativeCI()
+    native.run.update(head_sha=flow.head, pull_requests=[{"number": flow.pr, "head": {"sha": flow.head}}])
+    native.jobs[0]["head_sha"] = flow.head
+    if condition == "new-attempt":
+        native.on_download = lambda: native.run_override.update(run_attempt=2)
+    elif condition == "fenced":
+        native.on_download = lambda: fence_active_ci_observations("controlled native delivery")
+    elif condition == "wrong-head":
+        native.jobs[0]["head_sha"] = "c" * 40
+    elif condition == "unavailable":
+        native.log_error = True
+
+    flow.client.api_for.side_effect = native.api_for
+    observations = []
+
+    def observe(repository, pr_data, config, *_args, **_kwargs):
+        status = _check_github_actions_status(repository, pr_data, config, native)
+        observations.append(status.observation)
+        return status
+
+    monkeypatch.setattr(flow, "_ci_results", lambda: observe)
+
+    reviewer_boundaries = []
+
+    def at_reviewer():
+        reviewer_boundaries.append((has_ci_read_phase(), native.downloads.copy(), native.run_reads, len(observations)))
+
+    flow.run(public_origin=True, thread_gate_enabled=False, on_review=at_reviewer)
+
+    assert flow.model_calls == 1
+    prompt = flow.review_prompts[0]
+    payload = _payload(prompt)
+    evidence = payload["job_execution_evidence"]
+    assert (evidence["repository"], evidence["pr_number"], evidence["admitted_head_sha"]) == (REPO, flow.pr, flow.head)
+    assert evidence["disposition"] == disposition
+    assert evidence["observation_cycle"] == observations[2].cycle_id
+    if disposition == "superseded":
+        assert evidence["runs"] == []
+        expected_reason = "identity mismatch" if condition == "new-attempt" else "invalidated during collection"
+        assert expected_reason in evidence["diagnostic"]
+        assert payload["provider_facts"] == []
+        assert payload["gate_pass_eligible"] is False
+    else:
+        (run,) = evidence["runs"]
+        assert (run["run_id"], run["run_attempt"], run["associated_head_sha"]) == ("10", 1, flow.head)
+        (job,) = run["jobs"]
+        assert job["job_id"] == 100
+        assert job["log"] == (native.log if condition == "stable" else "")
+        assert job["disposition"] == {"stable": "complete", "wrong-head": "mismatched", "unavailable": "unavailable"}[condition]
+        assert payload["provider_facts"][0]["successful_test_targets"] == []
+    if condition != "stable":
+        assert "HTTP 403 reproduced" not in prompt
+    assert reviewer_boundaries == [(False, downloads, run_reads, 3)]
+    assert len(observations) == 3
+    assert all(observation is not None and not is_current_ci_observation(observation) for observation in observations)
+    assert native.downloads == downloads
+    flow.client.api_for.assert_called_once_with(REPO, required_permissions={"actions": "read"}, extra_headers={"Cache-Control": "no-cache"}, subsystem="adversarial-ci-evidence")
+    retained = flow.retained()
+    assert retained is not None and retained.status == "INCONCLUSIVE"
+    assert not any(review["event"] == "APPROVE" for review in flow.reviews)
+    flow.merge.assert_not_called()
