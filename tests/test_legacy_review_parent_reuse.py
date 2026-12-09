@@ -36,6 +36,7 @@ class ReviewWire:
     parent: int | None = None
     child_status: int = 200
     parent_status: int = 404
+    parent_cache_control: str = ""
     timeout: bool = False
     cache_child: bool = True
     child_is_pr: bool = False
@@ -58,13 +59,14 @@ class ReviewWire:
                 return httpx.Response(200, headers=headers, text="diff --git a/src/value.py b/src/value.py\n+++ b/src/value.py\n@@ -0,0 +1 @@\n+value = True\n")
             return httpx.Response(200, headers=headers, json={"changed_files": 1})
         if request.url.path.endswith("/parent"):
+            headers = {"Cache-Control": self.parent_cache_control} if self.parent_cache_control else {}
             if self.timeout:
                 raise httpx.ReadTimeout("controlled parent timeout", request=request)
             if self.parent is not None:
-                return httpx.Response(200, json={"number": self.parent, "title": "Background"})
+                return httpx.Response(200, headers=headers, json={"number": self.parent, "title": "Background"})
             if self.null_parent:
                 return httpx.Response(200, content=b"null")
-            return httpx.Response(self.parent_status, json={"message": "Not Found"})
+            return httpx.Response(self.parent_status, headers=headers, json={"message": "Not Found"})
         if request.url.path.endswith("/sub_issues"):
             return httpx.Response(200, json=[])
         number = int(request.url.path.rsplit("/", 1)[-1])
@@ -135,6 +137,39 @@ def test_ordinary_producer_refreshes_absence_bindings(wire, refresh):
     assert "Parent Issue Description:\nParent context." in wire.build().issue_context
     # Preserve the ordinary renderer's separate parent-body lookup.
     assert wire.parent_gets == 3
+
+
+@pytest.mark.parametrize("refresh", ["expiry", "invalidation"])
+@pytest.mark.parametrize("attached", [False, True], ids=["still-absent", "late-parent"])
+def test_review_lease_refresh_requires_new_wire_evidence_despite_http_fresh_404(wire, refresh, attached):
+    wire.parent_cache_control = "max-age=3600"
+    original = wire.build().issue_context
+    assert wire.parent_gets == 1
+    if attached:
+        wire.parent = 99
+    wire.now += 29.0
+    assert wire.build().issue_context == original
+    assert wire.parent_gets == 1
+    if refresh == "expiry":
+        wire.now += 2.0
+    else:
+        wire.client.invalidate_issue_reads_for_adjudication("owner/repo")
+
+    refreshed = wire.build().issue_context
+    # Only one new parent GET: the existing body reader can reuse the fresh 200.
+    assert wire.parent_gets == 2
+    parents = [request for request in wire.requests if request.url.path.endswith("/parent")]
+    assert parents[-1].headers["Cache-Control"] == "no-cache"
+    assert {str(request.url) for request in parents} == {"https://api.github.com/repos/owner/repo/issues/100/parent"}
+    assert {request.headers["Authorization"] for request in parents} == {"Bearer fixture-token"}
+    if attached:
+        assert "Parent Issue Description:\nParent context." in refreshed
+        assert wire.client._review_parent_absence is None
+    else:
+        assert refreshed == original
+        assert wire.client._review_parent_absence.expires_at == wire.now + 30.0
+        assert wire.build().issue_context == original
+        assert wire.parent_gets == 2
 
 
 @pytest.mark.parametrize("strict", [False, True])

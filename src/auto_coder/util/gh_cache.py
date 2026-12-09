@@ -2005,7 +2005,9 @@ class GitHubClient:
         key = (repo_name, issue_number, relation)
         with self._issue_read_lock:
             generation = self._issue_read_generation.get(repo_name, 0)
-            revalidate = self._issue_read_observed.get(key, 0) != generation
+            # Only the review helper requires native absence: a new lease must
+            # reach the wire even when an older HTTP 404 is still cache-fresh.
+            revalidate = require_native_absence or self._issue_read_observed.get(key, 0) != generation
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
