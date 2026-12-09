@@ -118,11 +118,12 @@ def test_production_merge_finalizer_fences_overlap_before_first_post_and_restart
         first.join(1)
         second.join(1)
         assert not first.is_alive() and not second.is_alive()
-        run_finalizer(client)
 
+    reconstructed = LinkedIssueClosureStore(tmp_path / "closure.db")
+    finalize_with_store(reconstructed, client)
     writes = [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue", "POST approval", "PUT merge"}]
     assert writes == [("POST comment", ISSUE_NUMBER, "Closed by PR #2967"), ("PATCH issue", ISSUE_NUMBER, "closed")]
-    record = store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)
+    record = reconstructed.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)
     assert record.state is NotificationState.DELIVERED
     assert record.close_state is CloseState.CLOSED
 
@@ -173,9 +174,11 @@ def test_interrupted_close_claim_observes_open_issue_and_safely_retries(tmp_path
     assert store.reserve_close(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)  # worker stops before PATCH
     issues = TraceIssues()
 
-    run_close(LinkedIssueClosureStore(tmp_path / "closure.db"), TraceClient(issues))
+    finalize_with_store(LinkedIssueClosureStore(tmp_path / "closure.db"), TraceClient(issues))
 
+    writes = [entry for entry in issues.trace if entry[0] in {"POST comment", "PATCH issue", "POST approval", "PUT merge"}]
     assert issues.trace == [("GET issue", ISSUE_NUMBER), ("PATCH issue", ISSUE_NUMBER, "closed")]
+    assert writes == [("PATCH issue", ISSUE_NUMBER, "closed")]
     assert store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER).close_state is CloseState.CLOSED
 
 
