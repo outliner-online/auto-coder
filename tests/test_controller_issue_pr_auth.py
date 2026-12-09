@@ -696,16 +696,20 @@ def test_strict_head_lookup_preserves_no_cache_header_on_repository_adapter():
     )
 
 
-def test_linked_issue_cleanup_uses_injected_scoped_read_and_write_apis():
+def test_linked_issue_cleanup_uses_injected_scoped_read_and_write_apis(tmp_path):
     from auto_coder.pr_processor import _close_linked_issues
 
     client = Mock()
     read_api = Mock()
     write_api = Mock()
-    read_api.pulls.get.return_value = {"body": "Closes #42"}
+    read_api.pulls.get.return_value = {"body": "Closes #42", "merge_commit_sha": "e" * 40}
+    write_api.issues.create_comment.return_value = {"id": 1003}
     client.api_for.side_effect = [read_api, write_api]
 
-    _close_linked_issues("owner/repo", 9, client)
+    from auto_coder.linked_issue_closure import LinkedIssueClosureStore
+
+    with patch("auto_coder.linked_issue_closure.LinkedIssueClosureStore", return_value=LinkedIssueClosureStore(tmp_path / "closure.db")):
+        _close_linked_issues("owner/repo", 9, client)
 
     assert client.api_for.call_args_list == [
         __import__("unittest.mock").mock.call("owner/repo", required_permissions={"pull_requests": "read"}),

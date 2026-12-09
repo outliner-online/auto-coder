@@ -11,6 +11,15 @@ from src.auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, Work
 from tests.pr_automation_fakes import install_pr_history
 
 
+@pytest.fixture(autouse=True)
+def isolated_closure_store(tmp_path, monkeypatch):
+    from src.auto_coder.linked_issue_closure import LinkedIssueClosureStore
+
+    store = LinkedIssueClosureStore(tmp_path / "linked-issue-closure.db")
+    monkeypatch.setattr("src.auto_coder.linked_issue_closure.LinkedIssueClosureStore", lambda: store)
+    return store
+
+
 class TestExtractLinkedIssues:
     """Test extraction of linked issues from PR body."""
 
@@ -116,9 +125,10 @@ class TestCloseLinkedIssues:
         mock_get_ghapi_client.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
         # Mock PR body retrieval
-        mock_api.pulls.get.return_value = {"body": "Closes #123"}
+        mock_api.pulls.get.return_value = {"body": "Closes #123", "merge_commit_sha": "a" * 40}
 
         _close_linked_issues("test/repo", 456)
 
@@ -137,9 +147,10 @@ class TestCloseLinkedIssues:
         mock_get_ghapi_client.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
         # Mock PR body
-        mock_api.pulls.get.return_value = {"body": "Closes #123 and fixes #456"}
+        mock_api.pulls.get.return_value = {"body": "Closes #123 and fixes #456", "merge_commit_sha": "b" * 40}
 
         _close_linked_issues("test/repo", 789)
 
@@ -163,8 +174,9 @@ class TestCloseLinkedIssues:
         mock_get_ghapi_client.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
-        mock_api.pulls.get.return_value = {"body": "Regular PR description"}
+        mock_api.pulls.get.return_value = {"body": "Regular PR description", "merge_commit_sha": "c" * 40}
 
         _close_linked_issues("test/repo", 456)
 
@@ -179,6 +191,7 @@ class TestCloseLinkedIssues:
         mock_get_ghapi_client.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
         mock_api.pulls.get.side_effect = Exception("PR not found")
 
@@ -195,8 +208,9 @@ class TestCloseLinkedIssues:
         mock_get_ghapi_client.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
-        mock_api.pulls.get.return_value = {"body": "Closes #123"}
+        mock_api.pulls.get.return_value = {"body": "Closes #123", "merge_commit_sha": "a" * 40}
 
         # Mock comment failure (should continue to try close)
         mock_api.issues.create_comment.side_effect = Exception("Comment failed")
@@ -256,7 +270,7 @@ class TestCloseLinkedIssues:
             is not None
         )
         api = Mock()
-        api.pulls.get.return_value = {"body": "Closes #123 and fixes #456"}
+        api.pulls.get.return_value = {"body": "Closes #123 and fixes #456", "merge_commit_sha": "b" * 40}
         client = Mock()
         client.api_for.return_value = api
 
@@ -287,6 +301,7 @@ class TestMergePRWithIssueClosing:
         mock_get_ghapi_client_adapter.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
         head_sha = "e" * 40
         install_pr_history(mock_github_client.get_instance.return_value, head_sha)
@@ -326,6 +341,7 @@ class TestMergePRWithIssueClosing:
         mock_get_ghapi_client_adapter.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
         # Mock failed merge (API failure): a body-read failure is
         # indeterminate delivery, never a fabricated success.
@@ -360,6 +376,7 @@ class TestMergePRWithIssueClosing:
         mock_get_ghapi_client_adapter.return_value = mock_api
         mock_github_client.get_instance.return_value.token = "token"
         mock_github_client.get_instance.return_value.api_for.return_value = mock_api
+        mock_api.issues.create_comment.return_value = {"id": 1001}
 
         head_sha = "f" * 40
         install_pr_history(mock_github_client.get_instance.return_value, head_sha)
