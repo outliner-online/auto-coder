@@ -236,17 +236,26 @@ _UNRESOLVE_REVIEW_THREAD_MUTATION = """
     }
 """
 
+_RESOLVE_REVIEW_THREAD_MUTATION = """
+    mutation($threadId: ID!) {
+      resolveReviewThread(input: {threadId: $threadId}) {
+        thread { id isResolved }
+      }
+    }
+"""
+
 
 class ReviewThreadMutationUncertain(RuntimeError):
     """An unresolve transport outcome requires native readback before retry."""
 
 
 class ReviewThreadAuthorizationRefusal(ValueError):
-    """Positive structured refusal of one exact unresolve effect."""
+    """Positive structured refusal of one exact review-thread effect."""
 
-    def __init__(self, thread_id: str) -> None:
+    def __init__(self, thread_id: str, mutation_field: str = "unresolveReviewThread") -> None:
         self.thread_id = thread_id
-        super().__init__("GitHub refused unresolveReviewThread (FORBIDDEN); retry requires a verified sender change")
+        self.mutation_field = mutation_field
+        super().__init__(f"GitHub refused {mutation_field} (FORBIDDEN); retry requires a verified sender change")
 
 
 @dataclass
@@ -1087,6 +1096,7 @@ class GitHubClient:
         repo_name: str | None = None,
         required_permissions: Mapping[str, str] | None = None,
         stale_rollback: bool = False,
+        definitive_resolve: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes a GraphQL query against the GitHub API using a caching client.
@@ -1135,19 +1145,21 @@ class GitHubClient:
                 # Preserve only positive, exact mutation refusal evidence. HTTP
                 # failures, mixed errors and message text are not authorization.
                 errors = data["errors"]
+                mutation_field = "unresolveReviewThread" if stale_rollback else "resolveReviewThread" if definitive_resolve else ""
+                expected_mutation = _UNRESOLVE_REVIEW_THREAD_MUTATION if stale_rollback else _RESOLVE_REVIEW_THREAD_MUTATION
                 if (
-                    stale_rollback
-                    and "".join(query.split()) == "".join(_UNRESOLVE_REVIEW_THREAD_MUTATION.split())
+                    mutation_field
+                    and "".join(query.split()) == "".join(expected_mutation.split())
                     and variables
                     and isinstance(variables.get("threadId"), str)
                     and response.status_code == 200
                     and not getattr(response, "from_cache", False)
                     and isinstance(errors, list)
                     and errors
-                    and all(isinstance(error, dict) and error.get("type") == "FORBIDDEN" and error.get("path") == ["unresolveReviewThread"] for error in errors)
-                    and (data.get("data") is None or data.get("data") == {"unresolveReviewThread": None})
+                    and all(isinstance(error, dict) and error.get("type") == "FORBIDDEN" and error.get("path") == [mutation_field] for error in errors)
+                    and (data.get("data") is None or data.get("data") == {mutation_field: None})
                 ):
-                    raise ReviewThreadAuthorizationRefusal(variables["threadId"])
+                    raise ReviewThreadAuthorizationRefusal(variables["threadId"], mutation_field)
                 error_messages = [err.get("message", "Unknown error") for err in data["errors"]]
                 logger.error(f"GraphQL query failed with errors: {', '.join(error_messages)}")
                 # For cache debugging, log if the response was from cache
@@ -2814,16 +2826,7 @@ class GitHubClient:
         ``isResolved``, so a caller cannot treat an unresolved thread as
         resolved (fail-closed for automatic thread resolution).
         """
-        mutation = """
-            mutation($threadId: ID!) {
-              resolveReviewThread(input: {threadId: $threadId}) {
-                thread {
-                  id
-                  isResolved
-                }
-              }
-            }
-        """
+        mutation = _RESOLVE_REVIEW_THREAD_MUTATION
         from ..github_controller_auth import ControllerAuthError
 
         try:
@@ -2834,6 +2837,7 @@ class GitHubClient:
                 {"threadId": thread_id},
                 repo_name=repo_name or self._auth_repository,
                 required_permissions={"pull_requests": "write", "contents": "write"},
+                definitive_resolve=True,
             )
         except ControllerAuthError as exc:
             raise RuntimeError(f"Could not obtain resolveReviewThread credential requiring pull_requests:write and contents:write from the existing repository-bound Controller provider ({exc.stage}/{exc.category})") from None
