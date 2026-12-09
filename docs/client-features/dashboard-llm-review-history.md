@@ -11,6 +11,10 @@ unchanged.
 The refusal proof is enabled only by the ordinary coordinator for its current
 call. CI, conflict and Strong paths keep their existing status behavior even
 when running concurrently on the same client; no dashboard event changes.
+Authority changes while waiting for the feedback-state lock or writing the
+temporary release document retain the original claims and appear as the existing
+`DEFERRED` authority wait. Only an authorized atomic release permits a future
+evaluation; it is never rendered as a provider delivery or completion.
 
 Cloud unresolved-review receipt waits expose a fixed `reason` and the evaluated
 snapshot's `head_sha` in the existing repair-delegation detail facts. Reasons

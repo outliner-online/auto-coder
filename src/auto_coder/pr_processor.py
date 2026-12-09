@@ -11004,15 +11004,20 @@ def _record_review_feedback_state(
     *,
     remove_pending: Optional[set[str]] = None,
     observed_additions: Optional[set[str]] = None,
+    require_current_authority: bool = False,
 ) -> None:
-    """Merge receipts and reservations without settling under changed authority."""
+    """Merge receipts and reservations without settling under changed authority.
+
+    An exact ordinary no-send claim release opts into both in-lock authority
+    checks even when it adds no delivery receipt.
+    """
     from .pr_no_commit_recovery import review_repair_state_lock
 
     with review_repair_state_lock(state_path):
         # A caller's snapshot can predate another PR's confirmed POST. Receipt
         # identities are monotonic; a stale write cannot erase or re-pend them.
         previous_delivered = _load_delivered_review_feedback(state_path)
-        if delivered - previous_delivered:
+        if require_current_authority or delivered - previous_delivered:
             assert_active_controller_authority()
         delivered = delivered | previous_delivered
         observed = (_load_observed_review_feedback(state_path) | (observed_additions or set())) - delivered
@@ -11038,7 +11043,7 @@ def _record_review_feedback_state(
             ),
             encoding="utf-8",
         )
-        if delivered - previous_delivered:
+        if require_current_authority or delivered - previous_delivered:
             assert_active_controller_authority()
         os.replace(temporary, state_path)
 
@@ -12006,7 +12011,7 @@ def _deliver_cloud_review_thread_feedback(
         # authentication leaves it untouched for reconciliation by its owner.
         with _cloud_review_delivery_lock:
             assert_active_controller_authority()
-            _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
+            _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities, require_current_authority=True)
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: Codex retirement fence construction stopped before transport: {exc}"])
     except ClaudeFollowupHoldActive as exc:
         with _cloud_review_delivery_lock:

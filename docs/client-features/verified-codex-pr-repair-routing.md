@@ -34,7 +34,11 @@ Its authenticated coordinator releases only the fresh outer reservation acquired
 invocation. A later evaluation repeats all normal owner, adoption, head, quota
 and automation checks before delivering to the existing task. Concurrent claims
 are rechecked under the reservation's cross-process lock and never adopted by
-the losing invocation. Authority loss retains the reservation without writes.
+the losing invocation. The exact ordinary no-send claim release revalidates the
+pinned controller authority after acquiring the feedback-state lock and again
+immediately before atomic replacement, including remove-only writes. Authority
+loss while waiting or preparing the temporary file retains the original state
+byte for byte, including unrelated pending and confirmed evidence.
 Generic false results, provider uncertainty and historical claims remain guarded;
 missing native journal entries or unrelated confirmed receipts grant no replay.
 No existing claim is migrated or cleared on startup. Controlled production-path

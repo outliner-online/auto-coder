@@ -1,8 +1,11 @@
 """Ordinary review repair retains App authority through the native owner fence."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from threading import get_ident
 from unittest.mock import Mock, patch
 
@@ -15,9 +18,10 @@ from auto_coder.cloud_run import CloudRunRepository
 from auto_coder.codex_cloud_client import CodexCloudClient, PendingCodexFollowUp, _codex_followup_state_path, _load_pending_followups, _save_pending_followups
 from auto_coder.codex_wham_client import FollowUpDeliveryOutcome, FollowUpDeliveryResult
 from auto_coder.codex_work_fence import CodexWorkFence, production_codex_fence
-from auto_coder.controller_identity_history import ControllerIdentityHistoryError
+from auto_coder.controller_identity_history import ControllerIdentityHistoryError, controller_author_set_for_client
 from auto_coder.execution_trace import Outcome
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from auto_coder.pr_no_commit_recovery import review_repair_state_lock
 from auto_coder.util.gh_cache import GitHubClient, ReviewThread
 from tests.test_controller_issue_pr_auth import RenewableProvider
 from tests.test_legacy_review_source_evidence import ordinary  # noqa: F401
@@ -279,6 +283,72 @@ def test_app_review_fence_refusal_without_authority_retains_claim(app_review, mo
     assert len(retained) == 1
     assert outer.read_bytes() == retained[0]
     assert len(json.loads(outer.read_text())["pending_feedback"]) == 1
+    case.wham.send_follow_up.assert_not_called()
+
+
+@pytest.mark.parametrize("change_at", ["lock-acquisition", "temp-write"])
+def test_app_review_fence_refusal_rechecks_authority_inside_state_lock(app_review, monkeypatch, change_at):
+    case = app_review
+    outer = pr_processor._cloud_review_repair_state_path(REPO)
+    temporary = outer.with_suffix(f"{outer.suffix}.{os.getpid()}.tmp")
+    own = pr_processor._review_feedback_identity(f"{REPO}#{PR}:codex-cloud:{TASK}:", case.old, 0)
+    peer = f"{REPO}#999:codex-cloud:other-task:pending"
+    confirmed = f"{REPO}#998:codex-cloud:other-task:confirmed"
+    retained = []
+    changed_fingerprints = []
+    inside_state_lock = False
+    write_text = Path.write_text
+
+    def rotate_controller():
+        before = controller_author_set_for_client(case.github, REPO).fingerprint
+        identity = case.github.get_authenticated_controller_identity.return_value
+        case.github.get_authenticated_controller_identity.return_value = replace(identity, account_id=202)
+        after = controller_author_set_for_client(case.github, REPO).fingerprint
+        assert before != after
+        changed_fingerprints.append((before, after))
+
+    @contextmanager
+    def acquisition_boundary(path):
+        nonlocal inside_state_lock
+        assert path == outer
+        # Deterministically change authority after the release precheck, before
+        # the awaited cross-process lock can admit the recorder.
+        if change_at == "lock-acquisition":
+            rotate_controller()
+        with review_repair_state_lock(path):
+            inside_state_lock = True
+            try:
+                yield
+            finally:
+                inside_state_lock = False
+
+    def temp_write_boundary(path, *args, **kwargs):
+        result = write_text(path, *args, **kwargs)
+        if path == temporary:
+            assert inside_state_lock
+            assert outer.read_bytes() == retained[0]
+            rotate_controller()
+        return result
+
+    def refuse(*args, **kwargs):
+        # Keep both this invocation's fresh claim and unrelated original evidence.
+        pr_processor._record_review_feedback_state(outer, {confirmed}, {peer})
+        retained.append(outer.read_bytes())
+        monkeypatch.setattr("auto_coder.pr_no_commit_recovery.review_repair_state_lock", acquisition_boundary)
+        if change_at == "temp-write":
+            monkeypatch.setattr(Path, "write_text", temp_write_boundary)
+        raise ValueError("Controlled fence construction refusal")
+
+    monkeypatch.setattr("auto_coder.codex_work_fence.production_codex_fence", refuse)
+    result = case.submit()
+    assert not result.delivered and result.deferred, result
+    assert result.diagnostic_reason == "controller_authority_unavailable"
+    assert len(retained) == len(changed_fingerprints) == 1
+    assert outer.read_bytes() == retained[0]
+    document = json.loads(outer.read_text())
+    assert set(document["pending_feedback"]) == {own, peer}
+    assert document["delivered_feedback"] == [confirmed]
+    assert not _load_pending_followups(_codex_followup_state_path(REPO))
     case.wham.send_follow_up.assert_not_called()
 
 

@@ -15,6 +15,13 @@ concurrent CI, conflict and Strong refusals retain their existing status behavio
 checks that split using missing retained publication identity on the same client.
 The existing `tests/test_codex_subject_separation.py::test_actual_ordinary_unknown_then_native_ci_continuation_uses_verified_subject`
 `missing_new_head_identity` variants retain their CI expectations unchanged.
+`test_app_review_fence_refusal_rechecks_authority_inside_state_lock` changes the
+synthetic controller fingerprint before lock acquisition or during temporary
+file writing. The unchanged `pr.repair-delegation` producer reports a `DEFERRED`
+authority wait with zero provider transport and byte-identical retained state.
+The existing same-task recovery control still reports `ACCEPTED_HANDOFF` only
+after a fresh authorized delivery. This strengthens the persistence guard without
+changing events, processing origins, provider routes or dashboard rendering.
 
 Observation-sized adversarial-review progress is durable controller input but
 does not add a dashboard event or change the existing
