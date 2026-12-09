@@ -14,6 +14,17 @@ Missing or ambiguous ownership, unsupported providers, rejected requests, and
 transport failures produce an explicit failed processing outcome rather than a
 successful defer.
 
+Ordinary Codex review repair carries the already selected repository-scoped
+GitHub client through the bounded existing-PR adapter to the native work fence.
+Fence construction and the retained adopted-receipt check under the owner lock
+use that same authority as the PR guard, including on App-only workers without
+a legacy token. Other providers keep their existing call contracts. This does
+not renew pending claims or alter historical receipts, ownership restrictions,
+or duplicate suppression. `tests/test_codex_app_review_repair.py` drives the
+ordinary PR coordinator with local App/native-read fixtures and no-network
+transport, covering delivery once, repeated receipts, final authority refusals
+and overlapping indeterminate work.
+
 Saved adversarial reports can identify existing actionable roots by an exact
 native thread ID with a `STILL_VALID` disposition, including strong-audit roots.
 This preserves repair routing when the latest report rewords the original

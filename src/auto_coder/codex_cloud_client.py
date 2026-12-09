@@ -1452,11 +1452,12 @@ class CodexCloudClient(CloudTaskClientBase):
         strong_source: Optional[str] = None,
         strong_revision: Optional[str] = None,
         new_effect_authorizer: Optional[Callable[[], bool]] = None,
+        github: Optional["GitHubClient"] = None,
     ) -> bool:
         """Carry the existing-PR producer contract into the durable sender journal."""
         if final_authority_check is not None or new_effect_authorizer is not None:
-            return self.send_followup(task_id, message, logical_identities, repair_target=target, final_authority_check=final_authority_check, strong_source=strong_source, strong_revision=strong_revision, new_effect_authorizer=new_effect_authorizer)
-        return self.send_followup(task_id, message, logical_identities, repair_target=target)
+            return self.send_followup(task_id, message, logical_identities, repair_target=target, final_authority_check=final_authority_check, strong_source=strong_source, strong_revision=strong_revision, new_effect_authorizer=new_effect_authorizer, github=github)
+        return self.send_followup(task_id, message, logical_identities, repair_target=target, github=github)
 
     def consume_followup_duplicate_guard(self, task_id: str, logical_identities: tuple[str, ...]) -> bool:
         """Consume a local no-POST outcome separately from remote rejection."""
