@@ -76,6 +76,8 @@ def notification_flow(native_ci_repair, monkeypatch):
             result = pr_processor.process_pull_request(github, config, REPO, dict(github.get_pull_request_metadata_strict.return_value))
         assert result.error is None, result
         assert any("Confirmed continuation delivery" in action for action in result.actions_taken), result.actions_taken
+        if any("forbidden" in action or "Failed to post comment" in action for action in result.actions_taken):
+            assert not any(action.startswith("Posted comment on PR #") for action in result.actions_taken), result.actions_taken
         return result
 
     yield harness, authority, transport, run
@@ -141,6 +143,61 @@ def test_forbidden_notice_survives_ordinary_reconciliation_and_reconstruction(no
     assert len(transport.writes) == 2
     assert harness.wham.send_follow_up.call_count == 2
     assert reopened.get(refusal.identity) == refusal
+
+
+@pytest.mark.parametrize("change", ["reporting-authority", "stale-request"])
+def test_retained_refusal_does_not_describe_a_different_current_notice(notification_flow, monkeypatch, change):
+    harness, authority, transport, run = notification_flow
+    first = run()
+    assert any("refused by GitHub (forbidden)" in action for action in first.actions_taken)
+    assert len(transport.writes) == 1
+    harness.wham.send_follow_up.assert_called_once()
+    native = harness.journal.read_bytes()
+    operations = harness.operations()
+    store = get_pending_work_store(REPO)
+    refusals = [row for row in store.all_pending() if row.identity.stage == "codex-ci-status-notification"]
+    assert len(refusals) == 1
+    refusal = refusals[0]
+    assert refusal.reason is PendingReason.FORBIDDEN
+    reopened = PendingWorkStore(store.db_path, repository=REPO)
+    monkeypatch.setattr(pr_processor, "get_pending_work_store", lambda repo: reopened)
+
+    if change == "reporting-authority":
+        # Change the provider-issued actor namespace, not just its renewable token.
+        authority.authority = "fixture-other-controller-app-installation"
+        authority.token = "fixture-other-installation-token"
+    else:
+        # The old, genuinely refused request remains persisted while a distinct
+        # eligible native CI attempt obtains its own acceptance through the sender.
+        harness.api.failure_attempt = 2
+    transport.status = 201
+    current = run()
+    posted = f"Posted comment on PR #{PR} stating that a fix has been requested from Codex Cloud"
+    assert current.actions_taken.count(posted) == 1
+    assert not any("forbidden" in action or "Failed to post comment" in action for action in current.actions_taken)
+    assert len(transport.writes) == 2
+    assert transport.writes[-1].headers["Authorization"] == f"Bearer {authority.token}"
+    assert all(scope == {"issues": "write"} for scope in authority.scopes)
+    assert reopened.get(refusal.identity) == refusal
+    assert [row for row in reopened.all_pending() if row.identity.stage == "codex-ci-status-notification"] == [refusal]
+
+    snapshot = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=PR)
+    accepted = [event for event in snapshot.events if event.stage_id == "pr.ci-repair-request"]
+    assert len(accepted) == 2 and all(event.outcome == Outcome.ACCEPTED_HANDOFF.value for event in accepted)
+    notices = [event for event in snapshot.events if event.stage_id == "pr.ci-repair-notification"]
+    assert len(notices) == 1
+    assert notices[0].outcome == Outcome.BLOCKED.value
+    assert notices[0].facts["native_request_identity"] == accepted[0].facts["native_request_identity"]
+    assert notices[0].facts["retained"] is False
+    if change == "reporting-authority":
+        assert accepted[1].facts["native_request_identity"] == accepted[0].facts["native_request_identity"]
+        harness.wham.send_follow_up.assert_called_once()
+        assert harness.journal.read_bytes() == native
+        assert harness.operations() == operations
+    else:
+        assert accepted[1].facts["native_request_identity"] != accepted[0].facts["native_request_identity"]
+        assert harness.wham.send_follow_up.call_count == 2
+    harness.github.merge_pull_request.assert_not_called()
 
 
 @pytest.mark.parametrize("status,remaining,message", [(403, 0, "API rate limit exceeded"), (403, 100, "secondary rate limit"), (500, 100, "Server error")])
