@@ -340,6 +340,23 @@ def _verified_reuse(record: TargetRecord, history: list[dict[str, object]], iden
         return None
     report, supplied, matching = max(candidates, key=lambda item: (int(item[1].get("run_id", 0)), int(item[1].get("run_attempt", 0))))
     source = matching.get("source")
+    original_report = (
+        next(
+            (item for item in history if isinstance(item, dict) and isinstance(item.get("identity"), dict) and item["identity"].get("run_id") == source.get("run_id") and item["identity"].get("run_attempt") == source.get("run_attempt") and item.get("head_sha") == source.get("head_sha")),
+            None,
+        )
+        if isinstance(source, dict)
+        else None
+    )
+    original_target = (
+        next(
+            (item for item in original_report.get("targets", []) if isinstance(item, dict) and item.get("id") == record.id),
+            None,
+        )
+        if isinstance(original_report, dict)
+        else None
+    )
+    original_source = original_target.get("source") if isinstance(original_target, dict) else None
     if (
         matching.get("outcome") not in ("PASS", "REUSED")
         or matching.get("input_fingerprint") != record.input_fingerprint
@@ -351,6 +368,20 @@ def _verified_reuse(record: TargetRecord, history: list[dict[str, object]], iden
         or matching.get("expected_cases") != matching.get("executed_cases")
         or matching.get("failures")
         or matching.get("errors")
+        or not isinstance(original_target, dict)
+        or original_report.get("_github_run_conclusion") != "success"
+        or original_target.get("outcome") != "PASS"
+        or original_target.get("input_fingerprint") != record.input_fingerprint
+        or original_target.get("expected_cases") != original_target.get("executed_cases")
+        or original_target.get("failures")
+        or original_target.get("errors")
+        or not isinstance(original_source, dict)
+        or original_source.get("repository") != repository
+        or original_source.get("pr_number") != pr_number
+        or original_source.get("run_id") != original_report["identity"].get("run_id")
+        or original_source.get("run_attempt") != original_report["identity"].get("run_attempt")
+        or original_source.get("head_sha") != original_report.get("head_sha")
+        or original_source.get("workflow_path") != ".github/workflows/prompt-regression.yml"
     ):
         return None
     return dict(source)
@@ -394,8 +425,11 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
                 report = json.loads(archive.read("report.json"))
             supplied = report.get("identity", {})
             if report.get("head_sha") != run.get("head_sha") or supplied.get("repository") != repository or supplied.get("pr_number") != pr_number or supplied.get("run_id") != run.get("id") or supplied.get("run_attempt") != run.get("run_attempt"):
-                continue
+                # A newer associated artifact with inconsistent embedded
+                # identity is unverifiable and blocks every older success.
+                return []
             supplied["head_sha"] = run.get("head_sha")
+            report["_github_run_conclusion"] = run.get("conclusion")
             histories.append(report)
         return histories
     except (OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, zipfile.BadZipFile):

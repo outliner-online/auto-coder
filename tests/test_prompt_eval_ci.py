@@ -1,9 +1,11 @@
 import glob
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
@@ -700,6 +702,7 @@ def test_identical_success_is_reused_but_latest_failure_blocks_fallback(tmp_path
 
     assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[]) == 0
     first = json.loads(first_path.read_text())
+    first["_github_run_conclusion"] = "success"
     second_path = repo / "second/report.json"
     second_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
     assert prompt_eval_runner.run(repo, base, head, str(evaluator), second_path, identity=second_identity, history=[first]) == 0
@@ -716,6 +719,106 @@ def test_identical_success_is_reused_but_latest_failure_blocks_fallback(tmp_path
     third_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 103, "run_attempt": 1}
     assert prompt_eval_runner.run(repo, base, head, str(evaluator), third_path, identity=third_identity, history=[first, failed]) == 0
     assert json.loads(third_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
+
+
+def _install_github_history(
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+    reports: list[tuple[dict[str, object], str]],
+) -> None:
+    runs = []
+    archives: dict[int, bytes] = {}
+    for report, conclusion in reports:
+        identity = report["identity"]
+        run_id = report.get("_test_official_run_id", identity["run_id"])
+        runs.append(
+            {
+                "id": run_id,
+                "run_attempt": identity["run_attempt"],
+                "head_sha": report["head_sha"],
+                "status": "completed",
+                "conclusion": conclusion,
+                "path": ".github/workflows/prompt-regression.yml",
+                "repository": {"full_name": "owner/repo"},
+                "pull_requests": [{"number": 42}],
+            }
+        )
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("report.json", json.dumps(report))
+        archives[run_id] = payload.getvalue()
+
+    def github_json(url: str, token: str) -> object:
+        assert token == "token"
+        if url.endswith("/pulls/42"):
+            return {"head": {"repo": {"full_name": "owner/repo"}}}
+        if "/actions/workflows/" in url:
+            return {"workflow_runs": runs}
+        run_id = int(url.split("/actions/runs/")[1].split("/")[0])
+        return {
+            "artifacts": [
+                {
+                    "name": f"prompt-regression-report-{next(run['run_attempt'] for run in runs if run['id'] == run_id)}",
+                    "expired": False,
+                    "archive_download_url": f"https://artifacts/{run_id}",
+                }
+            ]
+        }
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr(module, "_github_json", github_json)
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        lambda request, timeout=30: Response(archives[int(request.full_url.rsplit("/", 1)[1])]),
+    )
+
+
+@pytest.mark.parametrize("counterexample", ["newer-identity-mismatch", "failed-run", "missing-original"])
+def test_github_history_counterexamples_force_fresh_evaluation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    counterexample: str,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[]) == 0
+    original = json.loads(first_path.read_text())
+    histories: list[tuple[dict[str, object], str]]
+    if counterexample == "newer-identity-mismatch":
+        newer = json.loads(json.dumps(original))
+        newer["identity"].update(run_id=999)
+        newer["_test_official_run_id"] = 101
+        histories = [(newer, "success"), (original, "success")]
+        _install_github_history(monkeypatch, prompt_eval_runner, histories)
+    elif counterexample == "failed-run":
+        histories = [(original, "failure")]
+        _install_github_history(monkeypatch, prompt_eval_runner, histories)
+    else:
+        reused = json.loads(json.dumps(original))
+        reused["identity"].update(run_id=101)
+        reused["targets"][0]["outcome"] = "REUSED"
+        histories = [(reused, "success")]
+        _install_github_history(monkeypatch, prompt_eval_runner, histories)
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 200, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == "PASS"
     assert log.read_text().count(" eval ") == 2
 
 
