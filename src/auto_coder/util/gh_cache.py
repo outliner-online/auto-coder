@@ -2171,10 +2171,12 @@ class GitHubClient:
             "head": {
                 "ref": get(head, "ref"),
                 "sha": get(head, "sha"),
+                "repo": {"full_name": get(get(head, "repo"), "full_name")},
             },
             "base": {
                 "ref": get(base, "ref"),
                 "sha": get(base, "sha"),
+                "repo": {"full_name": get(get(base, "repo"), "full_name")},
             },
             "head_branch": get(head, "ref"),
             "head_sha": get(head, "sha"),

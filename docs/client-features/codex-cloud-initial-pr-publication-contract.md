@@ -18,6 +18,16 @@ in fresh PR metadata or the exact retained publication head. It never follows
 the mutable Issue current-task pointer, and exposes verified, unresolved,
 unavailable, and conflict outcomes plus a repository consistency revision.
 
+PR detail normalization retains the native `head.repo.full_name` and
+`base.repo.full_name` alongside each ref and SHA. Durable invalidation ingress
+can therefore reuse its strict current snapshot for managed publication
+attribution without another PR fetch. Missing or deleted repository coordinates
+remain unavailable; conflicting coordinates cannot confirm the publication role,
+even with a supported task URL in the body. No repository identity is inferred
+from branch names or body text. Dict and SDK attribute-style inputs use the same
+normalizer. Focused regressions live in
+`tests/test_managed_codex_app_pr_attribution.py` and `tests/test_github_client.py`.
+
 Observation regressions distinguish a qualifying PR with an unreadable lifecycle
 (UNKNOWN) from a task URL without the source-Issue closing relationship
 (no matching publication). A task URL alone never establishes task ownership,

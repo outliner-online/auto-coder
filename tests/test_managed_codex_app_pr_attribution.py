@@ -8,11 +8,12 @@ import pytest
 
 from auto_coder.cloud_run import CloudRun, CloudRunRepository
 from auto_coder.codex_observation import CodexObservationService, ObservationBinding, PullRequestPresence
-from auto_coder.codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
+from auto_coder.codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository, resolve_codex_pr_origin
 from auto_coder.codex_pr_recovery import CodexPRRecoveryMonitor, CodexPRRecoveryStore, RecoveryOutcome
 from auto_coder.codex_wham_client import WhamTask, WhamTurn
 from auto_coder.managed_implementation_contract import ManagedImplementationContracts
-from auto_coder.pr_processor import _pr_automation_decision
+from auto_coder.pr_processor import _pr_automation_decision, evaluate_retired_jules_ingress
+from auto_coder.speculative_jules_lifecycle import ArtifactClassification, configure_speculative_jules_lifecycle
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.issue_execution_support import admitted_cloud_run
@@ -95,6 +96,66 @@ def managed_app(tmp_path, monkeypatch):
     runs = CloudRunRepository(REPO)
     assert runs.save(run)
     return client, native, run, runs, metadata, reads
+
+
+@pytest.fixture
+def isolated_retired_lifecycle():
+    configure_speculative_jules_lifecycle(None)
+    yield
+    configure_speculative_jules_lifecycle(None)
+
+
+@pytest.mark.parametrize("proof", ["task-url", "retained-head"])
+def test_strict_normalized_pr_ingress_preserves_managed_attribution(managed_app, isolated_retired_lifecycle, proof):
+    """The durable worker's strict snapshot must survive its actual formatter."""
+    client, _, run, _, metadata, reads = managed_app
+    if proof == "task-url":
+        metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK}"
+    pr = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, 6107))
+
+    decision = evaluate_retired_jules_ingress(client, REPO, pr, refresh_metadata=False)
+
+    assert (decision.classification, decision.allow_ordinary_processing) == (ArtifactClassification.LEGACY, True)
+    assert pr["_verified_codex_pr_origin"] == TASK
+    assert pr["_verified_non_jules_pr_origin"] == f"codex-cloud:{TASK}"
+    attributed = CodexPrAttributionRepository(REPO).get(6107)
+    assert attributed.disposition is AttributionDisposition.VERIFIED
+    assert (attributed.origin.issue_number, attributed.origin.launch_identity, attributed.origin.task_id) == (6106, run.launch_identity, TASK)
+    assert attributed.origin.evidence == ("authoritative-pr-task-url+closing-reference" if proof == "task-url" else "retained-publication-intent+closing-reference")
+    assert WorkflowPrBindingRepository(REPO).get_by_pr(6107).disposition is WorkflowBindingDisposition.CONFIRMED
+    assert pr["head"] == {"ref": run.publication_head_ref, "sha": "d" * 40, "repo": {"full_name": REPO}}
+    assert pr["base"] == {"ref": "main", "sha": None, "repo": {"full_name": REPO}}
+    assert reads == [f"https://api.github.com/repos/{REPO}/pulls/6107"]
+
+
+@pytest.mark.parametrize("side", ["head", "base"])
+@pytest.mark.parametrize("coordinate", ["missing-repo", "deleted-repo", "missing-name", "empty-name", "mismatched-repo"])
+def test_strict_normalized_pr_ingress_rejects_missing_or_conflicting_repository(managed_app, isolated_retired_lifecycle, side, coordinate):
+    client, _, _, runs, metadata, reads = managed_app
+    # A supported task URL cannot replace the native publication coordinates.
+    metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK}"
+    if coordinate == "missing-repo":
+        del metadata[side]["repo"]
+    elif coordinate == "deleted-repo":
+        metadata[side]["repo"] = None
+    elif coordinate == "missing-name":
+        del metadata[side]["repo"]["full_name"]
+    else:
+        metadata[side]["repo"]["full_name"] = "other/repo" if coordinate == "mismatched-repo" else ""
+    pr = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, 6107))
+
+    decision = evaluate_retired_jules_ingress(client, REPO, pr, refresh_metadata=False)
+
+    assert (decision.classification, decision.allow_ordinary_processing) == (ArtifactClassification.UNKNOWN, False)
+    assert "_verified_codex_pr_origin" not in pr
+    assert "_verified_non_jules_pr_origin" not in pr
+    bindings = CodexPrAttributionRepository(REPO)
+    result = resolve_codex_pr_origin(REPO, pr, runs, bindings, github_client=client)
+    expected = AttributionDisposition.CONFLICT if coordinate == "mismatched-repo" else AttributionDisposition.UNAVAILABLE
+    assert result.disposition is expected
+    assert bindings.get(6107).disposition is AttributionDisposition.UNRESOLVED
+    assert WorkflowPrBindingRepository(REPO).get_by_pr(6107).disposition is WorkflowBindingDisposition.NOT_FOUND
+    assert reads == [f"https://api.github.com/repos/{REPO}/pulls/6107"]
 
 
 @pytest.mark.asyncio

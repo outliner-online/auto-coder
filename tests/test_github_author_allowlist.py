@@ -170,8 +170,8 @@ class TestGitHubClientAuthorIdExtraction:
         assert details["author"] == "bob"
         assert details["author_id"] == 67890
         assert details["user"] == {"login": "bob", "id": 67890}
-        assert details["head"] == {"ref": "feature", "sha": "abc"}
-        assert details["base"] == {"ref": "main", "sha": None}
+        assert details["head"] == {"ref": "feature", "sha": "abc", "repo": {"full_name": None}}
+        assert details["base"] == {"ref": "main", "sha": None, "repo": {"full_name": None}}
 
 
 class TestAutomationEngineAllowlistFiltering:
