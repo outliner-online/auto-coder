@@ -269,6 +269,52 @@ cap forced an effective capacity of 565.985 seconds. These disclosed inventory,
 profile, assignment, setup, and environment differences prevent attributing the
 regression solely to the target, and no universal ten-minute result is claimed.
 
+### Hosted comparison for the twenty-eight-shard correction
+
+The first hosted execution of the twenty-eight-shard policy was
+[run `48358129922` attempt 1](https://github.com/outliner-online/auto-coder/actions/runs/48358129922).
+The table compares it with the preceding eighteen-shard candidate,
+[run `48342478537` attempt 1](https://github.com/outliner-online/auto-coder/actions/runs/48342478537).
+Values again come from each immutable plan, native Actions job records, and
+`source-ci-metrics-v1` artifact. Required-family elapsed time runs from Actions
+run creation through completion of the existing required aggregate, including
+its truthful failure propagation.
+
+| Observation | Before: 18 shards (`48342478537`) | After: 28 shards (`48358129922`) |
+| --- | ---: | ---: |
+| Tested merge source / run head | `b4c53131` / `da5d4e3` | `9500fa32` / `2d29575` |
+| Selected nodes / planned shards | 16,762 / 18 | 16,764 / 28 |
+| Plan target / effective capacity | 300 s / 565.985 s | 300 s / 364.525 s |
+| Duration profile used for planning | incompatible restored profile; checked-in fallback | incompatible restored profile; checked-in fallback |
+| Queue range across shards | 3–4 s | 2–4 s |
+| Setup range before the test-command step | 44–247 s | 40–67 s |
+| Test-command step range | 165–1,097 s | 102–685 s |
+| Slowest complete shard job | 1,162 s | 759 s |
+| Total shard runner work | 8,472 s | 9,761 s |
+| Planning job / aggregate job | 96 s / 104 s | 95 s / 38 s |
+| Required-family elapsed time | 1,375 s | 959 s |
+| Native/aggregate result | success / success | one native failure / propagated failure |
+
+Both attempts used GitHub-hosted `ubuntu-24.04` runners, Python 3.12, the same
+locked dependencies and pytest selector, the management fixture, real Chromium,
+and no workflow `max-parallel` throttle. All assignments were eligible
+concurrently subject to hosted-runner availability. Both were first attempts;
+the workflow added no automatic retry, and any test-internal retry or harness
+work remains inseparable within the test-command measurement. The after run
+tested a later merge revision with two additional selected nodes. Its narrower
+setup range also lacks the earlier run's isolated 181-second plan-artifact
+download, so setup differences are disclosed rather than attributed to the cap.
+
+The correction reduced the observed maximum test-command time by 412 seconds,
+the slowest shard job by 403 seconds, and required-family completion latency by
+416 seconds. It increased total runner work by 1,289 seconds because ten more
+jobs duplicated setup. The after attempt is not successful qualification:
+`tests/test_management_mcp.py::test_live_sdk_http_client_calls_real_resource`
+reported a native failure when its server did not start, and
+`Complete source tests with Chromium` correctly remained non-successful. That
+failure does not erase the measured bottleneck reduction or authorize a retry,
+and no universal ten-minute result is claimed.
+
 ### Hosted comparison for the eighteen-shard ceiling
 
 The first fully successful hosted attempt after the cap change was run
