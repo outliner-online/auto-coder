@@ -14,8 +14,13 @@ identities. An applicable new round requires independent reassessment even
 when it has no findings. If current accepted authority is incomplete or
 mismatched, the saved result stays pending and authorizes no effects. After
 authoritative settlement, the same applicable assessment can complete final
-PASS/APPROVE publication once through the existing review and publication checks. Merge still requires its independent checks, including
-Strong completion when applicable.
+PASS/APPROVE publication once through the existing review and publication
+checks. The publication fence compares the reused assessment's producing
+Strong round and audited head again, including on the bounded retry after a
+pre-send refusal. A confirmed change withholds publication and records the
+original threads for independent reassessment. Uncertain accepted state
+keeps publication pending. Merge still requires its independent checks,
+including Strong completion when applicable.
 
 The service is orchestration rather than a new authority. Existing review-attempt, accepted-finding, review-cycle, publication, and corrective-delivery owners remain authoritative, while `pr_processor` retains the caller-owned review runtime and every final merge gate. Its ports are bound at call time so controlled production-boundary substitutions remain available to regression tests.
 

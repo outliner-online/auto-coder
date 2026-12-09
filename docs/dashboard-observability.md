@@ -3714,7 +3714,11 @@ tests/test_ordinary_pass_settlement_resumption.py` for unconfirmed and failed
 settlement, store reconstruction, incomplete readback, changed authority,
 once-only publication, and the deferred-to-completed production trace
 assertions. The accepted-authority cases exercise newly accepted findings, an
-empty accepted round, a missing published root, and a mismatched policy.
+empty accepted round, a missing published root, and a mismatched policy. The
+late-round regression accepts an empty Strong round immediately before the
+first or retried publication check. Both paths emit the existing reconciliation
+wait and leave publication pending until independent reassessment. The
+dashboard stage identifiers and facts stay the same.
 
 ### Recorded open-target enumeration
 

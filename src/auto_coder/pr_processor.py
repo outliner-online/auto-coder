@@ -91,10 +91,12 @@ from .effective_decision_application import (
     DecisionApplication,
     DecisionRetentionError,
     EffectiveDecisionStore,
+    OrdinaryAcceptedBindingChanged,
     OrdinaryCorrectionEvidence,
     RetainedDecision,
     ReviewDisposition,
     build_retained_record,
+    check_ordinary_accepted_binding,
     classify_repair_handoff,
     closure_attempt_key,
     closure_projection_readable,
@@ -1482,27 +1484,12 @@ def _resume_closure_before_admission(
             if state.lookup_error:
                 raise DecisionRetentionError(state.lookup_error)
             projection = project_accepted_findings(bridge, target, _authentic_root_threads(repo_name, state))
-            snapshot = bridge.cycle.snapshot(pr_number)
-            strong = snapshot.accepted_strong_round
-            if snapshot.closed or projection.source_revision != snapshot.transition_version or not closure_projection_readable(projection):
-                raise DecisionRetentionError("the current accepted finding set could not be confirmed")
-            if strong is not None and (strong.open_epoch, strong.base_sha, strong.contract_identity, strong.policy_identity) != (
-                snapshot.open_epoch,
-                target.base_sha,
-                target.contract_identity,
-                target.policy_identity,
-            ):
-                raise DecisionRetentionError("the accepted Strong round does not match the current target authority")
-            if (ordinary.open_epoch, ordinary.finding_set_revision, ordinary.strong_round_id, ordinary.audited_head_sha, ordinary.accepted_sources) != (
-                snapshot.open_epoch,
-                snapshot.finding_set_revision,
-                strong.round_id if strong is not None else "",
-                strong.head_sha if strong is not None else "",
-                tuple(sorted(record.source_identity for record in projection.records)),
-            ):
+            try:
+                check_ordinary_accepted_binding(ordinary, projection, bridge.cycle.snapshot(pr_number))
+            except OrdinaryAcceptedBindingChanged as exc:
                 selected = tuple(item.thread_id for item in ordinary.restore().thread_dispositions if item.status == "ADDRESSED")
                 _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)
-                return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=selected, reason="the retained semantic assessment's accepted Strong authority changed"), False
+                return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=selected, reason=str(exc)), False
         except _OrdinaryDiscussionChanged:
             selected = tuple(item.thread_id for item in ordinary.restore().thread_dispositions if item.status == "ADDRESSED")
             _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)
@@ -6226,6 +6213,7 @@ def _rederive_after_refusal(
     attempts: AdversarialValidationAttemptRepository,
     attempt_sequence: int,
     config: AutomationConfig,
+    retained_ordinary: Optional[OrdinaryCorrectionEvidence] = None,
 ) -> Optional[Tuple[DecisionApplication, Sequence[Any]]]:
     """One fresh read and derivation after a pre-send refusal (nothing was transmitted).
 
@@ -6240,14 +6228,48 @@ def _rederive_after_refusal(
     refreshed_threads = tuple(claimed_review_threads)
     try:
         state = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config)
+        if state.lookup_error and retained_ordinary is not None:
+            raise DecisionRetentionError(state.lookup_error)
         if not state.lookup_error:
             seen = {thread.thread_id for thread in refreshed_threads}
             refreshed_threads += tuple(thread for thread in _authentic_root_threads(repo_name, state) if thread.thread_id not in seen)
     except Exception as exc:
+        if retained_ordinary is not None:
+            raise DecisionRetentionError("current review threads could not be confirmed after the approval refusal") from exc
         logger.warning(f"Review threads for PR #{pr_number} could not be re-read after an approval refusal: {exc}")
     bridge, target = _accepted_state_inputs(repo_name, pr_data, head_sha)
-    refreshed = project_accepted_findings(bridge, target, refreshed_threads, accepted_finding_dispositions(raw_result, refreshed_threads, previous.projection, head_sha))
+    if retained_ordinary is not None:
+        target = replace(target, contract_identity=retained_ordinary.contract_identity, policy_identity=retained_ordinary.policy_identity)
+    with bridge.cycle.serialized_transition() if retained_ordinary is not None else contextlib.nullcontext():
+        if retained_ordinary is not None:
+            current = project_accepted_findings(bridge, target, refreshed_threads)
+            try:
+                check_ordinary_accepted_binding(retained_ordinary, current, bridge.cycle.snapshot(pr_number), for_publication=True)
+            except DecisionRetentionError:
+                raise
+            except Exception as exc:
+                raise DecisionRetentionError("the current accepted finding set could not be confirmed") from exc
+        refreshed = project_accepted_findings(bridge, target, refreshed_threads, accepted_finding_dispositions(raw_result, refreshed_threads, previous.projection, head_sha))
     return derive_application(raw_result, refreshed), refreshed_threads
+
+
+def _defer_retained_binding_refusal(
+    error: DecisionRetentionError,
+    github_client: Any,
+    repo_name: str,
+    pr_number: int,
+    head_sha: str,
+    actions: List[str],
+    processing_status: Optional[ProcessedPRResult],
+) -> None:
+    """A refused replay keeps pending work and revokes reuse only on a confirmed change."""
+    reason = str(error)
+    if isinstance(error, OrdinaryAcceptedBindingChanged):
+        try:
+            _invalidate_retained_discussion_authority(repo_name, pr_number, (), github_client=github_client)
+        except Exception as exc:
+            reason = f"{reason}; reassessment could not be retained: {exc}"
+    _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
 
 
 def _replay_saved_nonpass_review(
@@ -6288,11 +6310,14 @@ def _approval_authority_for(
     claimed_review_threads: Sequence[Any],
     attempts: AdversarialValidationAttemptRepository,
     attempt_sequence: int,
+    retained_ordinary: Optional[OrdinaryCorrectionEvidence] = None,
 ) -> Optional[ApprovalAuthority]:
     """The last pre-send approval check for this decision (none when no decision was derived)."""
     if application is None:
         return None
     bridge, target = _accepted_state_inputs(repo_name, pr_data, head_sha)
+    if retained_ordinary is not None:
+        target = replace(target, contract_identity=retained_ordinary.contract_identity, policy_identity=retained_ordinary.policy_identity)
     return ApprovalAuthority(
         bridge=bridge,
         target=target,
@@ -6302,6 +6327,7 @@ def _approval_authority_for(
         attempts=attempts,
         attempt_sequence=attempt_sequence,
         head_sha=head_sha,
+        retained_ordinary=retained_ordinary,
     )
 
 
@@ -6586,13 +6612,17 @@ def _publish_effective_review(repo_name: str, pr_number: int, head_sha: str, res
         and before.publication_publisher_app_id == 0
     )
     client = github_client or _controller_feedback_client.get() or GitHubClient.get_instance()
+    replay_authority = authority if isinstance(authority, ApprovalAuthority) and authority.retained_ordinary is not None else None
 
     def new_effect_authorizer() -> str:
-        return _pr_automation_new_effect_refusal(client, repo_name, pr_number)
+        refusal = _pr_automation_new_effect_refusal(client, repo_name, pr_number)
+        if not refusal and replay_authority is not None and not result.allows_auto_merge:
+            return replay_authority.retained_binding_refusal()
+        return refusal
 
     with contextlib.ExitStack() as ordering:
-        if authority is not None and result.allows_auto_merge:
-            # Keep accepted-state transitions ordered with the final APPROVE check.
+        if authority is not None and (result.allows_auto_merge or replay_authority is not None):
+            # Order accepted-state transitions with the final approval or replay check.
             ordering.enter_context(authority.transition_fence())
         if authority is None:
             if publisher is None:
@@ -8309,13 +8339,22 @@ def _coordinate_pr_review(
                         actions.append(f"Withholding final PASS publication for PR #{pr_number}: {reason}")
                         return actions
 
-                    publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
+                    retained_ordinary = retained_reuse if isinstance(retained_reuse, OrdinaryCorrectionEvidence) else None
+                    approval = _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence, retained_ordinary)
+                    publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, approval, github_client=github_client)
+                    if approval is not None and approval.retained_binding_error is not None:
+                        _defer_retained_binding_refusal(approval.retained_binding_error, github_client, repo_name, pr_number, head_sha, actions, processing_status)
+                        return actions
                     if publication.policy_refusal is True:
                         # Nothing was transmitted (not a transport failure and not an
                         # ambiguously sent request): re-read and re-derive once while
                         # this participant still owns the applicable attempt.
                         actions.append(f"Approval for PR #{pr_number} was refused before transmission: {publication.reason}")
-                        rederived = _rederive_after_refusal(github_client, repo_name, pr_data, head_sha, raw_val_result, claimed_review_threads, effective_application, attempt_repository, attempt.sequence, config) if effective_application is not None else None
+                        try:
+                            rederived = _rederive_after_refusal(github_client, repo_name, pr_data, head_sha, raw_val_result, claimed_review_threads, effective_application, attempt_repository, attempt.sequence, config, retained_ordinary) if effective_application is not None else None
+                        except DecisionRetentionError as exc:
+                            _defer_retained_binding_refusal(exc, github_client, repo_name, pr_number, head_sha, actions, processing_status)
+                            return actions
                         if rederived is None:
                             actions.append(f"Ignored adversarial-validation attempt {attempt.attempt_id}: it no longer holds current application authority; outstanding work stays with the current attempt")
                             _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.SUPERSEDED, {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "phase": "approval-refusal", "reason": publication.reason})
@@ -8333,7 +8372,11 @@ def _coordinate_pr_review(
                             return actions
                         effective_application = replacement
                         val_result = replacement.result
-                        publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
+                        approval = _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence, retained_ordinary)
+                        publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, approval, github_client=github_client)
+                        if approval is not None and approval.retained_binding_error is not None:
+                            _defer_retained_binding_refusal(approval.retained_binding_error, github_client, repo_name, pr_number, head_sha, actions, processing_status)
+                            return actions
                         if publication.policy_refusal is True:
                             actions.append(f"Approval for PR #{pr_number} was refused again before transmission: {publication.reason}; the outstanding work is retained for the next processing run")
                             _record_pr_stage(

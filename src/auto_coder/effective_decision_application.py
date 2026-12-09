@@ -50,7 +50,7 @@ from .effective_review_decision import (
 )
 from .logger_config import get_logger
 from .ordinary_closure_evidence import deserialize_ordinary_result, serialize_ordinary_result
-from .pr_review_cycle import OPEN
+from .pr_review_cycle import OPEN, PrReviewCycleSnapshot
 from .pr_review_execution import ReviewExecutionInput
 from .runtime_locks import ensure_lock_directory, lock_path
 
@@ -701,6 +701,34 @@ class AcceptanceFence:
     current_head: Optional[Callable[[], str]] = None
 
 
+class OrdinaryAcceptedBindingChanged(DecisionRetentionError):
+    """The retained ordinary assessment has a different applicable accepted binding."""
+
+
+def check_ordinary_accepted_binding(ordinary: OrdinaryCorrectionEvidence, projection: AcceptedFindingProjection, snapshot: PrReviewCycleSnapshot, *, for_publication: bool = False) -> None:
+    """Verify the producing accepted authority against one coherent current cycle revision."""
+    strong = snapshot.accepted_strong_round
+    if snapshot.closed or projection.source_revision != snapshot.transition_version or not closure_projection_readable(projection):
+        raise DecisionRetentionError("the current accepted finding set could not be confirmed")
+    if strong is not None and (strong.open_epoch, strong.base_sha, strong.contract_identity, strong.policy_identity) != (
+        snapshot.open_epoch,
+        ordinary.base_sha,
+        ordinary.contract_identity,
+        ordinary.policy_identity,
+    ):
+        raise DecisionRetentionError("the accepted Strong round does not match the current target authority")
+    if (ordinary.open_epoch, ordinary.finding_set_revision, ordinary.strong_round_id, ordinary.audited_head_sha, ordinary.accepted_sources) != (
+        snapshot.open_epoch,
+        snapshot.finding_set_revision,
+        strong.round_id if strong is not None else "",
+        strong.head_sha if strong is not None else "",
+        tuple(sorted(record.source_identity for record in projection.records)),
+    ):
+        raise OrdinaryAcceptedBindingChanged("the retained semantic assessment's accepted Strong authority changed")
+    if for_publication and not projection.complete:
+        raise DecisionRetentionError("the current accepted finding set is incomplete")
+
+
 class ApprovalAuthority:
     """Last pre-send check for a native APPROVE (a backstop, not the normalizer).
 
@@ -721,7 +749,10 @@ class ApprovalAuthority:
         attempts: AdversarialValidationAttemptRepository,
         attempt_sequence: int,
         head_sha: str,
+        retained_ordinary: Optional[OrdinaryCorrectionEvidence] = None,
     ) -> None:
+        self.retained_ordinary = retained_ordinary
+        self.retained_binding_error: Optional[DecisionRetentionError] = None
         self._bridge = bridge
         self._target = target
         self._observe_roots = observe_roots
@@ -735,13 +766,33 @@ class ApprovalAuthority:
         """The accepted-state owner's transition lock; holding it orders acceptance against transmission."""
         return self._bridge.cycle.serialized_transition()
 
+    def _current_projection(self) -> AcceptedFindingProjection:
+        return self._bridge.project(self._target, self._observe_roots())  # type: ignore[arg-type]
+
+    def retained_binding_refusal(self, projection: Optional[AcceptedFindingProjection] = None) -> str:
+        if self.retained_ordinary is None:
+            return ""
+        try:
+            current = projection if projection is not None else self._current_projection()
+            check_ordinary_accepted_binding(self.retained_ordinary, current, self._bridge.cycle.snapshot(self._target.pr_number), for_publication=True)
+        except DecisionRetentionError as exc:
+            self.retained_binding_error = exc
+        except Exception:
+            self.retained_binding_error = DecisionRetentionError("the current accepted finding set could not be confirmed")
+        return str(self.retained_binding_error) if self.retained_binding_error is not None else ""
+
     def __call__(self) -> str:
         if self._attempt_sequence and self._attempts.latest_sequence(self._target.pr_number, self._head_sha) > self._attempt_sequence:
             return "A newer applicable validation attempt is registered; this decision no longer has approval authority"
         try:
-            projection = self._bridge.project(self._target, self._observe_roots())  # type: ignore[arg-type]
+            projection = self._current_projection()
         except Exception as exc:
-            return f"Accepted-finding state is unavailable: {type(exc).__name__}"
+            reason = f"Accepted-finding state is unavailable: {type(exc).__name__}"
+            if self.retained_ordinary is not None:
+                self.retained_binding_error = DecisionRetentionError(reason)
+            return reason
+        if refusal := self.retained_binding_refusal(projection):
+            return refusal
         if not projection.complete:
             codes = ", ".join(diagnostic.code for diagnostic in projection.diagnostics)
             return "Accepted-finding state is incomplete: " + (codes or "native root association is unavailable")

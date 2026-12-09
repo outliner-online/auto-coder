@@ -231,3 +231,95 @@ def test_pending_pass_rechecks_newly_accepted_strong_authority(flow_env: Env, mo
     assert all(review["event"] != "APPROVE" for review in flow.reviews)
     assert attempts.latest_published_sequence(flow.pr, flow.head) != source.attempt_sequence
     assert flow.merge.call_count == 0
+
+
+@pytest.mark.parametrize("boundary", ["first-check", "rederivation", "second-check", "unavailable"])
+def test_late_strong_authority_withholds_settlement_publication(flow_env: Env, monkeypatch: pytest.MonkeyPatch, boundary: str) -> None:
+    from contextlib import contextmanager
+
+    from auto_coder import pr_processor
+    from auto_coder.effective_decision_application import ApprovalAuthority
+
+    flow = _ordinary_flow(flow_env, monkeypatch, strong_policy=True)
+    inputs = TwoTierGateInputs(TwoTierPrGate(REPO, flow.env.cycle), CONTRACT, POLICY, flow.head, flow.env.base)
+    monkeypatch.setattr(pr_processor, "_two_tier_gate_inputs", lambda *_a, **_k: inputs)
+    inputs.gate.ordinary_pass(flow.pr, flow.head, flow.env.base, CONTRACT)
+    flow.run()
+    source = flow.retained().ordinary_correction
+    assert source is not None and flow.retained().publication == "PENDING"
+    assert (source.strong_round_id, source.accepted_sources) == ("", ())
+    assert flow.model_calls == 1 and flow.reviews == []
+
+    fence = ApprovalAuthority.transition_fence
+    checks = 0
+    accepted_round_id = ""
+    cycle_path = flow.env.cycle.storage_path
+    original_cycle = cycle_path.read_bytes()
+
+    def accept_empty_round():
+        nonlocal accepted_round_id
+        accept_strong(flow.env, flow.pr, [])
+        snapshot = flow.env.cycle.snapshot(flow.pr)
+        strong = snapshot.accepted_strong_round
+        assert strong is not None and not strong.finding_ids
+        assert (strong.head_sha, strong.base_sha, strong.contract_identity, strong.policy_identity) == (source.head_sha, source.base_sha, source.contract_identity, source.policy_identity)
+        assert (snapshot.open_epoch, snapshot.finding_set_revision) == (source.open_epoch, source.finding_set_revision)
+        flow.env.cycle.acknowledge_publication(flow.pr, strong.round_id)
+        accepted_round_id = strong.round_id
+
+    @contextmanager
+    def interleave(authority):
+        nonlocal checks
+        checks += 1
+        if (checks, boundary) in {(1, "first-check"), (2, "second-check")}:
+            accept_empty_round()
+        elif boundary == "unavailable" and checks == 1:
+            cycle_path.write_text("{ unreadable", encoding="utf-8")
+        with fence(authority):
+            yield
+
+    flow.thread_resolved = True
+    flow.env = flow.env.reconstructed()
+    attempts = AdversarialValidationAttemptRepository(REPO)
+    with monkeypatch.context() as race:
+        race.setattr(ApprovalAuthority, "transition_fence", interleave)
+        if boundary in {"rederivation", "second-check"}:
+            authorizer = pr_processor._pr_automation_new_effect_refusal
+            race.setattr(pr_processor, "_pr_automation_new_effect_refusal", lambda *args: "synthetic pre-send refusal" if checks == 1 else authorizer(*args))
+        if boundary == "rederivation":
+            rederive = pr_processor._rederive_after_refusal
+
+            def interleave_rederivation(*args, **kwargs):
+                accept_empty_round()
+                return rederive(*args, **kwargs)
+
+            race.setattr(pr_processor, "_rederive_after_refusal", interleave_rederivation)
+        actions = flow.run()
+    assert flow.model_calls == 1 and flow.reviews == [] and flow.merge.call_count == 0, actions
+    assert flow.status.outcome is PRProcessingOutcome.DEFERRED
+    assert attempts.latest_sequence(flow.pr, flow.head) == source.attempt_sequence
+    assert attempts.latest_published_sequence(flow.pr, flow.head) == 0
+    assert checks == (2 if boundary == "second-check" else 1), actions
+    pending = flow.retained()
+    assert pending.publication == "PENDING"
+
+    if boundary == "unavailable":
+        assert pending.ordinary_correction == source
+        assert pending.discussion_revalidation_thread_ids == []
+        cycle_path.write_bytes(original_cycle)
+        flow.env = flow.env.reconstructed()
+        recovered = flow.run()
+        assert flow.model_calls == 1 and flow.retained().ordinary_correction == source, recovered
+        assert [review["event"] for review in flow.reviews] == ["APPROVE"]
+        return
+
+    assert accepted_round_id
+    assert pending.ordinary_correction is None
+    assert pending.discussion_revalidation_thread_ids == [flow.thread_id]
+    flow.env = flow.env.reconstructed()
+    recovered = flow.run()
+    assert flow.model_calls == 2, recovered
+    replacement = flow.retained().ordinary_correction
+    assert replacement is not None and replacement.attempt_sequence == source.attempt_sequence + 1
+    assert replacement.strong_round_id == accepted_round_id
+    assert all(source.attempt_id not in review["body"] for review in flow.reviews)

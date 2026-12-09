@@ -312,8 +312,10 @@ and its producing binding, including when Strong policy is configured without
 an accepted round or findings. A confirmed change in applicable Strong
 authority, including an empty accepted round, routes to the existing saved
 reassessment event. Incomplete readback or mismatched accepted authority keeps
-the review pending. Authoritative resolution can resume an unchanged assessment
-through final publication. The existing completed PASS event and separate
+the review pending. The publication fence also checks for changes after reuse
+admission and shows a reconciliation wait if publication is withheld.
+Authoritative resolution can resume an unchanged assessment through final
+publication. The existing completed PASS event and separate
 merge stages report their own outcomes.
 
 A completed reviewer interaction can remain unaccepted while current HEAD or
