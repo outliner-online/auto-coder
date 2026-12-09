@@ -59,7 +59,7 @@ class FamilyNative:
     def invalidate_issue_reads_for_adjudication(self, repo):
         assert repo == self.pair.implementation.canonical_name
 
-    def get_issue_dispatch_snapshot_strict(self, repo, n):
+    def get_issue_dispatch_snapshot_strict(self, repo, n, *, fresh=False):
         assert repo == self.pair.implementation.canonical_name
         self.reads.append(n)
         if n in self.offline:
@@ -69,14 +69,14 @@ class FamilyNative:
     def _link(self, n):
         return {k: self.issues[n][k] for k in ("id", "number", "url", "repository_url")}
 
-    def get_parent_issue_details_strict(self, repo, n):
+    def get_parent_issue_details_strict(self, repo, n, *, fresh=False):
         parent = self.parents[n]
         return self._link(parent) if parent is not None else None
 
-    def get_direct_sub_issues_strict(self, repo, n):
+    def get_direct_sub_issues_strict(self, repo, n, *, fresh=False):
         return [self._link(child) for child in self.children[n]]
 
-    def get_blocked_by_strict(self, repo, n):
+    def get_blocked_by_strict(self, repo, n, *, fresh=False):
         return [self._link(prerequisite) for prerequisite in self.dependencies[n]]
 
 
@@ -172,9 +172,9 @@ def test_incomplete_ambiguous_and_positive_invalid_graphs_are_distinguished(tmp_
         elif fault == "foreign-child":
             row["url"] = "https://api.github.com/repos/foreign/app/issues/17"
         normal = gh.get_direct_sub_issues_strict
-        gh.get_direct_sub_issues_strict = lambda repo, n: [*normal(repo, n), row] if n == 7 else normal(repo, n)
+        gh.get_direct_sub_issues_strict = lambda repo, n, *, fresh=False: [*normal(repo, n, fresh=fresh), row] if n == 7 else normal(repo, n, fresh=fresh)
     elif fault == "same-number-foreign-dependency":
-        gh.get_blocked_by_strict = lambda repo, n: [{**gh._link(17), "url": "https://api.github.com/repos/foreign/app/issues/17"}] if n == 23 else []
+        gh.get_blocked_by_strict = lambda repo, n, *, fresh=False: [{**gh._link(17), "url": "https://api.github.com/repos/foreign/app/issues/17"}] if n == 23 else []
     elif fault in {"wrong-parent", "missing-parent"}:
         gh.parents[19] = 17 if fault == "wrong-parent" else None
     elif fault in {"cycle", "self"}:

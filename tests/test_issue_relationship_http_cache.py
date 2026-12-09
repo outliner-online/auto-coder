@@ -8,6 +8,9 @@ import pytest
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.automation_engine import AutomationEngine
+from auto_coder.managed_family import FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore
+from auto_coder.specification_repository import SpecificationPairStore
+from auto_coder.specification_work_state import WorkStateStore
 from auto_coder.util.gh_cache import GitHubClient, get_caching_client
 from auto_coder.util.github_request_outcome import RequestProvenance, configure_github_request_boundary
 
@@ -62,6 +65,94 @@ def test_explicit_preflight_and_repeated_family_checks_send_each_resource_once(t
             for _ in range(2):
                 assert engine._fetch_authoritative_decomposition_set("o/r", 10) == (snapshots[10], [snapshots[11]])
     assert sent == Counter({path: 1 for path in payloads})
+
+
+@pytest.mark.parametrize("change", [None, "membership", "prerequisite"])
+def test_managed_family_refreshes_only_observed_evidence(tmp_path, monkeypatch, change):
+    monkeypatch.chdir(tmp_path)
+    root, unrelated, child, sibling = (f"/repos/o/r/issues/{number}" for number in (10, 20, 11, 12))
+
+    def issue(number, path):
+        return {"number": number, "id": number * 10, "state": "open", "body": "", "updated_at": "2026-12-09T00:00:00Z", "url": f"https://api.github.com{path}"}
+
+    snapshots = {root: issue(10, root), unrelated: issue(20, unrelated), child: issue(11, child), sibling: issue(12, sibling)}
+    payloads = {}
+    for path, snapshot in snapshots.items():
+        payloads.update({path: snapshot, f"{path}/parent": None, f"{path}/sub_issues": [], f"{path}/dependencies/blocked_by": []})
+    if change == "prerequisite":
+        payloads[f"{root}/sub_issues"] = [snapshots[child], snapshots[sibling]]
+        payloads[f"{child}/parent"] = payloads[f"{sibling}/parent"] = snapshots[root]
+    sent = []
+    root_lists = 0
+
+    def respond(_transport, request):
+        nonlocal root_lists
+        path = request.url.path
+        sent.append((request.method, path, request.headers.get("Cache-Control")))
+        if request.method == "POST":
+            assert path == f"{root}/sub_issues"
+            payloads[path] = [snapshots[unrelated]]
+            payloads[f"{unrelated}/parent"] = snapshots[root]
+            return httpx.Response(201, json={})
+        assert request.method == "GET"
+        if path == f"{root}/sub_issues":
+            root_lists += 1
+            if root_lists == 2:
+                if change == "membership":
+                    payloads[path] = [snapshots[child]]
+                    payloads[f"{child}/parent"] = snapshots[root]
+                elif change == "prerequisite":
+                    payloads[f"{sibling}/dependencies/blocked_by"] = [snapshots[child]]
+        payload = payloads[path]
+        return httpx.Response(404 if payload is None else 200, headers={"Cache-Control": "private, max-age=3600"}, json=payload)
+
+    def sample_requests(path, *, is_root=False):
+        suffixes = ("/sub_issues", "", "/parent", "/dependencies/blocked_by") if is_root else ("", "/parent", "/sub_issues", "/dependencies/blocked_by")
+        return [("GET", path + suffix, "no-cache") for suffix in suffixes]
+
+    root_sample = sample_requests(root, is_root=True)
+
+    with patch.object(httpx.HTTPTransport, "handle_request", respond), get_caching_client(admission_hook=lambda _: True) as cached:
+        with patch("auto_coder.util.gh_cache.get_caching_client", return_value=cached), patch("auto_coder.util.gh_cache.boundary_hooks", return_value=(None, None)):
+            github = GitHubClient("test-token")
+            authority = ManagedFamilyAuthority(github, store=ManagedFamilyStore(WorkStateStore(tmp_path / "work.sqlite")), pairs=SpecificationPairStore(tmp_path / "pairs.sqlite"))
+
+            def read_unrelated():
+                assert github.get_issue_dispatch_snapshot_strict("o/r", 20) == snapshots[unrelated]
+                assert github.get_parent_issue_details_strict("o/r", 20) is None
+                assert github.get_direct_sub_issues_strict("o/r", 20) == []
+                assert github.get_blocked_by_strict("o/r", 20) == []
+
+            read_unrelated()
+            assert sent == [("GET", unrelated + suffix, None) for suffix in ("", "/parent", "/sub_issues", "/dependencies/blocked_by")]
+            sent.clear()
+            read_unrelated()
+            assert sent == []
+            if change:
+                with pytest.raises(FamilyDeferred, match="native family or a submitted revision changed"):
+                    authority._stable_issues("o/r", 10)
+                read_unrelated()
+                if change == "membership":
+                    assert sent == root_sample * 2 + sample_requests(child)
+                else:
+                    assert sent == (root_sample + sample_requests(child) + sample_requests(sibling)) * 2
+                return
+
+            for _ in range(2):
+                issues = authority._stable_issues("o/r", 10)
+                assert [(issue.number, issue.native_id) for issue in issues] == [(10, 100)]
+                read_unrelated()
+                assert sent == root_sample * 2
+                sent.clear()
+
+            github.add_sub_issue_strict("o/r", 10, 20, 200)
+            assert github.get_direct_sub_issues_strict("o/r", 10) == [snapshots[unrelated]]
+            assert github.get_parent_issue_details_strict("o/r", 20) == snapshots[root]
+            assert sent == [
+                ("POST", f"{root}/sub_issues", None),
+                ("GET", f"{root}/sub_issues", "no-cache"),
+                ("GET", f"{unrelated}/parent", "no-cache"),
+            ]
 
 
 def test_relationship_mutation_revalidates_cached_absence_and_all_pages(tmp_path, monkeypatch):
