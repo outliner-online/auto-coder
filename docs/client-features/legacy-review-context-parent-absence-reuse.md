@@ -43,12 +43,16 @@ when fresh parent reads run or a context read observes an attached parent. The
 older operation retains its own observed result without publishing that result
 as reusable absence after newer evidence. Reuse adds no wire lookup and does not
 extend the original expiry.
-Establishing or renewing a qualified lease requires a new native parent GET,
-even if the shared HTTP cache still holds a 404 with `max-age=3600`. The review
-helper's existing native-absence requirement uses the Issue-read adapter's
-`Cache-Control: no-cache` refresh behavior. A warm qualified lease still skips
-that read; general parent readers and strict dispatch keep their existing HTTP
-freshness policy. A cached HTTP status alone cannot mint another process lease.
+Establishing or renewing an absence lease requires a native parent observation.
+The helper first uses normal HTTP freshness, including cacheable positive parent
+responses. The existing cache boundary's actual `GitHubRequestOutcome.provenance`
+is carried on the returned response as an operation-local extension. Only a 404
+with `LOCAL_CACHE` provenance triggers one `Cache-Control: no-cache` refresh.
+A first response already marked `NETWORK` is not fetched again. Missing or still
+cached provenance after that refresh cannot establish absence. A warm qualified
+lease still skips the parent lookup; general parent readers and strict dispatch
+keep their existing HTTP freshness policy. No additional cache, persistent state
+or time heuristic is introduced.
 
 Declared `Parent-Issue` metadata stays on the existing legacy reader, including
 its existing promotion attempt and fallback context. This optimization neither
@@ -78,6 +82,11 @@ Cacheable-404 controls retain the lease through +29 seconds, then expire it at
 +31 seconds or explicitly invalidate it. Each refresh sends exactly one new
 native parent GET and either renders the late parent or establishes a new
 absence lease from the new wire response.
+The cache boundary's recorded provenance distinguishes that cached 404 from its
+single native refresh. For an existing native parent with HTTP-fresh 200
+responses, three builds send one parent GET through both the original reader
+and this helper (seven total wire requests each), with identical rendered
+context and no absence lease.
 
 Main's managed adopted-or-empty resolver has no corresponding legacy Issue
 producer. The main candidate is intentionally unchanged. Its disposition needs

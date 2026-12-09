@@ -14,6 +14,7 @@ from auto_coder.github_controller_auth import ControllerCredential
 from auto_coder.implementation_slots import ImplementationSlotRepository
 from auto_coder.issue_context import get_linked_issues_context
 from auto_coder.util import gh_cache
+from auto_coder.util.github_request_outcome import RequestProvenance
 
 
 @dataclass
@@ -118,6 +119,21 @@ def test_ordinary_worker_context_reuses_one_native_parent_absence(wire, monkeypa
     assert all(request.headers["Authorization"].split()[-1] == "fixture-token" for request in wire.requests)
 
 
+@pytest.mark.parametrize("reuse", [False, True], ids=["original-renderer", "ordinary-reuse"])
+def test_http_fresh_native_parent_keeps_original_single_wire_get(wire, monkeypatch, reuse):
+    if not reuse:
+        monkeypatch.setattr(gh_cache.GitHubClient, "get_review_parent_issue_details", None)
+    wire.parent = 99
+    wire.parent_cache_control = "max-age=3600"
+    contexts = [wire.build().issue_context for _ in range(3)]
+    assert contexts[0] == contexts[1] == contexts[2]
+    assert "Parent Issue #99 (CONTEXT ONLY - Parent of #100): Background" in contexts[0]
+    assert "Parent Issue Description:\nParent context." in contexts[0]
+    assert wire.parent_gets == 1
+    assert len(wire.requests) == 7
+    assert wire.client._review_parent_absence is None
+
+
 @pytest.mark.parametrize("refresh", ["expiry", "invalidation", "revision", "credential", "authority"])
 def test_ordinary_producer_refreshes_absence_bindings(wire, refresh):
     if refresh == "revision":
@@ -141,7 +157,17 @@ def test_ordinary_producer_refreshes_absence_bindings(wire, refresh):
 
 @pytest.mark.parametrize("refresh", ["expiry", "invalidation"])
 @pytest.mark.parametrize("attached", [False, True], ids=["still-absent", "late-parent"])
-def test_review_lease_refresh_requires_new_wire_evidence_despite_http_fresh_404(wire, refresh, attached):
+def test_review_lease_refresh_requires_new_wire_evidence_despite_http_fresh_404(wire, monkeypatch, refresh, attached):
+    finalize = gh_cache._finalize_caching_response
+    parent_observations = []
+
+    def capture_provenance(response, **kwargs):
+        outcome = finalize(response, **kwargs)
+        if kwargs["path_template"].endswith("/parent"):
+            parent_observations.append((response.status_code, outcome.provenance))
+        return outcome
+
+    monkeypatch.setattr(gh_cache, "_finalize_caching_response", capture_provenance)
     wire.parent_cache_control = "max-age=3600"
     original = wire.build().issue_context
     assert wire.parent_gets == 1
@@ -162,6 +188,11 @@ def test_review_lease_refresh_requires_new_wire_evidence_despite_http_fresh_404(
     assert parents[-1].headers["Cache-Control"] == "no-cache"
     assert {str(request.url) for request in parents} == {"https://api.github.com/repos/owner/repo/issues/100/parent"}
     assert {request.headers["Authorization"] for request in parents} == {"Bearer fixture-token"}
+    expected_observations = [(404, RequestProvenance.NETWORK)]
+    if refresh == "expiry":
+        expected_observations.append((404, RequestProvenance.LOCAL_CACHE))
+    expected_observations.append((200 if attached else 404, RequestProvenance.NETWORK))
+    assert parent_observations == expected_observations
     if attached:
         assert "Parent Issue Description:\nParent context." in refreshed
         assert wire.client._review_parent_absence is None

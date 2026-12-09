@@ -500,7 +500,8 @@ def _caching_request(client: httpx.Client, method: str, url: str, *, path_templa
     except BaseException as exc:
         _finalize_caching_failure(observation_hook, exc)
         raise
-    _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    outcome = _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    resp.extensions["auto_coder_request_provenance"] = outcome.provenance
     return resp
 
 
@@ -2005,9 +2006,7 @@ class GitHubClient:
         key = (repo_name, issue_number, relation)
         with self._issue_read_lock:
             generation = self._issue_read_generation.get(repo_name, 0)
-            # Only the review helper requires native absence: a new lease must
-            # reach the wire even when an older HTTP 404 is still cache-fresh.
-            revalidate = require_native_absence or self._issue_read_observed.get(key, 0) != generation
+            revalidate = self._issue_read_observed.get(key, 0) != generation
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -2039,6 +2038,16 @@ class GitHubClient:
                     path_template="/repos/{owner}/{repo}/issues/{issue_number}" + (f"/{relation}" if relation else ""),
                     extensions={"auto_coder_invalidate_issue_read": revalidate},
                 )
+                if require_native_absence and response.status_code == 404:
+                    provenance = response.extensions.get("auto_coder_request_provenance")
+                    if provenance is not RequestProvenance.NETWORK:
+                        if provenance is not RequestProvenance.LOCAL_CACHE or revalidate:
+                            raise RuntimeError("Review parent absence lacks a native response")
+                        # Review-only: refresh a cached 404 once. Positives keep
+                        # normal HTTP freshness; an existing wire read is not repeated.
+                        headers["Cache-Control"] = "no-cache"
+                        revalidate = True
+                        continue
                 if absent_on_404 and response.status_code == 404:
                     payload = None
                 else:
