@@ -83,6 +83,9 @@ def fake_npx(tmp_path: Path, document: object = None, exit_code: int | None = No
         "#!/usr/bin/env python\n"
         "import json, os, sys\n"
         "from pathlib import Path\n"
+        "if '--version' in sys.argv:\n"
+        "    print('0.126.0')\n"
+        "    raise SystemExit(0)\n"
         "if os.environ.get('NPX_LOG'):\n"
         "    with open(os.environ['NPX_LOG'], 'a') as log: log.write(' '.join(sys.argv[1:]) + '\\n')\n"
         f"if {emit_output!r}:\n"
@@ -105,13 +108,14 @@ def test_empty_registry_and_unrelated_change_do_not_invoke_provider(tmp_path: Pa
 def test_prompt_regression_workflow_is_active_and_advisory() -> None:
     assert not (REPOSITORY_ROOT / ".github/workflows/prompt-regression.yml.disabled").exists()
     workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/prompt-regression.yml").read_text())
-    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["permissions"] == {"actions": "read", "contents": "read"}
     job = workflow["jobs"]["selective-prompt-evals"]
     assert "if" not in job
     assert workflow["on"]["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
     steps = job["steps"]
     evaluation_step = next(step for step in steps if step.get("name") == "Run selective advisory evaluation")
     assert evaluation_step["env"]["OPENAI_API_KEY"] == "${{ secrets.OPENAI_API_KEY }}"
+    assert evaluation_step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
     assert "CODEX_AUTH_JSON" not in evaluation_step["env"]
     assert "--require-credentials" in evaluation_step["run"]
     assert "--untrusted" in evaluation_step["run"]
@@ -230,7 +234,7 @@ def test_prompt_key_and_shared_dependencies_select_only_affected_targets(tmp_pat
     assert "target: a" in result.stdout
     assert "target: b" not in result.stdout
     assert "target: c" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
     base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     (repo / "src/prompts.yaml").write_text("a: {prompt: changed}\nb: {prompt: original}\nshared: changed\n")
@@ -240,7 +244,7 @@ def test_prompt_key_and_shared_dependencies_select_only_affected_targets(tmp_pat
     assert result.returncode == 0
     assert "target: a" in result.stdout and "target: b" in result.stdout
     assert "target: c" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 2
+    assert log.read_text().count("promptfoo@0.126.0") == 2
 
 
 def test_flat_dotted_shared_dependency_selects_only_consumers(tmp_path: Path) -> None:
@@ -261,7 +265,7 @@ def test_flat_dotted_shared_dependency_selects_only_consumers(tmp_path: Path) ->
     assert result.returncode == 0
     assert "target: a" in result.stdout and "target: b" in result.stdout
     assert "target: independent" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 2
+    assert log.read_text().count("promptfoo@0.126.0") == 2
 
 
 def test_renamed_dependency_is_not_silently_ignored(tmp_path: Path) -> None:
@@ -279,7 +283,7 @@ def test_renamed_dependency_is_not_silently_ignored(tmp_path: Path) -> None:
     result = invoke(repo, base, fake_npx(repo))
     assert result.returncode == 0
     assert "target: a" in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 def test_recursive_corpus_change_selects_owning_target(tmp_path: Path) -> None:
@@ -301,7 +305,7 @@ def test_recursive_corpus_change_selects_owning_target(tmp_path: Path) -> None:
     assert result.returncode == 0
     assert "target: a" in result.stdout
     assert "target: b" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 @pytest.mark.parametrize(
@@ -393,6 +397,8 @@ def test_selected_empty_executable_set_is_not_run_without_credentials(tmp_path: 
             "failures": [],
             "errors": [],
             "promptfoo_version": "",
+            "input_fingerprint": "",
+            "source": {},
             "id": "a",
             "outcome": "NOT_RUN",
             "reason": "Selected corpus has no executable cases; no provider was invoked.",
@@ -493,7 +499,7 @@ def test_advisory_outcomes_distinguish_execution_errors_from_semantic_mismatches
         assert failure["expected"] == "JSON.parse(output).ok === true"
         assert failure["actual"] == '{"ok":false}'
     invocation = log.read_text()
-    assert "promptfoo@latest" in invocation
+    assert "promptfoo@0.126.0" in invocation
     assert "--no-cache" in invocation
     assert "--max-concurrency 2" in invocation
 
@@ -643,7 +649,7 @@ def test_preparation_failure_does_not_erase_or_skip_other_target_results(tmp_pat
     assert [(record["id"], record["outcome"]) for record in records] == [("broken", "ERROR"), ("healthy", "PASS")]
     assert records[0]["errors"]
     assert records[1]["executed_cases"] == 1
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 @pytest.fixture
@@ -665,6 +671,8 @@ def test_evaluator_timeout_produces_error_record(tmp_path: Path, monkeypatch: py
 
     def expire_evaluator(command: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[0] == evaluator:
+            if "--version" in command:
+                return subprocess.CompletedProcess(command, 0, "0.126.0\n", "")
             assert kwargs["timeout"] == 600
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         return original_run(command, *args, **kwargs)
@@ -679,6 +687,36 @@ def test_evaluator_timeout_produces_error_record(tmp_path: Path, monkeypatch: py
     assert record["outcome"] == "ERROR"
     assert record["errors"]
     assert record["executed_cases"] == 0
+
+
+def test_identical_success_is_reused_but_latest_failure_blocks_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt_eval_runner: ModuleType) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    evaluator = fake_npx(repo)
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[]) == 0
+    first = json.loads(first_path.read_text())
+    second_path = repo / "second/report.json"
+    second_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), second_path, identity=second_identity, history=[first]) == 0
+    reused = json.loads(second_path.read_text())["targets"][0]
+    assert reused["outcome"] == "REUSED"
+    assert reused["source"]["run_id"] == 100
+    assert reused["source"]["workflow_path"] == ".github/workflows/prompt-regression.yml"
+    assert log.read_text().count(" eval ") == 1
+
+    failed = json.loads(json.dumps(first))
+    failed["identity"].update(run_id=102, run_attempt=1)
+    failed["targets"][0].update(outcome="ERROR", errors=["interrupted"], source={})
+    third_path = repo / "third/report.json"
+    third_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 103, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), third_path, identity=third_identity, history=[first, failed]) == 0
+    assert json.loads(third_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
 
 
 def test_missing_executed_version_cannot_claim_semantic_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -733,7 +771,7 @@ def test_top_level_yaml_case_list_is_executed(tmp_path: Path, monkeypatch: pytes
     assert record["outcome"] == "PASS"
     assert record["expected_cases"] == 1
     assert record["executed_cases"] == 1
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 @pytest.mark.parametrize("corpus", ["description: no test list\n", "tests: invalid\n", "null\n"])
