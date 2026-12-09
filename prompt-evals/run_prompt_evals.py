@@ -381,6 +381,7 @@ def _verified_reuse(record: TargetRecord, history: list[dict[str, object]], iden
     original_source = original_target.get("source") if isinstance(original_target, dict) else None
     if (
         matching.get("outcome") not in ("PASS", "REUSED")
+        or report.get("_github_run_conclusion") != "success"
         or matching.get("input_fingerprint") != record.input_fingerprint
         or not isinstance(source, dict)
         or not all(source.get(key) for key in ("run_id", "run_attempt", "head_sha"))
@@ -449,22 +450,19 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
                     }
                 )
                 continue
-            artifacts = _github_json(f"{api}/repos/{repository}/actions/runs/{run['id']}/artifacts?per_page=100", token)
-            name = f"prompt-regression-report-{run.get('run_attempt')}"
-            artifact = next((a for a in artifacts.get("artifacts", []) if a.get("name") == name and not a.get("expired")), None) if isinstance(artifacts, dict) else None
-            if artifact is None:
-                histories.append(
-                    {
-                        "identity": {"repository": repository, "pr_number": pr_number, "run_id": run_id, "run_attempt": run_attempt},
-                        "_history_blocks_unknown_targets": True,
-                    }
-                )
-                continue
-            request = urllib.request.Request(artifact["archive_download_url"], headers={"Authorization": f"Bearer {token}"})
-            with urllib.request.urlopen(request, timeout=30) as response, zipfile.ZipFile(io.BytesIO(response.read())) as archive:
-                report = json.loads(archive.read("report.json"))
-            supplied = report.get("identity", {})
-            if report.get("head_sha") != run.get("head_sha") or supplied.get("repository") != repository or supplied.get("pr_number") != pr_number or supplied.get("run_id") != run.get("id") or supplied.get("run_attempt") != run.get("run_attempt"):
+            try:
+                artifacts = _github_json(f"{api}/repos/{repository}/actions/runs/{run['id']}/artifacts?per_page=100", token)
+                name = f"prompt-regression-report-{run.get('run_attempt')}"
+                artifact = next((a for a in artifacts.get("artifacts", []) if a.get("name") == name and not a.get("expired")), None) if isinstance(artifacts, dict) else None
+                if artifact is None:
+                    raise SelectionError("authenticated report artifact is unavailable")
+                request = urllib.request.Request(artifact["archive_download_url"], headers={"Authorization": f"Bearer {token}"})
+                with urllib.request.urlopen(request, timeout=30) as response, zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+                    report = json.loads(archive.read("report.json"))
+                supplied = report.get("identity", {})
+                if report.get("head_sha") != run.get("head_sha") or supplied.get("repository") != repository or supplied.get("pr_number") != pr_number or supplied.get("run_id") != run.get("id") or supplied.get("run_attempt") != run.get("run_attempt"):
+                    raise SelectionError("authenticated report identity does not match its source run")
+            except (SelectionError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, zipfile.BadZipFile):
                 histories.append(
                     {
                         "identity": {"repository": repository, "pr_number": pr_number, "run_id": run_id, "run_attempt": run_attempt},

@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -753,12 +754,16 @@ def _install_github_history(
                 "repository": {"full_name": "owner/repo"},
                 "pull_requests": [{"number": report.get("_test_pr", 42)}],
                 "test_missing_artifact": report.get("_test_missing_artifact", False),
+                "test_corrupt_artifact": report.get("_test_corrupt_artifact", False),
             }
         )
-        payload = io.BytesIO()
-        with zipfile.ZipFile(payload, "w") as archive:
-            archive.writestr("report.json", json.dumps(report))
-        archives[run_id] = payload.getvalue()
+        if report.get("_test_corrupt_artifact"):
+            archives[run_id] = b"not a zip archive"
+        else:
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as archive:
+                archive.writestr("report.json", json.dumps(report))
+            archives[run_id] = payload.getvalue()
 
     def github_json(url: str, token: str) -> object:
         assert token == "token"
@@ -949,6 +954,129 @@ def test_missing_artifact_blocks_only_newer_candidates(
     assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
     assert json.loads(final_path.read_text())["targets"][0]["outcome"] == expected_outcome
     assert log.read_text().count(" eval ") == expected_evals
+
+
+@pytest.mark.parametrize(
+    ("intermediate_conclusion", "expected_outcome", "expected_evals"),
+    [("failure", "PASS", 2), ("success", "REUSED", 1)],
+)
+def test_intermediate_reuse_requires_successful_source_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    intermediate_conclusion: str,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    original_path = repo / "original/report.json"
+    original_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), original_path, identity=original_identity, history=[], npm=str(repo / "npm")) == 0
+    original = json.loads(original_path.read_text())
+    original["_github_run_conclusion"] = "success"
+    intermediate_path = repo / "intermediate/report.json"
+    intermediate_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), intermediate_path, identity=intermediate_identity, history=[original], npm=str(repo / "npm")) == 0
+    intermediate = json.loads(intermediate_path.read_text())
+    _install_github_history(monkeypatch, prompt_eval_runner, [(intermediate, intermediate_conclusion), (original, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 102, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == expected_outcome
+    assert log.read_text().count(" eval ") == expected_evals
+
+
+@pytest.mark.parametrize(
+    ("corrupt_is_newer", "expected_outcome", "expected_evals"),
+    [(True, "PASS", 2), (False, "REUSED", 1)],
+)
+def test_unreadable_artifact_blocks_only_newer_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    corrupt_is_newer: bool,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    success_run = 101 if corrupt_is_newer else 102
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": success_run, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(repo / "npm")) == 0
+    success = json.loads(first_path.read_text())
+    corrupt = json.loads(json.dumps(success))
+    corrupt["identity"].update(run_id=102 if corrupt_is_newer else 101)
+    corrupt["_test_corrupt_artifact"] = True
+    _install_github_history(monkeypatch, prompt_eval_runner, [(corrupt, "failure"), (success, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 103, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == expected_outcome
+    assert log.read_text().count(" eval ") == expected_evals
+
+
+def test_external_production_prompt_change_invalidates_real_renderer_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    source_target = REPOSITORY_ROOT / "prompt-evals/targets/task-scoped-test-execution"
+    target_root = tmp_path / "prompt-evals/targets/task-scoped-test-execution"
+    shutil.copytree(source_target, target_root)
+    (tmp_path / "prompt-evals/registry.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "targets": [
+                    {
+                        "id": "task-scoped-test-execution",
+                        "prompt_dependencies": [{"path": "src/auto_coder/prompts.yaml", "keys": ["policies.task_scoped_test_execution"]}],
+                        "config": "prompt-evals/targets/task-scoped-test-execution/promptfooconfig.yaml",
+                        "cases": ["prompt-evals/targets/task-scoped-test-execution/cases/*.yaml"],
+                    }
+                ],
+            }
+        )
+    )
+    production_prompts = tmp_path / "src/auto_coder/prompts.yaml"
+    production_prompts.parent.mkdir(parents=True)
+    shutil.copy(REPOSITORY_ROOT / "src/auto_coder/prompts.yaml", production_prompts)
+    base = commit(tmp_path, "real renderer base")
+    prompts = yaml.safe_load(production_prompts.read_text())
+    prompts["policies"]["task_scoped_test_execution"] += "\nFirst rendered revision."
+    production_prompts.write_text(yaml.safe_dump(prompts, sort_keys=False))
+    first_head = commit(tmp_path, "first production prompt")
+    rows = [completed_row(f"case-{index}") for index in range(3)]
+    evaluator = fake_npx(tmp_path, result_document(rows))
+    log = tmp_path / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    first_path = tmp_path / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(tmp_path, base, first_head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(tmp_path / "npm")) == 0
+    first = json.loads(first_path.read_text())
+    first["_github_run_conclusion"] = "success"
+
+    prompts["policies"]["task_scoped_test_execution"] += "\nSecond rendered revision."
+    production_prompts.write_text(yaml.safe_dump(prompts, sort_keys=False))
+    second_head = commit(tmp_path, "second production prompt")
+    second_path = tmp_path / "second/report.json"
+    second_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(tmp_path, base, second_head, str(evaluator), second_path, identity=second_identity, history=[first], npm=str(tmp_path / "npm")) == 0
+    assert json.loads(second_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
 
 
 def test_missing_executed_version_cannot_claim_semantic_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
