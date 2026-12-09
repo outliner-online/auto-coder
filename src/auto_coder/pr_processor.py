@@ -118,7 +118,7 @@ from .git_branch import branch_context, git_checkout_branch, git_commit_with_ret
 from .git_commit import commit_and_push_changes, git_push, save_commit_failure_history
 from .git_info import get_commit_log
 from .github_app_reviewer import ExactReviewComment, GitHubAppReviewer, ReviewerAppIdentity, load_reviewer_app_config, publish_adversarial_review, recover_pending_adversarial_publications, resolve_reviewer_app_identity, resolve_reviewer_mutation_credential, strip_review_attachment_note
-from .github_pending_work import WorkIdentity, get_pending_work_store
+from .github_pending_work import PendingReason, WorkIdentity, get_pending_work_store
 from .github_request_governor import GitHubRequestDeferred
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .invocation_admission import bind_ci_repair_designation, bind_invocation_target, bind_pr_review_designation
@@ -214,7 +214,8 @@ from .test_result import TestResult
 from .trace_logger import get_trace_logger
 from .two_tier_pr_gate import TwoTierPrGate
 from .util.github_action import _create_github_action_log_summary
-from .util.github_request_outcome import GitHubRequestError
+from .util.github_request_outcome import DeliveryCertainty as GitHubDeliveryCertainty
+from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, RequestProvenance
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, CommandResult, bind_command_execution_cwd, get_pr_author_login, is_same_github_login, log_action, reset_command_execution_cwd
 from .validation_runners import verification_metadata_from_exception
 from .verification_reporting import verification_trace_facts
@@ -12722,6 +12723,54 @@ def _delegate_cloud_merge_conflict_repair(
     return bool(_delegate_cloud_merge_conflict_repair_result(repo_name, pr_data, github_client))
 
 
+def _report_codex_ci_delivery(github_client: Any, repo_name: str, pr_number: int, task_id: str, native_identity: str) -> str:
+    """Keep a definite notice refusal separate from the accepted native request."""
+    identity = None
+    store = None
+    authority_reader = getattr(github_client, "authority_key_for", None)
+    if native_identity and callable(authority_reader):
+        authority = authority_reader(repo_name, required_permissions={"issues": "write"})
+        if not isinstance(authority, str) or not authority:
+            raise RuntimeError("CI notification reporting authority is unavailable")
+        revision = hashlib.sha256(json.dumps([task_id, native_identity, authority], separators=(",", ":")).encode()).hexdigest()
+        identity = WorkIdentity(repo_name, f"pr:{pr_number}", "codex-ci-status-notification", revision)
+        store = get_pending_work_store(repo_name)
+        retained = store.get(identity)
+        if retained is not None and retained.reason is PendingReason.FORBIDDEN:
+            _record_pr_stage(pr_number, "pr.ci-repair-notification", f"pr#{pr_number} CI repair notice refused", Outcome.BLOCKED, {"native_request_identity": native_identity, "delivery_confirmed": True, "notification_outcome": "forbidden", "retained": True})
+            return f"Codex Cloud delivery accepted; status comment on PR #{pr_number} remains forbidden for this delivery and reporting authority; no comment attempted"
+
+    comment_body = "🤖 Auto-Coder: CI checks failed. I've requested continuation from Codex Cloud to resolve the failures. Please wait for updates."
+    try:
+        posted = _add_unique_pr_comment(github_client, repo_name, pr_number, comment_body)
+    except GitHubRequestError as exc:
+        outcome = exc.outcome
+        context = outcome.context
+        # Only the exact comment POST's received ordinary denial is durable.
+        # Read failures, quota 403s and ambiguous writes retain their old path.
+        if (
+            identity is not None
+            and store is not None
+            and outcome.classification is GitHubApiOutcome.FORBIDDEN
+            and outcome.status == 403
+            and outcome.delivery is GitHubDeliveryCertainty.HTTP_RESPONSE_RECEIVED
+            and outcome.provenance is RequestProvenance.NETWORK
+            and context.api_origin == "https://api.github.com"
+            and context.method == "POST"
+            and context.kind == "mutation"
+            and context.repository == repo_name
+            and context.item == str(pr_number)
+            and context.endpoint_template == f"/repos/{repo_name}/issues/{{id}}/comments"
+        ):
+            store.defer(identity, exc, ("publish-status-comment",))
+            _record_pr_stage(pr_number, "pr.ci-repair-notification", f"pr#{pr_number} CI repair notice refused", Outcome.BLOCKED, {"native_request_identity": native_identity, "delivery_confirmed": True, "notification_outcome": "forbidden", "retained": False})
+            return f"Codex Cloud delivery accepted; status comment on PR #{pr_number} refused by GitHub (forbidden); retained for this delivery and reporting authority"
+        raise
+    if posted:
+        return f"Posted comment on PR #{pr_number} stating that a fix has been requested from Codex Cloud"
+    return f"Skipped duplicate Codex Cloud fix-request comment on PR #{pr_number}"
+
+
 def _send_codex_cloud_error_feedback(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -12863,12 +12912,8 @@ def _send_codex_cloud_error_feedback(
 
             # Post a comment on the PR if github_client is available
             if github_client:
-                comment_body = "🤖 Auto-Coder: CI checks failed. I've requested continuation from Codex Cloud to resolve the failures. Please wait for updates."
                 try:
-                    if _add_unique_pr_comment(github_client, repo_name, pr_number, comment_body):
-                        actions.append(f"Posted comment on PR #{pr_number} stating that a fix has been requested from Codex Cloud")
-                    else:
-                        actions.append(f"Skipped duplicate Codex Cloud fix-request comment on PR #{pr_number}")
+                    actions.append(_report_codex_ci_delivery(github_client, repo_name, pr_number, task_id, continuation.logical_identity if continuation is not None else ""))
                 except Exception as e:
                     error_msg = f"Failed to post comment on PR #{pr_number}: {e}"
                     logger.error(error_msg)

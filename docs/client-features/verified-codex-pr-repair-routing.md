@@ -68,3 +68,26 @@ distinguishes the first acceptance from receipt reuse, with no recovery identity
 or assertion of execution success. The mounted dashboard displays these existing
 fields. Controlled regressions live in
 `tests/test_codex_ci_failed_execution_recovery.py`.
+
+The optional CI status comment has its own refusal outcome. A received ordinary
+GitHub forbidden response to the exact comment POST is retained in the existing
+repository pending-work store, scoped to PR, task, accepted native request
+identity and stable Controller reporting authority for `issues:write`. Later
+ordinary reconciliation, including reconstructed clients and storage, reports
+accepted provider delivery and the refused notice separately and attempts no
+repeat comment for that unchanged scope. Token renewal does not clear a refusal.
+A distinct accepted native delivery remains eligible under normal authorization
+and comment deduplication. The native provider receipt continues to own send
+idempotency; this notice record grants no resend or recovery authority.
+
+Only correlated, received, non-rate-limit 403 responses are retained this way.
+Comment-read failures, indeterminate writes, throttles and other publication
+failures keep their existing readback/deduplication and error treatment. A
+refused notice is an operational block, never a successful publication or timed
+retry. This preserves the shared GitHub request policy's distinction between
+ordinary forbidden blocks and timed throttle retries.
+
+`tests/test_codex_ci_status_notification.py` drives `process_pull_request` through
+real native CI delivery receipts and the GitHub comment adapter with fixed local
+HTTP responses. It covers retained refusals, storage/client reconstruction,
+renewed tokens, a new accepted CI identity, and rate-limit/non-forbidden controls.

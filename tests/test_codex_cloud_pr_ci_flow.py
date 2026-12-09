@@ -66,6 +66,7 @@ class TestCodexCloudPRCIFlow:
     def mock_github_client(self):
         client = MagicMock()
         client.token = "fake-github-token"
+        client.authority_key_for.return_value = "fixture-controller-authority"
         client.get_authenticated_controller_identity.return_value = ControllerIdentity("controller", account_id=701)
         client.get_pr_review_threads_strict.return_value = []
         client.get_pr_comments_strict.return_value = []
