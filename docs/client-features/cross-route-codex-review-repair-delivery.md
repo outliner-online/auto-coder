@@ -28,6 +28,15 @@ Old receipts without the target evidence leave ordinary admission
 intact. The controller retains the original confirmed receipts and records no
 new native receipt for a suppressed App delivery.
 
+App-root remediation requests use the same exact fingerprint and native parent
+chain proof. Cached completion IDs and saved validation tokens from older
+chronological observations require current authoritative re-establishment before
+they can authorize another send. The original confirmed and uncertain receipts
+stay retained. A new completion cannot fill an older review's absent snapshot
+or replace its recorded token. Unavailable or ambiguous native evidence grants
+no new repair authorization. A proved completion followed by a fresh accepted
+independent rejection permits one further follow-up.
+
 Publication, closure, review quality and merge checks use their existing
 authority. A distinct repair in the same review retains its own provider
 request scope, even when it shares a requirement or source file.

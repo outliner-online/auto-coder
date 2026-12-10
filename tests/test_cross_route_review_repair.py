@@ -1,5 +1,6 @@
 """Cross-route Codex delivery through retained review ownership and WHAM receipts."""
 
+import hashlib
 import json
 from dataclasses import replace
 from unittest.mock import MagicMock
@@ -17,6 +18,7 @@ from auto_coder.codex_wham_client import CodexWhamClient, FollowUpDeliveryOutcom
 from auto_coder.ordinary_closure_evidence import deserialize_ordinary_result, serialize_ordinary_result
 from auto_coder.ordinary_correction_references import build_correction_reference_context
 from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
+from tests.codex_review_fakes import completed_request
 from tests.test_adversarial_validator import _demonstrated_finding_with_anchor
 from tests.test_codex_cloud_pr_review_flow import _github_client, _pr_data
 from tests.test_effective_decision_application import RouterClient, reviewer_for
@@ -26,15 +28,6 @@ PR = 5262
 API = "https://api.github.com"
 TASK = "task_e_review5262"
 HEAD = "a" * 40
-
-
-def completed_request(task, prompt):
-    """Expose the native user input and its unique assistant response."""
-    request_id = f"{task}~user_B"
-    return [
-        WhamTurn(id=request_id, role="user", status="completed", created_at="2", raw_data={"parent": f"{task}~assttrn_A", "input_items": [{"type": "message", "role": "user", "content": [{"content_type": "text", "text": prompt}]}]}),
-        WhamTurn(id=f"{task}~assttrn_B", role="assistant", status="completed", created_at="3", raw_data={"parent": request_id}),
-    ]
 
 
 @pytest.mark.parametrize("case", ["same", "absent", "unverified", "other_task", "later", "matched_later", "unrelated_graph", "ambiguous", "unavailable_history", "edited_wording", "tampered_binding", "running", "distinct", "gap", "forged_root", "unknown", "unknown_later", "unknown_native_lost"])
@@ -258,3 +251,79 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
         client = reconstruct()
         assert dispatch()[0].delivered
         assert transport.call_count == 2
+
+        app_prompt = transport.call_args.kwargs["prompt"]
+        app_baseline = turns[-1].id
+        turns.extend(completed_request(task, "Explain an unrelated documentation topic", baseline=app_baseline, suffix="C", created_at=4))
+        prior_receipts = json.loads(native_path.read_text())
+        prior_delivered = processor._load_delivered_review_feedback(delivery_path)
+        assert len(prior_receipts) == 4
+
+        def fresh_rejection(snapshot_override=None):
+            nonlocal result, report
+            latest_attempt = attempts.start(PR, HEAD)
+            observed = processor._observe_codex_cloud_remediation_activity(REPO, pr, github, include_review_source_baseline=True)
+            assert observed is not None
+            result = replace(result, attempt_id=latest_attempt.attempt_id, attempt_sequence=latest_attempt.sequence)
+            report = format_adversarial_validation_comment(result, HEAD)
+            processor._record_review_validation_snapshot(delivery_path, report, observed if snapshot_override is None else snapshot_override)
+            published = reviewer.publish(REPO, PR, HEAD, result, ledger=CanonicalPRBlockerLedger())
+            assert published.success, published.reason
+            attempts.mark_published(latest_attempt.attempt_id)
+            return observed
+
+        client = reconstruct()
+        observed = fresh_rejection()
+        assert not any(observed.values())
+        client = reconstruct()
+        assert dispatch()[0].delivered
+        assert transport.call_count == 2
+        assert json.loads(native_path.read_text()) == prior_receipts
+        assert processor._load_delivered_review_feedback(delivery_path) == prior_delivered
+        assert len(router.posted_reviews) == 4
+
+        # Reconstructed legacy state may retain a chronology-only completion
+        # and validation token. Both must remain non-authorizing until proved.
+        stale_turn = turns[-1].id
+        legacy_receipts = json.loads(native_path.read_text())
+        app_ids = set()
+        for row in legacy_receipts.values():
+            if ":remediation:" in row["logical_identity"]:
+                row["completed_turn_id"] = stale_turn
+                app_ids.add(row["logical_identity"].partition(":remediation:")[0])
+        native_path.write_text(json.dumps(legacy_receipts))
+        client = reconstruct()
+        assert all(processor._cloud_task_remediation_token(client, task, identity) == "" for identity in app_ids)
+        stale_token = hashlib.sha256(f"{task}\ncompleted_assistant_turn:{stale_turn}".encode()).hexdigest()
+        observed = fresh_rejection({identity: stale_token for identity in app_ids})
+        assert not any(observed.values())
+        client = reconstruct()
+        assert dispatch()[0].delivered
+        assert transport.call_count == 2
+        assert json.loads(native_path.read_text()) == legacy_receipts
+        assert processor._load_delivered_review_feedback(delivery_path) == prior_delivered
+        legacy_snapshot_id = processor._adversarial_validation_snapshot_identity(report)
+        assert processor._load_review_validation_snapshots(delivery_path)[legacy_snapshot_id] == {identity: stale_token for identity in app_ids}
+        assert all(processor._load_review_validation_generations(delivery_path)[processor._adversarial_validation_delivery_identity(identity, report)] == stale_token for identity in app_ids)
+        client = reconstruct()
+        assert dispatch()[0].delivered and transport.call_count == 2
+
+        # An alternate complete graph positively exposes the accepted App
+        # request's own fingerprint and response. Replay cannot borrow it.
+        turns[-2:] = completed_request(task, app_prompt, baseline=app_baseline, suffix="D", created_at=6)
+        client = reconstruct()
+        assert dispatch()[0].delivered and transport.call_count == 2
+        observed = fresh_rejection()
+        assert all(observed[identity] for identity in app_ids)
+        client = reconstruct()
+        assert dispatch()[0].delivered and transport.call_count == 3
+        assert transport.call_args.kwargs["turn_id"] == turns[-1].id
+        current_receipts = json.loads(native_path.read_text())
+        assert set(legacy_receipts) < set(current_receipts) and len(current_receipts) == 6
+        for key, previous in legacy_receipts.items():
+            assert {field: value for field, value in current_receipts[key].items() if field != "completed_turn_id"} == {field: value for field, value in previous.items() if field != "completed_turn_id"}
+        assert {row["status"] for row in current_receipts.values()} == {"delivered"}
+        assert processor._load_delivered_review_feedback(delivery_path) >= prior_delivered
+        client = reconstruct()
+        assert dispatch()[0].delivered and transport.call_count == 3
+        assert len(router.posted_reviews) == 6

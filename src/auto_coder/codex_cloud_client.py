@@ -1421,33 +1421,42 @@ class CodexCloudClient(CloudTaskClientBase):
             current = latest_by_feedback.get(feedback_identity)
             if current is None or record.accepted_at > current.accepted_at:
                 latest_by_feedback[feedback_identity] = record
-        changed = False
         wham = self.wham_client or CodexWhamClient()
-        for latest in latest_by_feedback.values():
-            if latest.completed_turn_id:
-                continue
-            completed_turn = wham.resolve_completed_assistant_turn_after(task_id, latest.pre_send_turn_id)
-            if completed_turn:
-                latest.completed_turn_id = completed_turn
-                changed = True
-        if changed:
+        sources = {record.logical_identity: (record.pre_send_turn_id, record.message_fingerprint) for record in latest_by_feedback.values()}
+        completed = wham.observe_completed_review_requests(task_id, sources) if sources else {}
+        if completed:
             with _followup_state_lock:
                 current_records = _load_pending_followups(state_path)
-                selected = {(record.task_id, record.logical_identity): record.completed_turn_id for record in latest_by_feedback.values() if record.completed_turn_id}
+                changed = False
                 for record in current_records.values():
-                    completed_turn = selected.get((record.task_id, record.logical_identity))
-                    if completed_turn and not record.completed_turn_id:
+                    completed_turn = completed.get(record.logical_identity)
+                    if record.task_id == task_id and record.status == FollowUpDeliveryOutcome.DELIVERED.value and sources.get(record.logical_identity) == (record.pre_send_turn_id, record.message_fingerprint) and completed_turn and record.completed_turn_id != completed_turn:
                         record.completed_turn_id = completed_turn
-                _save_pending_followups(state_path, current_records)
-        return {feedback_identity: record.completed_turn_id for feedback_identity, record in latest_by_feedback.items()}
+                        changed = True
+                if changed:
+                    _save_pending_followups(state_path, current_records)
+        return {feedback_identity: completed.get(record.logical_identity, "") for feedback_identity, record in latest_by_feedback.items()}
+
+    def has_followup_remediation_generation(self, task_id: str, feedback_identity: str, token: str) -> bool:
+        """Re-establish a saved validation token against its own accepted request."""
+        with _followup_state_lock:
+            records = _load_pending_followups(_codex_followup_state_path(self.repo_name))
+        prefix = f"{feedback_identity}:remediation:"
+        accepted = [record for record in records.values() if record.task_id == task_id and record.status == FollowUpDeliveryOutcome.DELIVERED.value and record.accepted_at > 0 and record.logical_identity.startswith(prefix)]
+        if not accepted or not token:
+            return False
+        latest = max(accepted, key=lambda record: record.accepted_at)
+        sources = {latest.logical_identity: (latest.pre_send_turn_id, latest.message_fingerprint)}
+        wham = self.wham_client or CodexWhamClient()
+        return any(hashlib.sha256(f"{task_id}\ncompleted_assistant_turn:{turn_id}".encode("utf-8")).hexdigest() == token for turn_id in wham.observe_completed_review_requests(task_id, sources).values())
 
     def get_completed_followup_remediation_turn(self, task_id: str, feedback_identity: str) -> str:
         """Read the completed generation observed before validation acceptance.
 
         The durable follow-up record supplies the causal pre-send baseline. WHAM
         supplies the production assistant-turn identity. Observation is deliberately
-        separate so replaying an already accepted validation cannot discover newer
-        activity and associate it retroactively.
+        separate so replaying an accepted validation can only re-establish the
+        stored completion's exact causal proof, never substitute newer activity.
         """
         state_path = _codex_followup_state_path(self.repo_name)
         with _followup_state_lock:
@@ -1460,7 +1469,8 @@ class CodexCloudClient(CloudTaskClientBase):
         if not accepted:
             return ""
         latest = max(accepted, key=lambda record: record.accepted_at)
-        return latest.completed_turn_id
+        token = hashlib.sha256(f"{task_id}\ncompleted_assistant_turn:{latest.completed_turn_id}".encode("utf-8")).hexdigest()
+        return latest.completed_turn_id if latest.completed_turn_id and self.has_followup_remediation_generation(task_id, feedback_identity, token) else ""
 
     def send_existing_pr_followup(
         self,

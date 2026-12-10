@@ -1381,10 +1381,13 @@ Run `bash scripts/test.sh tests/test_muse_msp.py tests/test_local_execution_boun
 ## Updating observable processing
 
 Codex Cloud adversarial redelivery now derives each finding's remediation generation
-from the first WHAM completed assistant turn chronologically ordered after that
-finding's durable accepted-follow-up baseline. Observation occurs before a new
+from the completed WHAM assistant response linked to the exact accepted request
+fingerprint and its own native parent chain. A chronological successor alone
+cannot produce that proof. Observation occurs before a new
 validation, and the accepted validation-to-generation association is durable;
-replaying an older validation performs no new provider observation. This changes provider observation and restart
+replaying an older validation cannot borrow a later generation. Cached legacy
+tokens require current native proof of that exact request before authorizing
+delivery. This changes provider observation and restart
 recovery, but not the existing `Cloud Task Adversarial Feedback` trace stage,
 outcome, or fields: only a successful follow-up emits that event, while duplicate
 or not-yet-completed generations remain action diagnostics. Pre-publication
@@ -4950,6 +4953,12 @@ The unrelated-turn and ambiguous-history controls retain `cross_route_confirmed`
 Only the exact accepted request's causal completion followed by a fresh
 independent rejection admits another send. The focused regression asserts the
 existing handoff facts alongside actual provider mutations and retained receipts.
+The App-receipt continuation in the same regression retains two POSTs and four
+native receipts after unrelated completed request C, including reconstruction
+with old chronology-only completion IDs and snapshots. Exact App-request
+completion followed by a fresh accepted rejection permits the third POST and
+six receipts. The existing handoff outcome/facts and provider-feedback event
+expose this decision without new trace fields or dashboard policy flags.
 
 Native review normalization retains REST `commit_id`, and repair-only verdict
 reads require an observed complete listing. Wrong/null commits and pagination

@@ -435,19 +435,23 @@ class CodexWhamClient:
 
     def observe_unchanged_review_baselines(self, task_id: str, sources: Mapping[str, tuple[str, str]]) -> set[str]:
         """Preserve source receipts unless their exact accepted request completed."""
+        return set(sources) - self.observe_completed_review_requests(task_id, sources).keys()
+
+    def observe_completed_review_requests(self, task_id: str, sources: Mapping[str, tuple[str, str]]) -> dict[str, str]:
+        """Observe exact completed repair requests in the complete native graph."""
         from .codex_followup_causality import followup_completion
 
         try:
             turns = self.get_task_turns(task_id, require_complete=True)
         except Exception as exc:
             logger.warning("Review repair completion history is unavailable: {}", type(exc).__name__)
-            return set(sources)
-        completed: set[str] = set()
+            return {}
+        completed: dict[str, str] = {}
         for identity, (baseline, fingerprint) in sources.items():
             chain = followup_completion(task_id, baseline, fingerprint, turns)
             if chain is not None and any(turn.id == chain[1] and turn.status.lower() in {"completed", "finished", "success", "succeeded", "ready"} for turn in turns):
-                completed.add(identity)
-        return set(sources) - completed
+                completed[identity] = chain[1]
+        return completed
 
     @staticmethod
     def _completed_assistant_turn_after(task_id: str, baseline_turn_id: str, turns: list[WhamTurn]) -> Optional[str]:

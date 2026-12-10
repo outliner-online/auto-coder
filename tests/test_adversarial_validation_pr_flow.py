@@ -4,6 +4,7 @@ import hashlib
 import json
 import time
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Thread, get_ident
@@ -56,6 +57,7 @@ from auto_coder.util.gh_cache import GitHubClient, ReviewThread, ReviewThreadCom
 from auto_coder.util.github_action import GitHubActionsStatusResult
 from auto_coder.utils import CommandResult
 from tests.ci_observation_fakes import authoritative_ci_status
+from tests.codex_review_fakes import completed_request
 from tests.pr_automation_fakes import install_mock_pr_history, install_pr_history
 from tests.test_accepted_finding_bridge import _simulated_review_source
 from tests.test_review_thread_closure_receipt import BASE, HEAD, PR_NUMBER, REPOSITORY, THREAD_ID
@@ -774,7 +776,7 @@ class TestAdversarialValidationCodexFeedback:
             actions_c = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head-b", provenance_report, github, [finding])
             duplicate_c = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "head-b", provenance_report, github, [finding])
 
-        assert backend.send_followup.call_count == (2 if provider == "codex-cloud" else 3)
+        assert backend.send_followup.call_count == (1 if provider == "codex-cloud" else 3)
         prompts = [call.args[1] for call in backend.send_followup.call_args_list]
         assert "New actionable adversarial reviewer feedback" in prompts[0]
         assert all("latest corrective attempt did not resolve" in prompt for prompt in prompts[1:])
@@ -785,13 +787,14 @@ class TestAdversarialValidationCodexFeedback:
         assert "all actionable feedback was already delivered" in duplicate_b[0]
         assert "all actionable feedback was already delivered" in duplicate_c[0]
         assert "Sent adversarial NEEDS_FIX report" in actions_a[0]
-        assert "Sent adversarial NEEDS_FIX report" in actions_b[0]
         if provider == "codex-cloud":
+            assert "all actionable feedback was already delivered" in actions_b[0]
             assert "all actionable feedback was already delivered" in actions_c[0]
         else:
+            assert "Sent adversarial NEEDS_FIX report" in actions_b[0]
             assert "Sent adversarial NEEDS_FIX report" in actions_c[0]
         persisted = json.loads(state_path.read_text(encoding="utf-8"))["delivered_feedback"]
-        assert len(persisted) == (5 if provider == "codex-cloud" else 7)
+        assert len(persisted) == (3 if provider == "codex-cloud" else 7)
 
     def test_codex_completed_turn_redelivers_failed_correction_once_after_restart(self, tmp_path):
         """Provider-shaped WHAM turns establish the durable remediation generation."""
@@ -806,9 +809,7 @@ class TestAdversarialValidationCodexFeedback:
         followup_path = tmp_path / "codex-followups.json"
         delivery_path = tmp_path / "review-repairs.json"
         task_id = "task_e_abc123"
-        turn_a = WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1")
-        turn_b_running = WhamTurn(id=f"{task_id}~assttrn_B", role="assistant", status="running", created_at="2")
-        turn_b = WhamTurn(id=f"{task_id}~assttrn_B", role="assistant", status="completed", created_at="2")
+        turn_a = WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1", raw_data={"parent": None})
         pr_data = {"number": 100, "body": "Closes #2031", "head": {"ref": "repair", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "base": {"ref": "main"}}
         report_a = f"{finding}\n\n<!-- auto-coder-adversarial-validation-attempt:v1:1:aaaa -->"
         report_b = f"{finding}\n\n<!-- auto-coder-adversarial-validation-attempt:v1:2:bbbb -->"
@@ -831,7 +832,8 @@ class TestAdversarialValidationCodexFeedback:
         ):
             initial = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", report_a, github, [finding])
 
-        running_client = client_with_turns([turn_a, turn_b_running])
+        request, turn_b = completed_request(task_id, first_client.wham_client.send_follow_up.call_args.kwargs["prompt"])
+        running_client = client_with_turns([turn_a, request, replace(turn_b, status="running")])
         with (
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=running_client),
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=delivery_path),
@@ -839,7 +841,7 @@ class TestAdversarialValidationCodexFeedback:
         ):
             no_completed_correction = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", report_b, github, [finding])
 
-        restarted_client = client_with_turns([turn_a, turn_b])
+        restarted_client = client_with_turns([turn_a, request, turn_b])
         with (
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=restarted_client),
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=delivery_path),
@@ -876,7 +878,7 @@ class TestAdversarialValidationCodexFeedback:
         config = MagicMock(quota_selection_strategy="surplus")
         config.get_backend_config.return_value = None
         task_id = "task_e_abc123"
-        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1")]
+        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1", raw_data={"parent": None})]
         followup_path = tmp_path / "followups.json"
         delivery_path = tmp_path / "deliveries.json"
         pr_data = {"number": 100, "body": "Closes #2031", "head": {"ref": "repair", "sha": "dddddddddddddddddddddddddddddddddddddddd"}, "base": {"ref": "main"}}
@@ -885,7 +887,7 @@ class TestAdversarialValidationCodexFeedback:
             with patch("auto_coder.codex_cloud_client.get_llm_config", return_value=config):
                 backend = CodexCloudClient(repo_name="owner/repo")
             backend.wham_client = CodexWhamClient()
-            backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id: list(turns))
+            backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id, **_kwargs: list(turns))
             backend.wham_client.send_follow_up = MagicMock(return_value=result)
             return backend
 
@@ -893,14 +895,15 @@ class TestAdversarialValidationCodexFeedback:
         rejected = FollowUpDeliveryResult(FollowUpDeliveryOutcome.NOT_DELIVERED, 400)
         report_a = f"{finding}\n\n<!-- auto-coder-adversarial-validation-attempt:v1:1:aaaa -->"
         report_b = f"{finding}\n\n<!-- auto-coder-adversarial-validation-attempt:v1:2:bbbb -->"
+        initial_client = client(delivered)
         with (
-            patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=client(delivered)),
+            patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=initial_client),
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=delivery_path),
             patch("auto_coder.codex_cloud_client._codex_followup_state_path", return_value=followup_path),
         ):
             _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", report_a, github, [finding])
 
-        turns.append(WhamTurn(id=f"{task_id}~assttrn_B", role="assistant", status="completed", created_at="2"))
+        turns.extend(completed_request(task_id, initial_client.wham_client.send_follow_up.call_args.kwargs["prompt"]))
         rejecting_client = client(rejected)
         with (
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=rejecting_client),
@@ -910,7 +913,7 @@ class TestAdversarialValidationCodexFeedback:
             _observe_codex_cloud_remediation_activity("owner/repo", pr_data, github)
             rejected_action = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", report_b, github, [finding])
 
-        turns.append(WhamTurn(id=f"{task_id}~assttrn_C", role="assistant", status="completed", created_at="3"))
+        turns.append(WhamTurn(id=f"{task_id}~assttrn_C", role="assistant", status="completed", created_at="4", raw_data={"parent": None}))
         retry_client = client(delivered)
         with (
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=retry_client),
@@ -923,8 +926,8 @@ class TestAdversarialValidationCodexFeedback:
         assert "could not receive" in rejected_action[0]
         assert "Sent adversarial NEEDS_FIX report" in retried[0]
         records = json.loads(followup_path.read_text(encoding="utf-8")).values()
-        assert any(record["completed_turn_id"] == turns[1].id for record in records)
-        assert not any(record["completed_turn_id"] == turns[2].id for record in records)
+        assert any(record["completed_turn_id"] == f"{task_id}~assttrn_B" for record in records)
+        assert not any(record["completed_turn_id"] == f"{task_id}~assttrn_C" for record in records)
 
     def test_codex_batch_keeps_each_findings_own_remediation_baseline(self, tmp_path):
         finding_f = "### Auto-Coder adversarial finding\n\nFinding F remains actionable"
@@ -941,11 +944,11 @@ class TestAdversarialValidationCodexFeedback:
         config = MagicMock(quota_selection_strategy="surplus")
         config.get_backend_config.return_value = None
         task_id = "task_e_abc123"
-        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1")]
+        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1", raw_data={"parent": None})]
         with patch("auto_coder.codex_cloud_client.get_llm_config", return_value=config):
             backend = CodexCloudClient(repo_name="owner/repo")
         backend.wham_client = CodexWhamClient()
-        backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id: list(turns))
+        backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id, **_kwargs: list(turns))
         backend.wham_client.send_follow_up = MagicMock(return_value=FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200))
         followup_path = tmp_path / "followups.json"
         delivery_path = tmp_path / "deliveries.json"
@@ -958,7 +961,7 @@ class TestAdversarialValidationCodexFeedback:
         ):
             report_f = f"{finding_f}\n\n<!-- auto-coder-adversarial-validation-attempt:v1:1:aaaa -->"
             _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", report_f, github, [finding_f])
-            turns.append(WhamTurn(id=f"{task_id}~assttrn_B", role="assistant", status="completed", created_at="2"))
+            turns.extend(completed_request(task_id, backend.wham_client.send_follow_up.call_args.kwargs["prompt"]))
             _observe_codex_cloud_remediation_activity("owner/repo", pr_data, github)
             report_h = f"{finding_h}\n\n<!-- auto-coder-adversarial-validation-attempt:v1:2:bbbb -->"
             _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", report_h, github, [finding_h])
@@ -1204,11 +1207,11 @@ class TestAdversarialValidationCodexFeedback:
         config = MagicMock(quota_selection_strategy="surplus")
         config.get_backend_config.return_value = None
         task_id = "task_e_abc123"
-        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1")]
+        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1", raw_data={"parent": None})]
         with patch("auto_coder.codex_cloud_client.get_llm_config", return_value=config):
             backend = CodexCloudClient(repo_name="owner/repo")
         backend.wham_client = CodexWhamClient()
-        backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id: list(turns))
+        backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id, **_kwargs: list(turns))
         backend.wham_client.send_follow_up = MagicMock(return_value=FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200))
         delivery_path = tmp_path / "deliveries.json"
         followup_path = tmp_path / "followups.json"
@@ -1225,12 +1228,12 @@ class TestAdversarialValidationCodexFeedback:
             initial = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", first_report, github, [finding])
 
         assert "Sent adversarial NEEDS_FIX report" in initial[0]
-        turns.append(WhamTurn(id=f"{task_id}~assttrn_B", role="assistant", status="completed", created_at="2"))
+        turns.extend(completed_request(task_id, backend.wham_client.send_follow_up.call_args.kwargs["prompt"]))
         with patch("auto_coder.codex_cloud_client._codex_followup_state_path", return_value=followup_path):
             backend.observe_completed_followup_remediation_turns(task_id)
             feedback_prefix = "owner/repo#100:codex-cloud:task_e_abc123:"
             feedback_identity = _review_feedback_identity(feedback_prefix, github.get_pr_review_threads_strict.return_value[0], 0)
-            assert backend.get_completed_followup_remediation_turn(task_id, feedback_identity) == turns[1].id
+            assert backend.get_completed_followup_remediation_turn(task_id, feedback_identity) == turns[2].id
         with (
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=backend),
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=delivery_path),
@@ -1255,11 +1258,11 @@ class TestAdversarialValidationCodexFeedback:
         config = MagicMock(quota_selection_strategy="surplus")
         config.get_backend_config.return_value = None
         task_id = "task_e_abc123"
-        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1")]
+        turns = [WhamTurn(id=f"{task_id}~assttrn_A", role="assistant", status="completed", created_at="1", raw_data={"parent": None})]
         with patch("auto_coder.codex_cloud_client.get_llm_config", return_value=config):
             backend = CodexCloudClient(repo_name="owner/repo")
         backend.wham_client = CodexWhamClient()
-        backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id: list(turns))
+        backend.wham_client.get_task_turns = MagicMock(side_effect=lambda _task_id, **_kwargs: list(turns))
         backend.wham_client.send_follow_up = MagicMock(return_value=FollowUpDeliveryResult(FollowUpDeliveryOutcome.DELIVERED, 200))
         delivery_path = tmp_path / "deliveries.json"
         followup_path = tmp_path / "followups.json"
@@ -1278,7 +1281,7 @@ class TestAdversarialValidationCodexFeedback:
             github.get_pr_review_threads_strict.side_effect = RuntimeError("temporary review-thread failure")
             failed_lookup = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", accepted_report, github, [finding])
             github.get_pr_review_threads_strict.side_effect = None
-            turns.append(WhamTurn(id=f"{task_id}~assttrn_B", role="assistant", status="completed", created_at="2"))
+            turns.extend(completed_request(task_id, backend.wham_client.send_follow_up.call_args.kwargs["prompt"]))
             backend.observe_completed_followup_remediation_turns(task_id)
             replay = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", accepted_report, github, [finding])
             later = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, "dddddddddddddddddddddddddddddddddddddddd", later_report, github, [finding])

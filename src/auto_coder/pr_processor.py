@@ -13189,6 +13189,9 @@ def _deliver_adversarial_cloud_feedback(
                 )
                 for _body, finding_identity in feedback_bodies
             }
+            if provider == "codex-cloud":
+                generation_verifier = getattr(type(client), "has_followup_remediation_generation", None)
+                has_remediation_evidence = {identity: bool(proven and callable(generation_verifier) and generation_verifier(client, task_id, identity, remediation_tokens[identity])) for identity, proven in has_remediation_evidence.items()}
             selected_prior_pending = {identity for identity in _load_pending_review_feedback(state_path) if any(identity.startswith(f"{finding_identity}:remediation:") for _body, finding_identity in feedback_bodies)}
             all_identities = [
                 identity
