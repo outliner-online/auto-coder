@@ -3684,6 +3684,19 @@ class GitHubClient:
         """
         return self._get_pr_reviews(repo_name, pr_number, require_complete=require_complete)
 
+    def get_pr_review_strict(self, repo_name: str, pr_number: int, review_id: int) -> dict:
+        """Read one exact native publication, without cached or listing fallback."""
+        credential = self._credential_for(repo_name, {"pull_requests": "read"})
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if credential.token:
+            headers["Authorization"] = f"Bearer {credential.token}"
+        response = _strict_request("GET", f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews/{review_id}", headers=headers, follow_redirects=False, timeout=30)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("id") != review_id:
+            raise RuntimeError("Native review identity is missing or changed")
+        return payload
+
     def get_check_runs_for_ref_strict(self, repo_name: str, head_sha: str) -> List[Dict[str, Any]]:
         """Fetch every native check run for an exact head without cache fallback."""
         owner, repo = repo_name.split("/")

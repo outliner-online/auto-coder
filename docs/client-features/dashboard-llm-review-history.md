@@ -413,3 +413,13 @@ reports the ordinary repair-delegation handoff; later owner activity cannot repl
 it. A failed initial snapshot write emits the existing failed
 `pr.adversarial-validation` stage with `phase=remediation-snapshot` and invokes no
 backend or dependent effect. This adds no event fields or processing origin.
+
+Future ordinary Codex review-thread requests retain source/scope provenance
+privately in their existing native reservation. Complete, incomplete and
+unbounded capture dispositions are evidence only and do not appear as dashboard
+authority or receipt facts. Optional source/target freshness changes downgrade
+capture and retain the existing send outcome. An exact request-envelope integrity
+refusal uses the existing failed `pr.repair-delegation` outcome; accepted and
+unknown sends keep their existing outcomes. The App coordinator trace regressions remain in
+`tests/test_codex_app_review_repair.py`; the private before-wire and restart
+contract is verified in `tests/test_ordinary_repair_provenance.py`.
