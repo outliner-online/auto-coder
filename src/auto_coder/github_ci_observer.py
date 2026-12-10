@@ -140,6 +140,11 @@ def ci_observation_merge_authority(snapshot: CIObservationSnapshot) -> Iterator[
         yield is_current_ci_observation(snapshot)
 
 
+def has_ci_read_phase() -> bool:
+    """Distinguish an unscoped read from evidence fenced in an active phase."""
+    return getattr(_local, "phase", None) is not None
+
+
 def is_current_ci_observation(snapshot: CIObservationSnapshot) -> bool:
     """Return whether a snapshot still has authority in the active read phase."""
     phase = getattr(_local, "phase", None)

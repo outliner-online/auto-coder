@@ -6,7 +6,12 @@ and recorded-gap completion prompt. Successful jobs are included: this collector
 does not apply the failed-step filtering used by CI repair.
 
 Collection starts from the production observation for the admitted repository,
-PR and head. It selects only the greatest observed attempt for each distinct
+PR and head. The initial ordinary PR review reuses the observation in a
+caller-owned read phase while it remains current. On normal unscoped entry with complete
+native workflow evidence, it makes one fresh exact-head observation in a short
+read phase with the collector. The phase closes before reviewer dispatch.
+This read supplies prompt diagnostics only. Review decisions and the final
+merge gate keep their independent authority. The collector selects only the greatest observed attempt for each distinct
 workflow run, checks the current native run and exact-attempt job identities, and
 checks the run again after downloading logs. A mismatched job does not contribute a log. A native run/attempt conflict or
 read-phase invalidation discards all collected logs and labels the aggregate
@@ -75,6 +80,10 @@ gates retain their existing authority.
 Run the focused production-prompt regressions with:
 
     INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_ci_review_evidence.py tests/test_adversarial_ci_evidence.py
+
+The unscoped public processing regression runs with:
+
+    INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_effective_decision_pr_flow.py -k public_pr_collects_current_native_ci
 
 These tests execute the native collector through ordinary prompt assembly with
 controlled provider data, including invalidation, attempt mismatch, a relevant

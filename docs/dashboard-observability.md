@@ -17,6 +17,11 @@ same correction wait is rendered with zero provider requests. The action text
 distinguishes changed evidence from incomplete or ambiguous provenance. An
 unchanged unresolved compound root allows delivery of the independent open
 correction.
+The integrated cross-route receipt regression also retains confirmation of an
+open owner's original source request when its review contains a verified settled
+sibling. Existing `cross_route_confirmed` and handoff facts keep their meanings.
+Run `bash scripts/test.sh --ci-tests-only tests/test_cross_route_review_repair.py`
+for that boundary and the original confirmed, unknown and distinct-work controls.
 
 Mixed ordinary reviews can bind their resolved-root repair to a completed exact
 publisher receipt without changing publication or rendering. The existing
@@ -1399,10 +1404,13 @@ Run `bash scripts/test.sh tests/test_muse_msp.py tests/test_local_execution_boun
 ## Updating observable processing
 
 Codex Cloud adversarial redelivery now derives each finding's remediation generation
-from the first WHAM completed assistant turn chronologically ordered after that
-finding's durable accepted-follow-up baseline. Observation occurs before a new
+from the completed WHAM assistant response linked to the exact accepted request
+fingerprint and its own native parent chain. A chronological successor alone
+cannot produce that proof. Observation occurs before a new
 validation, and the accepted validation-to-generation association is durable;
-replaying an older validation performs no new provider observation. This changes provider observation and restart
+replaying an older validation cannot borrow a later generation. Cached legacy
+tokens require current native proof of that exact request before authorizing
+delivery. This changes provider observation and restart
 recovery, but not the existing `Cloud Task Adversarial Feedback` trace stage,
 outcome, or fields: only a successful follow-up emits that event, while duplicate
 or not-yet-completed generations remain action diagnostics. Pre-publication
@@ -2147,6 +2155,17 @@ provider holds. The renderer and event schema remain unchanged.
 Canonical-suite evidence reuse consumes the existing `pr.ci-observation`
 decision without changing its trace schema or the production CI gate. Rejected
 dynamic targets are validator protocol diagnostics, not implementation defects.
+
+On unscoped ordinary PR entry, the initial reviewer packet uses an exact-head
+read scoped to evidence collection. The read uses the existing
+`pr.ci-observation` stage and cycle ID. The existing validation prompt and
+attempt evidence record the packet's collection disposition. The phase closes
+before reviewer dispatch, and final CI and review gates read independently. The
+dashboard continues to render the existing stages and outcomes.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_effective_decision_pr_flow.py -k public_pr_collects_current_native_ci`
+to exercise the initial packet, approved read-only transport, mismatched and
+unavailable logs, newer attempts, and a delivery fence on public PR entry.
 
 
 An explicit `--only` lookup deferred before candidate creation reports `deferred`
@@ -3749,13 +3768,29 @@ unresolved_thread_reuses_semantic_pass_until_authoritative_resolution` for the
 production coordinator, durable assessment reuse, pending visibility, final
 publication, and merge-boundary regression.
 
-The ordinary-only recovery path also retains its original assessment after
-native resolution becomes authoritative, even when optional Strong review is
-disabled. It uses the existing deferred thread-settlement and completed PASS
-events; no schema, origin, or dashboard projection change is required. Run
-`tests/test_ordinary_pass_settlement_resumption.py` for mocked unconfirmed/failed
-settlement, reconstruction, incomplete readback, once-only publication, existing
-authority guards, and the deferred-to-completed production trace assertions.
+The ordinary coordinator preserves the producing assessment on a repeated
+settlement pass with Strong disabled or configured without accepted findings.
+Replays keep the original attempt identity on the existing pending stage.
+Incomplete readback withholds final publication, and a changed contract or a
+newer registered attempt still requires reassessment. A confirmed change in
+applicable accepted Strong authority also uses the existing
+`saved-discussion-reassessment` deferred event, including when the new round
+has no findings. Incomplete or mismatched accepted authority emits the
+existing reconciliation wait. Confirmed publication uses the existing
+completed PASS event. For a configured Strong policy, the
+independent Strong merge gate can still defer merge after ordinary publication.
+The dashboard continues to render the existing stages and facts.
+
+Run `bash scripts/test.sh --ci-tests-only
+tests/test_ordinary_pass_settlement_resumption.py` for unconfirmed and failed
+settlement, store reconstruction, incomplete readback, changed authority,
+once-only publication, and the deferred-to-completed production trace
+assertions. The accepted-authority cases exercise newly accepted findings, an
+empty accepted round, a missing published root, and a mismatched policy. The
+late-round regression accepts an empty Strong round immediately before the
+first or retried publication check. Both paths emit the existing reconciliation
+wait and leave publication pending until independent reassessment. The
+dashboard stage identifiers and facts stay the same.
 
 ### Recorded open-target enumeration
 
@@ -5000,6 +5035,25 @@ confirmed handoff is `ACCEPTED_HANDOFF`; a retained confirmed handoff or evidenc
 wait is `DEFERRED`. These delivery events never clear the preceding gate or the
 blocked processing outcome. Existing public fact projection and stage detail
 rendering already support these facts; no schema or UI migration is needed.
+
+For ordinary adversarial Codex repair, the `pr.repair-delegation` stage includes
+`cross_route_confirmed` when receipt reuse covers one or more App findings.
+The existing detail renderer displays the count with the handoff outcome and
+wait reason. A mixed handoff can still send distinct work. The count describes
+provider admission only, while review publication, thread closure and merge
+retain their separate events. Run
+`bash scripts/test.sh --ci-tests-only tests/test_cross_route_review_repair.py`
+for the normal delivery entries, captured transport and reconstructed receipts.
+The unrelated-turn and ambiguous-history controls retain `cross_route_confirmed`.
+Only the exact accepted request's causal completion followed by a fresh
+independent rejection admits another send. The focused regression asserts the
+existing handoff facts alongside actual provider mutations and retained receipts.
+The App-receipt continuation in the same regression retains two POSTs and four
+native receipts after unrelated completed request C, including reconstruction
+with old chronology-only completion IDs and snapshots. Exact App-request
+completion followed by a fresh accepted rejection permits the third POST and
+six receipts. The existing handoff outcome/facts and provider-feedback event
+expose this decision without new trace fields or dashboard policy flags.
 
 Native review normalization retains REST `commit_id`, and repair-only verdict
 reads require an observed complete listing. Wrong/null commits and pagination

@@ -3,12 +3,24 @@
 Saved PR review work is resumed through the typed, synchronous `pr_review_resumption` service before another reviewer is admitted. Both the early unresolved-thread route and the ordinary saved-result route use this boundary, which preserves closure-first ordering, the non-force 60-second unavailable-evidence deferral, force behavior, and an explicit `requires_reassessment` replay outcome.
 
 An unpublished retained semantic PASS is also resumed here when its required
-GitHub thread settlement is unfinished. The retained target, Requirements and
-discussion bindings must still match, and the producing attempt must remain the
-latest attempt. Matching evidence resumes settlement without another reviewer;
-changed evidence requires reassessment, while missing or ambiguous authority
-keeps the pending result non-authorizing. Final PASS/APPROVE publication remains
-separate and occurs only after authoritative settlement confirmation.
+GitHub thread settlement is unfinished. The retained target, Requirements,
+policy and discussion bindings must still match, and the producing attempt must
+remain the latest attempt. Each unchanged replay preserves the producing
+binding, including accepted-source and substantive-discussion evidence, across
+store reloads. This applies with Strong disabled and when Strong policy is
+configured without an accepted round or findings. Before reuse, the coordinator
+checks the current accepted Strong round, finding-set revision and source
+identities. An applicable new round requires independent reassessment even
+when it has no findings. If current accepted authority is incomplete or
+mismatched, the saved result stays pending and authorizes no effects. After
+authoritative settlement, the same applicable assessment can complete final
+PASS/APPROVE publication once through the existing review and publication
+checks. The publication fence compares the reused assessment's producing
+Strong round and audited head again, including on the bounded retry after a
+pre-send refusal. A confirmed change withholds publication and records the
+original threads for independent reassessment. Uncertain accepted state
+keeps publication pending. Merge still requires its independent checks,
+including Strong completion when applicable.
 
 The service is orchestration rather than a new authority. Existing review-attempt, accepted-finding, review-cycle, publication, and corrective-delivery owners remain authoritative, while `pr_processor` retains the caller-owned review runtime and every final merge gate. Its ports are bound at call time so controlled production-boundary substitutions remain available to regression tests.
 

@@ -277,6 +277,15 @@ approval or completion. Replaying a previously blocked decision uses the existin
 `additional_model_execution=false`. Reconstructed polling reuses a confirmed
 handoff rather than adding another model review or provider request.
 
+For a Codex corrective handoff, `cross_route_confirmed` counts findings covered
+by a confirmed ordinary source receipt under the accepted review's exact task
+and generation. The repair-delegation detail shows the count alongside the
+handoff and wait reason. App publication and thread closure have separate
+evidence.
+An unrelated completed turn or ambiguous request history preserves this count
+for the accepted repair. A fresh failed-correction handoff requires the original
+request fingerprint's native causal completion and a new independent rejection.
+
 When acknowledged cloud corrections leave ordinary review threads unresolved,
 the current head can enter its first independent review even without an authentic
 older-head finding. An existing authentic older-head finding can also continue
@@ -330,10 +339,16 @@ separate stages. See [the admission contract](settled-codex-task-review-reassess
 Ordinary semantic PASS awaiting native review-thread settlement appears as
 `pr.adversarial-validation` / `DEFERRED`, `phase=thread-settlement`, with the
 original attempt identity and `VALIDATED — THREAD RESOLUTION PENDING`
-disposition. With Strong disabled, authoritative resolution resumes that same
-assessment through final publication; it does not add a reviewer interaction.
-Incomplete readback remains pending. Confirmed publication uses the existing
-completed PASS event and separate merge stages.
+disposition. Repeated settlement of an unchanged assessment keeps that attempt
+and its producing binding, including when Strong policy is configured without
+an accepted round or findings. A confirmed change in applicable Strong
+authority, including an empty accepted round, routes to the existing saved
+reassessment event. Incomplete readback or mismatched accepted authority keeps
+the review pending. The publication fence also checks for changes after reuse
+admission and shows a reconciliation wait if publication is withheld.
+Authoritative resolution can resume an unchanged assessment through final
+publication. The existing completed PASS event and separate
+merge stages report their own outcomes.
 
 A completed reviewer interaction can remain unaccepted while current HEAD or
 other required input evidence is unavailable. The existing Decision Log then
