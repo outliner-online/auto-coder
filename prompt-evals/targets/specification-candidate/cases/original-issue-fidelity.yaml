@@ -102,3 +102,31 @@
         return r.status === 'repair' &&
           r.findings.some(x => /automat|regression|permanent/i.test(x)) &&
           !r.choices.length && !Object.keys(r.documents).length;
+
+- vars:
+    id: submitted-title-only-boundary-omitted
+    source: *source
+    objective: *objective
+    issue_title: Clean up completed test runs while leaving unrelated processes running
+    issue_body: |
+      ## Objective
+      Clean up completed test runs.
+
+      ## Acceptance
+      Keep the required CI guard and its existing focused test selection.
+    requirements: |
+      REQ-001: Stop workers when a test run completes.
+      REQ-002: Preserve the mandatory CI check and continue running the same targeted tests.
+    acceptance: |
+      REQ-001: Complete a run and verify its worker exits.
+      REQ-002: Assert that the mandatory check still runs and selects the original targeted test set.
+    exclusions: *exclusions
+    plan: *plan
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' && r.findings.some(x => /unrelated|outside|ownership/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length;

@@ -29,6 +29,16 @@ contradictions block a family. Incomplete native evidence defers it. To revise
 a submitted family, explicitly submit its new membership and grouping with a
 new request ID and `--expected-plan` naming the plan being replaced.
 
+Native owner intake retains the original title and body for every member before
+resolving the repository pair. If the pair is temporarily unavailable, a later
+worker can resume the same owner event and use those retained bytes after a
+title or context edit. Resumption requires current owner authority, an
+applicable submission event, open members, the same fixed Objectives, and the
+same membership and prerequisites. Closing or reopening the Issue before plan
+admission requires a fresh owner submission after the lifecycle transition.
+Missing or unverifiable original evidence defers admission and may require a
+new owner submission.
+
 Each child owns one file and one adopted revision. A shared candidate receives
 a review of the individual documents and of the family at the same commit.
 Every included document must pass before the controller adopts any member.

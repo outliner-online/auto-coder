@@ -378,6 +378,7 @@ def test_original_issue_fidelity_cases_render_the_runtime_prompt():
         "submitted-process-boundary-contradicted",
         "submitted-boundaries-preserved-in-equivalent-wording",
         "submitted-automation-obligation-omitted",
+        "submitted-title-only-boundary-omitted",
     }
     rendered = {}
     for case in cases:
@@ -395,6 +396,13 @@ def test_original_issue_fidelity_cases_render_the_runtime_prompt():
     assert parity["documents"] == explicit["documents"]
     parity_source = parity["original_submitted_issues"][0]["body"]
     assert explicit["original_submitted_issues"][0]["body"] == parity_source + "Add a permanent automated regression test that proves cleanup leaves unrelated processes running.\n"
+
+    title_only = rendered["submitted-title-only-boundary-omitted"]
+    (title_source,) = title_only["original_submitted_issues"]
+    assert "unrelated processes" in title_source["title"]
+    assert "unrelated processes" not in title_source["body"]
+    assert "unrelated processes" not in title_only["documents"]["42"]
+    assert "Preserve the mandatory CI check" in title_only["documents"]["42"]
 
 
 def test_missing_product_object_is_fetched_into_private_checkout_without_touching_operator_repository(subject, tmp_path_factory, monkeypatch):

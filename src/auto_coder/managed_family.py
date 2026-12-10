@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
-from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
+from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, ObjectiveExtraction, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
 from .sibling_dependencies import BlockedByDeclarationStatus, GraphValidity, IssueEvidence, IssueState, IssueType, evaluate_family_graph, parse_blocked_by_declaration
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
@@ -313,6 +313,11 @@ class _Issue:
     dependencies: tuple[int, ...]
 
 
+def _submission_scope(issues: tuple[_Issue, ...]) -> tuple[tuple[int, int, str, tuple[int, ...], ObjectiveExtraction], ...]:
+    """Compare the live membership and fixed intent without replacing submitted text."""
+    return tuple((item.number, item.native_id, item.state, item.dependencies, extract_objective(item.body)) for item in issues)
+
+
 def _number(value: object) -> int:
     if type(value) is not int or value < 1:
         raise FamilyDeferred("A positive native Issue identity is unavailable")
@@ -517,7 +522,7 @@ class ManagedFamilyAuthority:
             self._pair(repository, pair)
             repo = pair.implementation.canonical_name
             issues = self._stable_issues(repo, root)
-            if submission_graph is not None and issues != submission_graph:
+            if submission_graph is not None and _submission_scope(issues) != _submission_scope(submission_graph):
                 raise FamilyDeferred("The submitted native graph changed before admission")
             already_intended = {previous_plan.root.issue, *previous_plan.member_numbers} if previous_plan else set()
             for raw in issues:
@@ -530,7 +535,7 @@ class ManagedFamilyAuthority:
                 pending = tuple(n for n in selected if n not in done)
                 groups = tuple((n,) for n in done) + ((pending,) if pending else ())
             partition = _partition(selected, groups)
-            members = self._members(repo, issues, capture_request=request_id if capture_submission else None)
+            members = self._members(repo, submission_graph if submission_graph is not None else issues, capture_request=request_id if capture_submission else None)
             if previous_plan:
                 members = tuple(replace(member, submission=previous_plan.member(member.issue).submission) if member.issue in already_intended and self.store.work.work(repo, member.issue).terminal else member for member in members)
             draft = FamilyPlan("", pair, members[0], members[1:], partition, request_id)
