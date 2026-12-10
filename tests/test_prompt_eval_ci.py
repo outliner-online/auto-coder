@@ -776,7 +776,10 @@ def _install_github_history(
         if "/attempts/" in url:
             run_id = int(url.split("/actions/runs/")[1].split("/")[0])
             attempt = int(url.rsplit("/", 1)[1])
-            return next(run for run in runs if run["id"] == run_id and run["run_attempt"] == attempt)
+            found = next((run for run in runs if run["id"] == run_id and run["run_attempt"] == attempt), None)
+            if found is None:
+                raise OSError("attempt is unavailable")
+            return found
         run_id = int(url.split("/actions/runs/")[1].split("/")[0])
         available = [run for run in runs if run["id"] == run_id and not run["test_missing_artifact"]]
         return {
@@ -945,6 +948,38 @@ def test_native_current_attempt_list_authenticates_previous_attempt(
     if expected_outcome == "REUSED":
         assert (final["source"]["run_id"], final["source"]["run_attempt"]) == (102, 1)
     assert log.read_text().count(" eval ") == expected_evals
+
+
+def test_historical_reuse_loads_its_original_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    original_path = repo / "original/report.json"
+    original_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), original_path, identity=original_identity, history=[], npm=str(repo / "npm")) == 0
+    original = json.loads(original_path.read_text())
+    original["_github_run_conclusion"] = "success"
+    original["_test_attempt_only"] = True
+    reused_path = repo / "reused/report.json"
+    reused_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 2}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), reused_path, identity=reused_identity, history=[original], npm=str(repo / "npm")) == 0
+    reused = json.loads(reused_path.read_text())
+    assert reused["targets"][0]["outcome"] == "REUSED"
+    _install_github_history(monkeypatch, prompt_eval_runner, [(reused, "success"), (original, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    final = json.loads(final_path.read_text())["targets"][0]
+    assert final["outcome"] == "REUSED"
+    assert (final["source"]["run_id"], final["source"]["run_attempt"]) == (100, 1)
+    assert log.read_text().count(" eval ") == 1
 
 
 def test_newer_pipeline_failure_without_target_records_blocks_older_pass(

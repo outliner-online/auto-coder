@@ -450,7 +450,10 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
                         "pull_requests": [{"number": pr_number}],
                     }
                 )
-        for run in sorted(workflow_runs, key=lambda item: (int(item.get("id", 0)), int(item.get("run_attempt", 0))), reverse=True):
+        pending_runs = sorted(workflow_runs, key=lambda item: (int(item.get("id", 0)), int(item.get("run_attempt", 0))), reverse=True)
+        known_attempts = {(int(item.get("id", 0)), int(item.get("run_attempt", 0))) for item in pending_runs}
+        while pending_runs:
+            run = pending_runs.pop(0)
             pulls = run.get("pull_requests")
             if run.get("path") != ".github/workflows/prompt-regression.yml" or run.get("repository", {}).get("full_name") != repository or not isinstance(pulls, list) or len(pulls) != 1 or pulls[0].get("number") != pr_number:
                 continue
@@ -491,6 +494,31 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
             supplied["head_sha"] = run.get("head_sha")
             report["_github_run_conclusion"] = run.get("conclusion")
             histories.append(report)
+            for target in report.get("targets", []):
+                source = target.get("source") if isinstance(target, dict) else None
+                if not isinstance(source, dict):
+                    continue
+                source_key = (int(source.get("run_id", 0)), int(source.get("run_attempt", 0)))
+                if not all(source_key) or source_key in known_attempts:
+                    continue
+                known_attempts.add(source_key)
+                try:
+                    referenced = _github_json(f"{api}/repos/{repository}/actions/runs/{source_key[0]}/attempts/{source_key[1]}", token)
+                    if not isinstance(referenced, dict) or int(referenced.get("id", 0)) != source_key[0] or int(referenced.get("run_attempt", 0)) != source_key[1]:
+                        raise SelectionError("referenced workflow attempt identity is unverifiable")
+                    pending_runs.append(referenced)
+                except (SelectionError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError):
+                    pending_runs.append(
+                        {
+                            "id": source_key[0],
+                            "run_attempt": source_key[1],
+                            "status": "unverifiable",
+                            "path": ".github/workflows/prompt-regression.yml",
+                            "repository": {"full_name": repository},
+                            "pull_requests": [{"number": pr_number}],
+                        }
+                    )
+                pending_runs.sort(key=lambda item: (int(item.get("id", 0)), int(item.get("run_attempt", 0))), reverse=True)
         return histories
     except (OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, zipfile.BadZipFile):
         return []
