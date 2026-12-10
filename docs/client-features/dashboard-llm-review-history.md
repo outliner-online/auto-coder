@@ -1,5 +1,21 @@
 # Dashboard LLM review history
 
+Definitive ordinary resolve refusals remain unfinished closure in the existing
+`pr.review-thread-closure` BLOCKED detail: `confirmed_count=0`,
+`unfinished_count=1` for one refused thread, with its exact thread ID and
+`resolve-confirmation` reason in `unfinished`. Reentry and durable restart do
+not represent a new completed review or closure. Exact authorized native
+readback can settle the pending receipt without another resolve. The production
+entry regression `test_ordinary_pr_processor_retains_only_definitive_resolve_refusal`
+in `tests/test_adversarial_validation_pr_flow.py` checks the emitted blocked
+facts and independently counts effects. See
+[durable ordinary resolve refusal](durable-ordinary-review-thread-resolve-refusal.md).
+
+After verified controller rotation, inability to update the exact historical
+receipt remains BLOCKED with zero confirmed and one unfinished closure in the
+same event, including the historical-receipt permission diagnostic. External
+resolved state alone does not report workflow completion or permit merge.
+
 Cloud unresolved-review receipt waits expose a fixed `reason` and the evaluated
 snapshot's `head_sha` in the existing repair-delegation detail facts. Reasons
 distinguish unclassified same-author discussion, already-delivered actionable

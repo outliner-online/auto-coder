@@ -4948,6 +4948,31 @@ The adapter negative controls and publication handoff test in
 `tests/test_review_thread_closure_receipt.py` verify this boundary alongside the
 existing production emission tests above.
 
+Release #3129 retains ordinary definitive resolve refusals through the existing
+`pr.review-thread-closure` / `BLOCKED` emission in `_handle_pr_merge`.
+`confirmed_count`, `unfinished_count`, and the exact thread's `unfinished`
+entry (`phase=resolve-confirmation`, refusal reason, decision, acceptance and
+effect state) remain the production-to-detail contract. Suppression never
+reports closure completion; unavailable native readback and unresolved threads
+cannot merge. Exact readback settlement uses the normal confirmed path. No
+event field or renderer change is needed. Run
+`bash scripts/test.sh --ci-tests-only tests/test_adversarial_validation_pr_flow.py::test_ordinary_pr_processor_retains_only_definitive_resolve_refusal tests/test_review_thread_closure_receipt.py`
+for emitted blocked-fact assertions, real temporary durable reopening,
+independent outbound counts, mixed-response retry, positive closure, interrupted
+settlement, two-grant credentials and stale rollback controls. See
+[dashboard review history](client-features/dashboard-llm-review-history.md) and
+[ordinary resolve refusal](client-features/durable-ordinary-review-thread-resolve-refusal.md).
+
+The same production-entry regression includes verified A-to-B rotation with
+historical A attribution, an unrelated head and synthetic external resolution.
+Authorized terminal receipt settlement emits the normal completion; a denied
+historical receipt update retains `pr.review-thread-closure` / `BLOCKED`,
+`confirmed_count=0`, `unfinished_count=1` and its permission diagnostic across
+reentry. Neither case sends resolve or unresolve after the historical denial.
+Still-unresolved rotated work and an independent stale-marker rollback are
+separate controls. These assertions exercise the existing production emissions;
+no trace schema, renderer or dashboard field changes are needed.
+
 Independent current review repair under a stale blocker retains
 `pr.review-thread-gate` / `BLOCKED`. Its separate `pr.repair-delegation` event
 uses the normal `effect=adversarial-feedback-replay`,

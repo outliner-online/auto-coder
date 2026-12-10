@@ -212,8 +212,29 @@ class StaleReviewThreadRegistry:
             )
             self._save(data)
 
+    def record_resolution_refusal(self, repository: str, pr_number: int, thread_id: str, root_id: int, closure_key: str, sender: str) -> None:
+        """Retain a definitive ordinary resolve refusal for one closure identity."""
+        with self._lock:
+            data = self._load()
+            data[self._key(repository, thread_id)] = asdict(
+                StaleReviewThreadBlocker(
+                    repository=repository,
+                    pr_number=pr_number,
+                    thread_id=thread_id,
+                    state="resolution_authorization_refused",
+                    root_comment_database_id=root_id,
+                    receipt_operation_key=closure_key,
+                    refused_sender=sender,
+                )
+            )
+            self._save(data)
+
     def refusals_for_pr(self, repository: str, pr_number: int) -> dict[str, StaleReviewThreadBlocker]:
         return {row.thread_id: row for row in self._records_for_pr(repository, pr_number) if row.state == "authorization_refused"}
+
+    def resolution_refusals_for_pr(self, repository: str, pr_number: int) -> dict[str, StaleReviewThreadBlocker]:
+        """Return definitive ordinary resolve refusals, keyed by exact thread."""
+        return {row.thread_id: row for row in self._records_for_pr(repository, pr_number) if row.state == "resolution_authorization_refused"}
 
     def clear(self, repository: str, thread_id: str) -> None:
         """Remove a blocker once GitHub confirms the thread is unresolved."""
@@ -250,7 +271,7 @@ class StaleReviewThreadRegistry:
                 raise StaleReviewThreadRegistryError("Invalid refused sender evidence")
             if not isinstance(receipt_operation_key, str):
                 raise StaleReviewThreadRegistryError(f"Stale-review-thread registry at {self.path} contains invalid receipt-operation data for key {key!r}")
-            if not isinstance(state, str) or state not in {"rollback_required", "rollback_transition", "marker_cleanup_required", "authorization_refused"}:
+            if not isinstance(state, str) or state not in {"rollback_required", "rollback_transition", "marker_cleanup_required", "authorization_refused", "resolution_authorization_refused"}:
                 raise StaleReviewThreadRegistryError(f"Stale-review-thread registry at {self.path} contains an invalid state for key {key!r}")
             if root_comment_database_id is not None and (not isinstance(root_comment_database_id, int) or isinstance(root_comment_database_id, bool)):
                 raise StaleReviewThreadRegistryError(f"Stale-review-thread registry at {self.path} contains invalid root-comment data for key {key!r}")
@@ -287,7 +308,7 @@ class StaleReviewThreadRegistry:
         return {record.thread_id: record.receipt_operation_key for record in self._records_for_pr(repository, pr_number) if record.receipt_operation_key}
 
 
-def _find_github_stale_blockers(github_client: Any, repo_name: str, pr_number: int, *, author_set: Optional[ControllerAuthorSet] = None) -> tuple[dict[str, Optional[int]], List[str], List[ReviewThread]]:
+def _find_github_stale_blockers(github_client: Any, repo_name: str, pr_number: int, *, author_set: Optional[ControllerAuthorSet] = None, refused_resolution_thread_ids: frozenset[str] = frozenset()) -> tuple[dict[str, Optional[int]], List[str], List[ReviewThread]]:
     """Scan resolved threads for pending receipts and legacy risk events.
 
     Returns ``(pending, incomplete_thread_ids, threads)``. ``pending`` maps a
@@ -374,7 +395,11 @@ def _find_github_stale_blockers(github_client: Any, repo_name: str, pr_number: i
                     # head. This is not an unresolved completion PATCH, and an
                     # already-unresolved effect still needs receipt cleanup.
                     pending[thread.id] = root_comment_database_id
-                elif thread.is_resolved and receipt.phase == "PENDING" and receipt.validated_head_sha != _current_head():
+                elif thread.id not in refused_resolution_thread_ids and thread.is_resolved and receipt.phase == "PENDING" and receipt.validated_head_sha != _current_head():
+                    # A definitive ordinary refusal proves no controller
+                    # resolve effect. Rotation cannot convert its pending
+                    # receipt into stale-effect evidence. Independent required
+                    # rollbacks and trusted markers still take their own paths.
                     pending[thread.id] = root_comment_database_id
         if not thread.is_resolved:
             continue
@@ -526,13 +551,14 @@ def _retry_pending_stale_review_thread_rollbacks(
     """
     registry = registry or StaleReviewThreadRegistry()
     refusals = registry.refusals_for_pr(repo_name, pr_number)
+    resolution_refusals = registry.resolution_refusals_for_pr(repo_name, pr_number)
     sender = _rollback_sender(author_set)
     local_pending = registry.pending_for_pr(repo_name, pr_number)
     marker_cleanup_pending = registry.marker_cleanup_pending_for_pr(repo_name, pr_number)
     rollback_transitions = registry.rollback_transitions_for_pr(repo_name, pr_number)
     receipt_operation_keys = registry.receipt_operation_keys_for_pr(repo_name, pr_number)
     try:
-        github_pending, incomplete_thread_ids, github_threads = _find_github_stale_blockers(github_client, repo_name, pr_number, author_set=author_set)
+        github_pending, incomplete_thread_ids, github_threads = _find_github_stale_blockers(github_client, repo_name, pr_number, author_set=author_set, refused_resolution_thread_ids=frozenset(resolution_refusals))
     except StaleReviewThreadRegistryError:
         raise
     except Exception as exc:
@@ -551,6 +577,10 @@ def _retry_pending_stale_review_thread_rollbacks(
 
     all_pending: dict[str, Optional[int]] = dict.fromkeys(local_pending, None)
     all_pending.update(github_pending)
+    # Ordinary closure owns refusal settlement under both current and rotated
+    # verified senders. Do not infer completion from its PENDING receipt here.
+    # all_pending still contains independently established rollback work.
+    protected_resolution_refusals = set(resolution_refusals)
     for thread_id, root_id in tuple(all_pending.items()):
         matches = [thread for thread in github_threads if thread.id == thread_id]
         if root_id is None and len(matches) == 1 and matches[0].comments:
@@ -692,7 +722,7 @@ def _retry_pending_stale_review_thread_rollbacks(
     # A resolved pending receipt can also mean that resolve succeeded but its
     # response or terminal update was lost. Recover that effect at the exact
     # current head without supplying a new independent disposition or resolve.
-    handled_thread_ids = set(all_pending) | set(marker_cleanup_pending) | set(rollback_transitions) | set(still_blocked)
+    handled_thread_ids = set(all_pending) | set(marker_cleanup_pending) | set(rollback_transitions) | set(still_blocked) | protected_resolution_refusals
     for thread in github_threads:
         if thread.id in handled_thread_ids or not thread.is_resolved or not any((comment.body or "").lstrip().startswith(CLOSURE_RECEIPT_PREFIX) for comment in thread.comments):
             continue
