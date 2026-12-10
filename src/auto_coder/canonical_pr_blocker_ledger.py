@@ -364,6 +364,10 @@ class PublicationContentionError(BlockerLedgerError):
     """Another worker or intent currently holds exclusive publication authority for a blocker."""
 
 
+class PublicationIntentExistsError(BlockerLedgerError):
+    """The atomic intent creation was won by an earlier writer."""
+
+
 class PublicationIntentMismatchError(BlockerLedgerError):
     """Publication intent already exists with a different payload or invalid parameters."""
 
@@ -2060,11 +2064,14 @@ class CanonicalPRBlockerLedger:
         submitted_body: str = "",
         submitted_comments_json: str = "[]",
         source_provenance: Optional[PublicationSourceProvenance] = None,
+        require_new: bool = False,
     ) -> PublicationIntentSnapshot:
         """Durably record a publication intent and acquire exclusive publication authority.
 
         Binds intent_id, destination repo/PR, reviewed head/base, and target blocker IDs.
         Enforces CAS ledger revision fence and rejects conflicting/concurrent intents (REQ-007).
+        ``require_new`` positively proves initial creation in this transaction;
+        an existing identical intent raises without changing the retained object.
         """
         self._check_db_integrity()
         norm_origin = normalize_api_origin(api_origin)
@@ -2108,6 +2115,8 @@ class CanonicalPRBlockerLedger:
                     existing_hash = row[7]
                     if existing_hash != computed_hash:
                         raise IdempotencyConflictError(f"Conflicting reuse of intent ID {intent_id!r} with different payload hash")
+                    if require_new:
+                        raise PublicationIntentExistsError("Publication intent already exists; no prospective enrollment")
                     bids = tuple(json.loads(row[8]))
                     confirmed_roots_raw = json.loads(row[10])
                     confirmed_roots = tuple((str(b), int(c)) for b, c in confirmed_roots_raw)

@@ -5125,3 +5125,26 @@ Expected retained canonical-ledger unavailability likewise omits only optional
 pair authority. `bounded_unavailable_canonical` verifies ordinary verdict,
 publication/effect continuity and no scoped wire. It uses the existing held
 outcome; no new trace or dashboard schema is required.
+
+The phase-one prospective ordinary birth producer (#3147) adds only private
+before-publication/sealed/possible-coverage evidence inside existing owner
+accounting. These records are not delivery, independent pair authority or
+lifecycle outcomes. No ordinary mixed-send gate is relaxed and no new trace
+schema, provider route, dashboard field or render branch is introduced. Missing
+tracked owner evidence retains the existing no-wire refusal, including for a
+newly enrolled ordinary task. The production-to-view contract is therefore
+unchanged: the existing `pr.repair-delegation` receipt/hold outcomes remain the
+only public facts. `tests/test_ordinary_source_birth.py` verifies real publisher,
+reservation and captured wire boundaries, restart/no-replay, competing owner
+locks and the unchanged mixed hold; `tests/test_codex_app_review_repair.py`
+continues to verify the coordinator trace. See
+[Prospective ordinary source births](client-features/ordinary-source-births.md).
+
+Ordinary birth inventory now distinguishes a positively bound, authenticated
+separate owner/subject in the same repository from unaccounted native history.
+This corrects private enrollment/sealing evidence only; native send admission,
+receipt certainty and the existing repair-delegation trace schema are unchanged.
+`tests/test_ordinary_source_birth_multi_owner.py` verifies real captured foreign
+transport, current birth/restart, exhaustive negative holds, unchanged foreign
+records and no pair authority or replay. No dashboard rendering change is needed
+because neither a birth nor foreign-row exclusion is a public handoff outcome.

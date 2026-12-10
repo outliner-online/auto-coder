@@ -423,3 +423,15 @@ refusal uses the existing failed `pr.repair-delegation` outcome; accepted and
 unknown sends keep their existing outcomes. The App coordinator trace regressions remain in
 `tests/test_codex_app_review_repair.py`; the private before-wire and restart
 contract is verified in `tests/test_ordinary_repair_provenance.py`.
+
+Phase-one [ordinary source births](ordinary-source-births.md) remain private
+producer evidence. A pending or sealed birth and its possible-coverage records
+are never displayed as an independently authorized correction, provider receipt
+or review completion. Existing repair-delegation outcomes and mixed-feedback
+holds remain controlling; no dashboard projection or event schema changes.
+The captured publisher/reservation/restart regressions are in
+`tests/test_ordinary_source_birth.py`.
+The same-repository multi-owner birth correction remains private evidence:
+verified foreign native work no longer appears as missing current-owner history,
+and no new handoff or pair authority is projected. Captured sender and held
+controls are in `tests/test_ordinary_source_birth_multi_owner.py`.
