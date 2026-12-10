@@ -62,6 +62,12 @@ IMPLEMENTATION_READY_LABEL = "implementation-ready"
 _ORIGINAL_HTTPX_GET = httpx.get
 
 
+@dataclass(frozen=True)
+class _ReviewParentAbsence:
+    key: tuple[str, int, str, str, int]
+    expires_at: float
+
+
 def _strict_request(method: str, url: str, **kwargs: Any) -> httpx.Response:
     """Send one cache-bypassing controller request through the shared boundary."""
     # Existing callers' controlled test transports historically replace the
@@ -503,7 +509,8 @@ def _caching_request(client: httpx.Client, method: str, url: str, *, path_templa
     except BaseException as exc:
         _finalize_caching_failure(observation_hook, exc)
         raise
-    _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    outcome = _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
+    resp.extensions["auto_coder_request_provenance"] = outcome.provenance
     return resp
 
 
@@ -996,6 +1003,8 @@ class GitHubClient:
         self._issue_read_lock = threading.Lock()
         self._issue_read_generation: dict[str, int] = {}
         self._issue_read_observed: dict[tuple[str, int, str], int] = {}
+        self._review_parent_absence: _ReviewParentAbsence | None = None
+        self._review_parent_epoch = 0
         self._controller_identity_cache: dict[str, "ControllerIdentity"] = {}
 
         # Memory cache for open issues to avoid re-fetching in loops
@@ -1976,6 +1985,8 @@ class GitHubClient:
         """Require revalidation after a local write, including an ambiguous write."""
         with self._issue_read_lock:
             self._issue_read_generation[repo_name] = self._issue_read_generation.get(repo_name, 0) + 1
+            self._review_parent_epoch += 1
+            self._review_parent_absence = None
 
     @contextmanager
     def _issue_read_mutation(self, repo_name: str) -> Iterator[None]:
@@ -1986,7 +1997,17 @@ class GitHubClient:
         finally:
             self._invalidate_issue_reads(repo_name)
 
-    def _read_issue_resource(self, repo_name: str, issue_number: int, relation: str = "", *, paginated: bool = False, absent_on_404: bool = False) -> Any:
+    def _read_issue_resource(
+        self,
+        repo_name: str,
+        issue_number: int,
+        relation: str = "",
+        *,
+        paginated: bool = False,
+        absent_on_404: bool = False,
+        credential: "ControllerCredential | None" = None,
+        require_native_absence: bool = False,
+    ) -> Any:
         """Reuse fresh HTTP evidence; revalidate expired or locally changed data.
 
         Strict readers preserve errors and payload validation. Strictness does
@@ -2013,9 +2034,11 @@ class GitHubClient:
             items: list[object] = []
             page = 1
             while True:
-                if getattr(self, "_auth_provider", None) is not None:
-                    credential = self._credential_for(repo_name, {"issues": "read"})
-                    headers["Authorization"] = f"Bearer {credential.token}"
+                selected_credential = credential
+                if selected_credential is None and getattr(self, "_auth_provider", None) is not None:
+                    selected_credential = self._credential_for(repo_name, {"issues": "read"})
+                if selected_credential is not None:
+                    headers["Authorization"] = f"Bearer {selected_credential.token}"
                 response = _caching_request(
                     client,
                     "GET",
@@ -2027,11 +2050,23 @@ class GitHubClient:
                     path_template="/repos/{owner}/{repo}/issues/{issue_number}" + (f"/{relation}" if relation else ""),
                     extensions={"auto_coder_invalidate_issue_read": revalidate},
                 )
+                if require_native_absence and response.status_code == 404:
+                    provenance = response.extensions.get("auto_coder_request_provenance")
+                    if provenance is not RequestProvenance.NETWORK:
+                        if provenance is not RequestProvenance.LOCAL_CACHE or revalidate:
+                            raise RuntimeError("Review parent absence lacks a native response")
+                        # Review-only: refresh a cached 404 once. Positives keep
+                        # normal HTTP freshness; an existing wire read is not repeated.
+                        headers["Cache-Control"] = "no-cache"
+                        revalidate = True
+                        continue
                 if absent_on_404 and response.status_code == 404:
                     payload = None
                 else:
                     response.raise_for_status()
                     payload = response.json()
+                    if require_native_absence and payload is None:
+                        raise ValueError("GitHub returned a null relationship without a native 404")
                 if not paginated:
                     break
                 if not isinstance(payload, list):
@@ -2987,6 +3022,7 @@ class GitHubClient:
 
         This uses the REST API with the sub-issues preview header.
         """
+        self._invalidate_review_parent_absence()
         try:
             owner, repo = repo_name.split("/")
             api = self.api_for(repo_name, required_permissions={"issues": "read"})
@@ -3050,6 +3086,8 @@ class GitHubClient:
                 return None
             logger.error(f"Failed to get parent issue for issue #{issue_number}: {e}")
             return None
+        finally:
+            self._invalidate_review_parent_absence()
 
         return None
 
@@ -3713,7 +3751,53 @@ class GitHubClient:
 
     def get_parent_issue_details_strict(self, repo_name: str, issue_number: int) -> Optional[Dict[str, Any]]:
         """Return the native parent relationship using valid HTTP cache entries."""
-        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True)
+        self._invalidate_review_parent_absence()
+        try:
+            payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True)
+            return self._validate_parent_issue_details(repo_name, issue_number, payload)
+        finally:
+            self._invalidate_review_parent_absence()
+
+    def _invalidate_review_parent_absence(self) -> None:
+        """Fence pending review-only observations without changing HTTP freshness."""
+        with self._issue_read_lock:
+            self._review_parent_epoch += 1
+            self._review_parent_absence = None
+
+    def get_review_parent_issue_details(self, repo_name: str, issue_number: int, revision: str | None) -> Optional[dict]:
+        """Reuse one paired native absence for ordinary standalone review context, for 30 seconds."""
+        if not revision:
+            return self.get_parent_issue_details(repo_name, issue_number)
+        credential = self._credential_for(repo_name, {"issues": "read"})
+        authority = hashlib.sha256(repr((credential, credential.token)).encode("utf-8")).hexdigest()
+        started = time.monotonic()
+        with self._issue_read_lock:
+            generation = self._issue_read_generation.get(repo_name, 0)
+            epoch = self._review_parent_epoch
+            key = (repo_name, issue_number, revision, authority, generation)
+            observation = self._review_parent_absence
+            if observation is not None and observation.key == key and started < observation.expires_at:
+                return None
+            self._review_parent_absence = None
+        child = self._read_issue_resource(repo_name, issue_number, credential=credential)
+        if not isinstance(child, dict) or type(child.get("number")) is not int or child["number"] != issue_number or "pull_request" in child:
+            raise ValueError(f"GitHub could not verify review child {repo_name}#{issue_number}")
+        if child.get("updated_at") != revision:
+            # The fresh child may now declare Parent-Issue metadata. Preserve the
+            # existing reader's fallback instead of turning a lost binding into absence.
+            return self.get_parent_issue_details(repo_name, issue_number)
+        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True, credential=credential, require_native_absence=True)
+        parent = self._validate_parent_issue_details(repo_name, issue_number, payload)
+        with self._issue_read_lock:
+            if parent is not None:
+                self._review_parent_epoch += 1
+                self._review_parent_absence = None
+            elif self._issue_read_generation.get(repo_name, 0) == generation and self._review_parent_epoch == epoch:
+                self._review_parent_absence = _ReviewParentAbsence(key, started + 30.0)
+        return parent
+
+    @staticmethod
+    def _validate_parent_issue_details(repo_name: str, issue_number: int, payload: Any) -> Optional[dict]:
         if payload is None:
             return None
         if isinstance(payload, dict) and isinstance(payload.get("parent"), dict):
