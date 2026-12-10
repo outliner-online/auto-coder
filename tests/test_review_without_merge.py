@@ -95,11 +95,14 @@ def cli_review(tmp_path, monkeypatch, mock_github_client):
     llm.resolve_backend_type.return_value = "codex"
     llm.get_active_noedit_backends.return_value = []
     engines = []
+    engine_setup = []
 
     def engine_factory(client, config):
         engine = AutomationEngine(client, config)
         engine._check_and_handle_closed_branch = Mock(return_value=True)
         engines.append(engine)
+        for setup in engine_setup:
+            setup(engine)
         return engine
 
     def review(repository, pr_data, config, **kwargs):
@@ -150,7 +153,7 @@ def cli_review(tmp_path, monkeypatch, mock_github_client):
             summary = completion.call_args.args[1]
             return summary
 
-        yield SimpleNamespace(invoke=invoke, github=github, data=data, runner=runner, merge=merge, threads=threads, ci=ci, engines=engines)
+        yield SimpleNamespace(invoke=invoke, github=github, data=data, runner=runner, merge=merge, threads=threads, ci=ci, engines=engines, engine_setup=engine_setup)
 
 
 def test_cli_pass_reviews_exact_target_and_never_merges(cli_review):
@@ -400,3 +403,129 @@ def test_scalar_callback_and_help_remain_usable():
     result = CliRunner().invoke(process_issues, ["--help"])
     assert result.exit_code == 0
     assert "--only" in result.output and "--review-without-merge" in result.output
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["ordinary", "review-without-merge"])
+@pytest.mark.parametrize("response", ["absent", "issue-number", "forbidden", "transport", "credential-denied", "wrong-number"])
+def test_native_unavailable_target_preserves_scoped_bookkeeping(cli_review, tmp_path, monkeypatch, scoped, response):
+    import sqlite3
+
+    import httpx
+
+    from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+    from auto_coder.local_job_handoff import LocalJobStore
+    from auto_coder.open_target_observations import OpenTarget
+    from auto_coder.util.gh_cache import GitHubClient
+    from tests.test_controller_issue_pr_auth import RenewableProvider
+
+    state = cli_review
+    recorded = []
+    native_requests = []
+    provider = RenewableProvider()
+    if response == "credential-denied":
+        provider.credential_for = Mock(side_effect=PermissionError("controlled credential refusal"))
+    native = GitHubClient(auth_provider=provider, repository=REPO)
+
+    def respond(request):
+        native_requests.append((request.method, str(request.url)))
+        assert request.headers["Authorization"].startswith("Bearer installation-")
+        if response == "transport":
+            raise httpx.ReadError("controlled transport unavailable", request=request)
+        status = 404 if response in {"absent", "issue-number"} else 403 if response == "forbidden" else 200
+        return httpx.Response(status, json={**state.data, "number": NUMBER + 1} if response == "wrong-number" else {"message": "Not Found" if status == 404 else "Forbidden"})
+
+    def prepare(engine):
+        engine.open_target_observations.observe(OpenTarget("pr", NUMBER, "Retained target"), "open")
+        assert engine.invalidations.ensure_ci_watch(REPO, NUMBER, HEAD)
+        slots = ImplementationSlotRepository(REPO, 2, tmp_path / "slots.json")
+        assert slots.reserve(ImplementationOwner("pr", NUMBER))
+        engine.implementation_slots = slots
+        jobs = LocalJobStore(tmp_path / "jobs.sqlite3")
+        engine.local_job_store = jobs
+        with sqlite3.connect(jobs.path) as connection:
+            jobs_before = tuple(connection.iterdump())
+        engine._pending_work_refusal = Mock(wraps=engine._pending_work_refusal)
+        engine._schedule_pr_owner_reclamation = Mock(wraps=engine._schedule_pr_owner_reclamation)
+        recorded.append((engine, engine.open_target_observations.snapshot(), engine.open_target_observations.revision(), tuple(engine.invalidations._connection.iterdump()), slots.storage_path.read_bytes(), jobs, jobs_before))
+
+    state.engine_setup.append(prepare)
+    state.github.get_pull_request_metadata_strict.side_effect = native.get_pull_request_metadata_strict
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", lambda method, url, **kwargs: transport.request(method, url, **kwargs))
+        summary = state.invoke(scoped)
+    assert summary["Status"] == "Failed", summary
+    engine, observations, revision, queue, slots_bytes, jobs, jobs_before = recorded[0]
+    missing = response in {"absent", "issue-number"}
+    if scoped or not missing:
+        assert engine.open_target_observations.snapshot() == observations
+        assert engine.open_target_observations.revision() == revision
+        assert tuple(engine.invalidations._connection.iterdump()) == queue
+        engine._schedule_pr_owner_reclamation.assert_not_called()
+        assert engine.implementation_slots.storage_path.read_bytes() == slots_bytes
+        with sqlite3.connect(jobs.path) as connection:
+            assert tuple(connection.iterdump()) == jobs_before
+    else:
+        assert engine.open_target_observations.snapshot()[0] == []
+        assert engine.invalidations._connection.execute("SELECT active FROM ci_watches").fetchall() == [(0,)]
+        engine._schedule_pr_owner_reclamation.assert_called_once_with(REPO, {"number": NUMBER})
+    if scoped:
+        engine._pending_work_refusal.assert_not_called()
+        if missing:
+            assert "absent or unavailable" in str(summary)
+    else:
+        engine._pending_work_refusal.assert_called_once_with(REPO)
+    assert native_requests == ([] if response == "credential-denied" else [("GET", f"https://api.github.com/repos/{REPO}/pulls/{NUMBER}")] * (4 if response == "transport" else 1))
+    state.github.get_item_type_strict.assert_not_called()
+    state.github.get_issue.assert_not_called()
+    state.runner.assert_not_called()
+    state.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("gate", ["review", "pending-ci", "unavailable-admission"])
+def test_native_identified_pr_keeps_normal_scoped_review_admission(cli_review, monkeypatch, gate):
+    import httpx
+
+    from auto_coder.util.gh_cache import GitHubClient
+    from tests.test_controller_issue_pr_auth import RenewableProvider
+
+    state = cli_review
+    events = []
+    native = GitHubClient(auth_provider=RenewableProvider(), repository=REPO)
+
+    def respond(request):
+        assert request.method == "GET"
+        assert str(request.url) == f"https://api.github.com/repos/{REPO}/pulls/{NUMBER}"
+        events.append("authenticated-pr")
+        return httpx.Response(200, json=state.data)
+
+    def prepare(engine):
+        original = engine._pending_work_refusal
+
+        def admit(repo_name):
+            assert events[0] == "authenticated-pr"
+            events.append("admission")
+            return "controlled admission storage unavailable" if gate == "unavailable-admission" else original(repo_name)
+
+        engine._pending_work_refusal = Mock(side_effect=admit)
+
+    state.engine_setup.append(prepare)
+    state.github.get_pull_request_metadata_strict.side_effect = native.get_pull_request_metadata_strict
+    if gate == "pending-ci":
+        state.ci.side_effect = authoritative_ci_status(success=False, in_progress=True, ids=[1])
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", lambda method, url, **kwargs: transport.request(method, url, **kwargs))
+        summary = state.invoke()
+    assert events[:2] == ["authenticated-pr", "admission"]
+    state.engines[0]._pending_work_refusal.assert_called_once_with(REPO)
+    if gate == "unavailable-admission":
+        assert summary["Status"] == "Failed"
+        assert "controlled admission storage unavailable" in str(summary)
+        state.runner.assert_not_called()
+    elif gate == "pending-ci":
+        assert summary["Status"] == "Deferred"
+        state.runner.assert_not_called()
+    else:
+        assert summary["Status"] == "Deferred"
+        state.runner.assert_called_once()
+        assert any("merge prohibited by --review-without-merge" in action for action in summary["Actions Taken"])
+    state.merge.assert_not_called()

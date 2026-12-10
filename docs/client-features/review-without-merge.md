@@ -58,3 +58,16 @@ repair retain their existing behavior. The real local-Git scoped/ordinary
 regression is in `tests/test_base_update_execution_git.py`; it enters remediation,
 base update, conflict resolution and the unmocked fallback helper. Provider
 response and GitHub effects are controlled synthetic boundaries.
+
+Scoped target discovery is read-only until the authenticated strict PR reader
+identifies the requested product PR. A native 404, including a number belonging
+to an Issue, reports an absent or unavailable PR without recording absence,
+retiring CI watches, reclaiming ownership/checkpoints or initializing pending-work
+admission. Forbidden, transport, credential and mismatched-identity failures also
+leave that bookkeeping untouched. There is no fallback to Issue discovery.
+Once the PR is identified, pending-work admission and all ordinary CI, ownership,
+adoption and review gates still apply. Ordinary explicit/worker authenticated 404
+handling retains its existing absence observation and reclamation behavior.
+`tests/test_review_without_merge.py` covers both routes through the actual CLI,
+strict controller reader and engine using isolated SQLite stores and mock native
+HTTP, including successful review and admission/CI refusal controls.

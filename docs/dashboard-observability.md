@@ -5149,3 +5149,19 @@ observability-neutral boundary is the fallback helper's return after merge abort
 before linked-Issue lookup. Coverage:
 `tests/test_base_update_execution_git.py::test_remediation_failure_aborts_merge_without_rescheduling_issues_when_scoped`
 drives both scoped and ordinary production paths with actual local Git conflicts.
+
+Scoped missing-target rejection (#3142/#3143) occurs before pending-work admission
+or any target observation. An authenticated PR-reader 404 is reported in the
+existing explicit-target Failed result as absent or unavailable; it is not a
+terminal lifecycle observation and cannot remove the previously recorded target,
+retire a CI watch or trigger ownership/checkpoint reclamation. Forbidden,
+transport, credential and mismatched-identity failures likewise preserve retained
+state. No review, repair, absence, merge or cleanup stage is emitted for an
+unidentified scoped target. Once identified, the existing admission and ordinary
+review/repair trace stages remain authoritative; the schema and renderer are
+unchanged. Ordinary authenticated 404 observations and cleanup are unchanged.
+`tests/test_review_without_merge.py::test_native_unavailable_target_preserves_scoped_bookkeeping`
+compares actual advisory observations, SQLite watch/job contents, ownership state
+and reclamation calls across scoped and ordinary native responses.
+`tests/test_review_without_merge.py::test_native_identified_pr_keeps_normal_scoped_review_admission`
+checks the ordering and preserved admission/CI/review gates after identification.

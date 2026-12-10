@@ -7967,7 +7967,9 @@ class AutomationEngine:
             raise ValueError("retry requires explicit_only and force")
         if resume and (not explicit_only or retry):
             raise ValueError("resume requires explicit_only and cannot be combined with retry")
-        refusal = self._pending_work_refusal(repo_name)
+        # The scoped development route must identify an actual PR before
+        # initializing admission bookkeeping or recording terminal absence.
+        refusal = None if self.config.review_without_merge_pr_url else self._pending_work_refusal(repo_name)
         if refusal is not None:
             refused: Dict[str, Any] = {
                 "repository": repo_name,
@@ -8054,6 +8056,14 @@ class AutomationEngine:
 
                     if explicit_only:
                         result.target_type = candidate.type if candidate.type in {"issue", "pr"} else None
+
+                    if self.config.review_without_merge_pr_url:
+                        refusal = self._pending_work_refusal(repo_name)
+                        if refusal is not None:
+                            result.target_outcome = ExplicitTargetOutcome.FAILED.value
+                            result.target_reason = refusal
+                            result.errors.append(refusal)
+                            return explicit_result()
 
                     if resume:
                         if candidate.type != "issue":
@@ -8869,6 +8879,8 @@ class AutomationEngine:
                         pr = self.github.get_pull_request_metadata_strict(repo_name, number)
                     except httpx.HTTPStatusError as error:
                         if error.response.status_code == 404:
+                            if self.config.review_without_merge_pr_url:
+                                raise ValueError(f"Requested PR #{number} in {repo_name} is absent or unavailable (authenticated PR lookup returned HTTP 404)") from error
                             logger.info(f"PR #{number} no longer exists in {repo_name}")
                             self.open_target_observations.observe(OpenTarget("pr", number), "absent")
                             # This strict 404 is authoritative terminal evidence.
