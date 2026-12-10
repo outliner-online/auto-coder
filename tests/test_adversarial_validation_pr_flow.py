@@ -2630,7 +2630,7 @@ class TestAdversarialValidationPRFlow:
         backend.wham_client = CodexWhamClient()
         backend.wham_client._get_headers = MagicMock(return_value={"authorization": "Bearer test"})
         turns = [
-            {"id": f"{task_id}~assttrn_A", "role": "assistant", "turn_status": "completed", "created_at": "1"},
+            {"id": f"{task_id}~assttrn_A", "role": "assistant", "turn_status": "completed", "created_at": "1", "parent": None},
         ]
         get_response = MagicMock(status_code=200)
         get_response.json.side_effect = lambda: list(turns)
@@ -2657,10 +2657,12 @@ class TestAdversarialValidationPRFlow:
             patch("httpx.post", return_value=post_response) as post,
         ):
             _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, head_sha, initial_report, github, [finding_body])
-            turns.insert(
-                0,
-                {"id": f"{task_id}~assttrn_B", "role": "assistant", "turn_status": "completed", "created_at": "2"},
-            )
+            assert post.call_count == 1
+            accepted_input = post.call_args.kwargs["json"]["input_items"]
+            turns[:0] = [
+                {"id": f"{task_id}~assttrn_B", "role": "assistant", "turn_status": "completed", "created_at": "3", "parent": f"{task_id}~user_B"},
+                {"id": f"{task_id}~user_B", "role": "user", "turn_status": "completed", "created_at": "2", "parent": f"{task_id}~assttrn_A", "input_items": accepted_input},
+            ]
             with (
                 patch("auto_coder.pr_processor.check_github_actions_and_exit_if_in_progress", return_value=True),
                 patch("auto_coder.pr_processor._get_mergeable_state", return_value={"mergeable": True, "merge_state_status": "clean"}),
@@ -2693,6 +2695,7 @@ class TestAdversarialValidationPRFlow:
             patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=restarted),
             patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=delivery_path),
             patch("auto_coder.codex_cloud_client._codex_followup_state_path", return_value=followup_path),
+            patch("httpx.get", return_value=get_response),
             patch("httpx.post") as replay_post,
         ):
             replay = _send_adversarial_validation_feedback_to_cloud_task("owner/repo", pr_data, head_sha, accepted_report, github, [finding_body])
