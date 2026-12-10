@@ -29,6 +29,12 @@ from .utils import VERBOSE_ENV_FLAG
 logger = get_logger(__name__)
 
 
+def _last_only_target(ctx: click.Context, _parameter: click.Parameter, targets: tuple[str, ...]) -> Optional[str]:
+    """Retain the scalar parser/callback API and count explicit selections."""
+    ctx.meta["process_issues_only_count"] = len(targets)
+    return targets[-1] if targets else None
+
+
 def _force_exit_after_second_sigint() -> None:
     """Exit without asyncio's executor drain; this is the explicit unsafe path."""
     os._exit(130)
@@ -161,8 +167,9 @@ async def _run_process_issues_daemon(
 )
 @click.option(
     "--only",
-    "only_targets",
+    "only_target",
     multiple=True,
+    callback=_last_only_target,
     help="Process only a specific issue/PR by URL or number (e.g., https://github.com/owner/repo/issues/123 or 123)",
 )
 @click.option(
@@ -195,7 +202,7 @@ def process_issues(
     auto_merge: bool,
     auto_merge_dependabot_prs: bool,
     force_clean_before_checkout: bool,
-    only_targets: tuple[str, ...],
+    only_target: Optional[str],
     log_level: str,
     log_file: Optional[str],
     verbose: bool,
@@ -213,12 +220,11 @@ def process_issues(
 
     parent_context = click.get_current_context().parent
     operator_force = bool(parent_context and parent_context.params.get("force"))
-    only_target = only_targets[-1] if only_targets else None
 
     if review_without_merge:
         if operator_force or retry or resume or auto_merge or force_clean_before_checkout:
             raise click.UsageError("--review-without-merge requires --no-auto-merge and cannot be combined with force, retry or resume operations")
-        if len(only_targets) != 1 or not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*", only_target or ""):
+        if click.get_current_context().meta.get("process_issues_only_count", int(only_target is not None)) != 1 or not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*", only_target or ""):
             raise click.UsageError("--review-without-merge requires exactly one canonical GitHub PR URL via --only")
 
     if retry and not (only_target and operator_force):

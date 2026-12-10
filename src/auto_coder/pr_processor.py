@@ -4968,9 +4968,13 @@ def _start_mergeability_remediation(
         # Create minimal PR data for checkout function
         pr_branch_name = head_branch
         pr_data_for_checkout = {"number": pr_number, "head": {"ref": pr_branch_name}}
+        remediation_config = AutomationConfig()
+        if review_without_merge:
+            remediation_config.review_without_merge_pr_url = f"https://github.com/{repo_name}/pull/{pr_number}"
+            remediation_config.AUTO_MERGE = False
 
         # Ensure branch exists and is fetched, but don't switch yet
-        prepare_success = _checkout_pr_branch("", pr_data_for_checkout, AutomationConfig(), perform_checkout=False)
+        prepare_success = _checkout_pr_branch("", pr_data_for_checkout, remediation_config, perform_checkout=False)
 
         if not prepare_success:
             error_msg = f"Failed to prepare PR #{pr_number} branch ({pr_branch_name})"
@@ -4994,7 +4998,7 @@ def _start_mergeability_remediation(
             remediation_pr_data = dict(pr_details)
             remediation_pr_data["number"] = pr_number
             remediation_pr_data["base_branch"] = base_branch
-            update_actions = _update_with_base_branch(repo_name, remediation_pr_data, AutomationConfig(), github_client=client)
+            update_actions = _update_with_base_branch(repo_name, remediation_pr_data, remediation_config, github_client=client)
             actions.extend(update_actions)
             actions.repair_result = update_actions.repair_result
             actions.quota_deferred = update_actions.quota_deferred

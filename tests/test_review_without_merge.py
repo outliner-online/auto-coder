@@ -376,3 +376,27 @@ def test_scoped_conflict_quality_refusal_cannot_close_pr(mock_github_client):
     assert actions.repair_result is update.repair_result
     client.close_pr.assert_not_called()
     client.close_issue.assert_not_called()
+
+
+@pytest.mark.parametrize("targets,expected,count", [((), None, 0), (("42",), "42", 1), (("41", "42"), "42", 2)])
+def test_parser_preserves_scalar_only_target_api(targets, expected, count):
+    import inspect
+
+    arguments = [argument for target in targets for argument in ("--only", target)]
+    with process_issues.make_context("process-issues", arguments) as context:
+        assert context.params["only_target"] == expected
+        assert "only_targets" not in context.params
+        assert context.meta["process_issues_only_count"] == count
+    assert "only_target" in inspect.signature(process_issues.callback).parameters
+    assert "only_targets" not in inspect.signature(process_issues.callback).parameters
+
+
+def test_scalar_callback_and_help_remain_usable():
+    with process_issues.make_context("process-issues", ["--only", "41", "--only", "42"]) as context:
+        with patch("auto_coder.cli_commands_main.get_repo_or_detect", side_effect=RuntimeError("stopped before startup")) as detect:
+            with pytest.raises(RuntimeError, match="stopped before startup"):
+                process_issues.callback(**context.params)
+        detect.assert_called_once_with(None, fallback_url="42")
+    result = CliRunner().invoke(process_issues, ["--help"])
+    assert result.exit_code == 0
+    assert "--only" in result.output and "--review-without-merge" in result.output

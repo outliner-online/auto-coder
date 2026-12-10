@@ -44,3 +44,17 @@ existing adopted-specification, CI and synthetic review fixtures. It covers
 ordinary review, correction delivery and receipt suppression, pass without merge,
 invalid input, target confinement, both lock layers, pending controls, pending CI
 and the mounted dashboard merge-gate event.
+
+The Python parser and callback retain the scalar `only_target` argument. Ordinary
+repeated `--only` options select the last value. A Click option callback records
+the occurrence count in context metadata so the opt-in can reject repeated
+selections without changing the parser's parameter name or scanning argv.
+
+Synchronous mergeability remediation carries the selected PR scope through base
+update and conflict resolution. Failure still aborts the local Git merge, but
+scoped conflict fallback returns before reading linked Issues, reopening them or
+incrementing their attempts. Ordinary fallback and successful exact-PR conflict
+repair retain their existing behavior. The real local-Git scoped/ordinary
+regression is in `tests/test_base_update_execution_git.py`; it enters remediation,
+base update, conflict resolution and the unmocked fallback helper. Provider
+response and GitHub effects are controlled synthetic boundaries.

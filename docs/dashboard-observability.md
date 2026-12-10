@@ -5138,3 +5138,14 @@ CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/
 ```
 
 See [Single-PR development review without merge](client-features/review-without-merge.md).
+
+Scoped synchronous conflict failure also retains the existing failed repair
+outcome and base-update/remediation trace stages. The invocation scope now reaches
+conflict fallback, where local merge abort remains allowed and linked-Issue
+rescheduling is suppressed before any Issue read/reopen/attempt mutation. This
+adds no event schema, processing origin, provider route or success claim: the
+existing failed repair evidence still describes the selected PR. The concrete
+observability-neutral boundary is the fallback helper's return after merge abort,
+before linked-Issue lookup. Coverage:
+`tests/test_base_update_execution_git.py::test_remediation_failure_aborts_merge_without_rescheduling_issues_when_scoped`
+drives both scoped and ordinary production paths with actual local Git conflicts.
