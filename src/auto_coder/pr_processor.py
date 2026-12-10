@@ -169,7 +169,7 @@ from .progress_decorators import progress_stage
 from .progress_footer import ProgressStage, newline_progress
 from .prompt_loader import get_prompt_template, render_prompt
 from .review_adjudication import AdjudicationStatus
-from .review_adjudication_github import ADJUDICATION_DB_ENV, DEFAULT_ADJUDICATION_DB_PATH, AdjudicationContextStore, AdjudicationSnapshot, ReviewAdjudicationService, reconcile_thread
+from .review_adjudication_github import ADJUDICATION_DB_ENV, DEFAULT_ADJUDICATION_DB_PATH, AdjudicationContextStore, AdjudicationSnapshot, ReviewAdjudicationService, reconcile_pair_thread, reconcile_thread
 from .review_adjudication_orchestrator import (
     ADJUDICATION_EFFECTS_DB_ENV,
     DEFAULT_ADJUDICATION_EFFECTS_DB_PATH,
@@ -12168,12 +12168,14 @@ def _current_adjudication_ledger_snapshots(repo_name: str, pr_number: int, githu
     snapshots = []
     for ledger in store.ledgers_for_pr(repo_name, pr_number):
         thread = threads_by_root.get(ledger.context.root_comment_id)
+        proof_context = None
         if ledger.context.retired_reason is None:
             if thread is None:
                 ledger.retire("registered review root was confirmed absent")
                 store.save(ledger, "orchestrator-root-check")
             else:
-                reconcile_thread(ledger, thread, adjudicator_ids, reviewer_ids)
+                proof_context = reconcile_pair_thread(store, ledger, thread, adjudicator_ids, reviewer_ids)
+                reconcile_thread(ledger, thread, adjudicator_ids, reviewer_ids, proof_context)
                 observation = hashlib.sha256("\0".join(f"{item.database_id}:{item.updated_at}" for item in thread.comments).encode("utf-8")).hexdigest()
                 store.save(ledger, observation)
         raw_finding = thread.comments[0].body if thread is not None else ""
@@ -12187,6 +12189,7 @@ def _current_adjudication_ledger_snapshots(repo_name: str, pr_number: int, githu
                 source_comment_id=result.source_comment_id,
                 result=result,
                 observation_revision="orchestrator-read",
+                proof_context=proof_context,
             )
         )
     return tuple(snapshots)

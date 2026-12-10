@@ -24,11 +24,13 @@ def digest(value: object) -> str:
 
 def parse_attestation(value: object) -> str:
     fields = {"version", "exhaustive", "independently_actionable", "requirements", "older_operations", "independence_evidence"}
-    if not isinstance(value, dict) or set(value) != fields or type(value["version"]) is not int or value["version"] != 1 or value["exhaustive"] is not True or value["independently_actionable"] is not True:
+    if isinstance(value, dict) and value.get("version") == 2:
+        fields |= {"separations"}
+    if not isinstance(value, dict) or set(value) != fields or type(value["version"]) is not int or value["version"] not in {1, 2} or value["exhaustive"] is not True or value["independently_actionable"] is not True:
         raise ValueError("Strong scope requires explicit versioned exhaustive independent authority")
     requirements = value["requirements"]
-    if not isinstance(requirements, list) or len(requirements) != 1 or not isinstance(requirements[0], str) or not requirements[0].startswith("#"):
-        raise ValueError("Initial Strong scope supports one complete qualified requirement finding")
+    if not isinstance(requirements, list) or not requirements or any(not isinstance(item, str) or not item.startswith("#") for item in requirements) or len(set(requirements)) != len(requirements) or (value["version"] == 1 and len(requirements) != 1):
+        raise ValueError("Strong scope requires distinct qualified requirements; v1 requires exactly one")
     if not isinstance(value["independence_evidence"], str) or not value["independence_evidence"].strip() or not isinstance(value["older_operations"], list):
         raise ValueError("Strong scope requires explicit independence evidence and complete older inventory")
     seen = set()
@@ -41,7 +43,38 @@ def parse_attestation(value: object) -> str:
         if not isinstance(members, list) or not members or any(not isinstance(member, str) or not member for member in members) or members != sorted(set(members)):
             raise ValueError("Older native membership must be exact and exhaustive")
         seen.add(old["operation_id"])
+    if value["version"] == 2:
+        proofs = value["separations"]
+        if not isinstance(proofs, list) or len(proofs) != len(seen):
+            raise ValueError("Bounded scope requires a complete pairwise separation proof")
+        proof_ids = []
+        for proof in proofs:
+            if not isinstance(proof, dict) or set(proof) != {"operation_id", "older_obligation", "current_obligation", "relation", "evidence"} or proof["relation"] != "disjoint" or not isinstance(proof["evidence"], str) or not proof["evidence"].strip():
+                raise ValueError("Bounded scope requires explicit disjoint complete repair obligations")
+            if not isinstance(proof["operation_id"], str) or not all(isinstance(proof[key], dict) for key in ("older_obligation", "current_obligation")):
+                raise ValueError("Malformed bounded obligation proof")
+            proof_ids.append(proof["operation_id"])
+        if set(proof_ids) != seen or len(set(proof_ids)) != len(proof_ids):
+            raise ValueError("Bounded proof does not cover every older operation exactly once")
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def repair_obligation(finding: dict) -> dict:
+    """The complete owned correction, excluding labels and scope attestations.
+
+    These bytes bind the accepted semantic proof; differences between them do
+    not establish independence. Only authenticated result acceptance does that.
+    """
+    return {key: list(finding[key]) if key in {"requirement_ids", "requirement_texts"} else finding[key] for key in ("requirement_ids", "requirement_texts", "affected_boundary", "actual_behavior", "expected_behavior", "counterexample", "evidence", "focused_regression_scenario")}
+
+
+def validate_separation(attestation: dict, finding: dict, older: list[dict]) -> None:
+    if attestation["version"] == 1:
+        if any(set(finding["requirement_ids"]) & set(old["scope"]["source"]["finding"]["requirement_ids"]) for old in older):
+            raise ValueError("Shared registered Requirement remains overlapping")
+        return
+    # V2 is only a proposal. Its own verdict, copied text and synthetic
+    # canonical alias cannot establish independence from the proposer.
 
 
 def finding_payload(finding) -> dict:
@@ -65,7 +98,12 @@ def owner_binding(repository: str, pr_number: int):
 def acceptance_lock(repository: str, pr_number: int, findings) -> Iterator[None]:
     # Lock order is owner -> review-cycle transition/store, matching the final
     # native authority reader. Never wait for owner while holding review state.
-    lock = owner_binding(repository, pr_number)[0:3] if any(item.correction_scope for item in findings or ()) else None
+    try:
+        lock = owner_binding(repository, pr_number)[0:3] if any(item.correction_scope for item in findings or ()) else None
+    except ValueError:
+        if not _optional_proposals(findings):
+            raise
+        lock = None
     with lock[0].serialize(lock[1]) if lock else nullcontext():
         yield
 
@@ -245,7 +283,24 @@ def review_context(repository: str, pr_number: int) -> str:
         return json.dumps({"version": 1, "unavailable": type(exc).__name__})
 
 
+def _optional_proposals(findings) -> bool:
+    opted = [finding for finding in findings or () if finding.correction_scope]
+    return bool(opted) and all(json.loads(finding.correction_scope).get("version") == 2 for finding in opted)
+
+
 def register_births(repository: str, pr_number: int, round_record, findings, acceptance_revision: int) -> None:
+    if not _optional_proposals(findings):
+        _register_births(repository, pr_number, round_record, findings, acceptance_revision)
+        return
+    try:
+        _register_births(repository, pr_number, round_record, findings, acceptance_revision)
+    except (ValueError, TypeError, KeyError, OSError):
+        # Optional separation failure must not discard the legitimate review.
+        # No birth is written before all checks pass, so dispatch stays held.
+        return
+
+
+def _register_births(repository: str, pr_number: int, round_record, findings, acceptance_revision: int) -> None:
     opted = [finding for finding in findings if finding.correction_scope]
     if not opted:
         return
@@ -260,21 +315,17 @@ def register_births(repository: str, pr_number: int, round_record, findings, acc
         proposals = {}
         for finding in opted:
             attestation = json.loads(parse_attestation(json.loads(finding.correction_scope)))
-            if finding.is_regression_gap or list(finding.requirement_ids) != attestation["requirements"] or len(finding.requirement_texts) != 1 or attestation["older_operations"] != expected:
+            if finding.is_regression_gap or list(finding.requirement_ids) != attestation["requirements"] or len(finding.requirement_texts) != len(finding.requirement_ids) or attestation["older_operations"] != expected:
                 raise ValueError("Strong attestation does not cover the exact registered finding/older operations")
             # Explicit existing Requirement evidence, not Objective prose or a
             # guessed identifier. The accepted reviewer remains semantic authority.
-            requirement = finding.requirement_ids[0].split("/", 1)[-1]
             lines = [line.strip() for line in round_record.contract_snapshot.requirements_text.splitlines()]
-            issue = finding.requirement_ids[0].split("/", 1)[0]
-            declaration = f"{requirement}: {finding.requirement_texts[0]}"
-            if issue not in round_record.contract_snapshot.issue_ids or not ({declaration, f"Issue {issue} {declaration}"} & set(lines)):
-                raise ValueError("Strong scope requirement is not in the authoritative contract")
-            # The first protocol version has no trusted sub-Requirement
-            # partition. Shared Requirement scope remains overlapping even if
-            # the finding is paraphrased or explicitly claims independence.
-            if any(set(finding.requirement_ids) & set(old["scope"]["source"]["finding"]["requirement_ids"]) for old in older):
-                raise ValueError("Shared registered Requirement remains overlapping")
+            for qualified, text in zip(finding.requirement_ids, finding.requirement_texts):
+                issue, requirement = qualified.split("/", 1)
+                declaration = f"{requirement}: {text}"
+                if issue not in round_record.contract_snapshot.issue_ids or not ({declaration, f"Issue {issue} {declaration}"} & set(lines)):
+                    raise ValueError("Strong scope requirement is not in the authoritative contract")
+            validate_separation(attestation, finding_payload(finding), older)
             source = f"{round_record.round_id}:{finding.finding_id}"
             snapshot = {
                 "version": 1,
@@ -449,7 +500,7 @@ def current_source(repository: str, source: str, row: dict) -> bool:
         return False
     if tuple(alias.alias_value for alias in blocker.aliases if alias.alias_type == "strong_audit_finding") != (source,) or blocker.authoritative_boundary != finding.affected_boundary or blocker.required_correction_outcome != finding.expected_behavior:
         return False
-    if len(blocker.qualified_requirements) != 1 or f"#{blocker.qualified_requirements[0].issue_number}/{blocker.qualified_requirements[0].requirement_id}" != finding.requirement_ids[0]:
+    if sorted(f"#{item.issue_number}/{item.requirement_id}" for item in blocker.qualified_requirements) != sorted(finding.requirement_ids):
         return False
     prefix = f"{repository}#{snapshot['pr_number']}:codex-cloud:{snapshot['task_id']}:"
     members = sorted(prefix + hashlib.sha256(f"comment:{root}".encode()).hexdigest() for root in blockers[0].get_root_comment_ids())
@@ -463,8 +514,9 @@ def instruction(repository: str, source: str, row: dict) -> str:
     snapshot, finding = row["snapshot"], row["snapshot"]["finding"]
     _slots, _owner, _incarnation, run = owner_binding(repository, snapshot["pr_number"])
     details = render_prompt(
-        "codex_cloud.scoped_registered_correction",
+        "codex_cloud.scoped_accepted_correction" if snapshot["attestation"]["version"] == 2 else "codex_cloud.scoped_registered_correction",
         include_header=False,
+        requirements="\n".join(f"{qualified}: {text}" for qualified, text in zip(finding["requirement_ids"], finding["requirement_texts"])),
         issue_number=finding["requirement_ids"][0].split("/", 1)[0].lstrip("#"),
         requirement_id=finding["requirement_ids"][0].split("/", 1)[1],
         requirement_text=finding["requirement_texts"][0],
@@ -489,6 +541,20 @@ def validate_request(accounting, identity, provenance) -> None:
     attested = row["snapshot"]["attestation"]["older_operations"]
     if any({key: item[key] for key in ("operation_id", "snapshot_sha256", "native_membership")} not in attested for item in live_older):
         raise ValueError("A later or edited operation is outside the accepted exhaustive scope")
+    attestation = json.loads(parse_attestation(json.loads(row["snapshot"]["finding"]["correction_scope"])))
+    if attestation != row["snapshot"]["attestation"]:
+        raise ValueError("Scope proof differs from the exact accepted finding")
+    validate_separation(attestation, row["snapshot"]["finding"], live_older)
+    if attestation["version"] == 2 and attestation["older_operations"]:
+        from .pr_repair import controller_feedback_client
+        from .review_repair_separation import require_independent_pair
+
+        try:
+            require_independent_pair(identity.repository, provenance.strong_source, row, controller_feedback_client.get())
+        except ValueError as exc:
+            from .codex_work_fence import CodexWorkAuthorityRefused
+
+            raise CodexWorkAuthorityRefused("Independent pair authority refused before native reservation") from exc
     if not current_source(identity.repository, provenance.strong_source, row):
         raise ValueError("Accepted Strong source/canonical revision no longer current")
     prompt = instruction(identity.repository, provenance.strong_source, row)
@@ -515,10 +581,34 @@ def deliver_ordinary(repository, pr_data, github, origin, pending, state_path, d
         return None
     source, row = selected
     members = set(row["native_membership"])
+
+    def report(result, reason):
+        # The admission evidence and receipt are distinct: neither a reserved
+        # source nor an older unknown is a successful handoff.
+        processor._record_pr_stage(
+            pr_number,
+            "pr.repair-delegation",
+            f"pr#{pr_number} accepted scope correction",
+            processor.Outcome.ACCEPTED_HANDOFF if result.delivered else processor.Outcome.DEFERRED,
+            {"effect": "accepted-scope-correction", "examined_head": head, "handoff": "DISPATCHED" if result.delivered else "PENDING", "wait_reason": result.wait_reason, "reason": reason},
+        )
+        return result
+
+    if row["snapshot"]["attestation"]["version"] == 2 and row["snapshot"]["attestation"]["older_operations"]:
+        from .review_repair_separation import require_independent_pair
+
+        try:
+            require_independent_pair(repository, source, row, github)
+        except Exception:
+            return report(
+                processor.CloudReviewRepairResult(["Accepted finding remains published; independent complete pair adjudication is missing or not applicable"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt"),
+                "scope_independent_pair_held_no_wire",
+            )
+
     metadata = github.get_pull_request_repair_metadata_strict(repository, pr_number)
     target = resolve_existing_pr_repair_target(repository, {**pr_data, "head": {"ref": metadata.head_ref, "sha": metadata.head_sha}, "base": {"ref": metadata.base_ref}})
     if target is None or target.head_sha != row["snapshot"]["head_sha"]:
-        return processor.CloudReviewRepairResult(["Accepted Strong correction held: exact target changed"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+        return report(processor.CloudReviewRepairResult(["Accepted Strong correction held: exact target changed"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt"), "scope_target_changed_no_wire")
     prompt = instruction(repository, source, row)
 
     def current() -> bool:
@@ -538,6 +628,10 @@ def deliver_ordinary(repository, pr_data, github, origin, pending, state_path, d
         if inputs is None or inputs.contract.identity != row["snapshot"]["contract_identity"] or inputs.policy.identity != row["snapshot"]["policy_identity"] or inputs.head_sha != target.head_sha or inputs.base_sha != row["snapshot"]["base_sha"]:
             return False
         observed = {str(thread.comments[0].database_id): thread for thread in github.get_pr_review_threads_strict(repository, pr_number) if thread.comments and not thread.is_resolved}
+        if row["snapshot"]["attestation"]["version"] == 2 and row["snapshot"]["attestation"]["older_operations"]:
+            from .review_repair_separation import require_independent_pair
+
+            require_independent_pair(repository, source, row, github)
         return current_source(repository, source, row) and bool(row.get("root_bodies")) and all(root in observed and digest(observed[root].comments[0].body) == body_digest for root, body_digest in row["root_bodies"].items())
 
     with processor._cloud_review_delivery_lock:
@@ -547,18 +641,24 @@ def deliver_ordinary(repository, pr_data, github, origin, pending, state_path, d
             accepted = processor._send_followup_with_quota_admission(origin.client, repository, origin.task_id, prompt, tuple(sorted(members)), repair_target=target, recovery_provider="codex-cloud", final_authority_check=current, strong_source=source, strong_revision=row["sealed_revision"])
     except CodexWorkAuthorityRefused:
         processor._record_review_feedback_state(state_path, delivered, set(), remove_pending=members)
-        return processor.CloudReviewRepairResult(["Accepted Strong correction held: final authority refused before wire"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+        return report(processor.CloudReviewRepairResult(["Accepted Strong correction held: final authority refused before wire"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt"), "scope_authority_refused_no_wire")
     except Exception as exc:
-        if origin.client.consume_followup_rejection(origin.task_id, tuple(sorted(members))):
+        rejected = origin.client.consume_followup_rejection(origin.task_id, tuple(sorted(members)))
+        if rejected:
             processor._record_review_feedback_state(state_path, delivered, set(), remove_pending=members)
-        return processor.CloudReviewRepairResult([f"Accepted Strong correction remains fenced: {type(exc).__name__}"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+        return report(
+            processor.CloudReviewRepairResult([f"Accepted Strong correction remains fenced: {type(exc).__name__}"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt"), "scope_native_rejected" if rejected else "scope_native_unconfirmed"
+        )
     if not accepted:
-        if origin.client.consume_followup_rejection(origin.task_id, tuple(sorted(members))):
+        rejected = origin.client.consume_followup_rejection(origin.task_id, tuple(sorted(members)))
+        if rejected:
             processor._record_review_feedback_state(state_path, delivered, set(), remove_pending=members)
-        return processor.CloudReviewRepairResult(["Accepted Strong correction remains fenced: native delivery not confirmed"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
+        return report(
+            processor.CloudReviewRepairResult(["Accepted Strong correction remains fenced: native delivery not confirmed"], deferred=True, wait_reason=processor.WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt"), "scope_native_rejected" if rejected else "scope_native_unconfirmed"
+        )
     processor._record_review_feedback_state(state_path, delivered | members, set(), remove_pending=members)
     processor._record_pr_delivered_review_feedback(github, repository, pr_number, sorted(members), "Auto-Coder delivered the exact accepted Strong correction to its existing owner.")
-    return processor.CloudReviewRepairResult([f"Delivered accepted Strong correction for PR #{pr_number}"], delivered=True)
+    return report(processor.CloudReviewRepairResult([f"Delivered accepted Strong correction for PR #{pr_number}; older uncertain receipts remain held"], delivered=True), "scope_new_receipt_confirmed")
 
 
 def has_registered_task(repository: str, task_id: str) -> bool:

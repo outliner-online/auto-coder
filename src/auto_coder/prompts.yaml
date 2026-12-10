@@ -754,6 +754,24 @@ pr:
     overlapping or uncertain, omit this optional field and retain the finding.
     Do not assert that it has never been sent; the controller separately owns
     source birth and native attempt claims. Never include replacement commands.
+    Version 2 additionally supports shared or multiple qualified Requirements:
+    retain all v1 fields, set version to 2, and add `separations`, one object per
+    supplied older operation with exactly `operation_id`, `older_obligation`,
+    `current_obligation`, `relation` ("disjoint"), and `evidence` (a substantive
+    explanation of why the ENTIRE repairs have no common corrective effects).
+    Each obligation copies exactly requirement_ids, requirement_texts,
+    affected_boundary, actual_behavior, expected_behavior, counterexample,
+    evidence, focused_regression_scenario from its complete accepted finding
+    (the older finding is in the supplied frozen source). Include every duty of
+    a multi-Requirement finding. Assess concrete owned repairs, including their
+    potential effects; different references or wording prove nothing. Omit the
+    scope if any overlap or missing complete evidence prevents that assessment.
+    This field is only a proposal, never independent send authority, even after
+    your finding is accepted and published. A separate authorized native
+    adjudicator must assess the server-built complete scope pair. Do not claim
+    that your own disjoint assertion, copied snapshots, changed identifiers,
+    or canonical aliases authorize delivery. Missing or invalid optional scope
+    must leave the legitimate finding report intact.
 
     Identity (copy every value exactly into $response_object):
     round_id=$round_id
@@ -2322,6 +2340,19 @@ codex_cloud:
     Focused regression scenario: $regression_scenario
 
     Implement this requirement's correction and run its focused regressions.
+    Do not repeat or expand older corrective operations. Leave review closure and merging to the controller.
+
+  scoped_accepted_correction: |-
+    Address only this complete accepted finding under these existing requirements:
+    $requirements
+
+    Registered production boundary: $boundary
+    Observed incorrect behavior: $actual_behavior
+    Required corrective behavior: $expected_behavior
+    Accepted counterexample: $counterexample
+    Focused regression scenario: $regression_scenario
+
+    Implement only this bounded correction and run its focused regressions.
     Do not repeat or expand older corrective operations. Leave review closure and merging to the controller.
 
   adjudication_upheld_repair_details: |-

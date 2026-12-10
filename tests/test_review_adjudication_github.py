@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-from auto_coder.review_adjudication import AdjudicationStatus, Decision, render_decision
+from auto_coder.review_adjudication import AdjudicationStatus, Decision, RepairSeparation, render_decision
 from auto_coder.review_adjudication_github import AdjudicationContextStore, IssueEvidence, PullRequestBinding, ReviewAdjudicationService, build_issue_contracts, new_context, publish_context, reconcile_thread, render_context_projection
 from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
 
@@ -17,6 +17,62 @@ Keep π exact.
 
 REQ-001: Preserve the raw value.
 """
+
+
+@pytest.mark.parametrize("optional", ["valid", "malformed", "unauthorized", "stale", "unavailable", "edited", "deleted", "cross_supersession", "revoked"])
+def test_optional_proof_never_changes_general_verdict_or_publication(tmp_path, optional):
+    from dataclasses import replace
+
+    github = MagicMock()
+    github.get_issue_dispatch_snapshot_strict.return_value = {"id": 90, "number": 9, "title": "one", "body": BODY}
+    thread = _thread()
+    github.get_pr_review_threads_strict.return_value = [thread]
+    data = {"head": {"sha": "a" * 40}, "base": {"sha": "b" * 40, "ref": "main", "repo": {"id": 3}}}
+    path = tmp_path / "isolated-authorities.sqlite"
+    service = ReviewAdjudicationService(github, AdjudicationContextStore(path))
+    initial = service.refresh("o/r", 4, data, (9,), (7,), (8, 9))[0]
+    context = initial.context
+    ordinary = Decision("11111111-1111-4111-8111-111111111111", context.context_id, context.head_sha, context.contract_digest, "UPHOLD", "FIX", (), "A legitimate ordinary decision.", "dashboard")
+    thread.comments.append(ReviewThreadComment(20, render_decision(ordinary), "ordinary", 8, "User", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z", 10))
+    assert service.refresh("o/r", 4, data, (9,), (7,), (8, 9))[0].result.status is AdjudicationStatus.APPLICABLE
+    proof = replace(ordinary, decision_id="22222222-2222-4222-8222-222222222222", repair_separation=RepairSeparation("a" * 64, "DISJOINT"), supersedes=(ordinary.decision_id,) if optional == "cross_supersession" else ())
+    if optional == "stale":
+        proof = replace(proof, head_sha="c" * 40)
+    body = render_decision(proof)
+    if optional == "malformed":
+        body = body.replace('"exhaustive":true', '"exhaustive":false')
+    comment = ReviewThreadComment(21, body, "proof", 99 if optional == "unauthorized" else 9, "User", "" if optional == "unavailable" else "2026-01-03T00:00:00Z", "2026-01-03T00:00:00Z", 10)
+    thread.comments.append(comment)
+    service.refresh("o/r", 4, data, (9,), (7,), (8, 9))
+    if optional == "edited":
+        comment.body += "\nEdited optional source"
+    if optional == "deleted":
+        thread.comments.remove(comment)
+    restarted = ReviewAdjudicationService(github, AdjudicationContextStore(path))
+    snapshot = restarted.refresh("o/r", 4, data, (9,), (7,), (8,) if optional == "revoked" else (8, 9))[0]
+    assert snapshot.result.status is AdjudicationStatus.APPLICABLE
+    assert snapshot.result.decision_id == ordinary.decision_id
+    assert tuple(snapshot.context.decisions) == (ordinary.decision_id,)
+    assert snapshot.context.pending_decisions == {}
+    assert not snapshot.context.source_unavailable and snapshot.context.retired_reason is None
+    assert "Reader lifecycle result: `APPLICABLE`" in github.reply_to_review_thread.call_args.args[-1]
+    if optional in {"edited", "deleted", "revoked"}:
+        assert snapshot.proof_context.retired_reason is not None
+
+
+def test_pair_store_compare_and_swap_cannot_replace_a_winner(tmp_path):
+    store = AdjudicationContextStore(tmp_path / "proof-cas.sqlite")
+    context = new_context(PullRequestBinding(3, "o/r", 4, "a" * 40, "b" * 40, "main"), _thread(), build_issue_contracts([IssueEvidence(90, 9, "title", BODY)]))
+    parent = store.register(context, "initial")
+    first, expected_first = store.load_pair(parent.context)
+    second, expected_second = store.load_pair(parent.context)
+    first.retire("first authoritative proof retirement")
+    store.save_pair(first, expected_first)
+    with pytest.raises(RuntimeError, match="changed during authoritative refresh"):
+        store.save_pair(second, expected_second)
+    persisted, _ = store.load_pair(parent.context)
+    assert persisted.context.retired_reason == "first authoritative proof retirement"
+    assert store.ledgers_for_pr("o/r", 4)[0].context.retired_reason is None
 
 
 def _thread() -> ReviewThread:

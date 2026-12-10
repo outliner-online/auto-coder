@@ -10,6 +10,12 @@ import json
 import os
 import subprocess
 import sys
+import hashlib
+import io
+import runpy
+import urllib.error
+import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +47,8 @@ class TargetRecord:
     failures: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     promptfoo_version: str = ""
+    input_fingerprint: str = ""
+    source: dict[str, object] = field(default_factory=dict)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -258,7 +266,265 @@ def write_report(path: Path, report: dict[str, object]) -> None:
     path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = None, trusted: bool = True, require_credentials: bool = False, identity: dict[str, object] | None = None) -> int:
+def _resolved_promptfoo_version(npm: str, repo: Path) -> str:
+    """Resolve latest from package metadata without launching Promptfoo."""
+    result = subprocess.run(
+        [npm, "view", PROMPTFOO_PACKAGE, "version", "--json"],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    if result.returncode or not result.stdout.strip():
+        raise SelectionError(result.stderr.strip() or "could not resolve the latest Promptfoo version")
+    try:
+        version = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise SelectionError("npm returned invalid Promptfoo package metadata") from exc
+    if not isinstance(version, str) or not version.strip():
+        raise SelectionError("npm returned no Promptfoo package version")
+    return version.strip().lstrip("v")
+
+
+def _target_fingerprint(repo: Path, target: dict[str, object], files: list[str], version: str) -> str:
+    """Hash the complete target inputs, including renderer/assertion helper code.
+
+    Promptfoo loads file:// helpers relative to the target config.  Hashing every
+    regular file in that directory deliberately includes those executable inputs,
+    while the normalized config and corpus include provider settings, assertions,
+    expanded variables, and prompt-rendering inputs.
+    """
+    config = (repo / str(target["config"])).resolve()
+    root = config.parent
+    inputs: list[dict[str, object]] = [{"promptfoo_version": version}]
+    paths = {config, *(Path(item).resolve() for item in files)}
+    paths.update(path for path in root.rglob("*") if path.is_file() and "__pycache__" not in path.parts)
+    for path in sorted(paths):
+        try:
+            relative = path.relative_to(repo).as_posix()
+            content = path.read_bytes()
+        except (OSError, ValueError) as exc:
+            raise SelectionError(f"cannot fingerprint target input {path}: {exc}") from exc
+        inputs.append({"path": relative, "sha256": hashlib.sha256(content).hexdigest()})
+    renderer_path = root / "prompt.py"
+    if renderer_path.is_file():
+        try:
+            renderer = runpy.run_path(str(renderer_path)).get("render")
+            rendered = []
+            for filename in files:
+                document = yaml.safe_load(Path(filename).read_text(encoding="utf-8"))
+                cases = document if isinstance(document, list) else document.get("tests", [])
+                for case in cases:
+                    if not isinstance(case, dict) or not callable(renderer):
+                        raise SelectionError(f"cannot render fingerprint case from {filename}")
+                    # This is the same public callback shape Promptfoo sends to file:// renderers.
+                    rendered.append({"vars": case.get("vars", {}), "prompt": renderer({"vars": case.get("vars", {})}), "assert": case.get("assert", [])})
+            inputs.append({"rendered_cases": rendered})
+        except (OSError, UnicodeError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
+            raise SelectionError(f"cannot render effective prompts for {target['id']}: {exc}") from exc
+    payload = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _verified_reuse(record: TargetRecord, history: list[dict[str, object]], identity: dict[str, object]) -> dict[str, object] | None:
+    """Return the newest authoritative matching PASS, never an older fallback."""
+    repository, pr_number = identity.get("repository"), identity.get("pr_number")
+    if not repository or not isinstance(pr_number, int) or pr_number <= 0:
+        return None
+    candidate = None
+    ordered_history = sorted(
+        history,
+        key=lambda item: (
+            int(item.get("identity", {}).get("run_id", 0)) if isinstance(item, dict) and isinstance(item.get("identity"), dict) else 0,
+            int(item.get("identity", {}).get("run_attempt", 0)) if isinstance(item, dict) and isinstance(item.get("identity"), dict) else 0,
+        ),
+        reverse=True,
+    )
+    for report in ordered_history:
+        supplied = report.get("identity") if isinstance(report, dict) else None
+        targets = report.get("targets") if isinstance(report, dict) else None
+        if not isinstance(report, dict) or not isinstance(supplied, dict):
+            continue
+        if report.get("_history_blocks_unknown_targets"):
+            return None
+        if supplied.get("repository") != repository or supplied.get("pr_number") != pr_number or not isinstance(targets, list):
+            continue
+        matching = next((item for item in targets if isinstance(item, dict) and item.get("id") == record.id), None)
+        if matching is not None:
+            candidate = (report, supplied, matching)
+            break
+        selected = report.get("selected_targets")
+        positively_excluded = isinstance(selected, list) and record.id not in selected and not report.get("error")
+        selected_but_missing = isinstance(selected, list) and record.id in selected
+        if not positively_excluded and (report.get("error") or report.get("_github_run_conclusion") != "success" or selected_but_missing):
+            return None
+    if candidate is None:
+        return None
+    report, supplied, matching = candidate
+    source = matching.get("source")
+    original_report = (
+        next(
+            (item for item in ordered_history if isinstance(item, dict) and isinstance(item.get("identity"), dict) and item["identity"].get("run_id") == source.get("run_id") and item["identity"].get("run_attempt") == source.get("run_attempt") and item.get("head_sha") == source.get("head_sha")),
+            None,
+        )
+        if isinstance(source, dict)
+        else None
+    )
+    original_target = (
+        next(
+            (item for item in original_report.get("targets", []) if isinstance(item, dict) and item.get("id") == record.id),
+            None,
+        )
+        if isinstance(original_report, dict)
+        else None
+    )
+    original_source = original_target.get("source") if isinstance(original_target, dict) else None
+    if (
+        matching.get("outcome") not in ("PASS", "REUSED")
+        or report.get("_github_run_conclusion") != "success"
+        or matching.get("input_fingerprint") != record.input_fingerprint
+        or not isinstance(source, dict)
+        or not all(source.get(key) for key in ("run_id", "run_attempt", "head_sha"))
+        or source.get("repository") != repository
+        or source.get("pr_number") != pr_number
+        or source.get("workflow_path") != ".github/workflows/prompt-regression.yml"
+        or matching.get("expected_cases") != matching.get("executed_cases")
+        or matching.get("failures")
+        or matching.get("errors")
+        or not isinstance(original_target, dict)
+        or original_report.get("_github_run_conclusion") != "success"
+        or original_target.get("outcome") != "PASS"
+        or original_target.get("input_fingerprint") != record.input_fingerprint
+        or original_target.get("expected_cases") != original_target.get("executed_cases")
+        or original_target.get("failures")
+        or original_target.get("errors")
+        or not isinstance(original_source, dict)
+        or original_source.get("repository") != repository
+        or original_source.get("pr_number") != pr_number
+        or original_source.get("run_id") != original_report["identity"].get("run_id")
+        or original_source.get("run_attempt") != original_report["identity"].get("run_attempt")
+        or original_source.get("head_sha") != original_report.get("head_sha")
+        or original_source.get("workflow_path") != ".github/workflows/prompt-regression.yml"
+    ):
+        return None
+    return dict(source)
+
+
+def _github_json(url: str, token: str) -> object:
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
+    """Download and authenticate earlier artifacts for this repository PR."""
+    repository, pr_number = identity.get("repository"), identity.get("pr_number")
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    current_run = int(identity.get("run_id", 0))
+    current_attempt = int(identity.get("run_attempt", 0))
+    if not token or not repository or not pr_number or not current_run:
+        return []
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    try:
+        pr = _github_json(f"{api}/repos/{repository}/pulls/{pr_number}", token)
+        if not isinstance(pr, dict) or pr.get("head", {}).get("repo", {}).get("full_name") != repository:
+            return []
+        runs = _github_json(f"{api}/repos/{repository}/actions/workflows/prompt-regression.yml/runs?event=pull_request&per_page=100", token)
+        histories = []
+        workflow_runs = runs.get("workflow_runs", []) if isinstance(runs, dict) else []
+        if current_attempt > 1:
+            previous_attempt = current_attempt - 1
+            try:
+                previous = _github_json(f"{api}/repos/{repository}/actions/runs/{current_run}/attempts/{previous_attempt}", token)
+                if not isinstance(previous, dict) or int(previous.get("id", 0)) != current_run or int(previous.get("run_attempt", 0)) != previous_attempt:
+                    raise SelectionError("previous workflow attempt identity is unverifiable")
+                workflow_runs.append(previous)
+            except (SelectionError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError):
+                workflow_runs.append(
+                    {
+                        "id": current_run,
+                        "run_attempt": previous_attempt,
+                        "status": "unverifiable",
+                        "path": ".github/workflows/prompt-regression.yml",
+                        "repository": {"full_name": repository},
+                        "pull_requests": [{"number": pr_number}],
+                    }
+                )
+        pending_runs = sorted(workflow_runs, key=lambda item: (int(item.get("id", 0)), int(item.get("run_attempt", 0))), reverse=True)
+        known_attempts = {(int(item.get("id", 0)), int(item.get("run_attempt", 0))) for item in pending_runs}
+        while pending_runs:
+            run = pending_runs.pop(0)
+            pulls = run.get("pull_requests")
+            if run.get("path") != ".github/workflows/prompt-regression.yml" or run.get("repository", {}).get("full_name") != repository or not isinstance(pulls, list) or len(pulls) != 1 or pulls[0].get("number") != pr_number:
+                continue
+            run_id = int(run.get("id", 0))
+            run_attempt = int(run.get("run_attempt", 0))
+            if run_id == current_run and run_attempt == current_attempt:
+                continue
+            if run.get("status") != "completed":
+                # Applicability cannot be authenticated until the associated
+                # run finishes and publishes its report.  Never fall back.
+                histories.append(
+                    {
+                        "identity": {"repository": repository, "pr_number": pr_number, "run_id": run_id, "run_attempt": run_attempt},
+                        "_history_blocks_unknown_targets": True,
+                    }
+                )
+                continue
+            try:
+                artifacts = _github_json(f"{api}/repos/{repository}/actions/runs/{run['id']}/artifacts?per_page=100", token)
+                name = f"prompt-regression-report-{run.get('run_attempt')}"
+                artifact = next((a for a in artifacts.get("artifacts", []) if a.get("name") == name and not a.get("expired")), None) if isinstance(artifacts, dict) else None
+                if artifact is None:
+                    raise SelectionError("authenticated report artifact is unavailable")
+                request = urllib.request.Request(artifact["archive_download_url"], headers={"Authorization": f"Bearer {token}"})
+                with urllib.request.urlopen(request, timeout=30) as response, zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+                    report = json.loads(archive.read("report.json"))
+                supplied = report.get("identity", {})
+                if report.get("head_sha") != run.get("head_sha") or supplied.get("repository") != repository or supplied.get("pr_number") != pr_number or supplied.get("run_id") != run.get("id") or supplied.get("run_attempt") != run.get("run_attempt"):
+                    raise SelectionError("authenticated report identity does not match its source run")
+            except (SelectionError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, zipfile.BadZipFile):
+                histories.append(
+                    {
+                        "identity": {"repository": repository, "pr_number": pr_number, "run_id": run_id, "run_attempt": run_attempt},
+                        "_history_blocks_unknown_targets": True,
+                    }
+                )
+                continue
+            supplied["head_sha"] = run.get("head_sha")
+            report["_github_run_conclusion"] = run.get("conclusion")
+            histories.append(report)
+            for target in report.get("targets", []):
+                source = target.get("source") if isinstance(target, dict) else None
+                if not isinstance(source, dict):
+                    continue
+                source_key = (int(source.get("run_id", 0)), int(source.get("run_attempt", 0)))
+                if not all(source_key) or source_key in known_attempts:
+                    continue
+                known_attempts.add(source_key)
+                try:
+                    referenced = _github_json(f"{api}/repos/{repository}/actions/runs/{source_key[0]}/attempts/{source_key[1]}", token)
+                    if not isinstance(referenced, dict) or int(referenced.get("id", 0)) != source_key[0] or int(referenced.get("run_attempt", 0)) != source_key[1]:
+                        raise SelectionError("referenced workflow attempt identity is unverifiable")
+                    pending_runs.append(referenced)
+                except (SelectionError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError):
+                    pending_runs.append(
+                        {
+                            "id": source_key[0],
+                            "run_attempt": source_key[1],
+                            "status": "unverifiable",
+                            "path": ".github/workflows/prompt-regression.yml",
+                            "repository": {"full_name": repository},
+                            "pull_requests": [{"number": pr_number}],
+                        }
+                    )
+                pending_runs.sort(key=lambda item: (int(item.get("id", 0)), int(item.get("run_attempt", 0))), reverse=True)
+        return histories
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, zipfile.BadZipFile):
+        return []
+
+
+def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = None, trusted: bool = True, require_credentials: bool = False, identity: dict[str, object] | None = None, history: list[dict[str, object]] | None = None, npm: str = "npm") -> int:
     report: dict[str, object] = {"schema_version": 1, "base_sha": "", "head_sha": "", "selected_targets": [], "targets": [], "identity": identity or {}, "promptfoo_package": PROMPTFOO_PACKAGE}
     records: list[TargetRecord] = []
     exit_code = 0
@@ -272,6 +538,8 @@ def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = N
         if not selected:
             report["reason"] = "No registered target was affected; no provider was invoked."
             print("No prompt-evaluation targets affected; no provider will be invoked.")
+        resolved_version: str | None = None
+        history = load_github_history(identity or {}) if history is None and trusted else (history or [])
         for target in selected:
             record = TargetRecord(str(target["id"]))
             records.append(record)
@@ -288,16 +556,28 @@ def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = N
                     continue
                 if require_credentials and not os.environ.get("OPENAI_API_KEY", "").strip():
                     raise SelectionError("OPENAI_API_KEY is missing for selected work.")
+                if resolved_version is None:
+                    resolved_version = _resolved_promptfoo_version(npm, repo)
                 config = repo / str(target["config"])
                 if not config.is_file():
                     raise SelectionError(f"selected target {record.id} has no config: {target['config']}")
+                record.promptfoo_version = resolved_version
+                record.input_fingerprint = _target_fingerprint(repo, target, files, resolved_version)
+                source = _verified_reuse(record, history, identity or {})
+                if source is not None:
+                    record.outcome = "REUSED"
+                    record.reason = "Reused an identical, fully successful advisory evaluation."
+                    record.executed_cases = record.expected_cases
+                    record.source = source
+                    print(f"Reusing successful target: {record.id} from run {source['run_id']} attempt {source['run_attempt']}")
+                    continue
                 output = (report_path.parent if report_path else repo) / f"promptfoo-{record.id}.json"
                 output.parent.mkdir(parents=True, exist_ok=True)
                 # A failed launch must not reuse evidence from an earlier attempt.
                 output.unlink(missing_ok=True)
                 print(f"Evaluating affected target: {record.id}", flush=True)
                 result = subprocess.run(
-                    [npx, "--yes", PROMPTFOO_PACKAGE, "eval", "--config", str(config), "--no-cache", "--max-concurrency", "2", "--output", str(output)],
+                    [npx, "--yes", f"promptfoo@{resolved_version}", "eval", "--config", str(config), "--no-cache", "--max-concurrency", "2", "--output", str(output)],
                     cwd=repo,
                     timeout=EVALUATOR_TIMEOUT_SECONDS,
                 )
@@ -307,6 +587,8 @@ def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = N
                 record.failures = parsed.failures
                 record.errors = parsed.errors
                 record.promptfoo_version = parsed.promptfoo_version
+                if parsed.promptfoo_version and parsed.promptfoo_version.lstrip("v") != resolved_version:
+                    record.errors.append(f"executed Promptfoo version {parsed.promptfoo_version} did not match resolved version {resolved_version}")
                 if returncode not in (0, PROMPTFOO_FAILURE_EXIT_CODE):
                     record.errors.append(f"Evaluator exited {returncode}.")
                 elif returncode and not record.failures and not record.errors:
@@ -325,6 +607,7 @@ def run(repo: Path, base: str, head: str, npx: str, report_path: Path | None = N
                     exit_code = returncode or 1
             else:
                 record.outcome, record.reason = "PASS", "All semantic assertions passed."
+                record.source = {**(identity or {}), "head_sha": head_sha, "workflow_path": ".github/workflows/prompt-regression.yml"}
     except (SelectionError, OSError, UnicodeError) as exc:
         report["error"] = str(exc)
         print(f"Prompt evaluation selection failed closed: {exc}", file=sys.stderr)
@@ -342,6 +625,7 @@ def main() -> int:
     parser.add_argument("--head", required=True)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--npx", default="npx")
+    parser.add_argument("--npm", default="npm")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--untrusted", action="store_true")
     parser.add_argument("--require-credentials", action="store_true")
@@ -351,7 +635,7 @@ def main() -> int:
     parser.add_argument("--run-attempt", type=int, default=0)
     args = parser.parse_args()
     identity = {"repository": args.repository, "pr_number": args.pr_number, "run_id": args.run_id, "run_attempt": args.run_attempt}
-    return run(args.repo.resolve(), args.base, args.head, args.npx, args.report, not args.untrusted, args.require_credentials, identity)
+    return run(args.repo.resolve(), args.base, args.head, args.npx, args.report, not args.untrusted, args.require_credentials, identity, npm=args.npm)
 
 
 if __name__ == "__main__":

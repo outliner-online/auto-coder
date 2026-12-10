@@ -5094,3 +5094,47 @@ deferral, and review at a changed head.
 ```sh
 bash scripts/test.sh tests/test_managed_issue_intake.py tests/test_specification_candidate_family.py
 ```
+
+## Ordinary accepted bounded corrections (#3136)
+
+The ordinary review dispatch and existing native owner fence require a separately
+accepted native v3 pair verdict for v2 proposals beside prior uncertain work.
+The proposer/accepted bridge supplies identity, not independence authority.
+`strong_correction_scope.deliver_ordinary` emits `pr.repair-delegation` with
+`effect=accepted-scope-correction`, `examined_head`, `handoff`, `wait_reason` and
+`reason`. Missing, forged, stale, unavailable or contradicted independent proof
+uses `DEFERRED` / `scope_independent_pair_held_no_wire` before pending reservation.
+A confirmed scoped receipt uses `ACCEPTED_HANDOFF` / `scope_new_receipt_confirmed`;
+unknown transport uses `scope_native_unconfirmed`; positive rejection uses
+`scope_native_rejected`. Target and final authority refusal use
+`scope_target_changed_no_wire` and `scope_authority_refused_no_wire`. None closes
+or confirms the prior uncertain operation. An invalid optional proposal leaves
+the ordinary finding published and reaches the unchanged ordinary uncertainty
+hold when no eligible birth exists.
+
+The native context projection presents only an opaque digest, freshly verified
+public native comment references and an `UNVERIFIED` v3 template for a comparable
+blocked proposal. Full comparison state and private identifiers remain internal.
+A separately allowlisted adjudicator needs existing authorized complete evidence;
+otherwise dispatch stays held. This is not automatic recovery. Optional v3 proof
+has its own durable ledger: stale, consumed, malformed or unavailable proof
+does not change general verdict/source health, publication or repair effects. No new model
+assessment, provider route, dashboard write endpoint, event schema or merge
+exemption is added. V3 pair decisions produce no ordinary UPHOLD repair effect;
+the ordinary producer above owns their send outcome. The generic decision/detail
+projection remains the consumer. `bounded_*` cases in
+`tests/test_strong_correction_scope.py` exercise the independent production
+producer, emitted refusal/receipt certainty and mounted detail diagram. Run
+`bash scripts/test.sh --ci-tests-only tests/test_strong_correction_scope.py`.
+
+`tests/test_review_adjudication_github.py` covers optional proof/general verdict
+isolation across refresh/restart and proof-store CAS. The bounded ordinary
+traversal also asserts private sentinels never enter captured GitHub replies,
+consumed proof cannot resend, and a fresh ordinary decision still publishes
+and plans its normal effect. No trace schema or dashboard renderer changes are
+needed: proof-only health is not a general lifecycle verdict.
+
+Expected retained canonical-ledger unavailability likewise omits only optional
+pair authority. `bounded_unavailable_canonical` verifies ordinary verdict,
+publication/effect continuity and no scoped wire. It uses the existing held
+outcome; no new trace or dashboard schema is required.

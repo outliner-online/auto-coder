@@ -570,7 +570,11 @@ def _parse_findings(value: object, origin: str, *, allow_scope: bool = False) ->
             try:
                 scope = parse_attestation(item["correction_scope"])
             except ValueError:
-                return None
+                if not isinstance(item["correction_scope"], dict) or item["correction_scope"].get("version") != 2:
+                    return None
+                # Preserve the finding and publication; an invalid optional
+                # proposal cannot register a correction birth or send authority.
+                scope = json.dumps(item["correction_scope"], sort_keys=True)
         parsed.append(
             Finding(
                 finding_id=item["finding_id"],
