@@ -432,6 +432,24 @@ def load_github_history(identity: dict[str, object]) -> list[dict[str, object]]:
         runs = _github_json(f"{api}/repos/{repository}/actions/workflows/prompt-regression.yml/runs?event=pull_request&per_page=100", token)
         histories = []
         workflow_runs = runs.get("workflow_runs", []) if isinstance(runs, dict) else []
+        if current_attempt > 1:
+            previous_attempt = current_attempt - 1
+            try:
+                previous = _github_json(f"{api}/repos/{repository}/actions/runs/{current_run}/attempts/{previous_attempt}", token)
+                if not isinstance(previous, dict) or int(previous.get("id", 0)) != current_run or int(previous.get("run_attempt", 0)) != previous_attempt:
+                    raise SelectionError("previous workflow attempt identity is unverifiable")
+                workflow_runs.append(previous)
+            except (SelectionError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError):
+                workflow_runs.append(
+                    {
+                        "id": current_run,
+                        "run_attempt": previous_attempt,
+                        "status": "unverifiable",
+                        "path": ".github/workflows/prompt-regression.yml",
+                        "repository": {"full_name": repository},
+                        "pull_requests": [{"number": pr_number}],
+                    }
+                )
         for run in sorted(workflow_runs, key=lambda item: (int(item.get("id", 0)), int(item.get("run_attempt", 0))), reverse=True):
             pulls = run.get("pull_requests")
             if run.get("path") != ".github/workflows/prompt-regression.yml" or run.get("repository", {}).get("full_name") != repository or not isinstance(pulls, list) or len(pulls) != 1 or pulls[0].get("number") != pr_number:

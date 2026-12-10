@@ -739,7 +739,7 @@ def _install_github_history(
     reports: list[tuple[dict[str, object], str]],
 ) -> None:
     runs = []
-    archives: dict[int, bytes] = {}
+    archives: dict[tuple[int, int], bytes] = {}
     for report, conclusion in reports:
         identity = report["identity"]
         run_id = report.get("_test_official_run_id", identity["run_id"])
@@ -755,32 +755,38 @@ def _install_github_history(
                 "pull_requests": [{"number": report.get("_test_pr", 42)}],
                 "test_missing_artifact": report.get("_test_missing_artifact", False),
                 "test_corrupt_artifact": report.get("_test_corrupt_artifact", False),
+                "test_attempt_only": report.get("_test_attempt_only", False),
             }
         )
+        archive_key = (run_id, identity["run_attempt"])
         if report.get("_test_corrupt_artifact"):
-            archives[run_id] = b"not a zip archive"
+            archives[archive_key] = b"not a zip archive"
         else:
             payload = io.BytesIO()
             with zipfile.ZipFile(payload, "w") as archive:
                 archive.writestr("report.json", json.dumps(report))
-            archives[run_id] = payload.getvalue()
+            archives[archive_key] = payload.getvalue()
 
     def github_json(url: str, token: str) -> object:
         assert token == "token"
         if url.endswith("/pulls/42"):
             return {"head": {"repo": {"full_name": "owner/repo"}}}
         if "/actions/workflows/" in url:
-            return {"workflow_runs": runs}
+            return {"workflow_runs": [run for run in runs if not run.get("test_attempt_only")]}
+        if "/attempts/" in url:
+            run_id = int(url.split("/actions/runs/")[1].split("/")[0])
+            attempt = int(url.rsplit("/", 1)[1])
+            return next(run for run in runs if run["id"] == run_id and run["run_attempt"] == attempt)
         run_id = int(url.split("/actions/runs/")[1].split("/")[0])
-        if next(run for run in runs if run["id"] == run_id)["test_missing_artifact"]:
-            return {"artifacts": []}
+        available = [run for run in runs if run["id"] == run_id and not run["test_missing_artifact"]]
         return {
             "artifacts": [
                 {
-                    "name": f"prompt-regression-report-{next(run['run_attempt'] for run in runs if run['id'] == run_id)}",
+                    "name": f"prompt-regression-report-{run['run_attempt']}",
                     "expired": False,
-                    "archive_download_url": f"https://artifacts/{run_id}",
+                    "archive_download_url": f"https://artifacts/{run_id}-{run['run_attempt']}",
                 }
+                for run in available
             ]
         }
 
@@ -796,7 +802,7 @@ def _install_github_history(
     monkeypatch.setattr(
         module.urllib.request,
         "urlopen",
-        lambda request, timeout=30: Response(archives[int(request.full_url.rsplit("/", 1)[1])]),
+        lambda request, timeout=30: Response(archives[tuple(int(part) for part in request.full_url.rsplit("/", 1)[1].split("-"))]),
     )
 
 
@@ -894,6 +900,51 @@ def test_previous_attempt_of_current_run_is_not_skipped(
     assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
     assert json.loads(final_path.read_text())["targets"][0]["outcome"] == "PASS"
     assert log.read_text().count(" eval ") == 2
+
+
+@pytest.mark.parametrize(
+    ("previous_conclusion", "expected_outcome", "expected_evals"),
+    [("failure", "PASS", 3), ("success", "REUSED", 2)],
+)
+def test_native_current_attempt_list_authenticates_previous_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    previous_conclusion: str,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    old_path = repo / "old/report.json"
+    old_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), old_path, identity=old_identity, history=[], npm=str(repo / "npm")) == 0
+    old = json.loads(old_path.read_text())
+    previous_path = repo / "previous/report.json"
+    previous_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 102, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), previous_path, identity=previous_identity, history=[], npm=str(repo / "npm")) == 0
+    previous = json.loads(previous_path.read_text())
+    previous["_test_attempt_only"] = True
+    current_metadata = json.loads(json.dumps(previous))
+    current_metadata["identity"].update(run_attempt=2)
+    current_metadata.update(_test_status="in_progress", targets=[])
+    _install_github_history(
+        monkeypatch,
+        prompt_eval_runner,
+        [(current_metadata, ""), (previous, previous_conclusion), (old, "success")],
+    )
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 102, "run_attempt": 2}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    final = json.loads(final_path.read_text())["targets"][0]
+    assert final["outcome"] == expected_outcome
+    if expected_outcome == "REUSED":
+        assert (final["source"]["run_id"], final["source"]["run_attempt"]) == (102, 1)
+    assert log.read_text().count(" eval ") == expected_evals
 
 
 def test_newer_pipeline_failure_without_target_records_blocks_older_pass(
