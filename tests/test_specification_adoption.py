@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 
@@ -28,7 +29,7 @@ class GroupScenario(Scenario):
         self.product.get_issue_dispatch_snapshot_strict = lambda _repo, number: {"id": 1000 + number, "number": number, "body": self.product.body, "state": "open"}
         for number in MEMBERS:
             SpecificationPairStore().bind(number, ATTEMPT, PAIR)
-            ObjectiveAnchorStore(PRODUCT).capture_submission(number, self.product.body, f"submission:{number}")
+            ObjectiveAnchorStore(PRODUCT).capture_submission(number, self.product.body, f"submission:{number}:issue-id={1000 + number}:updated-at=2026-08-01", title=f"Work {number}")
         self.adoption = self.reopen()
 
     def reopen(self):
@@ -244,3 +245,22 @@ async def test_new_blocking_assessment_of_same_head_revokes_old_freeze_before_na
     outcome = env.reopen().reconcile(binding.binding_id)
     assert outcome.status == "pending" and "superseded" in outcome.reason
     assert all(env.reopen().store.work(PRODUCT, n).adopted is None for n in MEMBERS)
+
+
+@pytest.mark.parametrize("already_adopted", [False, True])
+async def test_historical_review_without_original_text_cannot_admit_new_implementation(tmp_path, already_adopted):
+    env = GroupScenario(tmp_path)
+    binding, ticket = await env.reviewed()
+    legacy = replace(ticket, identity=replace(ticket.identity, submitted_issues_digest=""))
+    snapshot = env.service.publisher.snapshot(binding, env.spec_root, ticket.identity.head_sha)
+    digests = {n: sha256(artifact.text.encode()).hexdigest() for n, artifact in snapshot.artifacts.items()}
+    env.adoption.store.authorize(binding.binding_id, legacy, digests)
+    integrated = env.merge(binding)
+    if already_adopted:
+        old_revisions = env.adoption.store.adopt(binding.binding_id, legacy, integrated)
+        assert env.reopen().reconcile(binding.binding_id).revisions == old_revisions
+    else:
+        result = env.reopen().reconcile(binding.binding_id)
+        assert result.status == "pending"
+        assert result.reason == "The passing review predates complete original Issue evidence"
+        assert all(env.adoption.store.work(PRODUCT, number).adopted is None for number in MEMBERS)

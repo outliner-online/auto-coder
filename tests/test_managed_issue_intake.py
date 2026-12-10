@@ -99,16 +99,19 @@ def test_queued_review_or_unattributable_submission_preserves_history(tmp_path, 
     assert not env.workflow.plans.active(PRODUCT) and not env.prompts and not env.sends
 
 
-def test_missing_pair_retains_exact_pending_graph_then_recovers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("field", ["title", "body"])
+def test_missing_pair_pins_complete_source_before_retry(tmp_path, monkeypatch, field):
     env = installation(tmp_path, monkeypatch, (17,))
     label(env)
     object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
     first = env.engine.observe_managed_issue(PRODUCT, 7)
     assert first.status == "deferred" and "specification" in first.reason.lower()
     assert not env.workflow.plans.active(PRODUCT) and not env.prompts
-    env.github.issues[17]["body"] = env.github.issues[17]["body"].replace("Deliver", "Incorrectly inferred")
+    env.github.issues[17][field] += "\n" + ("## Context\nLater constraint" if field == "body" else "Different title")
+    env.engine = AutomationEngine(env.github, env.config)
     second = env.engine.observe_managed_issue(PRODUCT, 7)
-    assert second.status == "blocked" and "different family or Objective" in second.reason
+    assert second.status == "deferred" and "complete original Issue text does not match" in second.reason
+    assert not env.workflow.plans.active(PRODUCT) and not env.prompts
 
 
 def test_signed_label_delivery_and_restart_use_the_same_owner_event_as_discovery(tmp_path, monkeypatch):

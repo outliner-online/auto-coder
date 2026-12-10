@@ -2114,7 +2114,8 @@ class AutomationEngine:
         body = str(snapshot.get("body") or "")
         # Readiness proves initial submission, not a fresh scope preflight.
         # Conflicting wording waits for the explicit scope request/decision flow.
-        store.capture_submission(number, body, source)
+        title = snapshot.get("title")
+        store.capture_submission(number, body, source, title=title if isinstance(title, str) else None)
 
     def mark_issue_objective_submission_pending(self, repo_name: str, snapshot: Dict[str, Any], source_identity: str) -> None:
         """Persist readiness intake without claiming that its actor approved text."""

@@ -12,8 +12,22 @@ sorted implementation Issue numbers and a stable publication attempt. Construct
 the service with its two repository-authorized GitHub clients and two local Git
 clones whose origins match the recorded pair. The service pins the product
 target revision before drafting and verifies the model's cited evidence in
-that tree. Retry the same attempt after a missing response. Missing original
-intent, conflicting sources and material alternatives surface as decisions.
+that tree. Retry the same attempt after a missing response. Draft, repair, and
+independent review receive the same complete submitted title and Markdown body
+for each selected member, labeled with repository, Issue number, native ID, and
+submission identity. The saved input survives restarts and later edits.
+Incomplete or mismatched evidence defers with a member or plan diagnostic.
+A rendered prompt over the 96 KiB transport budget defers with its operation and
+member numbers. The controller sends the evidence intact when it fits.
+
+Review compares the exact head with the complete original Issue, including
+material constraints, exclusions, and acceptance conditions outside Requirements.
+Omissions, weakening, contradictions, and expansions prevent readiness.
+Equivalent wording can pass. A passing receipt binds the original evidence and
+the candidate head. The controller treats the submitted Issue as data throughout
+authoring and review. Implementation uses the adopted specification.
+
+Conflicting Objectives and material alternatives retain the owner-decision path.
 An authenticated intake can submit an exact choice through `choose_draft` or
 `choose`; an Objective change uses the product Issue's existing Objective
 preflight and confirmation commands. A reply belongs to the presented request
@@ -69,7 +83,7 @@ only the exact confirmed original Objective. The model reads confirmed intent fo
 reasoning but does not transcribe it or supply source annotations. There is no
 Objective or authoring-notes field; extra fields or unexplained material inside
 list entries are rejected. The genuine source identity remains controller
-evidence. Current Issue text and parent text do not supply replacement intent.
+evidence. Later Issue edits and tracking parent text do not replace the submitted evidence for a member.
 Missing durable anchors and unresolved owner decisions retain their existing
 gates.
 

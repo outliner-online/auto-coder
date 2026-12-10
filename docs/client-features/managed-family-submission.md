@@ -1,7 +1,8 @@
 # Submitting a standalone Issue or tracking family
 
-An operator can submit the current fixed Objective of a product Issue, or submit
-a tracking Issue together with the Objectives of its native direct children.
+An operator can submit a product Issue or a tracking Issue with its native direct
+children. The submitted plan records each member's fixed Objective, complete
+original title and Markdown body, native Issue ID, and submission revision.
 Configure the product's [dedicated specification repository](dedicated-specification-repository-bindings.md)
 and establish the native parent and dependency relationships before submission.
 Each dependency must be a direct sibling. If an Issue contains a parent or

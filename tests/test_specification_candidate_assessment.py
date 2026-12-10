@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from auto_coder import specification_candidate_assessment as candidate
+from auto_coder.objective_evidence import SubmittedIssueText
 from auto_coder.prompt_loader import render_prompt
 from auto_coder.utils import CommandExecutor
 from tests.specification_candidate_fixtures import author_content
@@ -50,7 +51,14 @@ def subject(tmp_path):
     source = git(tmp_path, "rev-parse", "HEAD")
     (tmp_path / "retry.py").write_text(SRC.replace("1", "99"))
     git(tmp_path, "commit", "-qam", "later")
-    return dict(source_checkout=tmp_path, implementation_repository="example/product", source_revision=source, specification_repository="example/planning", intents=(INTENT,))
+    return dict(
+        source_checkout=tmp_path,
+        implementation_repository="example/product",
+        source_revision=source,
+        specification_repository="example/planning",
+        intents=(INTENT,),
+        submitted_issues=(SubmittedIssueText("example/product", 42, 1234, INTENT.source_identity, "Bounded retry", "## Objective\n" + INTENT.objective),),
+    )
 
 
 def response(status, **changes):
@@ -328,6 +336,8 @@ def test_malformed_or_ungrounded_model_responses_cannot_yield_readiness(subject,
 def test_writes_must_own_the_complete_declared_set_and_not_write_outside_it(subject):
     other = replace(INTENT, issue_number=43)
     subject["intents"] = (INTENT, other)
+    (source,) = subject["submitted_issues"]
+    subject["submitted_issues"] = (source, replace(source, issue_number=43, native_issue_id=1235))
     for updates in ({"42": CONTENT}, {"42": CONTENT, "43": CONTENT, "44": CONTENT}):
         with pytest.raises(ValueError, match="declared members"):
             candidate.evaluate_candidate(operation="draft", candidate_head=None, documents={}, prompt_runner=lambda _: response("written", documents=updates), **subject)
@@ -335,6 +345,8 @@ def test_writes_must_own_the_complete_declared_set_and_not_write_outside_it(subj
 
 def test_wrong_product_origin_does_not_invoke_the_model(subject):
     subject["implementation_repository"] = "example/wrong"
+    (source,) = subject["submitted_issues"]
+    subject["submitted_issues"] = (replace(source, repository="example/wrong"),)
     with pytest.raises(ValueError, match="distinct product"):
         candidate.evaluate_candidate(operation="review", candidate_head=HEAD, documents={42: DOC}, prompt_runner=lambda _: pytest.fail("wrong origin reached model"), **subject)
 
@@ -355,6 +367,26 @@ def test_advisory_scenarios_render_the_actual_shipped_candidate_prompt():
         prompt = render({"vars": case["vars"]})
         evidence = prompt.split("Exact candidate input:\n")[1].strip()
         assert prompt == render_prompt("specification_candidate.assess", evidence=evidence)
+
+
+def test_original_issue_fidelity_cases_render_the_runtime_prompt():
+    target = Path(__file__).resolve().parents[1] / "prompt-evals/targets/specification-candidate"
+    render = run_path(str(target / "prompt.py"))["render"]
+    cases = yaml.safe_load((target / "cases/original-issue-fidelity.yaml").read_text())
+    assert {case["vars"]["id"] for case in cases} == {
+        "submitted-ci-guard-omitted",
+        "submitted-process-boundary-contradicted",
+        "submitted-boundaries-preserved-in-equivalent-wording",
+    }
+    for case in cases:
+        prompt = render(case)
+        evidence = prompt.split("Exact candidate input:\n")[1]
+        assert prompt == render_prompt("specification_candidate.assess", evidence=evidence)
+        data = json.loads(evidence)
+        (source,) = data["original_submitted_issues"]
+        assert (source["title"], source["body"]) == (case["vars"]["issue_title"], case["vars"]["issue_body"])
+        assert source["source_identity"] == data["members"][0]["source_identity"]
+        assert "## Requirements" not in source["body"]
 
 
 def test_missing_product_object_is_fetched_into_private_checkout_without_touching_operator_repository(subject, tmp_path_factory, monkeypatch):

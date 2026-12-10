@@ -5069,3 +5069,17 @@ projection. `test_non_forbidden_notice_keeps_existing_publication_retry` covers
 primary and secondary 403 throttles and non-forbidden HTTP failures using local
 fixed transports. These fixtures provide no evidence about deployed App grants
 or the cause of a live denial.
+
+### Original Issue evidence in managed specification review
+
+Draft and review report missing, mismatched, or oversized submitted text through
+the existing deferred result and diagnostic. The registered specification PR
+keeps its existing observation origin and exact-head review path. This check
+adds no trace event or dashboard projection field. The original body remains
+candidate input and is absent from the deferral diagnostic. The bounded
+production-boundary regressions exercise intake replay, no publication on
+deferral, and review at a changed head.
+
+```sh
+bash scripts/test.sh tests/test_managed_issue_intake.py tests/test_specification_candidate_family.py
+```

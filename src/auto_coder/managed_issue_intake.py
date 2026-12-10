@@ -164,7 +164,7 @@ class ManagedIssueIntake:
 
     def _pin(self, request: str, graph: tuple[_Issue, ...], snapshot: dict[str, Any], stamp: datetime) -> None:
         root = graph[0]
-        if root.native_id != snapshot["id"] or root.number != snapshot["number"] or root.body != snapshot.get("body") or _time(root.updated_at) != _time(snapshot["updated_at"]):
+        if root.native_id != snapshot["id"] or root.number != snapshot["number"] or root.title != snapshot.get("title") or root.body != snapshot.get("body") or _time(root.updated_at) != _time(snapshot["updated_at"]):
             raise _OwnerSubmissionRequired("The submitted Issue changed during intake; repeat the owner submission")
         rows = []
         for member in graph:
@@ -173,12 +173,14 @@ class ManagedIssueIntake:
             objective = extract_objective(member.body)
             if objective.status != "PRESENT":
                 raise FamilyBlocked(f"Issue #{member.number} requires a single fixed Objective")
-            rows.append((member.number, member.native_id, objective.text, member.dependencies))
+            if not member.title or not member.title.strip():
+                raise FamilyDeferred(f"Original submitted Issue title is missing for #{member.number}")
+            rows.append((member.number, member.native_id, member.updated_at, member.title, member.body, member.dependencies))
         snapshot_key = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
         with self.work._transaction(write=True) as db:
             db.execute("INSERT OR IGNORE INTO specification_intake_events VALUES(?,?)", (request, snapshot_key))
             if db.execute("SELECT snapshot FROM specification_intake_events WHERE request=?", (request,)).fetchone()[0] != snapshot_key:
-                raise FamilyBlocked("The owner submission already identifies a different family or Objective")
+                raise _OwnerSubmissionRequired("The complete original Issue text does not match the retained intake; repeat the owner submission")
 
     def observe(self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool]) -> FamilyAdmission:
         try:
