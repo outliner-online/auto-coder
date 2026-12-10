@@ -314,6 +314,17 @@ def test_material_decision_is_not_an_authorization_and_can_offer_distinct_option
     assert [(option.label, option.consequence) for option in result.choices] == [("Three", "Spend less"), ("Five", "Permit more attempts")]
 
 
+def test_plain_text_preamble_fails_the_production_decision_parser(subject):
+    payload = response("decision", choices=[{"label": "Three", "consequence": "Spend less"}, {"label": "Five", "consequence": "Permit more attempts"}], findings=["Which tradeoff should apply?"])
+
+    def review(output):
+        return candidate.evaluate_candidate(operation="review", candidate_head=HEAD, documents={42: DOC}, prompt_runner=lambda _: output, **subject)
+
+    assert review(payload).status == "decision"
+    with pytest.raises(json.JSONDecodeError):
+        review("The owner should choose the retry limit.\n" + payload)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
