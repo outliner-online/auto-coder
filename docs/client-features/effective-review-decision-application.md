@@ -128,6 +128,10 @@ holds the handoff. An empty selection holds the nonapproving decision.
 Mixed settlement delivery uses the existing cloud task and per-root receipts.
 Release checks the original App review, current target, canonical ownership and
 authenticated native roots again at reservation and before the provider request.
+This includes the native roots of settled observations excluded from the payload.
+A compound root may remain unresolved while a canonical obligation on it is
+settled. If the root changes, disappears, or becomes ambiguous after selection,
+Release waits for current association evidence.
 A changed scope or an unresolved prior request for a selected root keeps the
 handoff waiting. Confirmation records delivery of the selected open work and
 leaves semantic verification and merge eligibility to their existing gates.

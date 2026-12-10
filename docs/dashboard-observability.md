@@ -11,6 +11,12 @@ by this handoff. The regression drives the public PR coordinator, reads the
 rendered facts, and uses synthetic transports and reconstructed stores. Run
 `bash scripts/test.sh --ci-tests-only tests/test_resolved_ordinary_repair_delivery.py`
 for the mixed-settlement cases and the existing ordinary delivery controls.
+The final provider callback tests a native-only reopening, disappearance, and
+duplicate of an excluded root while canonical settlement remains verified. The
+same correction wait is rendered with zero provider requests. The action text
+distinguishes changed evidence from incomplete or ambiguous provenance. An
+unchanged unresolved compound root allows delivery of the independent open
+correction.
 
 Mixed ordinary reviews can bind their resolved-root repair to a completed exact
 publisher receipt without changing publication or rendering. The existing

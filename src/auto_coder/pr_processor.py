@@ -6464,6 +6464,7 @@ def _retained_settlement_authority(
     settled_ids = set(owners) - open_ids
     if not settled_ids:
         raise RuntimeError("the retained observation has no confirmed settled owner")
+    settled_roots: Set[int] = set()
     for blocker_id in settled_ids:
         blocker = snapshot.get_blocker(blocker_id)
         if blocker is None or blocker.disposition is not BlockerDisposition.VERIFIED_CORRECTION or not blocker.transitions:
@@ -6480,6 +6481,10 @@ def _retained_settlement_authority(
             or any(item.contract_rebinding is not None and item.ledger_revision >= transition.ledger_revision for item in blocker.transitions)
         ):
             raise RuntimeError("the retained observation settlement is not verified for the current target and scope")
+        roots = blocker.get_root_comment_ids()
+        if not roots:
+            raise RuntimeError("retained settlement native root provenance is incomplete")
+        settled_roots.update(roots)
     ordinary_ids = tuple(owner for owner in effective_owners if owner in open_ids)
     selected_ids = set(ordinary_ids).union(record_ids)
     if not selected_ids or not selected_ids.issubset(open_ids):
@@ -6492,9 +6497,10 @@ def _retained_settlement_authority(
     owner_snapshots = {owner: snapshot.get_blocker(owner) for owner in set(owners) | selected_ids}
     expected_review: Optional[Tuple[int, str]] = None
     expected_threads: Optional[Tuple[str, ...]] = None
+    expected_settled_threads: Optional[Tuple[str, ...]] = None
 
     def observe(transport_threads: Sequence[ReviewThread]) -> None:
-        nonlocal expected_review, expected_threads
+        nonlocal expected_review, expected_threads, expected_settled_threads
         current = store.load(pr_number)
         if (
             current is None
@@ -6515,6 +6521,18 @@ def _retained_settlement_authority(
         native = github_client.get_pr_review_threads_strict(repo_name, pr_number)
         if len({thread.id for thread in native}) != len(native):
             raise RuntimeError("retained correction has ambiguous native threads")
+        settled_threads = [thread for thread in native if thread.comments and thread.comments[0].database_id in settled_roots]
+        if (
+            {thread.comments[0].database_id for thread in settled_threads} != settled_roots
+            or len(settled_threads) != len(settled_roots)
+            or any(type(thread.is_resolved) is not bool or thread.comments_truncated or not identity.matches_login(thread.comments[0].author_login) for thread in settled_threads)
+        ):
+            raise RuntimeError("retained settlement native root provenance is incomplete or ambiguous")
+        # A compound root can remain unresolved while one of its obligations is settled.
+        settled_now = tuple(json.dumps(asdict(thread), sort_keys=True) for thread in sorted(settled_threads, key=lambda thread: thread.id))
+        if expected_settled_threads is not None and settled_now != expected_settled_threads:
+            raise RuntimeError("retained settlement native root evidence changed")
+        expected_settled_threads = settled_now
         selected = []
         for owner in sorted(selected_ids):
             blocker = live.get_blocker(owner)

@@ -964,10 +964,28 @@ def trace_retained_settlement(flow, *, admission_wait=False):
     return actions, replay.facts, evidence_rows(events)
 
 
-@pytest.mark.parametrize("provider_name", ["codex-cloud", "claude-routine"])
-def test_retained_settled_observation_leaves_open_correction_eligible(flow_env, monkeypatch, provider_name):
+@pytest.mark.parametrize(("provider_name", "compound"), [("codex-cloud", False), ("claude-routine", False), ("codex-cloud", True)])
+def test_retained_settled_observation_leaves_open_correction_eligible(flow_env, monkeypatch, provider_name, compound):
     flow, ordinary, settled, opened = prepare_retained_settlement(flow_env, monkeypatch, provider_name=provider_name)
     namespace = ("https://api.github.com", REPO, flow.pr)
+    if compound:
+        ledger = flow.env.ledger
+        (root_id,) = settled.get_root_comment_ids()
+        (thread,) = [item for item in flow.threads() if item.comments[0].database_id == root_id]
+        assert thread.is_resolved is False
+        companion_id, _ = ledger.admit_blocker(
+            *namespace,
+            "compound-settled-root",
+            ledger.get_snapshot(*namespace).ledger_revision,
+            BlockerAdmissionPayload(
+                category="TEST_ORACLE",
+                qualified_requirements=(QualifiedRequirement(2401, "REQ-001"),),
+                authoritative_boundary="src/state.py:load_fallback",
+                incorrect_behavior_or_missing_invariant="Fallback loading has no negative control.",
+                required_correction_outcome="Protect the fallback loader with a negative control.",
+                aliases=(BlockerAlias("github_root_comment", str(root_id)),),
+            ),
+        )
     (intent_id,) = flow.env.ledger.get_publication_intent_ids_for_attempt(*namespace, ordinary.attempt_id)
     original_publication = flow.env.ledger.get_publication_recovery_payload(*namespace, intent_id)
     flow.env = flow.env.reconstructed()
@@ -977,6 +995,9 @@ def test_retained_settled_observation_leaves_open_correction_eligible(flow_env, 
     assert flow.retained().blocker_ids == [opened.blocker_id]
     assert opened.blocker_id in flow.handoff_text()
     assert settled.blocker_id not in flow.handoff_text()
+    if compound:
+        assert companion_id not in flow.handoff_text()
+        assert companion_id in {item.blocker_id for item in flow.env.ledger.get_snapshot(*namespace).get_open_blockers()}
     assert "Invalid stored state must be rejected" not in flow.handoff_text()
     assert flow.retained().handoff == HANDOFF_DISPATCHED
     assert facts["review_disposition"] == "CORRECTIVE_HANDOFF"
@@ -1044,13 +1065,34 @@ def test_retained_settlement_waits_when_scope_or_delivery_is_unverified(flow_env
     flow.merge.assert_not_called()
 
 
-@pytest.mark.parametrize("changed", ["reopened", "head", "base", "review", "root", "task", "older-reservation"])
+@pytest.mark.parametrize("changed", ["reopened", "head", "base", "review", "root", "task", "older-reservation", "settled-native-reopened", "settled-native-missing", "settled-native-ambiguous"])
 def test_retained_settlement_rechecks_authority_at_provider_fence(flow_env, monkeypatch, changed):
     flow, _ordinary, settled, opened = prepare_retained_settlement(flow_env, monkeypatch)
     namespace = ("https://api.github.com", REPO, flow.pr)
     path = pr_processor._cloud_review_repair_state_path(REPO)
     callbacks = []
     unknown = set()
+
+    observed_states = []
+    if changed.startswith("settled-native-"):
+        original_threads = flow.threads
+        (settled_root,) = settled.get_root_comment_ids()
+
+        def observe_threads():
+            threads = original_threads()
+            (thread,) = [item for item in threads if item.comments[0].database_id == settled_root]
+            remaining = tuple(item for item in threads if item is not thread)
+            if callbacks and changed == "settled-native-missing":
+                observed_states.append("missing")
+                return remaining
+            if callbacks and changed == "settled-native-ambiguous":
+                observed_states.append("ambiguous")
+                return (*remaining, thread, replace(thread, id="duplicate-settled-root"))
+            resolved = not callbacks
+            observed_states.append(resolved)
+            return (*remaining, replace(thread, is_resolved=resolved))
+
+        monkeypatch.setattr(flow, "threads", observe_threads)
 
     def mutate():
         callbacks.append(changed)
@@ -1070,7 +1112,7 @@ def test_retained_settlement_rechecks_authority_at_provider_fence(flow_env, monk
             flow.extra_threads += (replace(thread, id="ambiguous-native-root"),)
         elif changed == "task":
             pr_processor._resolve_cloud_task_origin.return_value = pr_processor.CloudTaskOriginResolution(origin=pr_processor.CloudTaskOrigin("codex-cloud", "another-task", flow.provider))
-        else:
+        elif changed == "older-reservation":
             unknown.add(new_reservation.partition(":remediation:")[0] + ":remediation:unconfirmed-older-request")
             pr_processor._record_review_feedback_state(path, set(), unknown)
 
@@ -1078,12 +1120,20 @@ def test_retained_settlement_rechecks_authority_at_provider_fence(flow_env, monk
     flow.env = flow.env.reconstructed()
     actions, facts, rows = trace_retained_settlement(flow)
     assert callbacks == [changed]
+    if changed.startswith("settled-native-"):
+        expected = {"settled-native-reopened": False, "settled-native-missing": "missing", "settled-native-ambiguous": "ambiguous"}
+        assert observed_states[0] is True and expected[changed] in observed_states
+        assert flow.env.ledger.get_snapshot(*namespace).get_blocker(settled.blocker_id) == settled
     assert (flow.handoffs, flow.model_calls, len(flow.reviews)) == (0, 1, 1), list(actions)
     expected_wait = pr_processor.WAIT_INDETERMINATE if unknown else pr_processor.WAIT_ASSOCIATION_EVIDENCE
     assert facts["review_disposition"] == "CORRECTION_WAITING"
     assert facts["wait_reason"] == expected_wait
     assert any("handoff: WAITING" in row["facts"] and f"wait_reason: {expected_wait}" in row["facts"] for row in rows)
     assert any("definitely not sent" in action for action in actions), list(actions)
+    if changed == "settled-native-reopened":
+        assert any("retained settlement native root evidence changed" in action for action in actions)
+    elif changed in {"settled-native-missing", "settled-native-ambiguous"}:
+        assert any("retained settlement native root provenance is incomplete or ambiguous" in action for action in actions)
     assert flow.retained().handoff != HANDOFF_DISPATCHED
     assert pr_processor._load_pending_review_feedback(path) == unknown
     assert pr_processor._load_delivered_review_feedback(path) == set()
