@@ -27,7 +27,7 @@ def installation(tmp_path, monkeypatch, children=()):
     for raw in env.github.issues.values():
         raw.update(created_at=OLD, updated_at=OLD, labels=[])
     env.events = []
-    monkeypatch.setattr(env.github, "get_issue_timeline_strict", lambda *_: deepcopy(env.events), raising=False)
+    monkeypatch.setattr(env.github, "get_issue_timeline_strict", lambda _repo, number: deepcopy(env.events) if number == 7 else [], raising=False)
     return env
 
 
@@ -318,3 +318,44 @@ async def test_daemon_polls_owner_change_after_startup_and_retries_incomplete_di
     assert not env.workflow.plans.active(PRODUCT)
     assert "adoption" in run(env).target_reason
     assert len(env.planning.pulls) == 1
+
+
+@pytest.mark.parametrize("history", ["notes", "reopened", "incomplete"])
+def test_native_preplan_replay_checks_only_changed_child_timeline(tmp_path, monkeypatch, history):
+    env = installation(tmp_path, monkeypatch, (17, 19))
+    label(env)
+    original = deepcopy(env.github.issues[17])
+    calls = []
+
+    def timeline(repository, number):
+        assert repository == PRODUCT
+        calls.append(number)
+        if number == 7:
+            return deepcopy(env.events)
+        assert number == 17
+        if history == "incomplete":
+            return None
+        if history == "reopened":
+            return [
+                {"id": 2, "event": "closed", "created_at": "2026-11-03T09:01:00Z", "actor": {"id": 99, "type": "User"}},
+                {"id": 3, "event": "reopened", "created_at": "2026-11-03T09:02:00Z", "actor": {"id": 99, "type": "User"}},
+            ]
+        return []
+
+    monkeypatch.setattr(env.github, "get_issue_timeline_strict", timeline)
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "deferred"
+    assert calls == [7] and not env.prompts
+    child = env.github.issues[17]
+    child.update(title="Edited title", body=child["body"] + "\n## Notes\nLater context", updated_at="2026-11-03T09:02:00Z")
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", SPEC)
+    env.engine = AutomationEngine(env.github, env.config)
+    result = env.engine.observe_managed_issue(PRODUCT, 7)
+    if history == "notes":
+        assert result.status == "tracking", result
+        source = env.prompts[0]["original_submitted_issues"][0]
+        assert (source["title"], source["body"]) == (original["title"], original["body"])
+    else:
+        assert result.status == "deferred", result
+        assert not env.workflow.plans.active(PRODUCT) and not env.prompts
+    assert calls.count(17) == 1 and 19 not in calls

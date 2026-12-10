@@ -401,3 +401,32 @@ async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monk
     assert work.implementation_attempt_adoption(PRODUCT, 17, attempt.implementation_attempt_id, execution) == adoption.adoption_id
     generation = managed_family_gate(env.github, PRODUCT, 17).generation
     assert engine.issue_stage_routing.is_implementation_owned(PRODUCT, 17, generation)
+
+
+def test_management_pair_deferral_cannot_recapture_under_same_request(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (17,), {})
+
+    def submit(request, *options):
+        return CliRunner().invoke(management_group, ["submit-work", "--repo", PRODUCT, "--issue", "7", "--request-id", request, *options])
+
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
+    first = submit("original-a")
+    assert first.exit_code == 1 and "not configured" in first.output
+    assert not env.workflow.plans.active(PRODUCT) and not env.prompts
+    member = env.github.issues[17]
+    member["title"] = "Fresh title"
+    member["body"] += "\n## Notes\nFresh notes\n"
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", SPEC)
+    retry = submit("original-a")
+    assert retry.exit_code == 1 and "new request ID" in retry.output
+    mismatch = submit("original-a", "--group", "17")
+    assert mismatch.exit_code == 1 and "different work" in mismatch.output
+    assert not env.workflow.plans.active(PRODUCT) and not env.prompts
+    fresh = submit("fresh-b")
+    assert fresh.exit_code == 0, fresh.output
+    member["title"] = "Later edit"
+    replay = submit("fresh-b")
+    assert replay.exit_code == 0, replay.output
+    assert json.loads(replay.output)["plan_id"] == json.loads(fresh.output)["plan_id"]
+    assert len(env.prompts) == len(env.planning.pulls) == 1
+    assert env.prompts[0]["original_submitted_issues"][0]["title"] == "Fresh title"

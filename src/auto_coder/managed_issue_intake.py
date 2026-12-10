@@ -16,6 +16,7 @@ from .objective_evidence import extract_objective
 from .security_utils import redact_string
 from .specification_work_state import WorkStateStore
 
+LIFECYCLE_EVENTS = frozenset({"closed", "reopened"})
 SUBMISSION_LABELS = frozenset({"implementation-ready", "review-ready"})
 SUBMIT_AGAIN = "Submit the fixed Objective with management submit-work or apply a submission label as the Issue owner"
 
@@ -137,7 +138,7 @@ class ManagedIssueIntake:
             if not isinstance(kind, str) or not kind:
                 raise FamilyDeferred("The native submission timeline contains an unidentified event")
             # Closing or reopening ends the authority of earlier submissions.
-            if kind in {"closed", "reopened", "sub_issue_added", "sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
+            if kind in LIFECYCLE_EVENTS or kind in {"sub_issue_added", "sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
                 change = _time(event.get("created_at"))
                 submission_barrier = max(change, submission_barrier) if submission_barrier else change
             if kind not in {"labeled", "unlabeled"}:
@@ -228,6 +229,24 @@ class ManagedIssueIntake:
         except (TypeError, ValueError) as exc:
             raise _OwnerSubmissionRequired("Complete original Issue text is unavailable in the retained intake; repeat the owner submission") from exc
 
+    @staticmethod
+    def _verify_changed_children(workflow: ManagedSpecificationWorkflow, repository: str, retained: tuple[_Issue, ...], current: tuple[_Issue, ...], submitted_at: datetime) -> None:
+        # The caller has matched the ordered member identities and graph.
+        for original, live in zip(retained[1:], current[1:]):
+            if original == live:
+                continue
+            events = workflow.github.get_issue_timeline_strict(repository, live.number)
+            if not isinstance(events, list) or any(not isinstance(event, dict) or not isinstance(event.get("event"), str) or not event["event"] for event in events):
+                raise FamilyDeferred(f"The current submission timeline is unavailable for member #{live.number}")
+            for event in events:
+                if event["event"] not in LIFECYCLE_EVENTS:
+                    continue
+                event_id = event.get("id")
+                if type(event_id) is not int or event_id <= 0:
+                    raise FamilyDeferred(f"A lifecycle event is unidentified for member #{live.number}")
+                if _time(event.get("created_at")) >= submitted_at:
+                    raise _OwnerSubmissionRequired(f"Member #{live.number} closed or reopened after submission; repeat the owner submission")
+
     def observe(self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool]) -> FamilyAdmission:
         try:
             since = self.activate(repository)
@@ -256,9 +275,13 @@ class ManagedIssueIntake:
             if _submission_scope(graph) != _submission_scope(retained):
                 raise _OwnerSubmissionRequired("The retained owner submission no longer matches the live family or fixed Objective")
             pair = workflow._pair(repository, issue)
-            if self._event(workflow, repository, fetch(repository, issue, fresh=True), since, allowed) != (event, stamp):
-                raise _OwnerSubmissionRequired("The owner submission changed before admission; retry the current event")
-            plan = workflow.authority.submit(repository, issue, request, pair=pair, capture_submission=True, submission_graph=retained)
+
+            def verify_submission(current: tuple[_Issue, ...]) -> None:
+                self._verify_changed_children(workflow, repository, retained, current, stamp)
+                if self._event(workflow, repository, fetch(repository, issue, fresh=True), since, allowed) != (event, stamp):
+                    raise _OwnerSubmissionRequired("The owner submission changed before admission; retry the current event")
+
+            plan = workflow.authority.submit(repository, issue, request, pair=pair, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
             publication = workflow.advance(plan)
             gate = managed_family_gate(workflow.github, repository, issue, work=self.work)
             if gate is None:

@@ -390,6 +390,7 @@ def test_original_issue_fidelity_cases_render_the_runtime_prompt():
         "submitted-boundaries-preserved-in-equivalent-wording",
         "submitted-automation-obligation-omitted",
         "submitted-title-only-boundary-omitted",
+        "submitted-owned-process-boundary-omitted",
     }
     rendered = {}
     for case in cases:
@@ -410,9 +411,9 @@ def test_original_issue_fidelity_cases_render_the_runtime_prompt():
 
     title_only = rendered["submitted-title-only-boundary-omitted"]
     (title_source,) = title_only["original_submitted_issues"]
-    assert "unrelated processes" in title_source["title"]
-    assert "unrelated processes" not in title_source["body"]
-    assert "unrelated processes" not in title_only["documents"]["42"]
+    assert "exit status" in title_source["title"]
+    assert "exit status" not in title_source["body"]
+    assert "exit status" not in title_only["documents"]["42"]
     assert "Preserve the mandatory CI check" in title_only["documents"]["42"]
 
 

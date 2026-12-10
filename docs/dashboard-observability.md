@@ -5076,9 +5076,12 @@ Native intake temporarily deferred on repository-pair resolution resumes from
 the retained owner event after restart. The worker checks current authority and
 graph before continuing the same intake route. A missing or inapplicable
 snapshot surfaces through the existing admission deferral and reason. The
-worker test checks the deferred intake and same-event recovery through
+worker test checks the deferred intake, child lifecycle refusal, and same-event recovery through
 `AutomationEngine.observe_managed_issue`, including subsequent prompt inputs.
-No trace schema or dashboard projection field changes.
+An explicit management request interrupted before snapshot acceptance returns a
+deferral on retry and identifies the need for a new request ID. The management
+workflow test exercises that diagnostic through `submit-work`. No trace schema
+or dashboard projection field changes.
 
 Draft and review report missing, mismatched, or oversized submitted text through
 the existing deferred result and diagnostic. The registered specification PR

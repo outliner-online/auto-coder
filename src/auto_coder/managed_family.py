@@ -117,6 +117,7 @@ class ManagedFamilyStore:
     def __init__(self, work: WorkStateStore | None = None) -> None:
         self.work = work or WorkStateStore()
         with self.work._transaction(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS managed_family_management_requests(request TEXT PRIMARY KEY, scope TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_plans(id TEXT PRIMARY KEY, repo TEXT NOT NULL, root INTEGER NOT NULL, request TEXT NOT NULL UNIQUE, previous TEXT, snapshot TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_roles(repo TEXT NOT NULL, issue INTEGER NOT NULL, root INTEGER NOT NULL, plan TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(repo,issue))")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_groups(repo TEXT NOT NULL, attempt TEXT NOT NULL, plan TEXT NOT NULL, members TEXT NOT NULL, PRIMARY KEY(repo,attempt))")
@@ -199,6 +200,23 @@ class ManagedFamilyStore:
     def active(self, repository: str) -> tuple[FamilyPlan, ...]:
         with self.work._transaction() as db:
             return tuple(self._get(db, row["plan"]) for row in db.execute("SELECT plan FROM managed_family_roles WHERE repo=? AND root=issue AND active=1 ORDER BY root", (repository.casefold(),)))
+
+    def begin_management_request(self, repository: str, root: int, request_id: str, groups: tuple[tuple[int, ...], ...] | None, expected_plan_id: str | None) -> None:
+        """Record a new request before any pre-plan operation can defer."""
+        _number(root)
+        if not request_id.strip():
+            raise FamilyBlocked("A submitted family requires an explicit stable request identity")
+        normalized = sorted(tuple(sorted(group)) for group in groups) if groups is not None else None
+        scope = _encoded((_repo_name(repository), root, normalized, expected_plan_id))
+        with self.work._transaction(write=True) as db:
+            if db.execute("SELECT 1 FROM managed_family_plans WHERE request=?", (request_id,)).fetchone():
+                return
+            row = db.execute("SELECT scope FROM managed_family_management_requests WHERE request=?", (request_id,)).fetchone()
+            if row is not None:
+                if row["scope"] != scope:
+                    raise FamilyBlocked("The management submission request already identifies different work")
+                raise FamilyDeferred("No original Issue snapshot was accepted for this management request. If the original attempt did not complete, submit with a new request ID")
+            db.execute("INSERT INTO managed_family_management_requests VALUES(?,?)", (request_id, scope))
 
     def request(self, request_id: str) -> tuple[FamilyPlan, str | None] | None:
         with self.work._transaction() as db:
@@ -501,6 +519,7 @@ class ManagedFamilyAuthority:
         expected_plan_id: str | None = None,
         capture_submission: bool = False,
         submission_graph: tuple[_Issue, ...] | None = None,
+        verify_submission: Callable[[tuple[_Issue, ...]], None] | None = None,
     ) -> FamilyPlan:
         """Accept one operator or authenticated intake request; a rescan never replaces the intended set."""
         _number(root)
@@ -524,6 +543,8 @@ class ManagedFamilyAuthority:
             issues = self._stable_issues(repo, root)
             if submission_graph is not None and _submission_scope(issues) != _submission_scope(submission_graph):
                 raise FamilyDeferred("The submitted native graph changed before admission")
+            if verify_submission is not None:
+                verify_submission(issues)
             already_intended = {previous_plan.root.issue, *previous_plan.member_numbers} if previous_plan else set()
             for raw in issues:
                 if raw.number not in already_intended and raw.state != "open":

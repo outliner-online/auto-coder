@@ -2,8 +2,10 @@
 
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
+import yaml
 
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.managed_family import FamilyBlocked, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _digest
@@ -461,3 +463,71 @@ async def test_registered_work_defers_incomplete_original_before_candidate_publi
     assert ("transport budget" if fault == "oversized" else "Complete original submitted Issue text is unavailable") in result.detail
     assert not env.prompts and not env.planning.prs and not env.planning.reviewer.history
     assert env.work.work(PRODUCT, 17).adopted is None
+
+
+@pytest.mark.parametrize(
+    "case_id,missing",
+    [
+        ("submitted-owned-process-boundary-omitted", "owned-process boundary"),
+        ("submitted-ci-guard-omitted", "CI guard and focused selection"),
+        ("submitted-title-only-boundary-omitted", "cleanup exit status"),
+        ("submitted-boundaries-preserved-in-equivalent-wording", None),
+    ],
+)
+async def test_group_review_compares_each_condition_in_the_shared_semantic_fixture(tmp_path, case_id, missing):
+    path = Path(__file__).resolve().parents[1] / "prompt-evals/targets/specification-candidate/cases/original-issue-fidelity.yaml"
+    cases = {row["vars"]["id"]: row["vars"] for row in yaml.safe_load(path.read_text())}
+    case = cases[case_id]
+    equivalent = cases["submitted-boundaries-preserved-in-equivalent-wording"]
+    env = SubmittedGroup(tmp_path, submit=False)
+    (env.product_root / "retry.py").write_text(case["source"])
+    git(env.product_root, "add", "retry.py")
+    git(env.product_root, "commit", "-qm", "Use the shared semantic fixture source")
+    env.native = FamilyNative(PAIR, 7, (17, 19))
+    native = env.native.issues[17]
+    native.update(title=case["issue_title"], body=case["issue_body"])
+    env.reopen()
+    env.plan = env.authority.submit(PRODUCT, 7, "shared-semantic-fixture", pair=PAIR, capture_submission=True)
+
+    def content(fields):
+        requirements = [line.split(": ", 1) for line in fields["requirements"].splitlines()]
+        acceptance = [line.split(": ", 1) for line in fields["acceptance"].splitlines()]
+        return {
+            "requirements": [{"id": req_id, "text": text} for req_id, text in requirements],
+            "acceptance_scenarios": [{"requirement_ids": [req_id], "text": text} for req_id, text in acceptance],
+            "non_goals": fields["exclusions"],
+            "implementation_guidance": fields["plan"],
+        }
+
+    def answer(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        env.prompts.append(data)
+        source, sibling = data["original_submitted_issues"]
+        assert (source["issue_number"], source["title"], source["body"]) == (17, case["issue_title"], case["issue_body"])
+        assert (sibling["issue_number"], sibling["body"]) == (19, env.native.issues[19]["body"])
+        result = dict(status="written", documents={}, findings=[], choices=[], source_evidence=[{"path": "retry.py", "excerpt": "stop_all_workers()"}])
+        if data["operation"] == "review":
+            assert "Stop only processes owned by the completed run" in source["body"]
+            assert "Keep the required CI guard" in source["body"]
+            assert "exit status" in source["title"] and "exit status" not in source["body"]
+            document = data["documents"]["17"]
+            names = ("owned-process boundary", "CI guard and focused selection", "cleanup exit status")
+            expected_lines = zip(names, equivalent["requirements"].splitlines(), equivalent["acceptance"].splitlines())
+            omitted = [name for name, requirement, acceptance in expected_lines if requirement not in document or acceptance not in document]
+            result.update(status="repair" if omitted else "ready", findings=omitted, family_review=validated_family_review(data))
+        else:
+            result["documents"] = {"17": content(case if data["operation"] == "draft" else equivalent), "19": CONTENT}
+        return json.dumps(result)
+
+    env.service.prompt_runner = answer
+    binding = env.publish((17, 19))
+    first = await env.review(binding)
+    if missing is None:
+        assert first.status == "ready"
+        assert [data["operation"] for data in env.prompts] == ["draft", "review"]
+    else:
+        assert first.status == "repaired", first
+        assert first.detail == missing
+        assert env.prompts[-1]["findings"] == [missing]
+        assert (await env.review(binding)).status == "ready"
+        assert [data["operation"] for data in env.prompts] == ["draft", "review", "repair", "review"]
