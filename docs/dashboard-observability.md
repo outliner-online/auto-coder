@@ -1,5 +1,17 @@
 # Dashboard observability verification
 
+Issue #3140 uses the existing `pr.repair-delegation` replay emission and
+Decision Log renderer. A confirmed mixed-settlement request shows
+`CORRECTIVE_HANDOFF`, `handoff=DISPATCHED`, and only the open canonical
+`blocker_ids`. An empty selection or missing ownership waits for reconciliation.
+A final authority refusal displays `CORRECTION_WAITING` with
+`WAITING_FOR_ASSOCIATION_EVIDENCE`, and an unresolved request for a selected root
+keeps `INDETERMINATE_DELIVERY`. No approval, closure, or merge event is produced
+by this handoff. The regression drives the public PR coordinator, reads the
+rendered facts, and uses synthetic transports and reconstructed stores. Run
+`bash scripts/test.sh --ci-tests-only tests/test_resolved_ordinary_repair_delivery.py`
+for the mixed-settlement cases and the existing ordinary delivery controls.
+
 Mixed ordinary reviews can bind their resolved-root repair to a completed exact
 publisher receipt without changing publication or rendering. The existing
 `pr.repair-delegation` stage still exposes `handoff`, `wait_reason`, canonical

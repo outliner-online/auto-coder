@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import socket
+import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -10,11 +12,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from auto_coder import pr_processor
-from auto_coder.canonical_pr_blocker_ledger import BlockerAdmissionPayload, BlockerAlias, BlockerDisposition, QualifiedRequirement
+from auto_coder.canonical_pr_blocker_ledger import BlockerAdmissionPayload, BlockerAlias, BlockerDisposition, QualifiedRequirement, default_canonical_pr_blocker_db_path
 from auto_coder.dashboard_detail import evidence_rows
 from auto_coder.effective_decision_application import HANDOFF_DISPATCHED
 from auto_coder.exceptions import CloudSubmissionNotStartedError
 from auto_coder.execution_trace import get_trace_collector
+from auto_coder.ordinary_correction_references import ORDINARY_OBSERVATION_ALIAS
 from auto_coder.util import gh_cache
 from auto_coder.util.gh_cache import GitHubClient, ReviewThread, ReviewThreadComment
 from tests.test_accepted_finding_bridge import REPO, env  # noqa: F401
@@ -57,7 +60,7 @@ def rest_response(payload):
     return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
 
 
-def prepare(flow_env, monkeypatch, *, origin="cloud", resolved=True, initial_delivery="quota", provider_name="claude-routine", provider=None):
+def prepare(flow_env, monkeypatch, *, origin="cloud", resolved=True, initial_delivery="quota", provider_name="claude-routine", provider=None, gap=None):
     monkeypatch.setattr(pr_processor, "_two_tier_gate_inputs", lambda *_a, **_k: None)
     flow = make_flow(flow_env, monkeypatch, 7485, origin, saved_status=None, auto_status=True, provider_name=provider_name)
     flow.provider = provider or BoundedProvider()
@@ -80,6 +83,8 @@ def prepare(flow_env, monkeypatch, *, origin="cloud", resolved=True, initial_del
     raw["thread_dispositions"] = []
     raw["requirement_coverage"][0]["status"] = "VIOLATED"
     raw["findings"] = [{**_demonstrated_finding_with_anchor(40), "requirement_id": "#2401/REQ-001"}]
+    if gap is not None:
+        raw["test_oracle_gaps"] = [gap]
     flow.model_responses = [json.dumps(raw)]
     flow.quota_hold = initial_delivery == "quota"
     flow.provider.lose_next_response = initial_delivery == "uncertain"
@@ -895,3 +900,191 @@ def test_resolved_repair_checks_actual_native_sender_callback(flow_env, monkeypa
     flow.client.resolve_review_thread.assert_not_called()
     flow.client.unresolve_review_thread.assert_not_called()
     flow.client.reply_to_review_thread.assert_not_called()
+
+
+def prepare_retained_settlement(flow_env, monkeypatch, *, provider_name="codex-cloud", settlement="verified"):
+    def deny_network(*_args, **_kwargs):
+        pytest.fail("The retained settlement fixture must use synthetic transports")
+
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.setattr(socket, "getaddrinfo", deny_network)
+    gap = {
+        "requirement_id": "#2401/REQ-001",
+        "anchor_path": "src/state.py",
+        "anchor_line": 41,
+        "status": "OPEN",
+        "authoritative_boundary": "src/state.py:reject_invalid_state",
+        "invariant": "Invalid stored state must be rejected.",
+        "plausible_incorrect_implementation": "Accept invalid stored state silently.",
+        "why_tests_still_pass": "The production loader tests exercise valid input only.",
+        "material_consequence": "Invalid stored state can enter the application.",
+        "focused_regression_scenario": "Load an invalid stored state through the production loader and assert rejection.",
+    }
+    flow, _ = prepare(flow_env, monkeypatch, resolved=False, gap=gap, provider_name=provider_name, provider=CompletedRepairProvider())
+    flow.thread_replies.clear()
+    flow.model_responses = []
+    retained = flow.retained()
+    ordinary = retained.ordinary_correction
+    assert ordinary is not None
+    assert len(ordinary.restore().open_test_oracle_gaps) == 1
+    ledger = flow.env.ledger
+    namespace = ("https://api.github.com", REPO, flow.pr)
+    snapshot = ledger.get_snapshot(*namespace)
+    (settled,) = [blocker for blocker in snapshot.blockers if blocker.category == "TEST_ORACLE"]
+    (opened,) = [blocker for blocker in snapshot.blockers if blocker.category == "IMPLEMENTATION"]
+    snapshot = ledger.record_transition(
+        *namespace,
+        "verified-test-oracle",
+        snapshot.ledger_revision,
+        settled.blocker_id,
+        BlockerDisposition.AUTHORIZED_INVALIDATION if settlement == "invalidated" else BlockerDisposition.VERIFIED_CORRECTION,
+        "The production loader regression independently passed." if settlement != "missing-evidence" else "",
+        reviewed_head_sha=ordinary.head_sha,
+        reviewed_base_sha=ordinary.base_sha if settlement != "wrong-base" else "e" * 40,
+        review_attempt_id=ordinary.attempt_id,
+    )
+    settled = snapshot.get_blocker(settled.blocker_id)
+    assert settled is not None
+    return flow, ordinary, settled, opened
+
+
+def trace_retained_settlement(flow, *, admission_wait=False):
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", flow.pr, origin="worker") as execution:
+        actions = flow.run(public_origin=True)
+    trace = collector.get_snapshot(repository=REPO, item_type="pr", item_number=flow.pr)
+    events = [event for event in trace.events if event.execution_id == execution.scope.execution_id]
+    if admission_wait:
+        (wait,) = [event for event in events if event.stage_id == "pr.adversarial-validation" and event.facts.get("review_disposition") == "RECONCILIATION_WAIT"]
+        return actions, wait.facts, evidence_rows([wait])
+    events = [event for event in events if event.stage_id == "pr.repair-delegation"]
+    (replay,) = [event for event in events if event.facts.get("effect") == "adversarial-feedback-replay"]
+    assert replay.facts["additional_model_execution"] is False
+    return actions, replay.facts, evidence_rows(events)
+
+
+@pytest.mark.parametrize("provider_name", ["codex-cloud", "claude-routine"])
+def test_retained_settled_observation_leaves_open_correction_eligible(flow_env, monkeypatch, provider_name):
+    flow, ordinary, settled, opened = prepare_retained_settlement(flow_env, monkeypatch, provider_name=provider_name)
+    namespace = ("https://api.github.com", REPO, flow.pr)
+    (intent_id,) = flow.env.ledger.get_publication_intent_ids_for_attempt(*namespace, ordinary.attempt_id)
+    original_publication = flow.env.ledger.get_publication_recovery_payload(*namespace, intent_id)
+    flow.env = flow.env.reconstructed()
+    actions, facts, rows = trace_retained_settlement(flow)
+    assert flow.handoffs == 1, list(actions)
+    assert flow.provider.followups[0][0] == flow.task_id
+    assert flow.retained().blocker_ids == [opened.blocker_id]
+    assert opened.blocker_id in flow.handoff_text()
+    assert settled.blocker_id not in flow.handoff_text()
+    assert "Invalid stored state must be rejected" not in flow.handoff_text()
+    assert flow.retained().handoff == HANDOFF_DISPATCHED
+    assert facts["review_disposition"] == "CORRECTIVE_HANDOFF"
+    assert facts["blocker_ids"] == opened.blocker_id
+    assert any("handoff: DISPATCHED" in row["facts"] for row in rows)
+    flow.run(public_origin=True)
+    flow.env = flow.env.reconstructed()
+    flow.run(public_origin=True)
+    assert (flow.handoffs, flow.model_calls, len(flow.reviews)) == (1, 1, 1)
+    assert flow.retained().ordinary_correction == ordinary
+    assert flow.router.review_records[-1]["state"] == "CHANGES_REQUESTED"
+    assert flow.env.ledger.get_publication_recovery_payload(*namespace, intent_id) == original_publication
+    assert flow.env.ledger.get_snapshot(*namespace).get_blocker(settled.blocker_id) == settled
+    flow.merge.assert_not_called()
+    flow.client.resolve_review_thread.assert_not_called()
+    flow.client.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["all-settled", "missing-owner", "ambiguous-owner", "invalidated", "missing-evidence", "wrong-base", "unknown-delivery"])
+def test_retained_settlement_waits_when_scope_or_delivery_is_unverified(flow_env, monkeypatch, case):
+    flow, ordinary, settled, opened = prepare_retained_settlement(flow_env, monkeypatch, settlement=case)
+    ledger = flow.env.ledger
+    namespace = ("https://api.github.com", REPO, flow.pr)
+    snapshot = ledger.get_snapshot(*namespace)
+    (alias,) = [alias for alias in opened.aliases if alias.alias_type == ORDINARY_OBSERVATION_ALIAS]
+    unknown = ""
+    if case == "all-settled":
+        ledger.record_transition(
+            *namespace,
+            "verified-implementation",
+            snapshot.ledger_revision,
+            opened.blocker_id,
+            BlockerDisposition.VERIFIED_CORRECTION,
+            "The implementation correction independently passed.",
+            reviewed_head_sha=ordinary.head_sha,
+            reviewed_base_sha=ordinary.base_sha,
+            review_attempt_id=ordinary.attempt_id,
+        )
+    elif case == "ambiguous-owner":
+        ledger.add_alias(*namespace, "ambiguity", snapshot.ledger_revision, settled.blocker_id, alias.alias_type, alias.alias_value)
+    elif case == "missing-owner":
+        with sqlite3.connect(default_canonical_pr_blocker_db_path()) as connection:
+            cursor = connection.execute("DELETE FROM blocker_aliases WHERE blocker_id = ? AND alias_type = ?", (opened.blocker_id, alias.alias_type))
+            assert cursor.rowcount == 1
+    elif case == "unknown-delivery":
+        (thread,) = [thread for thread in flow.threads() if thread.comments[0].database_id in opened.get_root_comment_ids()]
+        prefix = f"{REPO}#{flow.pr}:codex-cloud:{flow.task_id}:"
+        unknown = pr_processor._review_feedback_identity(prefix, thread, 0) + ":remediation:unconfirmed-older-request"
+        pr_processor._record_review_feedback_state(pr_processor._cloud_review_repair_state_path(REPO), set(), {unknown})
+
+    flow.env = flow.env.reconstructed()
+    actions, facts, rows = trace_retained_settlement(flow, admission_wait=case == "ambiguous-owner")
+    assert (flow.handoffs, flow.model_calls, len(flow.reviews)) == (0, 1, 1), list(actions)
+    if case == "ambiguous-owner":
+        assert "ambiguous retained ownership" in facts["reason"]
+        flow.merge.assert_not_called()
+        return
+    expected_wait = pr_processor.WAIT_INDETERMINATE if unknown else pr_processor.WAIT_ASSOCIATION_EVIDENCE
+    assert facts["review_disposition"] == ("CORRECTION_WAITING" if unknown else "RECONCILIATION_WAIT")
+    assert facts["wait_reason"] == expected_wait
+    assert any("handoff: WAITING" in row["facts"] and f"wait_reason: {expected_wait}" in row["facts"] for row in rows)
+    assert flow.retained().handoff != HANDOFF_DISPATCHED
+    if unknown:
+        assert pr_processor._load_pending_review_feedback(pr_processor._cloud_review_repair_state_path(REPO)) == {unknown}
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("changed", ["reopened", "head", "base", "review", "root", "task", "older-reservation"])
+def test_retained_settlement_rechecks_authority_at_provider_fence(flow_env, monkeypatch, changed):
+    flow, _ordinary, settled, opened = prepare_retained_settlement(flow_env, monkeypatch)
+    namespace = ("https://api.github.com", REPO, flow.pr)
+    path = pr_processor._cloud_review_repair_state_path(REPO)
+    callbacks = []
+    unknown = set()
+
+    def mutate():
+        callbacks.append(changed)
+        (new_reservation,) = pr_processor._load_pending_review_feedback(path)
+        if changed == "reopened":
+            ledger = flow.env.ledger
+            snapshot = ledger.get_snapshot(*namespace)
+            ledger.record_transition(*namespace, "reopen-settled", snapshot.ledger_revision, settled.blocker_id, BlockerDisposition.OPEN, "The previous proof was revoked.")
+        elif changed == "head":
+            flow.live_head = "e" * 40
+        elif changed == "base":
+            flow.current_base = "e" * 40
+        elif changed == "review":
+            flow.router.review_records[-1]["state"] = "DISMISSED"
+        elif changed == "root":
+            (thread,) = [thread for thread in flow.threads() if thread.comments[0].database_id in opened.get_root_comment_ids()]
+            flow.extra_threads += (replace(thread, id="ambiguous-native-root"),)
+        elif changed == "task":
+            pr_processor._resolve_cloud_task_origin.return_value = pr_processor.CloudTaskOriginResolution(origin=pr_processor.CloudTaskOrigin("codex-cloud", "another-task", flow.provider))
+        else:
+            unknown.add(new_reservation.partition(":remediation:")[0] + ":remediation:unconfirmed-older-request")
+            pr_processor._record_review_feedback_state(path, set(), unknown)
+
+    flow.provider.before_final_check = mutate
+    flow.env = flow.env.reconstructed()
+    actions, facts, rows = trace_retained_settlement(flow)
+    assert callbacks == [changed]
+    assert (flow.handoffs, flow.model_calls, len(flow.reviews)) == (0, 1, 1), list(actions)
+    expected_wait = pr_processor.WAIT_INDETERMINATE if unknown else pr_processor.WAIT_ASSOCIATION_EVIDENCE
+    assert facts["review_disposition"] == "CORRECTION_WAITING"
+    assert facts["wait_reason"] == expected_wait
+    assert any("handoff: WAITING" in row["facts"] and f"wait_reason: {expected_wait}" in row["facts"] for row in rows)
+    assert any("definitely not sent" in action for action in actions), list(actions)
+    assert flow.retained().handoff != HANDOFF_DISPATCHED
+    assert pr_processor._load_pending_review_feedback(path) == unknown
+    assert pr_processor._load_delivered_review_feedback(path) == set()
+    flow.merge.assert_not_called()

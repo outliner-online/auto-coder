@@ -118,6 +118,20 @@ before either route accepts the bundle. Missing roots still fail closed. By
 default a resolved root is not actionable, and partial root coverage cannot turn
 delivery of other corrections into a confirmed handoff for the complete set.
 
+On retained ordinary reentry, a result can still show an open observation whose
+unique causal canonical owner has a verified correction for the same head, base
+and scope. Release keeps the producing result and closure evidence intact and
+builds the outgoing correction from the effective observations with currently
+open canonical owners. A closed owner with incomplete or contradictory evidence
+holds the handoff. An empty selection holds the nonapproving decision.
+
+Mixed settlement delivery uses the existing cloud task and per-root receipts.
+Release checks the original App review, current target, canonical ownership and
+authenticated native roots again at reservation and before the provider request.
+A changed scope or an unresolved prior request for a selected root keeps the
+handoff waiting. Confirmation records delivery of the selected open work and
+leaves semantic verification and merge eligibility to their existing gates.
+
 For existing cloud owners only, a resolved historical root may retain its repair
 transport identity when a newly independently confirmed ordinary correction has
 accepted causal ownership of that same OPEN canonical blocker. The retained

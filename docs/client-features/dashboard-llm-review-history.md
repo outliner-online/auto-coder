@@ -66,6 +66,13 @@ producing ordinary attempt. The repair-delegation event carries
 handoff, while unsuccessful delivery remains a correction wait. Recovery does
 not create a new ordinary review or mark the pending closures complete.
 
+When a retained ordinary review contains both a verified settled canonical
+observation and a still-open correction, the replay event displays the open
+canonical IDs in `blocker_ids`. Its `handoff` and `wait_reason` distinguish a
+confirmed provider request from a hold at the authority or delivery boundary.
+The native review and verified settlement remain historical evidence. An empty
+selection remains a reconciliation wait, with no approval or merge outcome.
+
 A legacy record with no authoritative ordinary payload gets at most one
 versioned recovery admission for the same semantic authority binding. That new
 review appears as an executed ordinary attempt, while subsequent recovery uses
