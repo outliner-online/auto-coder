@@ -3957,7 +3957,7 @@ def _process_pull_request_impl(
             return processed_pr
 
         attribution = _record_non_jules_pr_attribution(repo_name, pr_data, github_client)
-        if attribution is not None:
+        if isinstance(attribution, AttributionResult) and attribution.managed_revalidation:
             decision = _evaluate_pr_origin_authority(github_client, repo_name, pr_data, attribution)
             if not decision.allow_ordinary_processing:
                 return _defer_pr_at_ingress(processed_pr, decision)

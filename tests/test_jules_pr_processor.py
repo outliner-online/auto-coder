@@ -3,8 +3,11 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
+from auto_coder.codex_pr_attribution import AttributionDisposition, AttributionResult
 from auto_coder.pr_processor import _link_supported_provider_pr_to_issue, process_pull_request
 from auto_coder.speculative_jules_lifecycle import LifecycleDecision
 from tests.pr_automation_fakes import install_pr_history
@@ -135,7 +138,12 @@ def test_ordinary_ingress_keeps_codex_prose_out_of_claude_recovery():
     claude_github.get_repository.return_value.get_pull.return_value.edit.assert_called_once()
 
 
-def test_ordinary_ingress_ignores_unrelated_retired_binding_ambiguity(tmp_path):
+@pytest.mark.parametrize(
+    "attribution",
+    [None, AttributionResult(AttributionDisposition.CONFLICT, boundary="incompatible qualifying accepted-task origins")],
+    ids=["no-codex-attribution", "non-managed-codex-conflict"],
+)
+def test_ordinary_ingress_ignores_unrelated_retired_binding_ambiguity(tmp_path, attribution):
     """Retired ambiguity cannot veto a separately evidenced Claude session."""
     repo_name = "owner/repo"
     issue_number = 5314
@@ -169,7 +177,7 @@ def test_ordinary_ingress_ignores_unrelated_retired_binding_ambiguity(tmp_path):
             "auto_coder.pr_processor._reject_unsafe_codex_cloud_pr",
             return_value=SimpleNamespace(closed=False, metadata_error=None, actions=(), authoritative_pr_data=pr),
         ),
-        patch("auto_coder.pr_processor._record_non_jules_pr_attribution"),
+        patch("auto_coder.pr_processor._record_non_jules_pr_attribution", return_value=attribution),
         patch("auto_coder.pr_processor._link_codex_cloud_pr_to_issue", return_value=None),
         patch("auto_coder.pr_processor.CloudManager", return_value=manager),
         patch(

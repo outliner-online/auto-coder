@@ -35,7 +35,8 @@ identifies the PR for retry. Ordinary ingress still requires successful current
 family, adoption, execution and publication checks. Unknown or conflicting
 ownership, access denial and untyped errors do not qualify for this retry.
 
-The PR processor applies the same fence to its attribution read after the
-unsafe-branch check, before projection, empty-diff closure, or label handling.
+The PR processor reapplies the fence when attribution after the unsafe-branch
+check reports a managed Codex revalidation problem. This happens before
+projection, empty-diff closure, or label handling.
 When retained Jules evidence leaves ownership ambiguous, the Jules diagnostic
 remains authoritative and the Codex read failure schedules no retry.
