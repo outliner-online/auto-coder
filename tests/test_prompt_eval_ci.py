@@ -1,9 +1,12 @@
 import glob
 import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
@@ -34,7 +37,7 @@ def setup_repo(tmp_path: Path, targets: list[dict[str, object]]) -> tuple[Path, 
 
 def invoke(repo: Path, base: str, fake_npx: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-    return subprocess.run(["python", str(RUNNER), "--repo", str(repo), "--base", base, "--head", head, "--npx", str(fake_npx), *extra_args], text=True, capture_output=True)
+    return subprocess.run(["python", str(RUNNER), "--repo", str(repo), "--base", base, "--head", head, "--npx", str(fake_npx), "--npm", str(fake_npx.with_name("npm")), *extra_args], text=True, capture_output=True)
 
 
 def target(name: str, keys: list[str]) -> dict[str, object]:
@@ -90,6 +93,9 @@ def fake_npx(tmp_path: Path, document: object = None, exit_code: int | None = No
         f"raise SystemExit({exit_code!r} if {exit_code!r} is not None else int(os.environ.get('NPX_EXIT', '0')))\n"
     )
     script.chmod(0o755)
+    npm = tmp_path / "npm"
+    npm.write_text("#!/usr/bin/env python\n" "import os, sys\n" "if os.environ.get('NPX_LOG'):\n" "    with open(os.environ['NPX_LOG'], 'a') as log: log.write('npm ' + ' '.join(sys.argv[1:]) + '\\n')\n" "print('\\\"0.126.0\\\"')\n")
+    npm.chmod(0o755)
     return script
 
 
@@ -105,13 +111,14 @@ def test_empty_registry_and_unrelated_change_do_not_invoke_provider(tmp_path: Pa
 def test_prompt_regression_workflow_is_active_and_advisory() -> None:
     assert not (REPOSITORY_ROOT / ".github/workflows/prompt-regression.yml.disabled").exists()
     workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/prompt-regression.yml").read_text())
-    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["permissions"] == {"actions": "read", "contents": "read"}
     job = workflow["jobs"]["selective-prompt-evals"]
     assert "if" not in job
     assert workflow["on"]["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
     steps = job["steps"]
     evaluation_step = next(step for step in steps if step.get("name") == "Run selective advisory evaluation")
     assert evaluation_step["env"]["OPENAI_API_KEY"] == "${{ secrets.OPENAI_API_KEY }}"
+    assert evaluation_step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
     assert "CODEX_AUTH_JSON" not in evaluation_step["env"]
     assert "--require-credentials" in evaluation_step["run"]
     assert "--untrusted" in evaluation_step["run"]
@@ -230,7 +237,7 @@ def test_prompt_key_and_shared_dependencies_select_only_affected_targets(tmp_pat
     assert "target: a" in result.stdout
     assert "target: b" not in result.stdout
     assert "target: c" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
     base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     (repo / "src/prompts.yaml").write_text("a: {prompt: changed}\nb: {prompt: original}\nshared: changed\n")
@@ -240,7 +247,7 @@ def test_prompt_key_and_shared_dependencies_select_only_affected_targets(tmp_pat
     assert result.returncode == 0
     assert "target: a" in result.stdout and "target: b" in result.stdout
     assert "target: c" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 2
+    assert log.read_text().count("promptfoo@0.126.0") == 2
 
 
 def test_flat_dotted_shared_dependency_selects_only_consumers(tmp_path: Path) -> None:
@@ -261,7 +268,7 @@ def test_flat_dotted_shared_dependency_selects_only_consumers(tmp_path: Path) ->
     assert result.returncode == 0
     assert "target: a" in result.stdout and "target: b" in result.stdout
     assert "target: independent" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 2
+    assert log.read_text().count("promptfoo@0.126.0") == 2
 
 
 def test_renamed_dependency_is_not_silently_ignored(tmp_path: Path) -> None:
@@ -279,7 +286,7 @@ def test_renamed_dependency_is_not_silently_ignored(tmp_path: Path) -> None:
     result = invoke(repo, base, fake_npx(repo))
     assert result.returncode == 0
     assert "target: a" in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 def test_recursive_corpus_change_selects_owning_target(tmp_path: Path) -> None:
@@ -301,7 +308,7 @@ def test_recursive_corpus_change_selects_owning_target(tmp_path: Path) -> None:
     assert result.returncode == 0
     assert "target: a" in result.stdout
     assert "target: b" not in result.stdout
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 @pytest.mark.parametrize(
@@ -393,6 +400,8 @@ def test_selected_empty_executable_set_is_not_run_without_credentials(tmp_path: 
             "failures": [],
             "errors": [],
             "promptfoo_version": "",
+            "input_fingerprint": "",
+            "source": {},
             "id": "a",
             "outcome": "NOT_RUN",
             "reason": "Selected corpus has no executable cases; no provider was invoked.",
@@ -493,7 +502,7 @@ def test_advisory_outcomes_distinguish_execution_errors_from_semantic_mismatches
         assert failure["expected"] == "JSON.parse(output).ok === true"
         assert failure["actual"] == '{"ok":false}'
     invocation = log.read_text()
-    assert "promptfoo@latest" in invocation
+    assert "promptfoo@0.126.0" in invocation
     assert "--no-cache" in invocation
     assert "--max-concurrency 2" in invocation
 
@@ -547,7 +556,8 @@ def test_api_credentials_and_noop_paths_never_touch_local_codex_auth(tmp_path: P
     assert (result.returncode == 0) == (outcome != "ERROR"), result.stderr
     record = json.loads(report.read_text())["targets"][0]
     assert record["outcome"] == outcome
-    assert log.exists() == invoked
+    evaluator_invoked = log.exists() and any(" eval " in command for command in log.read_text().splitlines())
+    assert evaluator_invoked == invoked
     assert auth.read_text() == '{"local_session":"operator-owned"}\n'
     assert auth.stat().st_mtime_ns == before.st_mtime_ns
     assert auth.stat().st_mode == before.st_mode
@@ -643,7 +653,7 @@ def test_preparation_failure_does_not_erase_or_skip_other_target_results(tmp_pat
     assert [(record["id"], record["outcome"]) for record in records] == [("broken", "ERROR"), ("healthy", "PASS")]
     assert records[0]["errors"]
     assert records[1]["executed_cases"] == 1
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 @pytest.fixture
@@ -662,9 +672,12 @@ def test_evaluator_timeout_produces_error_record(tmp_path: Path, monkeypatch: py
     module = prompt_eval_runner
     original_run = subprocess.run
     evaluator = str(repo / "timeout-npx")
+    fake_npx(repo)
 
     def expire_evaluator(command: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[0] == evaluator:
+            if "--version" in command:
+                return subprocess.CompletedProcess(command, 0, "0.126.0\n", "")
             assert kwargs["timeout"] == 600
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         return original_run(command, *args, **kwargs)
@@ -672,13 +685,484 @@ def test_evaluator_timeout_produces_error_record(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(module.subprocess, "run", expire_evaluator)
     report = repo / "advisory/report.json"
 
-    result = module.run(repo, base, head, evaluator, report)
+    result = module.run(repo, base, head, evaluator, report, npm=str(repo / "npm"))
 
     assert result != 0
     record = json.loads(report.read_text())["targets"][0]
     assert record["outcome"] == "ERROR"
     assert record["errors"]
     assert record["executed_cases"] == 0
+
+
+def test_identical_success_is_reused_but_latest_failure_blocks_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt_eval_runner: ModuleType) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    evaluator = fake_npx(repo)
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(repo / "npm")) == 0
+    first = json.loads(first_path.read_text())
+    first["_github_run_conclusion"] = "success"
+    first_commands = log.read_text().splitlines()
+    assert first_commands == [
+        "npm view promptfoo@latest version --json",
+        next(command for command in first_commands if "--yes promptfoo@0.126.0 eval" in command),
+    ]
+    second_path = repo / "second/report.json"
+    second_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), second_path, identity=second_identity, history=[first], npm=str(repo / "npm")) == 0
+    reused = json.loads(second_path.read_text())["targets"][0]
+    assert reused["outcome"] == "REUSED"
+    assert reused["source"]["run_id"] == 100
+    assert reused["source"]["workflow_path"] == ".github/workflows/prompt-regression.yml"
+    reuse_commands = log.read_text().splitlines()[len(first_commands) :]
+    assert reuse_commands == ["npm view promptfoo@latest version --json"]
+    assert not any("promptfoo@" in command and "npm view" not in command for command in reuse_commands)
+    assert log.read_text().count(" eval ") == 1
+
+    failed = json.loads(json.dumps(first))
+    failed["identity"].update(run_id=102, run_attempt=1)
+    failed["targets"][0].update(outcome="ERROR", errors=["interrupted"], source={})
+    third_path = repo / "third/report.json"
+    third_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 103, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), third_path, identity=third_identity, history=[first, failed], npm=str(repo / "npm")) == 0
+    assert json.loads(third_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
+
+
+def _install_github_history(
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+    reports: list[tuple[dict[str, object], str]],
+) -> None:
+    runs = []
+    archives: dict[tuple[int, int], bytes] = {}
+    for report, conclusion in reports:
+        identity = report["identity"]
+        run_id = report.get("_test_official_run_id", identity["run_id"])
+        runs.append(
+            {
+                "id": run_id,
+                "run_attempt": identity["run_attempt"],
+                "head_sha": report["head_sha"],
+                "status": report.get("_test_status", "completed"),
+                "conclusion": conclusion,
+                "path": ".github/workflows/prompt-regression.yml",
+                "repository": {"full_name": "owner/repo"},
+                "pull_requests": [{"number": report.get("_test_pr", 42)}],
+                "test_missing_artifact": report.get("_test_missing_artifact", False),
+                "test_corrupt_artifact": report.get("_test_corrupt_artifact", False),
+                "test_attempt_only": report.get("_test_attempt_only", False),
+            }
+        )
+        archive_key = (run_id, identity["run_attempt"])
+        if report.get("_test_corrupt_artifact"):
+            archives[archive_key] = b"not a zip archive"
+        else:
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as archive:
+                archive.writestr("report.json", json.dumps(report))
+            archives[archive_key] = payload.getvalue()
+
+    def github_json(url: str, token: str) -> object:
+        assert token == "token"
+        if url.endswith("/pulls/42"):
+            return {"head": {"repo": {"full_name": "owner/repo"}}}
+        if "/actions/workflows/" in url:
+            return {"workflow_runs": [run for run in runs if not run.get("test_attempt_only")]}
+        if "/attempts/" in url:
+            run_id = int(url.split("/actions/runs/")[1].split("/")[0])
+            attempt = int(url.rsplit("/", 1)[1])
+            found = next((run for run in runs if run["id"] == run_id and run["run_attempt"] == attempt), None)
+            if found is None:
+                raise OSError("attempt is unavailable")
+            return found
+        run_id = int(url.split("/actions/runs/")[1].split("/")[0])
+        available = [run for run in runs if run["id"] == run_id and not run["test_missing_artifact"]]
+        return {
+            "artifacts": [
+                {
+                    "name": f"prompt-regression-report-{run['run_attempt']}",
+                    "expired": False,
+                    "archive_download_url": f"https://artifacts/{run_id}-{run['run_attempt']}",
+                }
+                for run in available
+            ]
+        }
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr(module, "_github_json", github_json)
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        lambda request, timeout=30: Response(archives[tuple(int(part) for part in request.full_url.rsplit("/", 1)[1].split("-"))]),
+    )
+
+
+@pytest.mark.parametrize("counterexample", ["newer-identity-mismatch", "failed-run", "missing-original"])
+def test_github_history_counterexamples_force_fresh_evaluation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    counterexample: str,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(repo / "npm")) == 0
+    original = json.loads(first_path.read_text())
+    histories: list[tuple[dict[str, object], str]]
+    if counterexample == "newer-identity-mismatch":
+        newer = json.loads(json.dumps(original))
+        newer["identity"].update(run_id=999)
+        newer["_test_official_run_id"] = 101
+        histories = [(newer, "success"), (original, "success")]
+        _install_github_history(monkeypatch, prompt_eval_runner, histories)
+    elif counterexample == "failed-run":
+        histories = [(original, "failure")]
+        _install_github_history(monkeypatch, prompt_eval_runner, histories)
+    else:
+        reused = json.loads(json.dumps(original))
+        reused["identity"].update(run_id=101)
+        reused["targets"][0]["outcome"] = "REUSED"
+        histories = [(reused, "success")]
+        _install_github_history(monkeypatch, prompt_eval_runner, histories)
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 200, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
+
+
+@pytest.mark.parametrize(
+    ("same_pr", "expected_outcome", "expected_evals"),
+    [(True, "PASS", 2), (False, "REUSED", 1)],
+)
+def test_nonterminal_history_blocks_only_the_associated_pr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    same_pr: bool,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(repo / "npm")) == 0
+    original = json.loads(first_path.read_text())
+    pending = json.loads(json.dumps(original))
+    pending["identity"].update(run_id=101)
+    pending.update(_test_status="in_progress", _test_pr=42 if same_pr else 99)
+    _install_github_history(monkeypatch, prompt_eval_runner, [(pending, ""), (original, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 200, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == expected_outcome
+    assert log.read_text().count(" eval ") == expected_evals
+
+
+def test_previous_attempt_of_current_run_is_not_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    report_path = repo / "prior/report.json"
+    prior_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 200, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), report_path, identity=prior_identity, history=[], npm=str(repo / "npm")) == 0
+    prior = json.loads(report_path.read_text())
+    _install_github_history(monkeypatch, prompt_eval_runner, [(prior, "failure")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 200, "run_attempt": 2}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
+
+
+@pytest.mark.parametrize(
+    ("previous_conclusion", "expected_outcome", "expected_evals"),
+    [("failure", "PASS", 3), ("success", "REUSED", 2)],
+)
+def test_native_current_attempt_list_authenticates_previous_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    previous_conclusion: str,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    old_path = repo / "old/report.json"
+    old_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), old_path, identity=old_identity, history=[], npm=str(repo / "npm")) == 0
+    old = json.loads(old_path.read_text())
+    previous_path = repo / "previous/report.json"
+    previous_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 102, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), previous_path, identity=previous_identity, history=[], npm=str(repo / "npm")) == 0
+    previous = json.loads(previous_path.read_text())
+    previous["_test_attempt_only"] = True
+    current_metadata = json.loads(json.dumps(previous))
+    current_metadata["identity"].update(run_attempt=2)
+    current_metadata.update(_test_status="in_progress", targets=[])
+    _install_github_history(
+        monkeypatch,
+        prompt_eval_runner,
+        [(current_metadata, ""), (previous, previous_conclusion), (old, "success")],
+    )
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 102, "run_attempt": 2}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    final = json.loads(final_path.read_text())["targets"][0]
+    assert final["outcome"] == expected_outcome
+    if expected_outcome == "REUSED":
+        assert (final["source"]["run_id"], final["source"]["run_attempt"]) == (102, 1)
+    assert log.read_text().count(" eval ") == expected_evals
+
+
+def test_historical_reuse_loads_its_original_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    original_path = repo / "original/report.json"
+    original_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), original_path, identity=original_identity, history=[], npm=str(repo / "npm")) == 0
+    original = json.loads(original_path.read_text())
+    original["_github_run_conclusion"] = "success"
+    original["_test_attempt_only"] = True
+    reused_path = repo / "reused/report.json"
+    reused_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 2}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), reused_path, identity=reused_identity, history=[original], npm=str(repo / "npm")) == 0
+    reused = json.loads(reused_path.read_text())
+    assert reused["targets"][0]["outcome"] == "REUSED"
+    _install_github_history(monkeypatch, prompt_eval_runner, [(reused, "success"), (original, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    final = json.loads(final_path.read_text())["targets"][0]
+    assert final["outcome"] == "REUSED"
+    assert (final["source"]["run_id"], final["source"]["run_attempt"]) == (100, 1)
+    assert log.read_text().count(" eval ") == 1
+
+
+def test_newer_pipeline_failure_without_target_records_blocks_older_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(repo / "npm")) == 0
+    original = json.loads(first_path.read_text())
+    failed = json.loads(json.dumps(original))
+    failed["identity"].update(run_id=102)
+    failed.update(error="revision validation failed", selected_targets=[], targets=[])
+    _install_github_history(monkeypatch, prompt_eval_runner, [(failed, "failure"), (original, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 103, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
+
+
+@pytest.mark.parametrize(
+    ("missing_is_newer", "expected_outcome", "expected_evals"),
+    [(True, "PASS", 2), (False, "REUSED", 1)],
+)
+def test_missing_artifact_blocks_only_newer_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    missing_is_newer: bool,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    success_run = 101 if missing_is_newer else 102
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": success_run, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(repo / "npm")) == 0
+    success = json.loads(first_path.read_text())
+    missing = json.loads(json.dumps(success))
+    missing["identity"].update(run_id=102 if missing_is_newer else 101)
+    missing["_test_missing_artifact"] = True
+    _install_github_history(monkeypatch, prompt_eval_runner, [(missing, "cancelled"), (success, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 103, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == expected_outcome
+    assert log.read_text().count(" eval ") == expected_evals
+
+
+@pytest.mark.parametrize(
+    ("intermediate_conclusion", "expected_outcome", "expected_evals"),
+    [("failure", "PASS", 2), ("success", "REUSED", 1)],
+)
+def test_intermediate_reuse_requires_successful_source_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    intermediate_conclusion: str,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    original_path = repo / "original/report.json"
+    original_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), original_path, identity=original_identity, history=[], npm=str(repo / "npm")) == 0
+    original = json.loads(original_path.read_text())
+    original["_github_run_conclusion"] = "success"
+    intermediate_path = repo / "intermediate/report.json"
+    intermediate_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), intermediate_path, identity=intermediate_identity, history=[original], npm=str(repo / "npm")) == 0
+    intermediate = json.loads(intermediate_path.read_text())
+    _install_github_history(monkeypatch, prompt_eval_runner, [(intermediate, intermediate_conclusion), (original, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 102, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == expected_outcome
+    assert log.read_text().count(" eval ") == expected_evals
+
+
+@pytest.mark.parametrize(
+    ("corrupt_is_newer", "expected_outcome", "expected_evals"),
+    [(True, "PASS", 2), (False, "REUSED", 1)],
+)
+def test_unreadable_artifact_blocks_only_newer_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+    corrupt_is_newer: bool,
+    expected_outcome: str,
+    expected_evals: int,
+) -> None:
+    repo, base = selected_repo(tmp_path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    evaluator = fake_npx(repo)
+    log = repo / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    success_run = 101 if corrupt_is_newer else 102
+    first_path = repo / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": success_run, "run_attempt": 1}
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(repo / "npm")) == 0
+    success = json.loads(first_path.read_text())
+    corrupt = json.loads(json.dumps(success))
+    corrupt["identity"].update(run_id=102 if corrupt_is_newer else 101)
+    corrupt["_test_corrupt_artifact"] = True
+    _install_github_history(monkeypatch, prompt_eval_runner, [(corrupt, "failure"), (success, "success")])
+
+    current = {"repository": "owner/repo", "pr_number": 42, "run_id": 103, "run_attempt": 1}
+    final_path = repo / "final/report.json"
+    assert prompt_eval_runner.run(repo, base, head, str(evaluator), final_path, identity=current, npm=str(repo / "npm")) == 0
+    assert json.loads(final_path.read_text())["targets"][0]["outcome"] == expected_outcome
+    assert log.read_text().count(" eval ") == expected_evals
+
+
+def test_external_production_prompt_change_invalidates_real_renderer_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_eval_runner: ModuleType,
+) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    source_target = REPOSITORY_ROOT / "prompt-evals/targets/task-scoped-test-execution"
+    target_root = tmp_path / "prompt-evals/targets/task-scoped-test-execution"
+    shutil.copytree(source_target, target_root)
+    (tmp_path / "prompt-evals/registry.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "targets": [
+                    {
+                        "id": "task-scoped-test-execution",
+                        "prompt_dependencies": [{"path": "src/auto_coder/prompts.yaml", "keys": ["policies.task_scoped_test_execution"]}],
+                        "config": "prompt-evals/targets/task-scoped-test-execution/promptfooconfig.yaml",
+                        "cases": ["prompt-evals/targets/task-scoped-test-execution/cases/*.yaml"],
+                    }
+                ],
+            }
+        )
+    )
+    production_prompts = tmp_path / "src/auto_coder/prompts.yaml"
+    production_prompts.parent.mkdir(parents=True)
+    shutil.copy(REPOSITORY_ROOT / "src/auto_coder/prompts.yaml", production_prompts)
+    base = commit(tmp_path, "real renderer base")
+    prompts = yaml.safe_load(production_prompts.read_text())
+    prompts["policies"]["task_scoped_test_execution"] += "\nFirst rendered revision."
+    production_prompts.write_text(yaml.safe_dump(prompts, sort_keys=False))
+    first_head = commit(tmp_path, "first production prompt")
+    rows = [completed_row(f"case-{index}") for index in range(3)]
+    evaluator = fake_npx(tmp_path, result_document(rows))
+    log = tmp_path / "npx.log"
+    monkeypatch.setenv("NPX_LOG", str(log))
+    first_path = tmp_path / "first/report.json"
+    first_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 100, "run_attempt": 1}
+    assert prompt_eval_runner.run(tmp_path, base, first_head, str(evaluator), first_path, identity=first_identity, history=[], npm=str(tmp_path / "npm")) == 0
+    first = json.loads(first_path.read_text())
+    first["_github_run_conclusion"] = "success"
+
+    prompts["policies"]["task_scoped_test_execution"] += "\nSecond rendered revision."
+    production_prompts.write_text(yaml.safe_dump(prompts, sort_keys=False))
+    second_head = commit(tmp_path, "second production prompt")
+    second_path = tmp_path / "second/report.json"
+    second_identity = {"repository": "owner/repo", "pr_number": 42, "run_id": 101, "run_attempt": 1}
+    assert prompt_eval_runner.run(tmp_path, base, second_head, str(evaluator), second_path, identity=second_identity, history=[first], npm=str(tmp_path / "npm")) == 0
+    assert json.loads(second_path.read_text())["targets"][0]["outcome"] == "PASS"
+    assert log.read_text().count(" eval ") == 2
 
 
 def test_missing_executed_version_cannot_claim_semantic_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -733,7 +1217,7 @@ def test_top_level_yaml_case_list_is_executed(tmp_path: Path, monkeypatch: pytes
     assert record["outcome"] == "PASS"
     assert record["expected_cases"] == 1
     assert record["executed_cases"] == 1
-    assert log.read_text().count("promptfoo@latest") == 1
+    assert log.read_text().count("promptfoo@0.126.0") == 1
 
 
 @pytest.mark.parametrize("corpus", ["description: no test list\n", "tests: invalid\n", "null\n"])
