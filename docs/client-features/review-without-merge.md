@@ -1,0 +1,46 @@
+# Single-PR development review without merge
+
+`process-issues --review-without-merge --no-auto-merge --only
+https://github.com/owner/repo/pull/123` opts one invocation into ordinary PR
+review and eligible repair while prohibiting merge. The target must be exactly
+one canonical GitHub PR URL bound to the authenticated selected repository.
+Missing targets, Issues, bare numbers, repeated `--only` options, URL suffixes,
+repository mismatches, auto-merge, force (including forced checkout cleanup),
+retry and resume are rejected before target work. The capability is never
+loaded from saved operator configuration and does not apply to another PR.
+
+For the isolated Outliner developer checkout, the targeted command is:
+
+```sh
+auto-coder process-issues --repo outliner-online/outliner \
+  --only https://github.com/outliner-online/outliner/pull/6107 \
+  --no-auto-merge --review-without-merge
+```
+
+This command does not require publishing the development binary or waiting for
+its CI. The selected product PR must still meet ordinary current CI eligibility.
+Repository admission, adopted specifications, reviewer identity and approval
+rules, review admission, pending-worker controls, repair ownership, receipts,
+duplicate suppression and unknown-delivery reconciliation retain their authority.
+Both the checkout lock and shared execution lock remain required. The mode does
+not inspect or settle unrelated work on the checkout's current branch.
+
+Ordinary `--no-auto-merge` without this opt-in retains its existing early review
+exit. The opt-in passes that configuration gate only for the bound PR. Existing
+review/repair stage events report actual progress or refusal. Reaching the merge
+boundary emits `pr.merge-gate` / `Blocked` with `review_without_merge=true`, the
+examined head and a bounded reason. The explicit result remains Deferred because
+merge is prohibited; this is not evidence of provider acceptance or merge success.
+Unknown repair delivery retains its ordinary failure and duplicate-send controls.
+
+Every merge entry is fenced before durable merge reconciliation, approval,
+merge/auto-merge or post-merge Issue closure. Closed-product settlement and PR
+closure recovery are also held in this mode. A passing review grants no merge
+permission, and neither CI policy nor normal daemon defaults change.
+
+Offline regression coverage in `tests/test_review_without_merge.py` joins the
+actual CLI, strict candidate lookup, ownership admission and PR coordinator with
+existing adopted-specification, CI and synthetic review fixtures. It covers
+ordinary review, correction delivery and receipt suppression, pass without merge,
+invalid input, target confinement, both lock layers, pending controls, pending CI
+and the mounted dashboard merge-gate event.

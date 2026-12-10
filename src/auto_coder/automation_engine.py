@@ -6222,6 +6222,8 @@ class AutomationEngine:
         participating in the caller's execution instead (REQ-002).
         """
         item_number = candidate.data.get("number")
+        if config.review_without_merge_pr_url and (candidate.type != "pr" or config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{item_number}"):
+            return CandidateProcessingResult(type=candidate.type, number=item_number, error="Review-without-merge target mismatch", target_outcome=ExplicitTargetOutcome.BLOCKED)
         ambient = current_scope()
         already_scoped = ambient is not None and ambient.repository == repo_name and ambient.item_type == candidate.type and ambient.item_number == item_number
         impl_args = (
@@ -7570,6 +7572,8 @@ class AutomationEngine:
         return True
 
     def _reconcile_closed_product_merge(self, repo_name: str, pr_number: int) -> bool:
+        if self.config.review_without_merge_pr_url:
+            return False
         from .specification_product_merge import product_merge_policy
 
         result = product_merge_policy(self.github).reconcile(repo_name, pr_number)
@@ -7957,6 +7961,8 @@ class AutomationEngine:
         Returns:
             Dictionary with processing results
         """
+        if self.config.review_without_merge_pr_url and (not explicit_only or target_type != "pr" or force or retry or resume or self.config.AUTO_MERGE or self.config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{number}"):
+            raise ValueError("Review-without-merge requires its exact explicit PR target and disabled auto-merge")
         if retry and not (explicit_only and force):
             raise ValueError("retry requires explicit_only and force")
         if resume and (not explicit_only or retry):
@@ -7989,7 +7995,7 @@ class AutomationEngine:
 
             with ProgressStage("Processing single PR/IS"):
                 # Check if current branch corresponds to a closed PR/Issue
-                if not resume and not self._check_and_handle_closed_branch(repo_name):
+                if not resume and not self.config.review_without_merge_pr_url and not self._check_and_handle_closed_branch(repo_name):
                     # check_and_handle_closed_state will handle branch switching and exit
                     # This line should not be reached, but just in case
                     closed_result: Dict[str, Any] = {

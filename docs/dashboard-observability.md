@@ -5113,3 +5113,28 @@ Expected retained canonical-ledger unavailability likewise omits only optional
 pair authority. `bounded_unavailable_canonical` verifies ordinary verdict,
 publication/effect continuity and no scoped wire. It uses the existing held
 outcome; no new trace or dashboard schema is required.
+
+### Explicit development review without merge
+
+`process-issues --review-without-merge --no-auto-merge --only <canonical PR URL>`
+uses the existing explicit-single-target origin and ordinary review and repair
+stages. It bypasses only the selected PR's early `AUTO_MERGE=False` review exit.
+At the final non-merging boundary, production emits `pr.merge-gate` / `Blocked`
+with `review_without_merge=true`, `head_sha`, and a reason explaining that merge
+is prohibited. The explicit target remains Deferred; a repair's own outcome and
+receipt facts retain their existing meanings. No `pr.merge-completion` event is
+emitted by this route, and a review evaluation is never presented as a successful
+merge or accepted provider handoff. No dashboard schema or origin is added.
+
+`tests/test_review_without_merge.py::test_merge_prohibition_reaches_dashboard`
+drives the actual CLI/candidate/coordinator path and mounts the production detail
+view to assert that the merge gate and mode fact are visible. The same file
+covers ordinary no-auto-merge behavior, passing review without merge, guarded
+correction/unknown delivery, exact-target confinement, invalid input, locks,
+pending worker controls and pending CI. Run offline with:
+
+```sh
+CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_review_without_merge.py
+```
+
+See [Single-PR development review without merge](client-features/review-without-merge.md).
