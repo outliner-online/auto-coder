@@ -431,6 +431,23 @@ class CodexWhamClient:
         if not turns:
             task = self.get_task(task_id)
             turns = task.turns if task else []
+        return self._completed_assistant_turn_after(task_id, baseline_turn_id, turns)
+
+    def observe_unchanged_review_baselines(self, task_id: str, baselines: set[str]) -> set[str]:
+        """Prove the selected baselines have no later completed assistant turn."""
+        turns = self.get_task_turns(task_id, require_complete=True)
+        assistant_turns = [turn for turn in turns if turn.id and ("~" not in turn.id or turn.id.startswith(f"{task_id}~")) and (turn.role.lower() in {"assistant", "agent", "bot", "asst"} or "assttrn_" in turn.id)]
+        ids = [turn.id if "~" in turn.id else f"{task_id}~{turn.id}" for turn in assistant_turns]
+        timestamps = [_turn_created_at_key(turn) for turn in assistant_turns]
+        if len(ids) != len(set(ids)) or any(timestamp is None for timestamp in timestamps):
+            return set()
+        # Equal timestamps cannot establish whether a completed turn came later.
+        if len(timestamps) != len(set(timestamps)):
+            return set()
+        return {baseline for baseline in baselines.intersection(ids) if not self._completed_assistant_turn_after(task_id, baseline, assistant_turns)}
+
+    @staticmethod
+    def _completed_assistant_turn_after(task_id: str, baseline_turn_id: str, turns: list[WhamTurn]) -> Optional[str]:
         normalized_baseline = baseline_turn_id.split("~", 1)[-1]
         baseline = next((turn for turn in turns if turn.id == baseline_turn_id or turn.id.split("~", 1)[-1] == normalized_baseline), None)
         if baseline is None:

@@ -1,0 +1,35 @@
+# Cross-route Codex review repair delivery
+
+An independently accepted review can confirm the repair requested by an
+ordinary GitHub review root. The reviewer can record that root's native comment
+ID on the demonstrated finding or complete current test-oracle gap. The ID is
+part of the accepted observation for that attempt. A reference to an original
+root still requires evidence of the complete same repair. The pre-publication
+ledger and the authenticated App review identify the accepted finding and its
+own native root.
+
+Before sending to the existing Codex task, the controller checks the original
+source against the supplied review context, durable external comment and thread
+ownership, and the strict native thread listing of the same repository and PR.
+Missing or ambiguous source ownership, compound App roots, unverified IDs and
+advisory text matches cannot establish equivalence.
+
+The controller captures the unchanged assistant-turn baseline for each native
+source before independent review, using complete Codex history. A later
+completed assistant turn invalidates reuse for a fresh review. A replay retains
+the baseline of the producing review. Only a confirmed durable native receipt
+with the exact source, existing PR target, task and captured baseline satisfies
+delivery. An unresolved claim for that source defers delivery. A retained
+controller reservation keeps that safeguard when the native journal is missing.
+Old receipts without the target evidence leave ordinary admission
+intact. The controller retains the original confirmed receipts and records no
+new native receipt for a suppressed App delivery.
+
+Publication, closure, review quality and merge checks use their existing
+authority. A distinct repair in the same review retains its own provider
+request scope, even when it shares a requirement or source file.
+
+The existing `pr.repair-delegation` facts include `cross_route_confirmed` when
+the controller reuses a confirmed source receipt. The focused regression in
+`tests/test_cross_route_review_repair.py` drives ordinary and adversarial
+admission, authenticated mock App publication, and reconstructed receipt stores.

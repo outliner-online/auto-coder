@@ -179,6 +179,7 @@ class AdversarialValidationFinding:
     anchor_line: Optional[int] = None
     anchor_side: str = "RIGHT"
     anchor_start_line: Optional[int] = None
+    original_native_finding_id: Optional[int] = None
 
     @property
     def all_requirement_ids(self) -> List[str]:
@@ -1768,6 +1769,8 @@ def _extract_test_oracle_gaps(
         resolution_evidence = resolution_value.strip()
         if status in {"RESOLVED", "INVALID"} and not resolution_evidence:
             return [], _parse_error(raw_response, "schema_error", "Resolved test-oracle gap lacks evidence", f"{status} requires resolution_evidence")
+        original_id = item.get("original_native_finding_id")
+        original_id = original_id if type(original_id) is int and original_id > 0 and status == "OPEN" and all(isinstance(item.get(name), str) and item[name].strip() for name in required_fields) else None
 
         if recorded is not None:
             explicit_requirement = item.get("requirement_id")
@@ -1782,6 +1785,7 @@ def _extract_test_oracle_gaps(
                 correction_identity=str(item.get("correction_identity", "")).strip(),
                 correction_scope_fingerprint=str(item.get("correction_scope_fingerprint", "")).strip(),
                 correction_context_fingerprint=str(item.get("correction_context_fingerprint", "")).strip(),
+                original_native_finding_id=original_id if all(str(item.get(name, "")).strip() == getattr(recorded, name) for name in ("authoritative_boundary", "invariant", "focused_regression_scenario")) else None,
             )
             previous = updates_by_id.get(supplied_id)
             if previous is not None:
@@ -1789,6 +1793,8 @@ def _extract_test_oracle_gaps(
                     return [], _parse_error(raw_response, "correction_reference_invalid", "Conflicting recorded correction bindings", f"gap_id {supplied_id} has contradictory canonical references")
                 if (previous.status, previous.resolution_evidence, previous.requirement_id) != (update.status, update.resolution_evidence, update.requirement_id):
                     return [], _parse_error(raw_response, "schema_error", "Conflicting recorded test-oracle gap updates", f"gap_id {supplied_id} has conflicting lifecycle updates")
+                if previous.original_native_finding_id != update.original_native_finding_id:
+                    previous.original_native_finding_id = None
                 continue
             updates_by_id[supplied_id] = update
             gaps.append(update)
@@ -1819,6 +1825,7 @@ def _extract_test_oracle_gaps(
             correction_identity=str(item.get("correction_identity", "")).strip(),
             correction_scope_fingerprint=str(item.get("correction_scope_fingerprint", "")).strip(),
             correction_context_fingerprint=str(item.get("correction_context_fingerprint", "")).strip(),
+            original_native_finding_id=original_id,
             **values,
             anchor_line=_optional_positive_int(item.get("anchor_line")),
             anchor_side=str(item.get("anchor_side", "RIGHT")).strip().upper(),
@@ -2173,11 +2180,13 @@ def parse_adversarial_validation_response(
                         gap = str(item.get("test_gap", "")).strip() or "Existing tests do not assert this condition"
                         scen = str(item.get("suggested_regression_scenario", "")).strip() or "Add regression test covering counterexample"
 
+                        original_id = item.get("original_native_finding_id")
                         findings.append(
                             AdversarialValidationFinding(
                                 requirement_id=finding_requirement_ids[0],
                                 requirement_ids=finding_requirement_ids,
                                 finding_identity=required_fields["finding_identity"],
+                                original_native_finding_id=original_id if type(original_id) is int and original_id > 0 else None,
                                 correction_identity=required_fields["correction_identity"],
                                 correction_scope_fingerprint=str(item.get("correction_scope_fingerprint", "")).strip(),
                                 correction_context_fingerprint=str(item.get("correction_context_fingerprint", "")).strip(),
@@ -2212,6 +2221,8 @@ def parse_adversarial_validation_response(
                         findings_by_counterexample[identity] = finding
                         compacted_findings.append(finding)
                         continue
+                    if existing.original_native_finding_id != finding.original_native_finding_id:
+                        existing.original_native_finding_id = None
                     if (existing.correction_scope_fingerprint, existing.correction_context_fingerprint) != (finding.correction_scope_fingerprint, finding.correction_context_fingerprint):
                         return _parse_error(raw_response, "correction_reference_invalid", "Conflicting canonical correction bindings", "Repeated correction identity has contradictory scope or context bindings")
                     if finding.correction_identity.startswith(CANONICAL_CORRECTION_PREFIX) and (existing.anchor_path != finding.anchor_path or set(existing.all_requirement_ids) != set(finding.all_requirement_ids)):
@@ -3378,6 +3389,7 @@ def _deliverable_finding_from_gap(gap: TestOracleGap, requirement_text: str) -> 
         requirement_id=gap.requirement_id,
         finding_identity=gap.gap_id,
         correction_identity=gap.correction_identity or gap.gap_id,
+        original_native_finding_id=gap.original_native_finding_id,
         correction_scope_fingerprint=gap.correction_scope_fingerprint,
         correction_context_fingerprint=gap.correction_context_fingerprint,
         violated_requirement=requirement_text,
@@ -3524,6 +3536,7 @@ def _normalize_findings_and_gaps(
                         correction_identity=finding.correction_identity if finding.correction_identity.startswith(CANONICAL_CORRECTION_PREFIX) else "",
                         correction_scope_fingerprint=finding.correction_scope_fingerprint,
                         correction_context_fingerprint=finding.correction_context_fingerprint,
+                        original_native_finding_id=finding.original_native_finding_id,
                         requirement_id=primary_req,
                         requirement_text=req_text_by_id.get(primary_req, ""),
                         authoritative_boundary=boundary,
@@ -4487,7 +4500,7 @@ def run_adversarial_validation(
     if lifecycle_session is not None:
         # A previous invocation's reference proves retained identity, not a new
         # current observation. The ledger supplies fresh references separately.
-        lifecycle_session = replace(lifecycle_session, test_oracle_gaps=[replace(gap, correction_identity="", correction_scope_fingerprint="", correction_context_fingerprint="") for gap in lifecycle_session.test_oracle_gaps])
+        lifecycle_session = replace(lifecycle_session, test_oracle_gaps=[replace(gap, correction_identity="", correction_scope_fingerprint="", correction_context_fingerprint="", original_native_finding_id=None) for gap in lifecycle_session.test_oracle_gaps])
     # The accepted review lifecycle selects review policy. Provider-session
     # resumability only selects the transport used below; a fresh invocation
     # must still adjudicate the same recorded obligations incrementally.

@@ -4938,6 +4938,15 @@ wait is `DEFERRED`. These delivery events never clear the preceding gate or the
 blocked processing outcome. Existing public fact projection and stage detail
 rendering already support these facts; no schema or UI migration is needed.
 
+For ordinary adversarial Codex repair, the `pr.repair-delegation` stage includes
+`cross_route_confirmed` when receipt reuse covers one or more App findings.
+The existing detail renderer displays the count with the handoff outcome and
+wait reason. A mixed handoff can still send distinct work. The count describes
+provider admission only, while review publication, thread closure and merge
+retain their separate events. Run
+`bash scripts/test.sh --ci-tests-only tests/test_cross_route_review_repair.py`
+for the normal delivery entries, captured transport and reconstructed receipts.
+
 Native review normalization retains REST `commit_id`, and repair-only verdict
 reads require an observed complete listing. Wrong/null commits and pagination
 truncation retain the same blocked gate and emit no accepted handoff or confirmed

@@ -592,7 +592,12 @@ def _record_split(pr_number: int, reason: str) -> None:
 
 def _observation_alias(cand: ObservationCandidate, api_origin: str, repo_name: str, pr_number: int, head_sha: str, base_sha: str, attempt_id: str) -> BlockerAlias:
     """Bind an accepted observation to its causal input, independent of CAS counters."""
-    identity = [api_origin, repo_name, pr_number, head_sha, base_sha, attempt_id, asdict(cand)]
+    payload = asdict(cand)
+    if cand.finding_ref is not None and cand.finding_ref.original_native_finding_id is None:
+        payload["finding_ref"].pop("original_native_finding_id")
+    if cand.gap_ref is not None and cand.gap_ref.original_native_finding_id is None:
+        payload["gap_ref"].pop("original_native_finding_id")
+    identity = [api_origin, repo_name, pr_number, head_sha, base_sha, attempt_id, payload]
     return BlockerAlias(alias_type=ORDINARY_OBSERVATION_ALIAS, alias_value=hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest())
 
 

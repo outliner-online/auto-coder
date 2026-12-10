@@ -109,6 +109,7 @@ class PendingCodexFollowUp:
     repair_head_sha: str = ""
     repair_head_branch: str = ""
     repair_base_branch: str = ""
+    review_repair_target_digest: str = ""
     failed_ci_execution: Optional[CodexFailedCIExecutionProof] = None
 
     def __post_init__(self) -> None:
@@ -141,6 +142,10 @@ def _load_pending_followups(path: Path, *, required_key: Optional[str] = None) -
     if required_key in data and not isinstance(data[required_key], dict):
         raise ValueError("Exact Codex follow-up entry is not an object")
     return {key: PendingCodexFollowUp(**value) for key, value in data.items() if isinstance(key, str) and isinstance(value, dict)}
+
+
+def _review_repair_target_digest(target: ExistingPrRepairTarget) -> str:
+    return hashlib.sha256(json.dumps(asdict(target), sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _save_pending_followups(path: Path, records: dict[str, PendingCodexFollowUp]) -> None:
@@ -1223,6 +1228,31 @@ class CodexCloudClient(CloudTaskClientBase):
         logger.info(f"Reconciled previously ambiguous Codex follow-up '{logical_identity}' as delivered")
         return FollowUpDeliveryOutcome.DELIVERED
 
+    def observe_review_source_baselines(self, task_id: str, prefix: str) -> dict[str, str]:
+        """Observe unchanged native source baselines before independent review."""
+        with _followup_state_lock:
+            records = _load_pending_followups(_codex_followup_state_path(self.repo_name))
+        sources = {
+            record.logical_identity: record.pre_send_turn_id
+            for record in records.values()
+            if record.task_id == task_id and record.logical_identity.startswith(prefix) and re.fullmatch(r"[0-9a-f]{64}", record.logical_identity.removeprefix(prefix)) and record.review_repair_target_digest and record.pre_send_turn_id
+        }
+        if not sources:
+            return {}
+        wham = self.wham_client or CodexWhamClient()
+        unchanged = wham.observe_unchanged_review_baselines(task_id, set(sources.values()))
+        return {identity: baseline for identity, baseline in sources.items() if baseline in unchanged}
+
+    def review_repair_source_receipts(self, task_id: str, target: ExistingPrRepairTarget, baselines: dict[str, str]) -> tuple[set[str], set[str]]:
+        """Read confirmed and unresolved source receipts for the reviewed baseline."""
+        digest = _review_repair_target_digest(target)
+        with _followup_state_lock:
+            records = _load_pending_followups(_codex_followup_state_path(self.repo_name))
+        matching = {identity: record for identity in baselines if (record := records.get(hashlib.sha256(f"{task_id}\0{identity}".encode("utf-8")).hexdigest())) is not None and (record.task_id, record.logical_identity) == (task_id, identity)}
+        delivered = {identity for identity, record in matching.items() if record.status == FollowUpDeliveryOutcome.DELIVERED.value and record.accepted_at > 0}
+        confirmed = {identity for identity in delivered if baselines[identity] and matching[identity].pre_send_turn_id == baselines[identity] and matching[identity].review_repair_target_digest == digest}
+        return confirmed, set(matching) - delivered
+
     def observe_review_feedback_readiness(self, task_id: str, logical_identities: tuple[str, ...], repair_target: ExistingPrRepairTarget) -> CodexReviewFeedbackReadiness:
         """Observe readiness without completing historical requests or changing receipts.
 
@@ -1632,6 +1662,7 @@ class CodexCloudClient(CloudTaskClientBase):
                         message_fingerprint=message_fingerprint,
                         pre_send_turn_id=turn_id,
                         logical_identity=identity,
+                        review_repair_target_digest=_review_repair_target_digest(repair_target) if repair_target is not None else "",
                         failed_ci_execution=failed_ci_execution,
                         **repair_binding,
                     )
@@ -1688,6 +1719,7 @@ class CodexCloudClient(CloudTaskClientBase):
                         repair_head_sha=pending[key].repair_head_sha,
                         repair_head_branch=pending[key].repair_head_branch,
                         repair_base_branch=pending[key].repair_base_branch,
+                        review_repair_target_digest=pending[key].review_repair_target_digest,
                         failed_ci_execution=pending[key].failed_ci_execution,
                     )
             elif result.outcome is FollowUpDeliveryOutcome.NOT_DELIVERED:
