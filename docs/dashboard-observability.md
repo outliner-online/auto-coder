@@ -19,7 +19,9 @@ unchanged unresolved compound root allows delivery of the independent open
 correction.
 The integrated cross-route receipt regression also retains confirmation of an
 open owner's original source request when its review contains a verified settled
-sibling. Existing `cross_route_confirmed` and handoff facts keep their meanings.
+sibling. Pre-publication shared-source cases cover findings and test-oracle gaps.
+Their original association ambiguity withholds receipt confirmation even after
+one owner settles. Existing `cross_route_confirmed` and handoff facts keep their meanings.
 Run `bash scripts/test.sh --ci-tests-only tests/test_cross_route_review_repair.py`
 for that boundary and the original confirmed, unknown and distinct-work controls.
 

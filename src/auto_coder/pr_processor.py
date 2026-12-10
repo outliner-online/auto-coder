@@ -13232,14 +13232,12 @@ def _cross_route_source_receipts(
     observations: list[tuple[str, Optional[int]]] = []
     for finding in review.findings:
         (owner,) = ordinary_observation_owners(snapshot, repo_name, pr_number, head_sha, base_sha, replace(review, findings=[finding], test_oracle_gaps=[]), include_closed=projected_settlement)
-        if projected_settlement and snapshot.get_blocker(owner) not in snapshot.get_open_blockers():
-            continue
         observations.append((owner, finding.original_native_finding_id if finding.evidence_classification == "DEMONSTRATED" else None))
     for gap in review.open_test_oracle_gaps:
         (owner,) = ordinary_observation_owners(snapshot, repo_name, pr_number, head_sha, base_sha, replace(review, findings=[], test_oracle_gaps=[gap]), include_closed=projected_settlement)
-        if projected_settlement and snapshot.get_blocker(owner) not in snapshot.get_open_blockers():
-            continue
         observations.append((owner, gap.original_native_finding_id))
+    # Source uniqueness belongs to the complete producing review, including
+    # owners excluded from the outgoing repair after verified settlement.
     sources_by_owner: dict[str, list[Optional[str]]] = {}
     for owner, original_id in observations:
         source_identity = None
@@ -13267,6 +13265,8 @@ def _cross_route_source_receipts(
         if root is None or len(retained_owners) != 1 or not is_authoritative_adversarial_thread(thread, repo_name, reviewer) or sum(line.startswith(_ADVERSARIAL_THREAD_HEADINGS) for line in thread.comments[0].body.splitlines()) != 1:
             continue
         owner = retained_owners[0].blocker_id
+        if projected_settlement and retained_owners[0] not in snapshot.get_open_blockers():
+            continue
         if root in published_owners and published_owners[root] != owner:
             continue
         if sum(bool(candidate.comments) and candidate.comments[0].database_id == root for candidate in threads) != 1:

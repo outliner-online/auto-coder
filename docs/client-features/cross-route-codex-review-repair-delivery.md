@@ -41,7 +41,10 @@ On retained mixed-settlement reentry, the authorized canonical projection
 also bounds source receipt matching. A verified settled sibling stays outside
 the outgoing correction while the open owner's exact source receipt can still
 suppress a duplicate request. The complete original review remains the native
-publication proof.
+publication proof. Source uniqueness is checked across all original accepted
+finding and test-oracle-gap associations before selecting open owners. A source
+shared with a settled owner remains ambiguous and supplies no confirmed receipt
+for the selected correction.
 
 Publication, closure, review quality and merge checks use their existing
 authority. A distinct repair in the same review retains its own provider
