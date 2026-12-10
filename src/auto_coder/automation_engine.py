@@ -37,6 +37,7 @@ from .decomposition_validation_lifecycle import (
 from .dependency_observation_cache import DEPENDENCY_OBSERVATION_TTL, DependencyObservationCache
 from .deployment_channel import repository_dispatch_authority
 from .entity_invalidation import (
+    PROCESSING_FAILURE_BACKOFF_SECONDS,
     ClaimedInvalidation,
     CompletionOutcome,
     CompletionTransition,
@@ -4948,7 +4949,7 @@ class AutomationEngine:
                                     self.invalidations.defer,
                                     invalidation_claim,
                                     "operational_processing_failure",
-                                    time.time() + 60,
+                                    time.time() + PROCESSING_FAILURE_BACKOFF_SECONDS,
                                 )
                             except Exception as persistence_error:
                                 stop_after_persistence_failure = True
@@ -6439,7 +6440,8 @@ class AutomationEngine:
                 result.outcome = PRProcessingOutcome.DEFERRED
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
                 result.target_reason = authority.reason
-                result.actions = [f"Speculative Jules {authority.classification.value.lower()} artifact fenced: {authority.reason}"]
+                result.retry_not_before = authority.retry_not_before
+                result.actions = [authority.fenced_action]
                 return result
             try:
                 self.refresh_review_adjudications(repo_name, candidate.data)
@@ -7189,7 +7191,8 @@ class AutomationEngine:
                     result.outcome = PRProcessingOutcome.DEFERRED
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED
                     result.target_reason = authority.reason
-                    result.actions = [f"Speculative Jules {authority.classification.value.lower()} artifact fenced: {authority.reason}"]
+                    result.retry_not_before = authority.retry_not_before
+                    result.actions = [authority.fenced_action]
                     return result
 
                 unsafe_branch_result = _reject_unsafe_codex_cloud_pr(self.github, repo_name, candidate.data, config, refresh_metadata=False)

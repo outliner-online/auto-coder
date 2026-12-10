@@ -281,3 +281,9 @@ and `issue.container-parent-completion` for the tracking parent's closure.
 `test_managed_family_wait_reaches_mounted_detail` exercises each decision in
 the real worker and renders its outcome in the mounted Issue detail view. The
 record includes the native decision's reason and the family plan ID when known.
+
+Managed Codex PR reevaluation displays the temporary source Issue HTTP status
+and requested retry time in dashboard detail evidence. The production worker
+regression in `tests/test_managed_codex_app_pr_attribution.py` checks the rendered
+deferred outcome and the pending invalidation, then restores the source read
+and observes ordinary eligibility on the same PR.

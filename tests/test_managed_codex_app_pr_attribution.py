@@ -1,19 +1,30 @@
 """Managed publication recovery keeps the admitted repository's App authority."""
 
 import asyncio
+import time
+from contextlib import nullcontext
 from dataclasses import replace
 
 import httpx
 import pytest
 
+from auto_coder import automation_engine, pr_processor
+from auto_coder.automation_config import AutomationConfig, EmptyPRResult
+from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cloud_run import CloudRun, CloudRunRepository
 from auto_coder.codex_observation import CodexObservationService, ObservationBinding, PullRequestPresence
 from auto_coder.codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository, resolve_codex_pr_origin
 from auto_coder.codex_pr_recovery import CodexPRRecoveryMonitor, CodexPRRecoveryStore, RecoveryOutcome
 from auto_coder.codex_wham_client import WhamTask, WhamTurn
+from auto_coder.dashboard_detail import evidence_rows
+from auto_coder.entity_invalidation import EntityIdentity
+from auto_coder.execution_trace import TraceCollector, get_trace_collector
+from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from auto_coder.jules_candidate_observation import CandidateObservationStore, JulesCandidateObservationAdapter, LegacySessionBinding, PullRequestIdentity, VerifiedPullRequest
+from auto_coder.jules_competition_ledger import JulesCompetitionLedger
 from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 from auto_coder.pr_processor import _pr_automation_decision, evaluate_retired_jules_ingress
-from auto_coder.speculative_jules_lifecycle import ArtifactClassification, configure_speculative_jules_lifecycle
+from auto_coder.speculative_jules_lifecycle import ArtifactClassification, RefreshingSpeculativeClassifier, RetiredJulesReader, SpeculativeCleanupStore, SpeculativeJulesLifecycle, configure_speculative_jules_lifecycle
 from auto_coder.util.gh_cache import GitHubClient
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.issue_execution_support import admitted_cloud_run
@@ -21,7 +32,7 @@ from tests.pr_automation_fakes import install_pr_history
 from tests.test_controller_issue_pr_auth import RenewableProvider
 
 REPO = "owner/repo"
-TASK = "task_e_6a26c19ac8a88326af83ebfb44b89fe2"
+TASK = "task_e_31440000000000000000000000000000"
 
 
 class PublishedTask:
@@ -126,6 +137,235 @@ def test_strict_normalized_pr_ingress_preserves_managed_attribution(managed_app,
     assert pr["head"] == {"ref": run.publication_head_ref, "sha": "d" * 40, "repo": {"full_name": REPO}}
     assert pr["base"] == {"ref": "main", "sha": None, "repo": {"full_name": REPO}}
     assert reads == [f"https://api.github.com/repos/{REPO}/pulls/6107"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_evidence", ["503", "403", "unknown", "conflict", "missing-proof", "missing-receipt", "retained-jules", "untyped"])
+async def test_durable_worker_revalidates_managed_codex_source(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path, current_evidence):
+    client, native, run, runs, metadata, _ = managed_app
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    engine = AutomationEngine(client, AutomationConfig(jules_mode=False))
+    jules_ledger = JulesCompetitionLedger()
+    assert jules_ledger.list_issue_numbers(REPO) == ()
+    store = CodexPrAttributionRepository(REPO)
+    number = 6107
+    if current_evidence == "unknown":
+        number = 6117
+        metadata.update(number=number, body="", html_url=f"https://github.com/{REPO}/pull/{number}")
+        metadata["head"]["ref"] = "unattributed-topic"
+    else:
+        control = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, number))
+        assert evaluate_retired_jules_ingress(client, REPO, control, refresh_metadata=False).allow_ordinary_processing
+        assert control["_verified_codex_pr_origin"] == TASK
+    retained_origin = store.get(number)
+    retained_role = WorkflowPrBindingRepository(REPO).get_by_pr(number)
+    identity = EntityIdentity(REPO, "pr", number)
+
+    completed = []
+    next_checks = []
+    failed_reads = []
+    complete = engine.invalidations.complete_with_outcome
+
+    def acknowledge(claim):
+        completed.append((claim.identity, claim.generation))
+        return complete(claim)
+
+    def next_check(repository, pr):
+        next_checks.append((repository, pr["number"], pr["_verified_codex_pr_origin"]))
+
+    monkeypatch.setattr(engine.invalidations, "complete_with_outcome", acknowledge)
+    monkeypatch.setattr(engine, "refresh_review_adjudications", next_check)
+    # Stop at an ordinary admission gate after observing that ingress allowed it.
+    monkeypatch.setattr(engine, "_is_pr_author_allowed", lambda pr: "_verified_codex_pr_origin" not in pr)
+
+    source_read = native.get_issue_dispatch_snapshot_strict
+    status = 503 if current_evidence == "retained-jules" else int(current_evidence) if current_evidence in {"503", "403"} else None
+
+    def read_issue(repository, issue, **kwargs):
+        assert (repository, issue) == (REPO, 6106)
+        if status is not None:
+            failed_reads.append(status)
+            request = httpx.Request("GET", f"https://api.github.com/repos/{repository}/issues/{issue}")
+            httpx.Response(status, request=request, headers={"Retry-After": "90"}, json={"message": "fixture response"}).raise_for_status()
+        if current_evidence == "untyped":
+            raise ValueError("HTTP 503")
+        return source_read(repository, issue, **kwargs)
+
+    if current_evidence == "conflict":
+        metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK} https://chatgpt.com/remote/task_e_conflict"
+    elif current_evidence == "missing-proof":
+        metadata["body"] = ""
+    elif current_evidence == "missing-receipt":
+        assert runs.save(replace(run, implementation_incarnation=""))
+    elif current_evidence == "retained-jules":
+        observations = CandidateObservationStore(tmp_path / "retained-observations.db")
+        observations.record_legacy_membership(LegacySessionBinding(REPO, "jules", "historical-session", "historical-binding"), VerifiedPullRequest(PullRequestIdentity(REPO, number)))
+        assert observations.has_retired_pr_association(REPO, REPO, number)
+        configure_speculative_jules_lifecycle(SpeculativeJulesLifecycle(RefreshingSpeculativeClassifier(JulesCandidateObservationAdapter(jules_ledger, observations, RetiredJulesReader(), client), jules_ledger), SpeculativeCleanupStore(tmp_path / "cleanup.db")))
+    monkeypatch.setattr(client, "get_issue_dispatch_snapshot_strict", read_issue)
+
+    async def wait_until(condition):
+        async with asyncio.timeout(5):
+            while not condition():
+                await asyncio.sleep(0.005)
+
+    consumer = None
+    worker = asyncio.create_task(engine._worker_loop(REPO, 0))
+    try:
+        started = time.time()
+        assert engine.invalidations.invalidate(identity)
+        await engine._enqueue_pending_invalidations(REPO)
+        if current_evidence == "503":
+            await wait_until(lambda: engine.invalidations.get_deferred(identity) is not None)
+            retained = engine.invalidations.get_deferred(identity)
+            assert retained.generation == 1
+            assert retained.reason == "Managed source Issue read failed: HTTP 503"
+            assert retained.api_origin == "pr-processing-cycle"
+            assert retained.retry_not_before >= started + 90
+            assert engine.invalidations.pending_count(REPO) == 1
+            assert engine.invalidations.claim(REPO) is None
+            assert completed == next_checks == []
+            assert failed_reads == [503]
+            assert store.get(number) == retained_origin
+            assert WorkflowPrBindingRepository(REPO).get_by_pr(number) == retained_role
+
+            status = None
+            monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda: retained.retry_not_before)
+            consumer = asyncio.create_task(engine._invalidation_loop(REPO))
+            await wait_until(lambda: engine.invalidations.pending_count(REPO) == 0)
+            assert next_checks == [(REPO, number, TASK)]
+            assert failed_reads == [503]
+        else:
+            await wait_until(lambda: bool(completed))
+            assert next_checks == []
+            if current_evidence == "retained-jules":
+                assert failed_reads == [503]
+        assert completed == [(identity, 1)]
+        assert engine.invalidations.get_deferred(identity) is None
+        assert store.get(number) == retained_origin
+        assert WorkflowPrBindingRepository(REPO).get_by_pr(number) == retained_role
+
+        events = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=number).events
+        retries = [event for event in events if event.stage_id == "pr.codex-origin-revalidation" and event.kind == "stage-result"]
+        if current_evidence == "503":
+            assert len(retries) == 1
+            assert retries[0].outcome == "deferred"
+            assert retries[0].facts["reason"] == retained.reason
+            assert retries[0].facts["http_status"] == 503
+            assert retries[0].facts["retry_not_before"] == retained.retry_not_before
+            (row,) = evidence_rows(retries)
+            assert row["outcome"] == "deferred"
+            assert row["facts"].splitlines() == ["http_status: 503", f"pr_number: {number}", f"reason: {retained.reason}", f"retry_not_before: {retained.retry_not_before}"]
+        else:
+            assert retries == []
+            fence = [event for event in events if event.stage_id == "pr.speculative-jules-authority" and event.kind == "stage-result"]
+            assert len(fence) == 1
+            assert fence[0].outcome == "deferred"
+            assert fence[0].facts["classification"] == "UNKNOWN"
+            expected_reason = {
+                "403": "403",
+                "unknown": "retired Jules ownership cannot be reconciled from empty history",
+                "conflict": "incompatible qualifying accepted-task origins",
+                "missing-proof": "Current PR evidence does not match the retained Codex publication",
+                "missing-receipt": "no adopted specification and admitted execution",
+                "retained-jules": "retained association lacks readable ledger authority",
+                "untyped": "HTTP 503",
+            }[current_evidence]
+            assert expected_reason in fence[0].facts["reason"]
+    finally:
+        worker.cancel()
+        if consumer is not None:
+            consumer.cancel()
+        await asyncio.gather(*(task for task in (worker, consumer) if task is not None), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_second_processor_source_read_retains_durable_pr_wake(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path):
+    client, native, _, _, metadata, _ = managed_app
+    metadata["user"] = {"login": "contributor", "id": 1}
+    assert JulesCompetitionLedger().list_issue_numbers(REPO) == ()
+    number = metadata["number"]
+    initial = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, number))
+    assert evaluate_retired_jules_ingress(client, REPO, initial, refresh_metadata=False).allow_ordinary_processing
+
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    engine = AutomationEngine(client, AutomationConfig(jules_mode=False))
+    monkeypatch.setattr(engine, "_is_pr_author_allowed", lambda _: True)
+    monkeypatch.setattr(engine, "refresh_review_adjudications", lambda *_: None)
+    monkeypatch.setattr(client, "get_pull_request", client.get_pull_request_metadata_strict)
+    monkeypatch.setattr(ImplementationSlotRepository, "resolve_owner", lambda *_: ImplementationOwner("pr", number))
+    monkeypatch.setattr(automation_engine, "LabelManager", lambda *_, **__: nullcontext(True))
+
+    empty_checks = []
+    effects = []
+
+    def nonempty_at_outer_gate(*_):
+        empty_checks.append(number)
+        if len(empty_checks) != 1:
+            effects.append("inner empty-PR check")
+            pytest.fail("the inner empty-PR check must remain fenced")
+        return EmptyPRResult()
+
+    def unexpected_effect(*_, **__):
+        effects.append("PR or provider effect")
+        pytest.fail("the failed source read must fence all subsequent effects")
+
+    monkeypatch.setattr(pr_processor, "_close_empty_pr", nonempty_at_outer_gate)
+    monkeypatch.setattr(pr_processor, "_link_codex_cloud_pr_to_issue", unexpected_effect)
+    monkeypatch.setattr(pr_processor, "_link_supported_provider_pr_to_issue", unexpected_effect)
+    monkeypatch.setattr(pr_processor, "LabelManager", unexpected_effect)
+    monkeypatch.setattr(client, "close_pr", unexpected_effect)
+
+    source_responses = []
+
+    def read_issue(repository, issue, **kwargs):
+        assert (repository, issue) == (REPO, 6106)
+        if kwargs.get("fresh"):
+            # Family verification reads the same source twice at each of the
+            # two worker fences and the processor's first ingress fence.
+            status = 503 if len(source_responses) == 6 else 200
+            source_responses.append(status)
+            if status == 503:
+                request = httpx.Request("GET", f"https://api.github.com/repos/{repository}/issues/{issue}")
+                httpx.Response(status, request=request, headers={"Retry-After": "95"}).raise_for_status()
+        return native.get_issue_dispatch_snapshot_strict(repository, issue, **kwargs)
+
+    monkeypatch.setattr(client, "get_issue_dispatch_snapshot_strict", read_issue)
+    completions = []
+    complete = engine.invalidations.complete_with_outcome
+
+    def acknowledge(claim):
+        completions.append(claim.identity)
+        return complete(claim)
+
+    monkeypatch.setattr(engine.invalidations, "complete_with_outcome", acknowledge)
+    identity = EntityIdentity(REPO, "pr", number)
+    started = time.time()
+    assert engine.invalidations.invalidate(identity)
+    await engine._enqueue_pending_invalidations(REPO)
+    worker = asyncio.create_task(engine._worker_loop(REPO, 0))
+    try:
+        async with asyncio.timeout(5):
+            await engine.queue.join()
+        assert source_responses == [200, 200, 200, 200, 200, 200, 503]
+        assert empty_checks == [number]
+        assert effects == completions == []
+        retained = engine.invalidations.get_deferred(identity)
+        assert retained is not None
+        assert retained.generation == 1
+        assert retained.reason == "Managed source Issue read failed: HTTP 503"
+        assert retained.retry_not_before >= started + 95
+        assert engine.invalidations.pending_count(REPO) == 1
+        assert engine.invalidations.claim(REPO) is None
+        events = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=number).events
+        (retry,) = [event for event in events if event.stage_id == "pr.codex-origin-revalidation"]
+        assert retry.facts["reason"] == retained.reason
+        assert retry.facts["retry_not_before"] == retained.retry_not_before
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 @pytest.mark.parametrize("side", ["head", "base"])

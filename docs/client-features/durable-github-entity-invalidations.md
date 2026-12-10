@@ -22,6 +22,14 @@ part of its unfinished generation. Definitely-not-sent governor deferrals retain
 their existing independent deadlines, and cancellation still releases interrupted
 work for recovery.
 
+For a previously verified managed Codex publication whose required source
+Issue GET returns HTTP 500, 502, 503 or 504, the worker retains the same PR
+invalidation with the HTTP status and a deadline at least 60 seconds away.
+A later Retry-After or existing queue bound takes precedence. At the deadline
+the ordinary worker reads current authority again before eligibility checks.
+The processor also propagates this retry when a later revalidation fails after
+healthy ingress, before projection, empty-diff closure, or label handling.
+
 If the retry transaction fails, the affected worker exits with its processing
 claim retained; it neither acknowledges the entity nor immediately releases it
 for another read. A repository-scoped `worker.failure-backoff` diagnostic reports

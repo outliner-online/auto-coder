@@ -793,6 +793,18 @@ existing production-to-view boundaries described below.
 Retired speculative maintenance keeps historical records inspectable without
 provider refresh, adoption, failure delivery, or cleanup sends.
 
+A retryable managed Codex source Issue read at PR ingress emits
+`pr.codex-origin-revalidation` with outcome `deferred` and facts `reason`,
+`http_status` and `retry_not_before`. The trace shows the requested retry
+deadline. The durable invalidation can retain a later existing deadline.
+The dashboard detail evidence renders this stage through the generic evidence
+rows. The production worker and rendering regression is
+`tests/test_managed_codex_app_pr_attribution.py::test_durable_worker_revalidates_managed_codex_source`.
+The same file's `test_second_processor_source_read_retains_durable_pr_wake`
+covers a 503 after healthy ingress. It checks that the processor preserves the
+diagnostic and deadline through the worker's durable deferral before projection,
+empty-diff closure, and label handling.
+
 Issue #2073 adds the fail-closed `pr.speculative-jules-authority` admission event.
 The retired-provider fence now emits the same classification at candidate
 collection, common PR dispatch, resumed reserved dispatch, and direct PR ingress,

@@ -161,7 +161,7 @@ class ManagedImplementationContracts:
         if gate is None:
             raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
         if not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption:
-            raise ManagedContractUnavailable(f"Submitted family does not authorize this implementation: {gate.reason}")
+            raise ManagedContractUnavailable(f"Submitted family does not authorize this implementation: {gate.reason}") from gate.failure
 
     @_checked()
     def admitted_baseline(self, repository: str, number: int) -> AdoptedRevision:

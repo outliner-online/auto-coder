@@ -71,7 +71,7 @@ from .ci_repair_feedback import build_ci_repair_feedback
 from .ci_repair_verification import FocusedVerification, dedupe_targets, follow_up_budget_exhausted, verify_targets
 from .claude_followup_waits import ClaudeFollowupHoldActive, get_claude_followup_wait_store, wait_from_error
 from .codex_cloud_task import canonical_codex_cloud_task_url, extract_codex_cloud_task_id, is_valid_codex_cloud_task_id
-from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository, resolve_codex_pr_origin, task_ids_from_text
+from .codex_pr_attribution import AttributionDisposition, AttributionResult, CodexPrAttributionRepository, resolve_codex_pr_origin, task_ids_from_text
 from .conflict_resolver import ConflictPublicationDisposition, _get_merge_conflict_info, resolve_merge_conflicts_with_llm, resolve_pr_merge_conflicts
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
 from .deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStateError, DeferredPRValidationStore, deferred_validation_policy_identity
@@ -109,7 +109,7 @@ from .effective_decision_application import (
     settle_accepted_gaps,
 )
 from .effective_review_decision import EffectiveNextAction
-from .entity_invalidation import DurableInvalidationQueue
+from .entity_invalidation import PROCESSING_FAILURE_BACKOFF_SECONDS, DurableInvalidationQueue
 from .exceptions import AutoCoderRetryableBackendError, ClaudeFollowupUsageLimitError, DeliveryCertainty
 from .execution_trace import EventKind, Outcome, get_trace_collector
 from .external_review_feedback import retain_external_review_feedback
@@ -3706,7 +3706,7 @@ def _get_review_thread_gate_state(
         return ReviewThreadGateState(lookup_error=str(e))
 
 
-def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any] = None) -> None:
+def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any] = None) -> AttributionResult | None:
     """Reestablish durable non-Jules ownership without provider effects."""
     # Never accept a marker supplied by a caller or a stale metadata object.
     # Only the durable resolver below may establish unrelated ownership.
@@ -3724,23 +3724,25 @@ def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], gi
             CodexPrAttributionRepository(repo_name),
             github_client=github_client,
         )
+        if result.managed_revalidation:
+            pr_data["_codex_pr_attribution_required"] = True
+            return result
         linked_issues = _resolve_pr_issue_numbers(repo_name, pr_data, None)
         has_accepted_codex_work = any(run.provider == "codex-cloud" and run.submission_outcome == "accepted" for issue_number in linked_issues for run in runs.list_for_issue(issue_number))
         if _is_codex_pr(pr_data) or has_accepted_codex_work or result.origin is not None:
             pr_data["_codex_pr_attribution_required"] = True
         if result.disposition is AttributionDisposition.CONFLICT:
-            return
+            return result
         if result.disposition is AttributionDisposition.VERIFIED and result.origin is not None:
             pr_data["_verified_codex_pr_origin"] = result.origin.task_id
             pr_data["_verified_non_jules_pr_origin"] = f"codex-cloud:{result.origin.task_id}"
         logger.debug(f"Codex PR attribution for #{pr_data.get('number')}: {result.disposition.value} ({result.boundary})")
     except Exception as exc:
-        # Attribution is bookkeeping only. Its unavailable result must not
-        # alter PR admission, provider routing, or unrelated processing.
+        # An unclassified bookkeeping error supplies no Codex origin or retry evidence.
         logger.warning(f"Codex PR attribution unavailable for #{pr_data.get('number')}: {type(exc).__name__}")
 
     if pr_data.get("_verified_non_jules_pr_origin"):
-        return
+        return None
     try:
         from .cloud_manager import CloudManager
 
@@ -3751,7 +3753,7 @@ def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], gi
             binding = bindings.get(str(issue_number))
             if binding is not None and binding.provider == "claude-routine" and binding.task_id in sessions:
                 pr_data["_verified_non_jules_pr_origin"] = f"{binding.provider}:{binding.task_id}"
-                return
+                return None
     except Exception as exc:
         logger.warning(f"Cloud PR attribution unavailable for #{pr_data.get('number')}: {type(exc).__name__}")
 
@@ -3773,6 +3775,7 @@ def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], gi
                 logger.warning(f"Controller identity unavailable for local PR #{pr_data.get('number')}: {type(exc).__name__}")
         if _is_local_llm_pr(pr_data, controller_identity):
             pr_data["_verified_non_jules_pr_origin"] = f"local:{head_ref or 'publication-marker'}"
+    return None
 
 
 def _record_codex_pr_attribution(repo_name: str, pr_data: Dict[str, Any]) -> None:
@@ -3802,22 +3805,40 @@ def evaluate_retired_jules_ingress(github_client: Any, repo_name: str, pr_data: 
         if refreshed is not pr_data:
             pr_data.clear()
             pr_data.update(refreshed)
-    _record_non_jules_pr_attribution(repo_name, pr_data, github_client)
+    attribution = _record_non_jules_pr_attribution(repo_name, pr_data, github_client)
+    return _evaluate_pr_origin_authority(github_client, repo_name, pr_data, attribution)
+
+
+def _evaluate_pr_origin_authority(github_client: Any, repo_name: str, pr_data: Dict[str, Any], attribution: AttributionResult | None) -> LifecycleDecision:
     lifecycle = get_speculative_jules_lifecycle(
         github_client,
         possible_retired_ownership=_has_retired_provider_bot_origin(pr_data),
     )
-    if lifecycle is None:
-        return LifecycleDecision()
-    issue_numbers = _resolve_pr_issue_numbers(repo_name, pr_data, github_client)
-    decision = lifecycle.evaluate_pr(repo_name, pr_data["number"], tuple(issue_numbers), pr_data)
+    decision = LifecycleDecision()
+    if lifecycle is not None:
+        issue_numbers = _resolve_pr_issue_numbers(repo_name, pr_data, github_client)
+        decision = lifecycle.evaluate_pr(repo_name, pr_data["number"], tuple(issue_numbers), pr_data)
+    if attribution is not None and (decision.classification is ArtifactClassification.LEGACY or decision.empty_unassociated_history):
+        retry = attribution.source_read_retry
+        if retry is not None:
+            retry_at = time.time() + max(PROCESSING_FAILURE_BACKOFF_SECONDS, retry.retry_after_seconds)
+            _record_pr_stage(
+                pr_data["number"],
+                "pr.codex-origin-revalidation",
+                f"pr#{pr_data['number']} Codex origin revalidation",
+                Outcome.DEFERRED,
+                {"reason": attribution.boundary, "http_status": retry.status, "retry_not_before": retry_at},
+            )
+            return LifecycleDecision(ArtifactClassification.UNKNOWN, False, False, attribution.boundary, retry_at)
+        if attribution.managed_revalidation or not decision.allow_ordinary_processing:
+            decision = LifecycleDecision(ArtifactClassification.UNKNOWN, False, False, attribution.boundary)
     if not decision.allow_ordinary_processing:
         _record_pr_stage(
             pr_data["number"],
             "pr.speculative-jules-authority",
             f"pr#{pr_data['number']} speculative Jules authority",
             Outcome.DEFERRED,
-            {"classification": decision.classification.value, "cleanup_pending": decision.cleanup_pending},
+            {"classification": decision.classification.value, "cleanup_pending": decision.cleanup_pending, "reason": decision.reason},
         )
     return decision
 
@@ -3875,6 +3896,16 @@ def process_pull_request(
         )
 
 
+def _defer_pr_at_ingress(result: ProcessedPRResult, decision: LifecycleDecision) -> ProcessedPRResult:
+    result.priority = "cleanup" if decision.cleanup_pending else "defer"
+    result.outcome = PRProcessingOutcome.DEFERRED
+    result.actions_taken = [decision.fenced_action]
+    if decision.retry_not_before is not None:
+        result.retry_not_before = decision.retry_not_before
+        result.target_reason = decision.reason
+    return result
+
+
 def _process_pull_request_impl(
     github_client: Any,
     config: AutomationConfig,
@@ -3898,10 +3929,7 @@ def _process_pull_request_impl(
         # All public ingress origins use the same pre-effect authority.
         decision = evaluate_retired_jules_ingress(github_client, repo_name, pr_data)
         if not decision.allow_ordinary_processing:
-            processed_pr.priority = "cleanup" if decision.cleanup_pending else "defer"
-            processed_pr.outcome = PRProcessingOutcome.DEFERRED
-            processed_pr.actions_taken = [f"Speculative Jules {decision.classification.value.lower()} artifact fenced: {decision.reason}"]
-            return processed_pr
+            return _defer_pr_at_ingress(processed_pr, decision)
 
         try:
             from .durable_repair_allowance import reconcile_unfulfilled_grant_reevaluations
@@ -3922,12 +3950,17 @@ def _process_pull_request_impl(
             return processed_pr
         pr_data = unsafe_branch_result.authoritative_pr_data or pr_data
         processed_pr.pr_data = pr_data
-        _record_non_jules_pr_attribution(repo_name, pr_data, github_client)
         if unsafe_branch_result.closed:
             processed_pr.actions_taken = unsafe_branch_result.actions
             processed_pr.priority = "close"
             _record_pr_stage(pr_number, "pr.unsafe-branch-recovery", f"pr#{pr_number} unsafe-branch recovery", Outcome.COMPLETED, {"effect": "closed", "reissue_delivered": unsafe_branch_result.reissue_delivered})
             return processed_pr
+
+        attribution = _record_non_jules_pr_attribution(repo_name, pr_data, github_client)
+        if attribution is not None:
+            decision = _evaluate_pr_origin_authority(github_client, repo_name, pr_data, attribution)
+            if not decision.allow_ordinary_processing:
+                return _defer_pr_at_ingress(processed_pr, decision)
 
         projection = _link_codex_cloud_pr_to_issue(repo_name, pr_data, github_client)
         projection_action = _codex_projection_action(projection)

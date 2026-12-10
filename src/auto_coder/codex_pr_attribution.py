@@ -7,14 +7,18 @@ import json
 import os
 import re
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+import httpx
+
 from .cloud_run import CloudRun, CloudRunRepository
 from .runtime_locks import ensure_lock_directory, lock_path
+from .security_utils import redact_string
+from .util.github_request_outcome import GitHubRequestError, is_issue_resource_read, response_metadata
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
@@ -45,6 +49,14 @@ class AttributionResult:
     origin: Optional[CodexPrOrigin] = None
     boundary: str = ""
     consistency_token: str = ""
+    managed_revalidation: bool = False
+    source_read_retry: Optional[ManagedSourceReadRetry] = None
+
+
+@dataclass(frozen=True)
+class ManagedSourceReadRetry:
+    status: int
+    retry_after_seconds: float
 
 
 _TASK_PATH = re.compile(r"^/(?:remote|codex(?:/cloud)?/tasks)/(task_e_[A-Za-z0-9]+)/?$")
@@ -189,6 +201,30 @@ class CodexPrAttributionRepository:
             return AttributionResult(AttributionDisposition.CONFLICT, boundary=f"attribution record is corrupt: {type(exc).__name__}")
 
 
+def _managed_source_read_retry(error: Exception, repository: str, issue: int) -> ManagedSourceReadRetry | None:
+    from .managed_family import FamilyDeferred
+    from .managed_implementation_contract import ManagedContractUnavailable
+
+    cause: BaseException | None = error
+    while isinstance(cause, (ManagedContractUnavailable, FamilyDeferred)):
+        cause = cause.__cause__
+    status: int | None
+    if isinstance(cause, httpx.HTTPStatusError):
+        request = cause.request
+        if request.method != "GET" or request.url.host != "api.github.com" or request.url.path != f"/repos/{repository}/issues/{issue}":
+            return None
+        status = cause.response.status_code
+        metadata = response_metadata(cause.response.headers)
+    elif isinstance(cause, GitHubRequestError) and is_issue_resource_read(cause.outcome.context, repository, issue):
+        status = cause.outcome.status
+        metadata = cause.outcome.metadata
+    else:
+        return None
+    if status in {500, 502, 503, 504}:
+        return ManagedSourceReadRetry(status, metadata.retry_after_seconds or 0.0)
+    return None
+
+
 def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudRunRepository, bindings: CodexPrAttributionRepository, *, github_client=None) -> AttributionResult:
     """Resolve and persist a PR origin from accepted launch/publication proof."""
     number = pr.get("number")
@@ -221,27 +257,36 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
         elif run.publication_head_repository == head_repo and run.publication_head_ref == head_ref and head_repo == repository:
             candidates.append((run, "retained-publication-intent+closing-reference"))
     unique = {(run.task_id, run.issue_number, run.backend_name, run.attempt, run.launch_identity): (run, evidence) for run, evidence in candidates}
+    established = existing.origin
+    ledger = WorkflowPrBindingRepository(repository)
+    retained_role = ledger.get_by_pr(number) if established is not None else None
+    retained_managed = retained_role is not None and retained_role.binding is not None and retained_role.binding.publication_attempt.startswith("codex-cloud:")
     if len(url_ids) > 1 or len(unique) > 1:
-        return AttributionResult(AttributionDisposition.CONFLICT, boundary="incompatible qualifying accepted-task origins")
+        return AttributionResult(AttributionDisposition.CONFLICT, boundary="incompatible qualifying accepted-task origins", managed_revalidation=retained_managed)
     if not unique:
-        return existing if existing.disposition is AttributionDisposition.VERIFIED else AttributionResult(AttributionDisposition.UNRESOLVED, boundary="no coherent accepted task and qualifying PR publication proof")
+        if existing.disposition is AttributionDisposition.VERIFIED:
+            if retained_managed:
+                return AttributionResult(AttributionDisposition.UNRESOLVED, boundary="Current PR evidence does not match the retained Codex publication", managed_revalidation=True)
+            return existing
+        return AttributionResult(AttributionDisposition.UNRESOLVED, boundary="no coherent accepted task and qualifying PR publication proof")
     run, evidence = next(iter(unique.values()))
+    origin = CodexPrOrigin(repository, number, run.issue_number, run.provider, run.task_id, run.backend_name, run.attempt, run.launch_identity, evidence, 0)
+    if established is not None and replace(origin, evidence=established.evidence, revision=established.revision) != established:
+        return AttributionResult(AttributionDisposition.CONFLICT, established, "fresh qualifying proof conflicts with the verified PR origin", existing.consistency_token, managed_revalidation=retained_managed)
     # Runs created by the role-aware publisher carry all four immutable
     # publication coordinates and must reconcile their pre-send reservation.
     # Historical runs lacking those coordinates retain legacy attribution but
     # cannot thereby acquire a workflow role.
-    if run.adoption_id and run.base_branch and run.publication_head_repository and run.publication_head_ref and run.specification_repository and run.specification_branch:
+    managed_publication = all((run.adoption_id, run.base_branch, run.publication_head_repository, run.publication_head_ref, run.specification_repository, run.specification_branch))
+    if retained_managed and not managed_publication:
+        return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary="The retained Codex publication lacks current managed launch coordinates", managed_revalidation=True)
+    if managed_publication:
         from .managed_implementation_handoff import require_cloud_issue_receipt
 
-        try:
-            require_cloud_issue_receipt(run, github_client)
-        except Exception as exc:
-            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Managed publication authority is unavailable: {exc}")
-        ledger = WorkflowPrBindingRepository(repository)
         workflow_binding = ledger.get_active(run.issue_number, WorkflowPrPurpose.IMPLEMENTATION, implementation_repository=repository)
         role = workflow_binding.binding
         if workflow_binding.disposition in {WorkflowBindingDisposition.UNAVAILABLE, WorkflowBindingDisposition.NOT_FOUND}:
-            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic or "The recorded product publication role is missing")
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=workflow_binding.diagnostic or "The recorded product publication role is missing", managed_revalidation=established is not None)
         if role is None or (role.publication_attempt, role.members, role.target_branch, role.head_repository, role.head_ref, role.specification_repository, role.specification_branch) != (
             run.product_publication_attempt,
             (run.issue_number,),
@@ -251,7 +296,7 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
             run.specification_repository,
             run.specification_branch,
         ):
-            return AttributionResult(AttributionDisposition.CONFLICT, boundary="The accepted cloud task does not own this product publication role")
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary="The accepted cloud task does not own this product publication role", managed_revalidation=retained_managed)
         base = pr.get("base")
         raw_base_repo = base.get("repo") if isinstance(base, dict) else None
         graph_base_repo = pr.get("baseRepository")
@@ -263,7 +308,16 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
             observed_base_repository = None
         observed_base_ref = base.get("ref") if isinstance(base, dict) else pr.get("baseRefName")
         if not isinstance(observed_base_repository, str) or not observed_base_repository or not isinstance(observed_base_ref, str) or not observed_base_ref or not isinstance(head_repo, str) or not head_repo or not isinstance(head_ref, str) or not head_ref:
-            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary="authoritative PR base/head coordinates are unavailable")
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary="authoritative PR base/head coordinates are unavailable", managed_revalidation=established is not None)
+        if (observed_base_repository, observed_base_ref, head_repo, head_ref) != (role.repository, role.target_branch, role.head_repository, role.head_ref) or (role.state == "confirmed" and role.pr_number != number):
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary="GitHub PR identity contradicts the publication role", managed_revalidation=retained_managed)
+        try:
+            require_cloud_issue_receipt(run, github_client)
+        except Exception as exc:
+            exact_role = retained_role is not None and retained_role.disposition is WorkflowBindingDisposition.CONFIRMED and retained_role.binding == role
+            retry = _managed_source_read_retry(exc, repository, run.issue_number) if exact_role and origin.provider == "codex-cloud" else None
+            boundary = f"Managed source Issue read failed: HTTP {retry.status}" if retry else redact_string(f"Managed publication authority is unavailable: {exc}")
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=boundary, managed_revalidation=retained_managed, source_read_retry=retry)
         confirmed_role = ledger.confirm(
             role.binding_id,
             number,
@@ -273,21 +327,15 @@ def resolve_codex_pr_origin(repository: str, pr: dict[str, object], runs: CloudR
             head_ref=head_ref,
         )
         if confirmed_role.disposition is WorkflowBindingDisposition.UNAVAILABLE:
-            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=confirmed_role.diagnostic)
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=confirmed_role.diagnostic, managed_revalidation=retained_managed)
         if confirmed_role.disposition is not WorkflowBindingDisposition.CONFIRMED:
-            return AttributionResult(AttributionDisposition.CONFLICT, boundary=confirmed_role.diagnostic or "workflow PR role could not be confirmed")
+            return AttributionResult(AttributionDisposition.CONFLICT, boundary=confirmed_role.diagnostic or "workflow PR role could not be confirmed", managed_revalidation=retained_managed)
         from .managed_implementation_handoff import retain_product_role
 
         try:
             retain_product_role(confirmed_role)
         except Exception as exc:
-            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Managed product PR identity could not be retained: {exc}")
-    origin = CodexPrOrigin(repository, number, run.issue_number, run.provider, run.task_id, run.backend_name, run.attempt, run.launch_identity, evidence, 0)
-    if existing.disposition is AttributionDisposition.VERIFIED and existing.origin is not None:
-        established = existing.origin
-        candidate_identity = (origin.issue_number, origin.provider, origin.task_id, origin.backend_name, origin.attempt, origin.launch_identity)
-        established_identity = (established.issue_number, established.provider, established.task_id, established.backend_name, established.attempt, established.launch_identity)
-        if candidate_identity != established_identity:
-            return AttributionResult(AttributionDisposition.CONFLICT, established, "fresh qualifying proof conflicts with the verified PR origin", existing.consistency_token)
+            return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=redact_string(f"Managed product PR identity could not be retained: {exc}"), managed_revalidation=retained_managed)
+    if established is not None:
         return existing
     return bindings.establish(origin)
