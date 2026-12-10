@@ -15,8 +15,11 @@ Missing or ambiguous source ownership, compound App roots, unverified IDs and
 advisory text matches cannot establish equivalence.
 
 The controller captures the unchanged assistant-turn baseline for each native
-source before independent review, using complete Codex history. A later
-completed assistant turn invalidates reuse for a fresh review. A replay retains
+source before independent review. Complete Codex history must link the exact
+accepted request fingerprint to one native user turn under that baseline and
+its unique completed assistant response before a fresh independent rejection
+can authorize a follow-up. Unrelated turns and absent, unavailable or ambiguous
+request/response chains preserve the confirmed receipt. A replay retains
 the baseline of the producing review. Only a confirmed durable native receipt
 with the exact source, existing PR target, task and captured baseline satisfies
 delivery. An unresolved claim for that source defers delivery. A retained

@@ -4946,6 +4946,10 @@ provider admission only, while review publication, thread closure and merge
 retain their separate events. Run
 `bash scripts/test.sh --ci-tests-only tests/test_cross_route_review_repair.py`
 for the normal delivery entries, captured transport and reconstructed receipts.
+The unrelated-turn and ambiguous-history controls retain `cross_route_confirmed`.
+Only the exact accepted request's causal completion followed by a fresh
+independent rejection admits another send. The focused regression asserts the
+existing handoff facts alongside actual provider mutations and retained receipts.
 
 Native review normalization retains REST `commit_id`, and repair-only verdict
 reads require an observed complete listing. Wrong/null commits and pagination

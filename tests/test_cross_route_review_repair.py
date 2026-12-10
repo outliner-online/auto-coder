@@ -28,7 +28,16 @@ TASK = "task_e_review5262"
 HEAD = "a" * 40
 
 
-@pytest.mark.parametrize("case", ["same", "absent", "unverified", "other_task", "later", "running", "distinct", "gap", "forged_root", "unknown", "unknown_later", "unknown_native_lost"])
+def completed_request(task, prompt):
+    """Expose the native user input and its unique assistant response."""
+    request_id = f"{task}~user_B"
+    return [
+        WhamTurn(id=request_id, role="user", status="completed", created_at="2", raw_data={"parent": f"{task}~assttrn_A", "input_items": [{"type": "message", "role": "user", "content": [{"content_type": "text", "text": prompt}]}]}),
+        WhamTurn(id=f"{task}~assttrn_B", role="assistant", status="completed", created_at="3", raw_data={"parent": request_id}),
+    ]
+
+
+@pytest.mark.parametrize("case", ["same", "absent", "unverified", "other_task", "later", "matched_later", "unrelated_graph", "ambiguous", "unavailable_history", "edited_wording", "tampered_binding", "running", "distinct", "gap", "forged_root", "unknown", "unknown_later", "unknown_native_lost"])
 def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monkeypatch, case):
     pr = _pr_data(HEAD)
     github = _github_client(HEAD)
@@ -40,7 +49,7 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
     native_path = tmp_path / "native.json"
     delivery_path = tmp_path / "delivery.json"
     task = TASK
-    turns = [WhamTurn(id=f"{task}~assttrn_A", role="assistant", status="completed", created_at="1")]
+    turns = [WhamTurn(id=f"{task}~assttrn_A", role="assistant", status="completed", created_at="1", raw_data={"parent": None})]
     config = MagicMock(quota_selection_strategy="surplus")
     config.get_backend_config.return_value = None
     monkeypatch.setattr("auto_coder.codex_cloud_client.get_llm_config", lambda **_kwargs: config)
@@ -89,6 +98,13 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
         turns[:] = [WhamTurn(id=f"{task}~assttrn_A", role="assistant", status="completed", created_at="1")]
     if case in {"later", "running", "unknown_later"}:
         turns.append(WhamTurn(id=f"{task}~assttrn_B", role="assistant", status="running" if case == "running" else "completed", created_at="2"))
+    if case in {"matched_later", "unrelated_graph", "ambiguous"}:
+        prompt = transport.call_args.kwargs["prompt"] if case != "unrelated_graph" else "Inspect an unrelated task concern"
+        turns.extend(completed_request(task, prompt))
+        if case == "ambiguous":
+            turns.append(WhamTurn(id=f"{task}~other_user", role="user", status="completed", raw_data={"parent": turns[0].id, "input_items": [{"type": "message", "role": "user", "content": [{"content_type": "text", "text": "Unrelated sibling request"}]}]}))
+    if case == "unavailable_history":
+        client.wham_client.get_task_turns.side_effect = RuntimeError("Synthetic history outage")
 
     ledger = CanonicalPRBlockerLedger()
     context = build_correction_reference_context(ledger.get_snapshot(API, REPO, PR), HEAD, "base-1")
@@ -148,6 +164,10 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
     assert [finding.original_native_finding_id for finding in result.findings] == [item.get("original_native_finding_id") for item in findings]
 
     assert [gap.original_native_finding_id for gap in result.open_test_oracle_gaps] == [item.get("original_native_finding_id") for item in gaps]
+    if case == "edited_wording":
+        sources[0].comments[0].body = "Preserve the confirmed value on the update path"
+    if case == "tampered_binding":
+        result.findings[1].original_native_finding_id = 100
 
     def dispatch():
         return processor._dispatch_effective_correction(
@@ -174,12 +194,12 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
             assert json.loads(native_path.read_text()) == native_first
         return
     assert actions.delivered, list(actions)
-    expected_count = 1 if case in {"same", "running", "gap"} else 2
+    expected_count = 1 if case in {"same", "later", "running", "gap", "unrelated_graph", "ambiguous", "unavailable_history", "edited_wording"} else 2
     assert transport.call_count == expected_count
-    expected_reused = {"same": 2, "running": 2, "gap": 2, "distinct": 2, "unverified": 1}.get(case, 0)
+    expected_reused = 2 if expected_count == 1 or case == "distinct" else (1 if case == "unverified" else 0)
     assert int(facts.get("cross_route_confirmed", 0)) == expected_reused
     assert transport.call_args.kwargs["task_id"] == task
-    assert transport.call_args.kwargs["turn_id"] == turns[0 if case == "running" else -1].id
+    assert transport.call_args.kwargs["turn_id"] == turns[0 if expected_count == 1 else -1].id
     if case == "distinct":
         assert "Pagination ignores the second page" in transport.call_args.kwargs["prompt"]
         assert all(behavior not in transport.call_args.kwargs["prompt"] for behavior in descriptions)
@@ -200,8 +220,8 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
         assert facts["cross_route_confirmed"] == "2" and actions.delivered
         assert transport.call_count == 1
 
-        # A current independent rejection after the owning task completed
-        # corrective activity can authorize one follow-up through the same roots.
+        # A fresh independent rejection still preserves the receipt when the
+        # later turn supplies no causal link to the accepted request.
         later = attempts.start(PR, HEAD)
         snapshot = processor._observe_codex_cloud_remediation_activity(REPO, pr, github, include_review_source_baseline=True)
         assert snapshot is not None
@@ -214,9 +234,27 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
         assert len(router.posted_reviews) == 2 and router.review_roots[4243] == []
         client = reconstruct()
         actions, facts = dispatch()
+        assert actions.delivered and facts["cross_route_confirmed"] == "2"
+        assert transport.call_count == 1
+
+        # Exact native input fingerprint and parent edges prove completion of
+        # the original repair before a new independently accepted rejection.
+        turns[1:] = completed_request(task, transport.call_args.kwargs["prompt"])
+        later = attempts.start(PR, HEAD)
+        snapshot = processor._observe_codex_cloud_remediation_activity(REPO, pr, github, include_review_source_baseline=True)
+        assert snapshot is not None
+        result = replace(result, attempt_id=later.attempt_id, attempt_sequence=later.sequence)
+        report = format_adversarial_validation_comment(result, HEAD)
+        processor._record_review_validation_snapshot(delivery_path, report, snapshot)
+        publication = reviewer.publish(REPO, PR, HEAD, result, ledger=CanonicalPRBlockerLedger())
+        assert publication.success, publication.reason
+        attempts.mark_published(later.attempt_id)
+        assert len(router.posted_reviews) == 3 and router.review_roots[4244] == []
+        client = reconstruct()
+        actions, facts = dispatch()
         assert actions.delivered and "cross_route_confirmed" not in facts
         assert transport.call_count == 2 and transport.call_args.kwargs["turn_id"] == turns[-1].id
-        assert {row["pre_send_turn_id"] for row in json.loads(native_path.read_text()).values()} == {turn.id for turn in turns}
+        assert {row["pre_send_turn_id"] for row in json.loads(native_path.read_text()).values()} == {turns[0].id, turns[-1].id}
         client = reconstruct()
         assert dispatch()[0].delivered
         assert transport.call_count == 2

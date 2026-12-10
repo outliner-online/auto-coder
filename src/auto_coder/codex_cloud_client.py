@@ -1229,19 +1229,19 @@ class CodexCloudClient(CloudTaskClientBase):
         return FollowUpDeliveryOutcome.DELIVERED
 
     def observe_review_source_baselines(self, task_id: str, prefix: str) -> dict[str, str]:
-        """Observe unchanged native source baselines before independent review."""
+        """Retain each source baseline until its fingerprint-bound repair completes."""
         with _followup_state_lock:
             records = _load_pending_followups(_codex_followup_state_path(self.repo_name))
         sources = {
-            record.logical_identity: record.pre_send_turn_id
+            record.logical_identity: (record.pre_send_turn_id, record.message_fingerprint)
             for record in records.values()
             if record.task_id == task_id and record.logical_identity.startswith(prefix) and re.fullmatch(r"[0-9a-f]{64}", record.logical_identity.removeprefix(prefix)) and record.review_repair_target_digest and record.pre_send_turn_id
         }
         if not sources:
             return {}
         wham = self.wham_client or CodexWhamClient()
-        unchanged = wham.observe_unchanged_review_baselines(task_id, set(sources.values()))
-        return {identity: baseline for identity, baseline in sources.items() if baseline in unchanged}
+        unchanged = wham.observe_unchanged_review_baselines(task_id, sources)
+        return {identity: baseline for identity, (baseline, _fingerprint) in sources.items() if identity in unchanged}
 
     def review_repair_source_receipts(self, task_id: str, target: ExistingPrRepairTarget, baselines: dict[str, str]) -> tuple[set[str], set[str]]:
         """Read confirmed and unresolved source receipts for the reviewed baseline."""

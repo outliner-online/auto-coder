@@ -259,6 +259,9 @@ by a confirmed ordinary source receipt under the accepted review's exact task
 and generation. The repair-delegation detail shows the count alongside the
 handoff and wait reason. App publication and thread closure have separate
 evidence.
+An unrelated completed turn or ambiguous request history preserves this count
+for the accepted repair. A fresh failed-correction handoff requires the original
+request fingerprint's native causal completion and a new independent rejection.
 
 When acknowledged cloud corrections leave ordinary review threads unresolved,
 the current head can enter its first independent review even without an authentic
