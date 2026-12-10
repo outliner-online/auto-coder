@@ -31,3 +31,19 @@ representations coalesce inside candidate-selection phases; phases do not surviv
 mutation or external-work boundaries. Deployment approval is a separate serialized
 policy consumer which freshly revalidates the run attempt and pending environment
 set before submitting an approval, and remembers confirmed or indeterminate delivery.
+
+Ordinary PR processing does not collect a complete CI observation solely for
+its entry trace. The existing decision-grade observer emits the best-effort
+structured `pr.ci-observation` event; no duplicate legacy `CI Status` summary
+is emitted. A diagnostic recording failure does not prevent an authorized
+action. A path that stops before this decision has no decision observation;
+absence of an observation does not mean CI passed or failed.
+The independent waiting-deployment policy read and all later fresh effect
+guards remain separate. No observation is shared across those boundaries.
+
+`tests/test_pr_ci_diagnostic_reads.py` drives `process_pull_request` through the
+governed HTTP boundary. For a pending ordinary PR without a waiting deployment,
+it requires two workflow-run and two check-run wire reads (deployment policy
+and ordinary decision), instead of the former three of each. Changed-head and
+unavailable-evidence controls cannot dispatch, approve, repair, or merge.
+Run `bash scripts/test.sh --ci-tests-only tests/test_pr_ci_diagnostic_reads.py`.
