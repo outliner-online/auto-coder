@@ -800,6 +800,11 @@ deadline. The durable invalidation can retain a later existing deadline.
 The dashboard detail evidence renders this stage through the generic evidence
 rows. The production worker and rendering regression is
 `tests/test_managed_codex_app_pr_attribution.py::test_durable_worker_revalidates_managed_codex_source`.
+The worker regression covers raw native Issue 429 and classified primary and
+secondary 403 throttle responses through the production HTTP governor, plus
+plain 403 and 401 controls. It checks the HTTP status and retry deadline
+rendered in dashboard detail evidence, then resumes the same PR with current
+source authority.
 The same file's `test_second_processor_source_read_retains_durable_pr_wake`
 covers a 503 after healthy ingress. It checks that the processor preserves the
 diagnostic and deadline through the worker's durable deferral before projection,

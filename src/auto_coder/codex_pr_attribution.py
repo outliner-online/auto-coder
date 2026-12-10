@@ -18,7 +18,7 @@ import httpx
 from .cloud_run import CloudRun, CloudRunRepository
 from .runtime_locks import ensure_lock_directory, lock_path
 from .security_utils import redact_string
-from .util.github_request_outcome import GitHubRequestError, is_issue_resource_read, response_metadata
+from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, classify_response, is_issue_resource_read, response_metadata
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 
@@ -57,6 +57,7 @@ class AttributionResult:
 class ManagedSourceReadRetry:
     status: int
     retry_after_seconds: float
+    rate_limit_reset: float = 0.0
 
 
 _TASK_PATH = re.compile(r"^/(?:remote|codex(?:/cloud)?/tasks)/(task_e_[A-Za-z0-9]+)/?$")
@@ -211,15 +212,26 @@ def _managed_source_read_retry(error: Exception, repository: str, issue: int) ->
     status: int | None
     if isinstance(cause, httpx.HTTPStatusError):
         request = cause.request
-        if request.method != "GET" or request.url.host != "api.github.com" or request.url.path != f"/repos/{repository}/issues/{issue}":
+        if request.method != "GET" or request.url.scheme != "https" or request.url.host != "api.github.com" or request.url.port not in (None, 443) or request.url.path != f"/repos/{repository}/issues/{issue}":
             return None
         status = cause.response.status_code
         metadata = response_metadata(cause.response.headers)
+        try:
+            body = cause.response.json()
+        except ValueError:
+            body = None
+        errors = body.get("errors") if isinstance(body, dict) else None
+        message = str(body.get("message", "")) if isinstance(body, dict) else ""
+        classification = classify_response(status, metadata, errors, message)
     elif isinstance(cause, GitHubRequestError) and is_issue_resource_read(cause.outcome.context, repository, issue):
         status = cause.outcome.status
         metadata = cause.outcome.metadata
+        classification = cause.outcome.classification
     else:
         return None
+    if status in {403, 429} and classification in {GitHubApiOutcome.PRIMARY_THROTTLED, GitHubApiOutcome.SECONDARY_THROTTLED, GitHubApiOutcome.THROTTLED}:
+        reset = metadata.rate_limit_reset if metadata.rate_limit_remaining == 0 else None
+        return ManagedSourceReadRetry(status, metadata.retry_after_seconds or 0.0, reset or 0.0)
     if status in {500, 502, 503, 504}:
         return ManagedSourceReadRetry(status, metadata.retry_after_seconds or 0.0)
     return None

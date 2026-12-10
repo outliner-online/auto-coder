@@ -34,6 +34,8 @@ when the required source Issue GET temporarily fails. The retained evidence
 identifies the PR for retry. Ordinary ingress still requires successful current
 family, adoption, execution and publication checks. Unknown or conflicting
 ownership, access denial and untyped errors do not qualify for this retry.
+Classified 403 and 429 throttles retain the same reevaluation, with Retry-After
+and primary quota reset bounds enforced alongside the existing HTTP governor.
 
 The PR processor reapplies the fence when attribution after the unsafe-branch
 check reports a managed Codex revalidation problem. This happens before

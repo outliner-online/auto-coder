@@ -3821,7 +3821,7 @@ def _evaluate_pr_origin_authority(github_client: Any, repo_name: str, pr_data: D
     if attribution is not None and (decision.classification is ArtifactClassification.LEGACY or decision.empty_unassociated_history):
         retry = attribution.source_read_retry
         if retry is not None:
-            retry_at = time.time() + max(PROCESSING_FAILURE_BACKOFF_SECONDS, retry.retry_after_seconds)
+            retry_at = max(time.time() + max(PROCESSING_FAILURE_BACKOFF_SECONDS, retry.retry_after_seconds), retry.rate_limit_reset)
             _record_pr_stage(
                 pr_data["number"],
                 "pr.codex-origin-revalidation",

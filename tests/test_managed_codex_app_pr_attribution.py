@@ -19,6 +19,7 @@ from auto_coder.codex_wham_client import WhamTask, WhamTurn
 from auto_coder.dashboard_detail import evidence_rows
 from auto_coder.entity_invalidation import EntityIdentity
 from auto_coder.execution_trace import TraceCollector, get_trace_collector
+from auto_coder.github_request_governor import GitHubRequestDeferred
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.jules_candidate_observation import CandidateObservationStore, JulesCandidateObservationAdapter, LegacySessionBinding, PullRequestIdentity, VerifiedPullRequest
 from auto_coder.jules_competition_ledger import JulesCompetitionLedger
@@ -26,6 +27,7 @@ from auto_coder.managed_implementation_contract import ManagedImplementationCont
 from auto_coder.pr_processor import _pr_automation_decision, evaluate_retired_jules_ingress
 from auto_coder.speculative_jules_lifecycle import ArtifactClassification, RefreshingSpeculativeClassifier, RetiredJulesReader, SpeculativeCleanupStore, SpeculativeJulesLifecycle, configure_speculative_jules_lifecycle
 from auto_coder.util.gh_cache import GitHubClient
+from auto_coder.util.github_request_outcome import DeliveryCertainty, DiagnosticTransport, GitHubApiOutcome, GitHubRequestContext, GitHubRequestError, GitHubRequestOutcome, GitHubResponseMetadata, RequestProvenance
 from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 from tests.issue_execution_support import admitted_cloud_run
 from tests.pr_automation_fakes import install_pr_history
@@ -140,7 +142,7 @@ def test_strict_normalized_pr_ingress_preserves_managed_attribution(managed_app,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("current_evidence", ["503", "403", "unknown", "conflict", "missing-proof", "missing-receipt", "retained-jules", "untyped"])
+@pytest.mark.parametrize("current_evidence", ["503", "429", "429-default", "403-primary", "403-secondary", "403-message", "403", "401", "unknown", "conflict", "missing-proof", "missing-receipt", "retained-jules", "untyped"])
 async def test_durable_worker_revalidates_managed_codex_source(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path, current_evidence):
     client, native, run, runs, metadata, _ = managed_app
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
@@ -180,14 +182,29 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
     monkeypatch.setattr(engine, "_is_pr_author_allowed", lambda pr: "_verified_codex_pr_origin" not in pr)
 
     source_read = native.get_issue_dispatch_snapshot_strict
-    status = 503 if current_evidence == "retained-jules" else int(current_evidence) if current_evidence in {"503", "403"} else None
+    retryable = current_evidence in {"503", "429", "429-default", "403-primary", "403-secondary", "403-message"}
+    failure_status = int(current_evidence.split("-")[0]) if retryable or current_evidence in {"403", "401"} else 503 if current_evidence == "retained-jules" else None
+    status = failure_status
+    reset_at = time.time() + 180
+    headers = {"Retry-After": "90"} if current_evidence in {"503", "429", "403-secondary"} else {}
+    if current_evidence == "403-primary":
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(reset_at)}
+    message = "You have exceeded a secondary rate limit" if current_evidence == "403-message" else "fixture response"
+    minimum_wait = 90 if headers.get("Retry-After") else 60
+
+    def source_response(request):
+        assert request.method == "GET"
+        assert request.url.path == f"/repos/{REPO}/issues/6106"
+        failed_reads.append(status)
+        return httpx.Response(status, request=request, headers=headers, json={"message": message})
+
+    governor = engine.github_request_governor
+    monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda *_, **__: httpx.Client(transport=DiagnosticTransport(httpx.MockTransport(source_response), admission_hook=governor.admit, observation_hook=governor.observe)))
 
     def read_issue(repository, issue, **kwargs):
         assert (repository, issue) == (REPO, 6106)
         if status is not None:
-            failed_reads.append(status)
-            request = httpx.Request("GET", f"https://api.github.com/repos/{repository}/issues/{issue}")
-            httpx.Response(status, request=request, headers={"Retry-After": "90"}, json={"message": "fixture response"}).raise_for_status()
+            return client._get_issue_dispatch_snapshot_strict(repository, issue, **kwargs)
         if current_evidence == "untyped":
             raise ValueError("HTTP 503")
         return source_read(repository, issue, **kwargs)
@@ -216,26 +233,38 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
         started = time.time()
         assert engine.invalidations.invalidate(identity)
         await engine._enqueue_pending_invalidations(REPO)
-        if current_evidence == "503":
+        if retryable:
             await wait_until(lambda: engine.invalidations.get_deferred(identity) is not None)
             retained = engine.invalidations.get_deferred(identity)
             assert retained.generation == 1
-            assert retained.reason == "Managed source Issue read failed: HTTP 503"
+            assert retained.reason == f"Managed source Issue read failed: HTTP {failure_status}"
             assert retained.api_origin == "pr-processing-cycle"
-            assert retained.retry_not_before >= started + 90
+            assert retained.retry_not_before >= started + minimum_wait
+            if current_evidence == "403-primary":
+                assert retained.retry_not_before == reset_at
             assert engine.invalidations.pending_count(REPO) == 1
             assert engine.invalidations.claim(REPO) is None
             assert completed == next_checks == []
-            assert failed_reads == [503]
+            assert failed_reads == [failure_status]
             assert store.get(number) == retained_origin
             assert WorkflowPrBindingRepository(REPO).get_by_pr(number) == retained_role
+            if failure_status in {403, 429}:
+                context = GitHubRequestContext("probe", "probe", "test", "https://api.github.com", "GET", "read", f"/repos/{REPO}/issues/{{id}}", REPO, "6106")
+                with pytest.raises(GitHubRequestDeferred) as deferred:
+                    governor.admit(context)
+                assert deferred.value.reason == "rate_limit_cooldown"
+                if current_evidence == "403-primary":
+                    assert deferred.value.retry_at == pytest.approx(reset_at, abs=0.05)
+                else:
+                    assert deferred.value.retry_at <= retained.retry_not_before
+                assert deferred.value.retry_at >= started + minimum_wait
 
             status = None
             monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda: retained.retry_not_before)
             consumer = asyncio.create_task(engine._invalidation_loop(REPO))
             await wait_until(lambda: engine.invalidations.pending_count(REPO) == 0)
             assert next_checks == [(REPO, number, TASK)]
-            assert failed_reads == [503]
+            assert failed_reads == [failure_status]
         else:
             await wait_until(lambda: bool(completed))
             assert next_checks == []
@@ -248,15 +277,15 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
 
         events = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=number).events
         retries = [event for event in events if event.stage_id == "pr.codex-origin-revalidation" and event.kind == "stage-result"]
-        if current_evidence == "503":
+        if retryable:
             assert len(retries) == 1
             assert retries[0].outcome == "deferred"
             assert retries[0].facts["reason"] == retained.reason
-            assert retries[0].facts["http_status"] == 503
+            assert retries[0].facts["http_status"] == failure_status
             assert retries[0].facts["retry_not_before"] == retained.retry_not_before
             (row,) = evidence_rows(retries)
             assert row["outcome"] == "deferred"
-            assert row["facts"].splitlines() == ["http_status: 503", f"pr_number: {number}", f"reason: {retained.reason}", f"retry_not_before: {retained.retry_not_before}"]
+            assert row["facts"].splitlines() == [f"http_status: {failure_status}", f"pr_number: {number}", f"reason: {retained.reason}", f"retry_not_before: {retained.retry_not_before}"]
         else:
             assert retries == []
             fence = [event for event in events if event.stage_id == "pr.speculative-jules-authority" and event.kind == "stage-result"]
@@ -265,6 +294,7 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
             assert fence[0].facts["classification"] == "UNKNOWN"
             expected_reason = {
                 "403": "403",
+                "401": "401",
                 "unknown": "retired Jules ownership cannot be reconciled from empty history",
                 "conflict": "incompatible qualifying accepted-task origins",
                 "missing-proof": "Current PR evidence does not match the retained Codex publication",
@@ -280,8 +310,50 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
         await asyncio.gather(*(task for task in (worker, consumer) if task is not None), return_exceptions=True)
 
 
+@pytest.mark.parametrize("typed", [False, True], ids=["raw-http", "typed-outcome"])
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("GET", "/repos/owner/repo/issues/6106"),
+        ("GET", "/repos/owner/repo/issues/6108"),
+        ("GET", "/repos/other/repo/issues/6106"),
+        ("GET", "/repos/owner/repo/issues/6106/comments"),
+        ("POST", "/repos/owner/repo/issues/6106"),
+    ],
+)
+def test_managed_source_throttle_requires_exact_native_read(managed_app, monkeypatch, typed, method, path):
+    client, _, _, runs, metadata, _ = managed_app
+    bindings = CodexPrAttributionRepository(REPO)
+    healthy = resolve_codex_pr_origin(REPO, metadata, runs, bindings, github_client=client)
+    assert healthy.disposition is AttributionDisposition.VERIFIED
+    if typed:
+        parts = path.split("/")
+        repository = "/".join(parts[2:4])
+        context = GitHubRequestContext("read", "read", "test", "https://api.github.com", method, "read", path.replace("6106", "{id}").replace("6108", "{id}"), repository, parts[5])
+        error = GitHubRequestError(GitHubRequestOutcome(context, 429, GitHubApiOutcome.THROTTLED, RequestProvenance.NETWORK, DeliveryCertainty.HTTP_RESPONSE_RECEIVED, GitHubResponseMetadata(retry_after_seconds=90), 1.0))
+    else:
+        request = httpx.Request(method, f"https://api.github.com{path}")
+        response = httpx.Response(429, request=request, headers={"Retry-After": "90"})
+        error = httpx.HTTPStatusError("fixture throttle", request=request, response=response)
+
+    def unavailable(*_, **__):
+        raise error
+
+    monkeypatch.setattr(client, "get_issue_dispatch_snapshot_strict", unavailable)
+    result = resolve_codex_pr_origin(REPO, metadata, runs, bindings, github_client=client)
+    assert result.disposition is AttributionDisposition.UNAVAILABLE
+    assert result.managed_revalidation
+    if method == "GET" and path == f"/repos/{REPO}/issues/6106":
+        assert result.source_read_retry.status == 429
+        assert result.source_read_retry.retry_after_seconds == 90
+    else:
+        assert result.source_read_retry is None
+    assert bindings.get(metadata["number"]) == healthy
+
+
 @pytest.mark.asyncio
-async def test_second_processor_source_read_retains_durable_pr_wake(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path):
+@pytest.mark.parametrize("failed_status", [503, 429, 403])
+async def test_second_processor_source_read_retains_durable_pr_wake(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path, failed_status):
     client, native, _, _, metadata, _ = managed_app
     metadata["user"] = {"login": "contributor", "id": 1}
     assert JulesCompetitionLedger().list_issue_numbers(REPO) == ()
@@ -325,9 +397,9 @@ async def test_second_processor_source_read_retains_durable_pr_wake(managed_app,
         if kwargs.get("fresh"):
             # Family verification reads the same source twice at each of the
             # two worker fences and the processor's first ingress fence.
-            status = 503 if len(source_responses) == 6 else 200
+            status = failed_status if len(source_responses) == 6 else 200
             source_responses.append(status)
-            if status == 503:
+            if status == failed_status:
                 request = httpx.Request("GET", f"https://api.github.com/repos/{repository}/issues/{issue}")
                 httpx.Response(status, request=request, headers={"Retry-After": "95"}).raise_for_status()
         return native.get_issue_dispatch_snapshot_strict(repository, issue, **kwargs)
@@ -349,13 +421,13 @@ async def test_second_processor_source_read_retains_durable_pr_wake(managed_app,
     try:
         async with asyncio.timeout(5):
             await engine.queue.join()
-        assert source_responses == [200, 200, 200, 200, 200, 200, 503]
+        assert source_responses == [200, 200, 200, 200, 200, 200, failed_status]
         assert empty_checks == [number]
         assert effects == completions == []
         retained = engine.invalidations.get_deferred(identity)
         assert retained is not None
         assert retained.generation == 1
-        assert retained.reason == "Managed source Issue read failed: HTTP 503"
+        assert retained.reason == f"Managed source Issue read failed: HTTP {failed_status}"
         assert retained.retry_not_before >= started + 95
         assert engine.invalidations.pending_count(REPO) == 1
         assert engine.invalidations.claim(REPO) is None
