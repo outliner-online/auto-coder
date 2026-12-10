@@ -323,10 +323,16 @@ separate stages. See [the admission contract](settled-codex-task-review-reassess
 Ordinary semantic PASS awaiting native review-thread settlement appears as
 `pr.adversarial-validation` / `DEFERRED`, `phase=thread-settlement`, with the
 original attempt identity and `VALIDATED — THREAD RESOLUTION PENDING`
-disposition. With Strong disabled, authoritative resolution resumes that same
-assessment through final publication; it does not add a reviewer interaction.
-Incomplete readback remains pending. Confirmed publication uses the existing
-completed PASS event and separate merge stages.
+disposition. Repeated settlement of an unchanged assessment keeps that attempt
+and its producing binding, including when Strong policy is configured without
+an accepted round or findings. A confirmed change in applicable Strong
+authority, including an empty accepted round, routes to the existing saved
+reassessment event. Incomplete readback or mismatched accepted authority keeps
+the review pending. The publication fence also checks for changes after reuse
+admission and shows a reconciliation wait if publication is withheld.
+Authoritative resolution can resume an unchanged assessment through final
+publication. The existing completed PASS event and separate
+merge stages report their own outcomes.
 
 A completed reviewer interaction can remain unaccepted while current HEAD or
 other required input evidence is unavailable. The existing Decision Log then

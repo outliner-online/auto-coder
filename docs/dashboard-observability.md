@@ -3731,13 +3731,29 @@ unresolved_thread_reuses_semantic_pass_until_authoritative_resolution` for the
 production coordinator, durable assessment reuse, pending visibility, final
 publication, and merge-boundary regression.
 
-The ordinary-only recovery path also retains its original assessment after
-native resolution becomes authoritative, even when optional Strong review is
-disabled. It uses the existing deferred thread-settlement and completed PASS
-events; no schema, origin, or dashboard projection change is required. Run
-`tests/test_ordinary_pass_settlement_resumption.py` for mocked unconfirmed/failed
-settlement, reconstruction, incomplete readback, once-only publication, existing
-authority guards, and the deferred-to-completed production trace assertions.
+The ordinary coordinator preserves the producing assessment on a repeated
+settlement pass with Strong disabled or configured without accepted findings.
+Replays keep the original attempt identity on the existing pending stage.
+Incomplete readback withholds final publication, and a changed contract or a
+newer registered attempt still requires reassessment. A confirmed change in
+applicable accepted Strong authority also uses the existing
+`saved-discussion-reassessment` deferred event, including when the new round
+has no findings. Incomplete or mismatched accepted authority emits the
+existing reconciliation wait. Confirmed publication uses the existing
+completed PASS event. For a configured Strong policy, the
+independent Strong merge gate can still defer merge after ordinary publication.
+The dashboard continues to render the existing stages and facts.
+
+Run `bash scripts/test.sh --ci-tests-only
+tests/test_ordinary_pass_settlement_resumption.py` for unconfirmed and failed
+settlement, store reconstruction, incomplete readback, changed authority,
+once-only publication, and the deferred-to-completed production trace
+assertions. The accepted-authority cases exercise newly accepted findings, an
+empty accepted round, a missing published root, and a mismatched policy. The
+late-round regression accepts an empty Strong round immediately before the
+first or retried publication check. Both paths emit the existing reconciliation
+wait and leave publication pending until independent reassessment. The
+dashboard stage identifiers and facts stay the same.
 
 ### Recorded open-target enumeration
 
