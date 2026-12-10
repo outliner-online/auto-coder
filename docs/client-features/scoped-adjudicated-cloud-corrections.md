@@ -111,3 +111,18 @@ settles only that producer's matching pending claim as `not_sent`; post-wire
 exceptions never do. The check remains a bounded controller read, not an atomic
 transaction with GitHub. Other publication routes are outside this correction.
 The contested-lock regression is `tests/test_scoped_final_authority.py`.
+
+Native adjudication v3 is a separate, typed complete repair-pair verdict for
+[ordinary accepted scope proposals](accepted-strong-correction-scopes.md). It
+uses the existing authenticated reader and a separate durable proof graph, excludes the
+root reviewer/proposer role, and supplies no v2 follow-up or ordinary UPHOLD
+repair effect. Its server-built scope digest is not itself semantic authority.
+Only the separately accepted exhaustive relation can be consumed by the ordinary
+controller and the existing durable native fence. The v1 dashboard form and v2
+scoped-followup constraints above are unchanged.
+
+Optional v3 proof expiry or consumption leaves the general v1/v2 graph and
+publication healthy. Public pair context contains only an opaque digest and
+verified public native comment references. Full canonical binding remains
+private; an adjudicator without existing authorized complete evidence must
+decline authority. No automatic recovery or new access grant is provided.

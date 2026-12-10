@@ -9,6 +9,7 @@ from auto_coder.review_adjudication import (
     AdjudicationStatus,
     Decision,
     IssueContract,
+    RepairSeparation,
     Requirement,
     ReviewContext,
     SourceComment,
@@ -68,6 +69,29 @@ def test_literal_parser_renderer_and_rejections() -> None:
         parse_decision(duplicate)
     with pytest.raises(ValueError, match="unsupported verdict"):
         parse_decision(render_decision(value).replace('"FIX"', '"NONE"'))
+
+
+def test_independent_pair_protocol_keeps_first_write_and_distinct_principal() -> None:
+    value = replace(decision(A), repair_separation=RepairSeparation("a" * 64, "DISJOINT"))
+    assert parse_decision(render_decision(value)) == value
+    state = AdjudicationLedger(ledger().context, proof_only=True)
+    assert state.ingest(source(1, value, actor=42), [8, 42], [42]).status is AdjudicationStatus.UNAUTHORIZED
+    assert state.context.decisions == {}
+    assert state.ingest(source(2, value), [8], [42]).status is AdjudicationStatus.APPLICABLE
+    restored = AdjudicationLedger.loads(state.dumps(), proof_only=True)
+    assert restored.context.decisions[A].decision.repair_separation == RepairSeparation("a" * 64, "DISJOINT")
+    conflict = replace(value, repair_separation=RepairSeparation("b" * 64, "DISJOINT"))
+    assert restored.ingest(source(3, conflict), [8], [42]).status is AdjudicationStatus.INVALID
+    assert restored.context.retired_reason is not None
+
+
+@pytest.mark.parametrize("field,value", [("exhaustive", False), ("scope_sha256", "short"), ("relation", "different wording"), ("override", True)])
+def test_pair_decision_rejects_incomplete_or_untyped_authority(field, value) -> None:
+    decision_value = replace(decision(A), repair_separation=RepairSeparation("a" * 64, "DISJOINT"))
+    raw = json.loads(render_decision(decision_value).split("```json\n", 1)[1].split("\n```", 1)[0])
+    raw["repair_separation"][field] = value
+    with pytest.raises(ValueError, match="pair verdict"):
+        parse_decision("<!-- auto-coder-review-adjudication:v3 -->\n```json\n" + json.dumps(raw) + "\n```")
 
 
 @pytest.mark.parametrize("field", ["verdict", "source"])

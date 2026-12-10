@@ -11,7 +11,7 @@ import hashlib
 import sqlite3
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -20,11 +20,13 @@ import httpx
 from .github_request_governor import GitHubRequestDeferred
 from .requirement_contract import REQUIREMENT_CONTRACT_PARSER_VERSION, build_normative_issue_manifest
 from .review_adjudication import (
+    PAIR_MARKER,
     AdjudicationLedger,
     AdjudicationResult,
     AdjudicationStatus,
     Decision,
     IssueContract,
+    RepairSeparation,
     Requirement,
     ReviewContext,
     SourceComment,
@@ -66,6 +68,7 @@ class AdjudicationSnapshot:
     source_comment_id: Optional[int]
     result: AdjudicationResult
     observation_revision: str
+    proof_context: Optional[ReviewContext] = None
 
 
 def _objective_text(body: str) -> str:
@@ -135,7 +138,32 @@ class AdjudicationContextStore:
             )""")
         self._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_live_adjudication_context ON adjudication_contexts(repository, pr_number, root_comment_id) WHERE live = 1")
         self._db.execute("CREATE TABLE IF NOT EXISTS adjudication_issue_prs (repository TEXT NOT NULL, issue_number INTEGER NOT NULL, pr_number INTEGER NOT NULL, PRIMARY KEY(repository,issue_number,pr_number))")
+        self._db.execute("CREATE TABLE IF NOT EXISTS adjudication_pair_proofs (context_id TEXT PRIMARY KEY, ledger TEXT NOT NULL)")
         self._db.commit()
+
+    def load_pair(self, context: ReviewContext) -> tuple[AdjudicationLedger, Optional[str]]:
+        with self._lock:
+            row = self._db.execute("SELECT ledger FROM adjudication_pair_proofs WHERE context_id=?", (context.context_id,)).fetchone()
+        if row:
+            raw = str(row[0])
+            return AdjudicationLedger.loads(raw, proof_only=True), raw
+        isolated = replace(context, decisions={}, pending_decisions={}, tombstones=[], retired_reason=None, source_unavailable=False, integrity_digest="")
+        return AdjudicationLedger(isolated, proof_only=True), None
+
+    def save_pair(self, ledger: AdjudicationLedger, expected: Optional[str]) -> None:
+        """Proof-only first write/CAS; never replace the general ledger."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute("SELECT ledger FROM adjudication_pair_proofs WHERE context_id=?", (ledger.context.context_id,)).fetchone()
+                raw = str(row[0]) if row else None
+                if raw != expected:
+                    raise RuntimeError("Independent proof changed during authoritative refresh")
+                self._db.execute("INSERT INTO adjudication_pair_proofs(context_id,ledger) VALUES(?,?) ON CONFLICT(context_id) DO UPDATE SET ledger=excluded.ledger", (ledger.context.context_id, ledger.dumps()))
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
 
     def register(self, context: ReviewContext, observation_revision: str) -> AdjudicationLedger:
         ledger = AdjudicationLedger(context)
@@ -291,7 +319,33 @@ def new_context(binding: PullRequestBinding, thread: ReviewThread, contracts: Se
     )
 
 
-def reconcile_thread(ledger: AdjudicationLedger, thread: ReviewThread, adjudicator_ids: Sequence[int], root_reviewer_ids: Sequence[int]) -> AdjudicationResult:
+def reconcile_pair_thread(store, parent, thread, adjudicator_ids, root_reviewer_ids) -> Optional[ReviewContext]:
+    """Observe optional proof activity in its own durable graph, never general health.
+
+    No scope/owner lock is acquired here. Store reads/transactions finish before
+    the caller constructs the private comparison or enters native admission.
+    """
+    try:
+        proof, expected = store.load_pair(parent.context)
+    except (ValueError, OSError, sqlite3.Error):
+        return None  # Unreadable optional history grants nothing; general review continues.
+    if expected is None and not any(comment.body.lstrip().startswith(PAIR_MARKER) for comment in thread.comments[1:]):
+        return None
+    if parent.context.retired_reason:
+        proof.retire("bound native root context is no longer current")
+    else:
+        reconcile_thread(proof, thread, adjudicator_ids, root_reviewer_ids, parent.context)
+    try:
+        store.save_pair(proof, expected)
+    except (OSError, RuntimeError, sqlite3.Error):
+        # A stale writer cannot authorize from an uncommitted observation;
+        # neither the winner nor the ordinary graph is modified by refusal.
+        proof.context.source_unavailable = True
+        proof.dumps()
+    return proof.context
+
+
+def reconcile_thread(ledger: AdjudicationLedger, thread: ReviewThread, adjudicator_ids: Sequence[int], root_reviewer_ids: Sequence[int], other_context: Optional[ReviewContext] = None) -> AdjudicationResult:
     """Ingest one complete authoritative thread in physical source order."""
     if thread.comments_truncated or not thread.comments:
         return ledger.reconcile(
@@ -331,6 +385,11 @@ def reconcile_thread(ledger: AdjudicationLedger, thread: ReviewThread, adjudicat
             ledger.observe_deletion(record.source.comment_id)
             return ledger.current(None, None, "accepted adjudication source was confirmed absent")
     for comment in sorted(thread.comments[1:], key=lambda item: (item.created_at, item.database_id or 0)):
+        known = {record.source.comment_id for record in (*ledger.context.decisions.values(), *ledger.context.pending_decisions.values())}
+        other = {record.source.comment_id for record in (*other_context.decisions.values(), *other_context.pending_decisions.values())} if other_context else set()
+        optional = comment.body.lstrip().startswith(PAIR_MARKER) or comment.database_id in other
+        if comment.database_id not in known and (comment.database_id in other or optional != ledger.proof_only):
+            continue
         if comment.database_id is None or comment.author_id is None:
             ledger.context.source_unavailable = True
             return ledger.current(None, None, "review comment identity is unavailable")
@@ -349,11 +408,32 @@ def render_context_projection(
     adjudicator_ids: Sequence[int],
     lifecycle_result: AdjudicationResult,
     observation_revision: str,
+    pair_reference=None,
+    pair_tips: Sequence[str] = (),
 ) -> str:
     """Render copy-ready evidence and a valid decision template."""
     publication_id = str(uuid.uuid5(uuid.UUID(context.context_id), "review-adjudication-context-v1:" + ",".join(tips)))
     example = Decision(publication_id, context.context_id, context.head_sha, context.contract_digest, "UNDECIDED", "NONE", tuple(tips), "Replace with the adjudicator rationale.", "chatgpt-assisted")
     issues = ", ".join(f"#{item.issue_number}" for item in context.contracts)
+    pair_projection = ""
+    if pair_reference is not None:
+        # UNVERIFIED is deliberately non-authorizing. Only the separately
+        # allowlisted native adjudicator can supply the complete pair verdict.
+        pair_id = str(uuid.uuid5(uuid.UUID(context.context_id), "repair-pair-v3:" + pair_reference.scope_sha256 + ":" + ",".join(pair_tips)))
+        pair_example = Decision(
+            pair_id,
+            context.context_id,
+            context.head_sha,
+            context.contract_digest,
+            "UPHOLD",
+            "FIX",
+            tuple(pair_tips),
+            "Remain UNVERIFIED unless existing authorized access permits an independent assessment of the complete bound scopes. Public references and a digest alone are insufficient.",
+            "chatgpt-assisted",
+            repair_separation=RepairSeparation(pair_reference.scope_sha256, "UNVERIFIED"),
+        )
+        references = ", ".join(f"https://github.com/{context.repository}/pull/{context.pr_number}#discussion_r{number}" for number in pair_reference.comment_ids)
+        pair_projection = f"\n\nIndependent repair-pair commitment: `{pair_reference.scope_sha256}`\nVerified native scope references: {references}\n\nIndependent pair decision template:\n{render_decision(pair_example)}"
     return (
         f"{CONTEXT_MARKER}\nContext ID: `{context.context_id}`\n"
         f"Target: `{context.repository}` PR #{context.pr_number}, thread `{context.thread_id}`, root `{context.root_comment_id}`\n"
@@ -366,7 +446,7 @@ def render_context_projection(
         f"Reader lifecycle result: `{lifecycle_result.status.value}` ({lifecycle_result.reason})\n"
         f"Observation revision: `{observation_revision}`\n"
         "Allowed pairs: `UPHOLD/FIX`, `OVERRULE/NO_CHANGE`, `UNDECIDED/NONE`\n\n"
-        f"Copy, edit, and post this entire envelope as a direct reply:\n\n{render_decision(example)}"
+        f"Copy, edit, and post this entire envelope as a direct reply:\n\n{render_decision(example)}{pair_projection}"
     )
 
 
@@ -415,9 +495,16 @@ def publish_context(
     adjudicator_ids: Sequence[int],
     lifecycle_result: AdjudicationResult,
     observation_revision: str,
+    threads: Sequence[ReviewThread] = (),
+    root_reviewer_ids: Sequence[int] = (),
+    proof_context: Optional[ReviewContext] = None,
 ) -> str:
     """Publish once, verifying an ambiguous prior send before any retry."""
-    body = render_context_projection(ledger.context, ledger.tips(), adjudicator_ids, lifecycle_result, observation_revision)
+    from .review_repair_separation import public_pair_reference
+
+    pair_reference = public_pair_reference(ledger.context.repository, ledger.context.pr_number, ledger.context.root_comment_id, threads, root_reviewer_ids) if threads and (proof_context is None or proof_context.retired_reason is None) else None
+    pair_tips = AdjudicationLedger(proof_context, proof_only=True).tips() if proof_context is not None else ()
+    body = render_context_projection(ledger.context, ledger.tips(), adjudicator_ids, lifecycle_result, observation_revision, pair_reference, pair_tips)
     state, saved_body = store.publication(ledger.context.context_id)
     if state == "confirmed" and saved_body == body:
         return state
@@ -539,16 +626,17 @@ class ReviewAdjudicationService:
                 root_reviewer_ids=root_reviewer_ids,
                 adjudicator_ids=adjudicator_ids,
             )
+            proof_context = reconcile_pair_thread(self.store, ledger, thread, adjudicator_ids, root_reviewer_ids)
             if result.status not in {AdjudicationStatus.STALE, AdjudicationStatus.REVOKED, AdjudicationStatus.INVALID}:
-                result = reconcile_thread(ledger, thread, adjudicator_ids, root_reviewer_ids)
+                result = reconcile_thread(ledger, thread, adjudicator_ids, root_reviewer_ids, proof_context)
             observation = _observation_revision(thread)
             self.store.save(ledger, observation)
             # save() may adopt a retirement concurrently committed by another
             # writer. Never expose the result computed from its stale ledger.
             result = ledger.current(None, None, "durable authoritative observation committed")
             if ledger.context.retired_reason is None and adjudicator_ids:
-                publish_context(self.github, self.store, ledger, thread, adjudicator_ids, result, observation)
-            snapshot = AdjudicationSnapshot(ledger.context, root.body, tuple(issue_numbers), root.author_id, result.source_comment_id, result, observation)
+                publish_context(self.github, self.store, ledger, thread, adjudicator_ids, result, observation, threads, root_reviewer_ids, proof_context)
+            snapshot = AdjudicationSnapshot(ledger.context, root.body, tuple(issue_numbers), root.author_id, result.source_comment_id, result, observation, proof_context)
             snapshots.append(snapshot)
             with self._lock:
                 self._snapshots[(repository, pr_number, ledger.context.root_comment_id)] = snapshot
@@ -563,11 +651,12 @@ class ReviewAdjudicationService:
             candidate = new_context(binding, thread, contracts)
             observation = _observation_revision(thread)
             ledger = self.store.register(candidate, observation)
-            result = reconcile_thread(ledger, thread, adjudicator_ids, root_reviewer_ids)
+            proof_context = reconcile_pair_thread(self.store, ledger, thread, adjudicator_ids, root_reviewer_ids)
+            result = reconcile_thread(ledger, thread, adjudicator_ids, root_reviewer_ids, proof_context)
             self.store.save(ledger, observation)
             result = ledger.current(None, None, "durable authoritative observation committed")
             if ledger.context.retired_reason is None:
-                publish_context(self.github, self.store, ledger, thread, adjudicator_ids, result, observation)
+                publish_context(self.github, self.store, ledger, thread, adjudicator_ids, result, observation, threads, root_reviewer_ids, proof_context)
             snapshot = AdjudicationSnapshot(
                 context=ledger.context,
                 raw_finding=root.body,
@@ -576,6 +665,7 @@ class ReviewAdjudicationService:
                 source_comment_id=result.source_comment_id,
                 result=result,
                 observation_revision=observation,
+                proof_context=proof_context,
             )
             snapshots.append(snapshot)
             with self._lock:
