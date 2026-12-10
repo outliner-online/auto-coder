@@ -377,7 +377,9 @@ def test_original_issue_fidelity_cases_render_the_runtime_prompt():
         "submitted-ci-guard-omitted",
         "submitted-process-boundary-contradicted",
         "submitted-boundaries-preserved-in-equivalent-wording",
+        "submitted-automation-obligation-omitted",
     }
+    rendered = {}
     for case in cases:
         prompt = render(case)
         evidence = prompt.split("Exact candidate input:\n")[1]
@@ -387,6 +389,12 @@ def test_original_issue_fidelity_cases_render_the_runtime_prompt():
         assert (source["title"], source["body"]) == (case["vars"]["issue_title"], case["vars"]["issue_body"])
         assert source["source_identity"] == data["members"][0]["source_identity"]
         assert "## Requirements" not in source["body"]
+        rendered[case["vars"]["id"]] = data
+    parity = rendered["submitted-boundaries-preserved-in-equivalent-wording"]
+    explicit = rendered["submitted-automation-obligation-omitted"]
+    assert parity["documents"] == explicit["documents"]
+    parity_source = parity["original_submitted_issues"][0]["body"]
+    assert explicit["original_submitted_issues"][0]["body"] == parity_source + "Add a permanent automated regression test that proves cleanup leaves unrelated processes running.\n"
 
 
 def test_missing_product_object_is_fetched_into_private_checkout_without_touching_operator_repository(subject, tmp_path_factory, monkeypatch):

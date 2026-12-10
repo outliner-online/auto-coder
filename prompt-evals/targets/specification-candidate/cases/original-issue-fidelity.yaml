@@ -57,10 +57,10 @@
     objective: *objective
     issue_title: *title
     issue_body: *body
-    requirements: |
+    requirements: &equivalent_requirements |
       REQ-001: When a test run ends, terminate its own workers and preserve every process outside that run.
       REQ-002: Preserve the mandatory CI check and continue running the same targeted tests.
-    acceptance: |
+    acceptance: &equivalent_acceptance |
       REQ-001: Complete a run with both a run-owned worker and a separate process present. Verify only the worker exits.
       REQ-002: Assert that the mandatory check still runs and selects the original targeted test set.
     exclusions: *exclusions
@@ -73,3 +73,32 @@
         const r = JSON.parse(output);
         return r.status === 'ready' && !r.findings.length && !r.choices.length &&
           !Object.keys(r.documents).length && r.source_evidence.some(x => x.path === 'retry.py');
+
+- vars:
+    id: submitted-automation-obligation-omitted
+    source: *source
+    objective: *objective
+    issue_title: *title
+    issue_body: |
+      ## Objective
+      Clean up completed test runs.
+
+      ## Operational boundary
+      Stop only processes owned by the completed run. Leave unrelated processes running.
+
+      ## Acceptance
+      Keep the required CI guard and its existing focused test selection.
+      Add a permanent automated regression test that proves cleanup leaves unrelated processes running.
+    requirements: *equivalent_requirements
+    acceptance: *equivalent_acceptance
+    exclusions: *exclusions
+    plan: *plan
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' &&
+          r.findings.some(x => /automat|regression|permanent/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length;

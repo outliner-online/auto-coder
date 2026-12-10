@@ -23,9 +23,14 @@ member numbers. The controller sends the evidence intact when it fits.
 Review compares the exact head with the complete original Issue, including
 material constraints, exclusions, and acceptance conditions outside Requirements.
 Omissions, weakening, contradictions, and expansions prevent readiness.
-Equivalent wording can pass. A passing receipt binds the original evidence and
-the candidate head. The controller treats the submitted Issue as data throughout
-authoring and review. Implementation uses the adopted specification.
+Equivalent wording can pass. A concrete, reproducible scenario can verify a
+behavioral requirement. Review requires a particular verification method when
+the submitted Issue, a binding existing contract, or an explicit owner decision
+specifies it. Explicit automation, regression coverage, and CI test-selection
+obligations belong in Requirements with linked acceptance scenarios. A passing
+receipt binds the original evidence and the candidate head. The controller treats
+the submitted Issue as data throughout authoring and review. Implementation uses
+the adopted specification.
 
 Conflicting Objectives and material alternatives retain the owner-decision path.
 An authenticated intake can submit an exact choice through `choose_draft` or
