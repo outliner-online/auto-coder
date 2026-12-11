@@ -11017,64 +11017,108 @@ def _link_supported_provider_pr_to_issue(repo_name: str, pr_data: Dict[str, Any]
     return _update_supported_provider_pr_body(repo_name, pr_data, issue_number, github_client)
 
 
-def _close_linked_issues(repo_name: str, pr_number: int, github_client: Optional[Any] = None) -> None:
-    """Close issues linked in the PR body after successful merge.
+def _confirmed_merge_commit_sha(repo_name: str, pr_number: int) -> str:
+    """Return only the merge result correlated by the durable operation receipt."""
+    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, get_merge_operation_store
 
-    Args:
-        repo_name: Repository name (owner/repo)
-        pr_number: PR number that was merged
-        github_client: Optional GitHubClient instance
-    """
+    operation = get_merge_operation_store().get(MergeOperationIdentity("https://api.github.com", repo_name, pr_number))
+    if operation is None:
+        return ""
+    effect = operation.effect(EffectName.MERGE)
+    if effect.state is not EffectState.CONFIRMED_COMPLETE or effect.receipt is None:
+        return ""
+    return effect.receipt.merge_commit_sha
+
+
+def _close_linked_issues(
+    repo_name: str,
+    pr_number: int,
+    github_client: Optional[Any] = None,
+    *,
+    confirmed_merge_commit_sha: Optional[str] = None,
+) -> None:
+    """Finish linked-Issue closure through a durable notification fence."""
+    from .linked_issue_closure import CloseState, LinkedIssueClosureStore, NotificationState, native_comment_receipt
+
     try:
         client = github_client or GitHubClient.get_instance()
         owner, repo = repo_name.split("/")
-        read_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"})
+        read_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}, extra_headers={"Cache-Control": "no-cache"})
         write_api = client.api_for(repo_name, required_permissions={"issues": "write"})
-
-        # Get PR body
         try:
             pr_info = read_api.pulls.get(owner, repo, pr_number)
             pr_body = pr_info.get("body", "") or ""
+            observed_merge_sha = str(pr_info.get("merge_commit_sha") or "")
         except Exception as e:
             logger.debug(f"Could not retrieve PR #{pr_number} body for issue linking: {e}")
             return
+        merge_commit_sha = confirmed_merge_commit_sha or _confirmed_merge_commit_sha(repo_name, pr_number)
+        if not merge_commit_sha:
+            logger.warning(f"Confirmed merge receipt for PR #{pr_number} has no merge commit SHA; skipping linked-Issue effects")
+            return
+        if pr_info.get("merged") is not True or observed_merge_sha != merge_commit_sha:
+            logger.warning(f"Fresh PR state for #{pr_number} does not corroborate confirmed merge {merge_commit_sha}; skipping linked-Issue effects")
+            return
 
-        # Extract linked issues
         linked_issues = extract_linked_issues_from_pr_body(pr_body)
-
-        # Managed PRs derive closure authority from their confirmed role, not
-        # from mutable body text. Unregistered PRs retain ordinary linking.
         binding_result = WorkflowPrBindingRepository(repo_name).get_by_pr(pr_number)
         if binding_result.disposition is WorkflowBindingDisposition.CONFIRMED and binding_result.binding is not None:
-            allowed = set(binding_result.binding.closing_members)
-            linked_issues = [issue for issue in linked_issues if issue in allowed]
+            linked_issues = [issue for issue in linked_issues if issue in set(binding_result.binding.closing_members)]
         elif binding_result.disposition is not WorkflowBindingDisposition.NOT_FOUND:
             logger.warning(f"Managed binding for PR #{pr_number} is not authoritatively readable; skipping Issue closure")
             return
 
-        if not linked_issues:
-            logger.debug(f"No linked issues found in PR #{pr_number} body")
-            return
-
-        # Close each linked issue
+        store = LinkedIssueClosureStore()
+        identity = getattr(client, "get_authenticated_controller_identity", lambda: None)()
+        sender_login = str(getattr(identity, "login", "") or "")
         for issue_num in linked_issues:
+            body = f"Closed by PR #{pr_number}"
             try:
-                # Add comment
-                try:
-                    write_api.issues.create_comment(owner, repo, issue_num, body=f"Closed by PR #{pr_number}")
-                except Exception as e:
-                    logger.warning(f"Failed to comment on issue #{issue_num}: {e}")
-
-                # Close issue
-                write_api.issues.update(owner, repo, issue_num, state="closed")
-
-                logger.info(f"Closed issue #{issue_num} linked from PR #{pr_number}")
-                log_action(f"Closed issue #{issue_num} (linked from PR #{pr_number})")
-            except Exception as e:
-                logger.warning(f"Error closing issue #{issue_num}: {e}")
-
-    except Exception as e:
-        logger.warning(f"Error processing linked issues for PR #{pr_number}: {e}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.state is NotificationState.DELIVERY_UNKNOWN:
+                    try:
+                        comments = write_api.issues.list_comments(owner, repo, issue_num, per_page=100)
+                        receipt = native_comment_receipt(comments, body, sender_login)
+                        if receipt:
+                            store.record_delivery(repo_name, pr_number, merge_commit_sha, issue_num, receipt)
+                            record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                    except Exception as exc:
+                        logger.warning(f"Could not reconcile closure notification for issue #{issue_num}: {exc}")
+                if record.state is NotificationState.NOT_ATTEMPTED and store.reserve_notification(repo_name, pr_number, merge_commit_sha, issue_num):
+                    try:
+                        response = write_api.issues.create_comment(owner, repo, issue_num, body=body)
+                        receipt = str(response.get("id") or "") if isinstance(response, dict) else ""
+                        if receipt:
+                            store.record_delivery(repo_name, pr_number, merge_commit_sha, issue_num, receipt)
+                    except Exception as exc:
+                        logger.warning(f"Closure notification for issue #{issue_num} has uncertain delivery: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.close_state is CloseState.DELIVERY_UNKNOWN:
+                    try:
+                        issue = write_api.issues.get(owner, repo, issue_num)
+                        if isinstance(issue, dict) and issue.get("state") == "closed":
+                            store.record_closed(repo_name, pr_number, merge_commit_sha, issue_num)
+                        elif isinstance(issue, dict) and issue.get("state") == "open":
+                            store.release_close(repo_name, pr_number, merge_commit_sha, issue_num)
+                    except Exception as exc:
+                        logger.warning(f"Could not reconcile Issue #{issue_num} close delivery: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.close_state is CloseState.OUTSTANDING and store.reserve_close(repo_name, pr_number, merge_commit_sha, issue_num):
+                    try:
+                        write_api.issues.update(owner, repo, issue_num, state="closed")
+                        store.record_closed(repo_name, pr_number, merge_commit_sha, issue_num)
+                    except Exception as exc:
+                        logger.warning(f"Issue #{issue_num} close delivery is uncertain: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.issue_closed:
+                    logger.info(f"Closed issue #{issue_num} linked from PR #{pr_number}")
+                    log_action(f"Closed issue #{issue_num} (linked from PR #{pr_number})")
+                else:
+                    logger.warning(f"Issue #{issue_num} linked from PR #{pr_number} still has unfinished close delivery")
+            except Exception as exc:
+                logger.warning(f"Error closing issue #{issue_num}: {exc}")
+    except Exception as exc:
+        logger.warning(f"Error processing linked issues for PR #{pr_number}: {exc}")
 
 
 def _resolve_codex_cloud_task_id(
@@ -14248,7 +14292,7 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     log_action(f"Successfully merged PR #{pr_number} (method: {method})")
     _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
     if result.status == "unmanaged":
-        _close_linked_issues(repo_name, pr_number, github_client)
+        _close_linked_issues(repo_name, pr_number, github_client, confirmed_merge_commit_sha=_confirmed_merge_commit_sha(repo_name, pr_number))
     elif result.decision is not None:
         from .managed_work_settlement import reconcile_managed_delivery
 
