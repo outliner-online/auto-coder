@@ -187,7 +187,7 @@ from .update_manager import check_for_updates_and_restart
 from .util.gh_cache import IMPLEMENTATION_READY_LABEL, GitHubClient, InvalidOpenEntitiesObservation, InvalidSubIssueRelationshipError, get_ghapi_client, is_implementation_ready, parse_parent_issue_number, parse_parent_issue_url_number, resolve_authoritative_item_type
 from .util.github_action import check_and_handle_closed_state, get_github_actions_logs_from_url, is_item_closed_on_github
 from .util.github_cache import get_github_cache
-from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, RequestProvenance, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read
+from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read, is_unavailable_issue_read
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
@@ -623,9 +623,7 @@ class _MergeOperationResumeHandler:
 
 def _initial_issue_read_unavailable(error: GitHubRequestError, repository: str, number: int) -> bool:
     """Evidence for reevaluating one pre-effect Issue GET, never for replaying effects."""
-    outcome = error.outcome
-    context = outcome.context
-    return outcome.classification is GitHubApiOutcome.TRANSPORT_FAILURE and outcome.status is None and outcome.provenance is RequestProvenance.NETWORK and context.kind == "read" and is_issue_resource_read(context, repository, number)
+    return is_unavailable_issue_read(error.outcome, repository, number)
 
 
 class _IssueProcessingStageHandler:

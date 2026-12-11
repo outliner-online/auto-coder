@@ -29,7 +29,7 @@ from auto_coder.util.github_request_outcome import (
 )
 
 
-@pytest.fixture
+@pytest.fixture(params=["protocol", "503"])
 def read_flow(tmp_path, monkeypatch, request):
     TraceCollector._instance = None
     issue = {"id": 70, "number": 7, "title": "Read recovery", "body": "## Requirements\nREQ-001: Preserve behavior.", "state": "open", "updated_at": "2026-12-01T00:00:00Z", "labels": [{"name": "implementation-ready"}], "user": {"id": 1}}
@@ -62,6 +62,9 @@ def read_flow(tmp_path, monkeypatch, request):
     github.add_labels = MagicMock()
     github.remove_labels = MagicMock()
     fault_type = httpx.ConnectError if getattr(request, "param", "protocol") == "connect" else httpx.RemoteProtocolError
+    request_mode = request.param
+    state["mode"] = request_mode
+    state["delivery"] = "http_response_received" if request_mode == "503" else "indeterminate_after_possible_send"
     calls = []
     launches = []
 
@@ -74,11 +77,15 @@ def read_flow(tmp_path, monkeypatch, request):
         number = int(parts[5])
         if len(parts) > 6 and parts[6] == "parent":
             return httpx.Response(404, json={"message": "Not Found"}, request=request)
+        if len(parts) > 6 and state.get("fail_relation"):
+            return httpx.Response(503, json={"message": "Service Unavailable"}, request=request)
         if len(parts) > 6:
             return httpx.Response(200, json=[], request=request)
         calls.append(number)
         # Enumeration succeeds; common dispatch's initial snapshot fails.
         if number == state.get("fault_target", 7) and ((state["fail"] and calls.count(number) >= 2) or calls.count(number) == state.get("late_fail_at")):
+            if request_mode in {"503", "403", "429"}:
+                return httpx.Response(int(request_mode), headers=state.get("headers", {}), json={"message": "Service Unavailable" if request_mode == "503" else "Forbidden"}, request=request)
             raise fault_type("Offline read interrupted", request=request)
         payload = state["recovered"] if number == 7 else {**issue, "number": 8, "id": 80}
         return httpx.Response(200, json=payload, request=request)
@@ -120,7 +127,7 @@ def scan(scheduler):
 
 
 @pytest.mark.parametrize("restart", [False, True])
-@pytest.mark.parametrize("read_flow", ["connect", "protocol"], indirect=True)
+@pytest.mark.parametrize("read_flow", ["connect", "protocol", "503"], indirect=True)
 @pytest.mark.parametrize("recovery", ["healthy", "closed", "not_ready", "edited", "busy", "new_child"])
 def test_refill_read_failure_retains_fresh_evaluation(read_flow, recovery, restart):
     engine, store, state, calls, launches = read_flow
@@ -134,17 +141,17 @@ def test_refill_read_failure_retains_fresh_evaluation(read_flow, recovery, resta
     assert obligation.identity.revision == ""
     assert obligation.reason.value == "read_unavailable"
     assert obligation.automatically_retryable
-    assert "transport_failure" in obligation.last_error
+    assert ("remote_error" if state["delivery"] == "http_response_received" else "transport_failure") in obligation.last_error
     assert obligation.not_before > 0
     events = get_trace_collector().get_snapshot(item_type="issue", item_number=7).events
     refresh = [event for event in events if event.stage_id == "issue.strict-refresh"]
     assert len(refresh) == 1
     assert refresh[0].outcome == Outcome.DEFERRED.value
-    assert refresh[0].facts == {"reason": "read_unavailable", "delivery": "indeterminate_after_possible_send"}
+    assert refresh[0].facts == {"reason": "read_unavailable", "delivery": state["delivery"]}
     assert not any(event.stage_id == "issue.dispatch-route" for event in events)
     first_result = state["results"][0]
     assert first_result.initial_read_reevaluation_retained is True
-    assert first_result.failure.outcome.delivery.value == "indeterminate_after_possible_send"
+    assert first_result.failure.outcome.delivery.value == state["delivery"]
     assert ImplementationOwner("issue", 7) not in engine.implementation_slots.active_owners()
     assert all(call.args[1] != 7 for call in engine.github.add_labels.call_args_list)
     assert all(call.args[1] != 7 for call in engine.github.remove_labels.call_args_list)
@@ -187,20 +194,24 @@ def test_refill_read_failure_retains_fresh_evaluation(read_flow, recovery, resta
     assert engine.get_status()["refill_faults"] == []
 
 
-@pytest.mark.parametrize("change", ["method", "kind", "repository", "item", "endpoint", "classification", "status", "provenance", "generic", "serialized", "retry", "continuation", "advance_attempt"])
+@pytest.mark.parametrize("change", ["method", "kind", "repository", "item", "endpoint", "classification", "status", "delivery", "provenance", "generic", "serialized", "retry", "continuation", "advance_attempt"])
 def test_unrelated_snapshot_failure_keeps_intervention(read_flow, change):
     """REQ-001: no transport-wide or implicit definitely-unsent authority."""
 
     engine, store, state, calls, launches = read_flow
     context = GitHubRequestContext("op", "attempt", "controller-issue-read", "https://api.github.com", "GET", "read", "/repos/owner/repo/issues/{id}", "owner/repo", "7")
     outcome = GitHubRequestOutcome(context, None, GitHubApiOutcome.TRANSPORT_FAILURE, RequestProvenance.NETWORK, DeliveryCertainty.INDETERMINATE, GitHubResponseMetadata(), 1)
+    if state["delivery"] == "http_response_received":
+        outcome = replace(outcome, status=503, classification=GitHubApiOutcome.REMOTE_ERROR, delivery=DeliveryCertainty.HTTP_RESPONSE_RECEIVED)
     contexts = {"method": {"method": "PATCH"}, "kind": {"kind": "mutation"}, "repository": {"repository": "other/repo"}, "item": {"item": "8"}, "endpoint": {"endpoint_template": "/repos/owner/repo/issues/{id}/comments"}}
     if change in contexts:
         outcome = replace(outcome, context=replace(context, **contexts[change]))
     elif change == "classification":
         outcome = replace(outcome, classification=GitHubApiOutcome.FORBIDDEN)
     elif change == "status":
-        outcome = replace(outcome, status=503)
+        outcome = replace(outcome, status=502 if state["delivery"] == "http_response_received" else 503)
+    elif change == "delivery":
+        outcome = replace(outcome, delivery=DeliveryCertainty.INDETERMINATE if state["delivery"] == "http_response_received" else DeliveryCertainty.HTTP_RESPONSE_RECEIVED, status=503)
     elif change == "provenance":
         outcome = replace(outcome, provenance=RequestProvenance.LOCAL_CACHE)
     error = RuntimeError("Unknown request effects") if change == "generic" else GitHubRequestError(outcome)
@@ -322,9 +333,11 @@ def test_resumed_snapshot_keeps_call_site_disposition(read_flow, offset, expecte
     with patch("time.time", return_value=retained.not_before + 1):
         scan(scheduler)
     blocked = store.all_pending()[0]
+    if offset == 3 and state["delivery"] == "http_response_received":
+        expected_reason = PendingReason.EVALUATION_FAILED
     assert blocked.reason is expected_reason
     assert blocked.throttle_attempts == attempts
-    assert (blocked.not_before == 0) == (expected_reason is PendingReason.INDETERMINATE)
+    assert (blocked.not_before == 0) == (expected_reason in {PendingReason.INDETERMINATE, PendingReason.EVALUATION_FAILED})
     assert launches == [8]
     before = list(calls)
     if expected_reason is PendingReason.READ_UNAVAILABLE:
@@ -371,7 +384,7 @@ def test_owned_second_snapshot_retains_one_identity_and_budget(read_flow, revisi
     assert retained.reason is PendingReason.READ_UNAVAILABLE
     assert retained.unfinished_effects == ("evaluate",)
     assert retained.not_before >= clock[0] + 1
-    assert "delivery=indeterminate_after_possible_send" in retained.last_error
+    assert f"delivery={state["delivery"]}" in retained.last_error
     before = list(calls)
     settle()
     assert calls == before
@@ -422,7 +435,7 @@ def test_second_read_sustained_failures_share_bound_and_preserve_block(read_flow
         assert retained.unfinished_effects == original.unfinished_effects
         assert len(calls) == 2 * (expected_attempt - 1)
         assert launches == []
-        assert "delivery=indeterminate_after_possible_send" in retained.last_error
+        assert f"delivery={state["delivery"]}" in retained.last_error
         clock[0] = retained.not_before + 2
     assert retained.reason is PendingReason.READ_RETRIES_EXHAUSTED
     assert retained.not_before == 0
@@ -434,7 +447,7 @@ def test_second_read_sustained_failures_share_bound_and_preserve_block(read_flow
     assert view["blocked"] == "operational block: read_unavailable_retries_exhausted"
     events = get_trace_collector().get_snapshot(item_type="issue", item_number=7).events
     refreshes = [event for event in events if event.stage_id == "issue.strict-refresh"]
-    assert refreshes[-1].facts == {"reason": "read_unavailable_retries_exhausted", "delivery": "indeterminate_after_possible_send"}
+    assert refreshes[-1].facts == {"reason": "read_unavailable_retries_exhausted", "delivery": state["delivery"]}
     # Even an explicitly invoked handler cannot erase a retained operational block.
     before = list(calls)
     state["late_fail_at"] = len(calls) + 2
@@ -479,6 +492,7 @@ def test_owned_post_effect_failure_does_not_inherit_read_retry(read_flow, monkey
     state["fail"] = False
     original = _owned_throttle(store, state["recovered"], revision_bound)
     effects = []
+    failures = []
 
     def post_effect(*_args, **_kwargs):
         effects.append("effect occurred; outcome unavailable")
@@ -492,7 +506,11 @@ def test_owned_post_effect_failure_does_not_inherit_read_retry(read_flow, monkey
                 raise httpx.RemoteProtocolError("No response after mutation", request=request)
 
             with httpx.Client(transport=DiagnosticTransport(httpx.MockTransport(failed_wire))) as client:
-                client.patch("https://api.github.com/repos/owner/repo/issues/7", json={"body": "offline effect"})
+                try:
+                    client.patch("https://api.github.com/repos/owner/repo/issues/7", json={"body": "offline effect"})
+                except GitHubRequestError as exc:
+                    failures.append(exc.outcome)
+                    raise
         else:
             raise RuntimeError("Unknown post-effect result")
         raise AssertionError("The post-effect fault did not escape")
@@ -503,13 +521,21 @@ def test_owned_post_effect_failure_does_not_inherit_read_retry(read_flow, monkey
         _settle_owned_handler(engine, store, scheduler, original.identity)
     rows = store.all_pending()
     assert len(rows) == 1 and rows[0].identity == original.identity
-    assert rows[0].reason is (PendingReason.EVALUATION_FAILED if failure == "unknown" else PendingReason.INDETERMINATE)
+    assert rows[0].reason is (PendingReason.EVALUATION_FAILED if failure == "unknown" or (failure == "same_get" and state["delivery"] == "http_response_received") else PendingReason.INDETERMINATE)
     assert rows[0].throttle_attempts == original.throttle_attempts
     assert rows[0].unfinished_effects == original.unfinished_effects
     assert rows[0].not_before == 0
     assert effects == ["effect occurred; outcome unavailable"]
     assert launches == []
     assert store.due(float("inf")) == []
+
+    if failure == "mutation":
+        [evidence] = failures
+        assert evidence.context.method == "PATCH"
+        assert evidence.context.kind == "mutation"
+        assert evidence.status is None
+        assert evidence.classification is GitHubApiOutcome.TRANSPORT_FAILURE
+        assert evidence.delivery is DeliveryCertainty.INDETERMINATE
 
 
 def test_read_binding_never_adopts_another_target(read_flow, monkeypatch):
