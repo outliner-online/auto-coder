@@ -5250,3 +5250,18 @@ processing origin, provider route or success event is introduced.
 
 Run `bash scripts/test.sh --ci-tests-only tests/test_native_bot_polling_handoff.py tests/test_native_bot_webhook_handoff.py tests/test_native_bot_intake.py`
 for the combined optional-cache preservation and total-read regressions.
+
+Successful changed-Issue offset-page overlaps preserve the original frozen-window
+handoff semantics. `tests/test_managed_issue_polling_overlap.py` verifies two real
+test-double page responses produce the 102 expected durable observations and the
+frozen cursor despite a post-cutoff edit; later-window evidence remains live.
+Negative-cache trust uses all snapshots, independently of discovery coalescing.
+The in-window human control reaches the existing `issue.specification-intake`
+deferred planning result and asserts its exact admission, reason and plan facts.
+The existing mounted owner-wait and Bot-intake controls remain part of scoped
+validation. No origin, stage emission, event field, provider route or renderer is
+changed: this repairs which native observations reach the same controller, without
+treating a poll or cache refresh as work completion. Page failures retain the
+existing primary error and cursor behavior. Run
+`bash scripts/test.sh --ci-tests-only tests/test_managed_issue_polling_overlap.py`
+for the overlap, cache-trust and no-extra-page regressions.

@@ -309,3 +309,10 @@ ordinary human intake when optional denial bookkeeping fails. Primary native
 collection errors and mandatory state/cursor failures retain their existing
 meaning. These tests preserve the same intake facts and mounted-stage contract;
 optional cache failure cannot fabricate source failure, admission or completion.
+
+`tests/test_managed_issue_polling_overlap.py` verifies frozen-window discovery and
+durable handoff through successful offset-page overlap, and the unrelated human
+control asserts the existing `issue.specification-intake` facts from the real
+controller. The mounted Bot and owner-wait controls continue to cover the same
+generic detail renderer. Only observation coalescing and negative-refresh trust
+change; no origin, stage schema, provider routing or completion meaning changes.

@@ -138,3 +138,29 @@ rollback, partial collection, a real locked mandatory database, mandatory cursor
 failure, optional indexing and an actual journal-read fallback to strict human
 admission. These controls complement the webhook, failed optional INSERT and
 zero-additional-GET regressions above.
+
+Successful offset pages can overlap: an edit can move an already returned Issue
+to a later page, and equal updated timestamps need not retain their inter-page
+order. Discovery validates every returned native row, applies the frozen polling
+window, then coalesces by Issue number using the last in-window observation, as
+ordinary intake did before denial caching. A later post-window row cannot erase
+an earlier in-window row or enter the current handoff; the existing next polling
+window can observe its new revision. This adds no page requests. Failed, missing,
+oversized or malformed native pages still prevent handoff and cursor advancement.
+
+Denial refresh independently examines every observed snapshot, including those
+outside the frozen window. Identical complete Bot observations can renew only
+their exact in-window denial scope. Changed revisions, author evidence or native
+identity, conflicting snapshots at one revision, and a native ID associated with
+different numbers revoke that cached scope rather than renew it. Exact evidence
+seen only outside the window cannot extend freshness. Durable invalidation fences,
+expiry and restart checks remain unchanged. These are negative-cache decisions;
+ordinary observations still require strict native admission before any work.
+
+`tests/test_managed_issue_polling_overlap.py` drives actual scheduled discovery
+and the durable queue/cursor with two successful pages and an edit after the
+frozen cutoff. It covers same-revision overlap, both revision orders, later-window
+liveness, cache revocation/renewal, unavailable authors, expiry, restart and native
+invalidation, plus real page errors and malformed identity. The ordinary 103-row
+movement example returns 102 distinct observations; discovery does not reconstruct
+an item omitted by the server's offset movement or claim an atomic snapshot.

@@ -123,7 +123,7 @@ class ManagedIssueIntake:
         owner, repo = repository.split("/")
         api = github.api_for(repository, required_permissions={"issues": "read"}, extra_headers={"Cache-Control": "no-cache"})
         since = after.replace(microsecond=0).isoformat()
-        result: dict[int, dict[str, Any]] = {}
+        result: list[dict[str, Any]] = []
         for page in range(1, 101):
             rows = api.issues.list_for_repo(owner, repo, state="open", sort="updated", direction="asc", since=since, per_page=100, page=page)
             if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or len(rows) > 100:
@@ -133,13 +133,14 @@ class ManagedIssueIntake:
                     raise FamilyDeferred("The changed Issue collection contains an unidentified item")
                 if "pull_request" in raw:
                     continue
-                number, _ = _link(repository, raw)
+                _link(repository, raw)
                 _time(raw.get("updated_at"))
-                if number in result:
-                    raise FamilyDeferred("The changed Issue collection contains duplicate identities")
-                result[number] = dict(raw)
+                # Offset pages may overlap when an Issue is edited or tied
+                # timestamps reorder. Preserve observations until windowing;
+                # a later out-of-window row must not erase an earlier one.
+                result.append(dict(raw))
             if len(rows) < 100:
-                return tuple(result.values())
+                return tuple(result)
         raise FamilyDeferred("The changed Issue collection exceeded the complete observation bound")
 
     def changed(self, github: Any, repository: str, after: datetime, through: datetime) -> tuple[tuple[int, int, str], ...]:
@@ -157,25 +158,35 @@ class ManagedIssueIntake:
         current = {raw["number"]: raw for raw in snapshots if after <= _time(raw["updated_at"]) <= through}
         if self._denials_available:
             try:
-                self._refresh_denials(repository, current)
+                self._refresh_denials(repository, current, snapshots)
             except sqlite3.Error:
                 # Native rows belong to the ordinary durable handoff even when
                 # optional bookkeeping cannot read, refresh or revoke a denial.
                 self._denials_available = False
         return tuple((raw["number"], raw["id"], _time(raw["updated_at"]).isoformat()) for raw in current.values())
 
-    def _refresh_denials(self, repository: str, current: Mapping[int, dict[str, Any]]) -> None:
+    def _refresh_denials(self, repository: str, current: Mapping[int, dict[str, Any]], snapshots: Sequence[dict[str, Any]]) -> None:
+        observed: dict[int, list[dict[str, Any]]] = {}
+        numbers_by_id: dict[int, set[int]] = {}
+        for raw in snapshots:
+            observed.setdefault(raw["number"], []).append(raw)
+            numbers_by_id.setdefault(raw["id"], set()).add(raw["number"])
         with self.work._transaction(write=True) as db:
             rows = db.execute("SELECT issue,evidence FROM specification_intake_denials WHERE repository=?", (repository.casefold(),)).fetchall()
             for row in rows:
-                raw = current.get(row["issue"])
-                if raw is None:
+                observations = observed.get(row["issue"])
+                if not observations:
                     # Absence from this incremental open list proves nothing.
                     continue
-                if _bot_evidence(repository, raw) == row["evidence"]:
-                    db.execute("UPDATE specification_intake_denials SET verified_at=? WHERE repository=? AND issue=?", (datetime.now(timezone.utc).isoformat(), repository.casefold(), row["issue"]))
-                else:
+                raw = observations[0]
+                # Inspect all evidence, including rows outside the frozen
+                # window. Discovery deduplication cannot attest a stable denial
+                # if another page observed a changed or contradictory scope.
+                trustworthy = all(item == raw and len(numbers_by_id[item["id"]]) == 1 for item in observations)
+                if not trustworthy or _bot_evidence(repository, raw) != row["evidence"]:
                     db.execute("DELETE FROM specification_intake_denials WHERE repository=? AND issue=?", (repository.casefold(), row["issue"]))
+                elif row["issue"] in current:
+                    db.execute("UPDATE specification_intake_denials SET verified_at=? WHERE repository=? AND issue=?", (datetime.now(timezone.utc).isoformat(), repository.casefold(), row["issue"]))
 
     def invalidate(self, repository: str, issue: int | None = None) -> None:
         """Revoke negative evidence only; an invalidation cannot authorize work."""
