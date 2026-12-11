@@ -439,6 +439,16 @@ class ManagedIssueIntake:
             retained = self._retained(request, stamp)
             if retained is None:
                 self._pin(request, graph, raw, stamp)
+                # Presentation evidence is optional and cannot grant admission.
+                # Capture only alongside the first authenticated native intent.
+                from .managed_readiness_projection import ManagedReadinessProjection
+
+                try:
+                    ManagedReadinessProjection(workflow.github, workflow.plans).retain_admission(repository, request, event, raw, stamp)
+                except Exception as exc:
+                    from .logger_config import get_logger
+
+                    get_logger(__name__).debug("Optional readiness admission capture failed: {}", redact_string(str(exc)))
                 retained = graph
             if _submission_scope(graph) != _submission_scope(retained):
                 raise _OwnerSubmissionRequired("The retained owner submission no longer matches the live family or fixed Objective")

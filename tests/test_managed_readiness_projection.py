@@ -3,7 +3,7 @@
 import asyncio
 from contextvars import copy_context
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -1079,3 +1079,280 @@ async def test_definite_refusal_of_later_retry_keeps_an_earlier_possible_add_att
     assert native.writes == [("add", 7), ("add", 7)]
     assert native.names(7) == {"implementation-ready", "keep-me"}
     assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_revision_second", [False, True], ids=("proven-earlier-control", "same-native-mutation"))
+@pytest.mark.parametrize("held_evidence", [False, True], ids=("historical-parent-event", "retained-admission"))
+async def test_native_parent_admits_preexisting_child_readiness(tmp_path, monkeypatch, same_revision_second, held_evidence):
+    env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    native = NativeLabels(env, monkeypatch)
+    root_revision = "2026-11-05T00:00:00Z"
+    child_revision = "2026-11-04T00:00:00Z"
+    env.github.issues[7]["updated_at"] = root_revision
+    native.events[7][0]["created_at"] = root_revision
+    env.github.issues[17]["updated_at"] = child_revision
+    native.events[17][0]["created_at"] = child_revision if same_revision_second else "2026-11-03T23:59:59Z"
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    accepted = intake.observe(env.workflow, PRODUCT, 7, lambda _: True)
+    assert accepted.plan_id and env.planning.creations == 1
+    if not held_evidence:
+        with env.workflow.plans.work._transaction(write=True) as db:
+            db.execute("DELETE FROM managed_readiness_admissions")
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    plan = env.workflow.plans.for_issue(PRODUCT, 17)
+    assert plan.request_id.startswith("native-issue-submission:")
+    ready = managed_family_gate(env.github, PRODUCT, 17)
+    assert ready.eligible
+    assert not managed_family_gate(env.github, PRODUCT, 7).eligible
+    assert not managed_family_gate(env.github, PRODUCT, 19).eligible
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+    assert slots.reserve_new(ImplementationOwner("issue", 99))
+    env.engine.implementation_slots = slots
+    await reconcile(env)
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 17).generation == ready.generation
+    assert slots.available_normal_slots() == 0
+    assert native.writes == [("add", 17), ("remove", 17)], get_pending_work_store(PRODUCT).all_pending()
+    assert native.names(17) == {"implementation-ready", "keep-me"}
+    assert native.names(7) == native.names(19) == {"review-ready", "keep-me"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_label_outside_snapshot", [False, True], ids=("opened-no-label-control", "opened-with-native-label-timeline-delay"))
+async def test_native_opened_submission_projects_initial_readiness_at_full_slots(tmp_path, monkeypatch, initial_label_outside_snapshot):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    root = env.github.issues[7]
+    root["created_at"] = root["updated_at"] = "2026-11-04T00:00:00Z"
+    if initial_label_outside_snapshot:
+        native.events[7][0]["created_at"] = "2026-11-04T00:00:01Z"
+    else:
+        native.events[7] = []
+        root["labels"] = [{"name": "keep-me"}]
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    assert intake.observe(env.workflow, PRODUCT, 7, lambda _: True).plan_id
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    ready = managed_family_gate(env.github, PRODUCT, 7)
+    assert ready.eligible
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+    assert slots.reserve_new(ImplementationOwner("issue", 99))
+    env.engine.implementation_slots = slots
+    await reconcile(env)
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 7).generation == ready.generation
+    assert slots.available_normal_slots() == 0
+    assert native.writes == ([("add", 7), ("remove", 7)] if initial_label_outside_snapshot else [("add", 7)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("children", [(), (17, 19)])
+@pytest.mark.parametrize("action", ["withdraw", "readd", "close"])
+async def test_native_admission_boundary_preserves_post_admission_owner_action(tmp_path, monkeypatch, children, action):
+    env = FamilyScenario(tmp_path, monkeypatch, children, {19: (17,)} if children else {})
+    native = NativeLabels(env, monkeypatch)
+    root = env.github.issues[7]
+    root["updated_at"] = "2026-11-05T00:00:00Z"
+    if children:
+        native.events[7][0]["created_at"] = root["updated_at"]
+        env.github.issues[17]["updated_at"] = native.events[17][0]["created_at"] = "2026-11-04T00:00:00Z"
+    else:
+        root["created_at"] = root["updated_at"]
+        native.events[7][0]["created_at"] = "2026-11-05T00:00:01Z"
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    assert intake.observe(env.workflow, PRODUCT, 7, lambda _: True).plan_id
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    number = 17 if children else 7
+    gate = managed_family_gate(env.github, PRODUCT, number)
+    assert gate.eligible
+    await reconcile(env, dispatch=False)
+    if action == "close":
+        native.event(number, "closed", None, 7001)
+    else:
+        native.event(number, "unlabeled", "review-ready", 7001)
+        env.github.issues[number]["labels"] = [{"name": "keep-me"}]
+        if action == "readd":
+            native.event(number, "labeled", "review-ready", 7001)
+            env.github.issues[number]["labels"].append({"name": "review-ready"})
+    # All changes are later than the accepted submission, regardless of the
+    # synthetic transport's default event clock. A reload retains the boundary.
+    for event in native.events[number][1:]:
+        event["created_at"] = "2026-11-06T00:00:00Z"
+    env.engine = AutomationEngine(env.github, env.config)
+    await dispatch_pending(env)
+    assert native.writes == []
+    assert native.names(number) == ({"keep-me"} if action == "withdraw" else {"review-ready", "keep-me"})
+    assert env.planning.creations == 1
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", number).generation == gate.generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_evidence", [False, True])
+async def test_opening_label_timeline_recovers_only_with_retained_admission_evidence(tmp_path, monkeypatch, held_evidence):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    env.github.issues[7]["created_at"] = env.github.issues[7]["updated_at"] = "2026-11-04T00:00:00Z"
+    native.events[7][0]["created_at"] = "2026-11-04T00:00:01Z"
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    assert intake.observe(env.workflow, PRODUCT, 7, lambda _: True).plan_id
+    if not held_evidence:
+        # An historical admitted plan cannot reconstruct labels from today's
+        # snapshot. Removing only this optional evidence models such a record.
+        with env.workflow.plans.work._transaction(write=True) as db:
+            db.execute("DELETE FROM managed_readiness_admissions")
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    original = native.events[7]
+    native.events[7] = []
+    await reconcile(env)
+    assert native.writes == []
+    assert len(get_pending_work_store(PRODUCT).all_pending()) == 1
+    native.events[7] = original
+    await retry(env)
+    assert native.writes == ([("add", 7), ("remove", 7)] if held_evidence else [])
+    assert env.planning.creations == 1
+    assert len(get_pending_work_store(PRODUCT).all_pending()) == (0 if held_evidence else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_revision_second", [False, True], ids=("proven-earlier-control", "same-native-mutation"))
+async def test_native_opened_parent_admits_preexisting_child_readiness(tmp_path, monkeypatch, same_revision_second):
+    env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    native = NativeLabels(env, monkeypatch)
+    root_revision = "2026-11-05T00:00:00Z"
+    child_revision = "2026-11-04T00:00:00Z"
+    env.github.issues[7]["updated_at"] = root_revision
+    env.github.issues[7]["created_at"] = root_revision
+    env.github.issues[7]["labels"] = [{"name": "keep-me"}]
+    native.events[7] = []
+    env.github.issues[17]["updated_at"] = child_revision
+    native.events[17][0]["created_at"] = child_revision if same_revision_second else "2026-11-03T23:59:59Z"
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    accepted = intake.observe(env.workflow, PRODUCT, 7, lambda _: True)
+    assert accepted.plan_id and env.planning.creations == 1
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    plan = env.workflow.plans.for_issue(PRODUCT, 17)
+    assert plan.request_id.startswith("native-issue-submission:")
+    ready = managed_family_gate(env.github, PRODUCT, 17)
+    assert ready.eligible
+    assert not managed_family_gate(env.github, PRODUCT, 7).eligible
+    assert not managed_family_gate(env.github, PRODUCT, 19).eligible
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+    assert slots.reserve_new(ImplementationOwner("issue", 99))
+    env.engine.implementation_slots = slots
+    env.engine.config.ISSUE_ALLOWLIST = [7001]
+    engine = env.engine
+    original_critical = engine._run_local_critical
+    phases = []
+
+    async def critical(phase, action, *args, **kwargs):
+        phases.append(phase)
+        if phase == "update check":
+            engine.request_graceful_shutdown("opened-parent producer test completed")
+            return None
+        return await original_critical(phase, action, *args, **kwargs)
+
+    async def unrelated(*_args):
+        pass
+
+    def unexpected_implementation(*_args, **_kwargs):
+        pytest.fail("full slots must not invoke an implementation provider")
+
+    monkeypatch.setattr(engine, "_run_local_critical", critical)
+    monkeypatch.setattr(engine, "_check_and_handle_closed_branch", lambda _: True)
+    monkeypatch.setattr(engine, "_claim_local_job_workspace_reclamation", lambda: False)
+    monkeypatch.setattr(engine, "_process_single_candidate_reserved", unexpected_implementation)
+    for name in ("_reconcile_registered_planning_prs", "_advance_registered_specification_merges", "_reconcile_terminal_specification_cleanup", "_discover_changed_submissions"):
+        monkeypatch.setattr(engine, name, unrelated)
+    engine._bind_pending_work_scheduler(PRODUCT)
+    scheduler = engine.pending_work_scheduler
+    shutdown = asyncio.Event()
+    scheduled = asyncio.create_task(scheduler.run(shutdown))
+    try:
+        await asyncio.wait_for(engine._producer_loop(PRODUCT), 5)
+        for _ in range(400):
+            if native.names(17) == {"implementation-ready", "keep-me"}:
+                break
+            await asyncio.sleep(0.005)
+        assert native.names(17) == {"implementation-ready", "keep-me"}
+    finally:
+        shutdown.set()
+        scheduler.wake()
+        await asyncio.wait_for(scheduled, 5)
+    assert "adopted Issue implementation dispatch" in phases
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 17).generation == ready.generation
+    assert slots.available_normal_slots() == 0
+    assert native.writes == [("add", 17), ("remove", 17)], get_pending_work_store(PRODUCT).all_pending()
+    assert native.names(17) == {"implementation-ready", "keep-me"}
+    assert native.names(7) == {"keep-me"}
+    assert native.names(19) == {"review-ready", "keep-me"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["child-withdraw", "child-readd", "root-readd", "missing-evidence", "malformed-boundary", "wrong-root", "changed-owner", "explicit-submission"])
+async def test_opened_parent_boundary_holds_after_owner_change_or_without_exact_evidence(tmp_path, monkeypatch, change):
+    import json
+
+    env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    native = NativeLabels(env, monkeypatch)
+    root = env.github.issues[7]
+    root["created_at"] = root["updated_at"] = "2026-11-05T00:00:00Z"
+    root["labels"] = [{"name": "keep-me"}]
+    native.events[7] = []
+    env.github.issues[17]["updated_at"] = native.events[17][0]["created_at"] = "2026-11-04T00:00:00Z"
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    if change == "explicit-submission":
+        assert env.submit()["groups"][0]["specification_pr"] == 61
+    else:
+        assert intake.observe(env.workflow, PRODUCT, 7, lambda _: True).plan_id
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    ready = managed_family_gate(env.github, PRODUCT, 17)
+    assert ready.eligible
+    await reconcile(env, dispatch=False)
+    if change.startswith("child-"):
+        native.event(17, "unlabeled", "review-ready", 7001)
+        env.github.issues[17]["labels"] = [{"name": "keep-me"}]
+        if change == "child-readd":
+            native.event(17, "labeled", "review-ready", 7001)
+            env.github.issues[17]["labels"].append({"name": "review-ready"})
+        for event in native.events[17][1:]:
+            event["created_at"] = "2026-11-06T00:00:00Z"
+    elif change == "root-readd":
+        native.event(7, "labeled", "review-ready", 7001)
+        native.event(7, "unlabeled", "review-ready", 7001)
+        native.event(7, "labeled", "review-ready", 7001)
+        root["labels"].append({"name": "review-ready"})
+        for event in native.events[7]:
+            event["created_at"] = "2026-11-06T00:00:00Z"
+    elif change == "changed-owner":
+        root["user"] = {**root["user"], "id": 7002}
+    elif change != "explicit-submission":
+        with env.workflow.plans.work._transaction(write=True) as db:
+            if change == "missing-evidence":
+                db.execute("DELETE FROM managed_readiness_admissions")
+            elif change == "wrong-root":
+                db.execute("UPDATE managed_readiness_admissions SET native_id=native_id+1")
+            else:
+                [encoded] = db.execute("SELECT evidence FROM managed_readiness_admissions").fetchone()
+                proof = json.loads(encoded)
+                proof["stamp"] = "2026-11-06T00:00:00Z"
+                db.execute("UPDATE managed_readiness_admissions SET evidence=?", (json.dumps(proof),))
+    env.engine = AutomationEngine(env.github, env.config)
+    await dispatch_pending(env)
+    assert native.writes == []
+    assert native.names(17) == ({"keep-me"} if change == "child-withdraw" else {"review-ready", "keep-me"})
+    assert env.planning.creations == 1
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 17).generation == ready.generation
+    if change in {"missing-evidence", "malformed-boundary", "changed-owner", "explicit-submission"}:
+        [pending] = get_pending_work_store(PRODUCT).all_pending()
+        assert pending.reason == PendingReason.EVALUATION_FAILED
+        assert pending.identity.revision == ready.generation

@@ -5516,3 +5516,30 @@ durable scheduler's reload/retry and the authoritative native event classifier.
 They assert exact label effects, no reissue after withdrawal, retained ambiguity,
 later owner input and unchanged adopted work/specification counts. The ordinary
 selection above also retains first-read, family, alias and blocked-POST controls.
+
+
+Native admission now retains held opening labels and the authenticated parent
+boundary locally. Equal-revision child labels covered by a later admitted parent
+and delayed initial opening-label timeline entries can project at full slots.
+This changes only optional presentation ancestry: work identities, slot ownership,
+trace emissions, `implementation-lane-pump` and dashboard execution states are
+unchanged. There are no added outbound reads during intake or routing. Historical
+records without sufficient retained evidence remain pending, and missing timeline
+entries can recover only where held admission evidence supports them. The
+`native_parent_admits_preexisting_child_readiness`,
+`native_opened_submission_projects_initial_readiness_at_full_slots`,
+`native_admission_boundary_preserves_post_admission_owner_action` and
+`opening_label_timeline_recovers_only_with_retained_admission_evidence` tests in
+the existing #3165 selection cover full-slot production entry, later owner input
+and durable reload. Their presentation results do not imply an execution start.
+
+
+The held native opening evidence also covers an eligible child's equal-revision
+initial label when a tracking parent was submitted by opening, without a parent
+label event. Current root/owner/request and unchanged-history checks precede
+child effects; missing or malformed opening evidence remains pending. The
+`native_opened_parent_admits_preexisting_child_readiness` and
+`opened_parent_boundary_holds_after_owner_change_or_without_exact_evidence`
+regressions in the same #3165 file drive native intake, grouped adoption,
+full-slot routing, scheduler reload and owner-change holds. This adds no provider
+reads, work identity, trace origin or dashboard occupancy/execution state.

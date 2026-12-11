@@ -256,13 +256,38 @@ only the old presentation intent. Competing actions at the admitted event's exac
 timestamp remain pending when their ancestry cannot be proved. The original fixed Objective
 anchor is not substituted for the current submission's ancestry.
 
-Explicit submissions and captured children without an exact event receipt can
-prove only history strictly preceding their retained native revision. Equal or
-later history, missing submission evidence, or an unavailable native event leaves
-presentation pending without label writes or a new specification/implementation
-request. This does not block admitted implementation dispatch. The checks use the
-existing fresh Issue/timeline observations and add no GitHub reads to producer
-routing. Sent and uncertain effects retain their existing durable readback rules.
+Native intake additionally retains the held root snapshot's readiness labels,
+revision and authenticated submission boundary beside its original text. This is
+local durable evidence, not a new work identity, adoption, or GitHub request. A
+native parent label submission covers a captured child revision strictly before
+that event, including an original label whose timestamp equals the child revision.
+A native opened tracking parent can supply the same boundary from its held,
+authenticated opening evidence, including when the parent has no readiness label
+or timeline label event. The retained opening time must equal the retained root
+revision and strictly follow the captured child revision. The handler first proves
+the exact current root, owner, opening request and unchanged root history; current
+state alone, explicit submissions and missing or malformed opening evidence do
+not establish this boundary. Later child history still supersedes presentation.
+For an opened standalone, a readiness label already on the held opening snapshot
+may have its initial native timeline entry timestamp after creation. Projection
+requires exactly the held labels' single owner additions, with no removal,
+re-addition or lifecycle change; it does not infer ancestry from a time allowance.
+Missing initial timeline entries stay pending and can recover after reload when
+the complete matching history becomes available.
+
+Historical records without held admission evidence are not backfilled from
+current labels. An opened record with readiness history or current readiness
+labels cannot prove that they belonged to its opening and remains pending.
+A historical child can recover when the exact admitted parent label event is
+readable and strictly later than its retained child revision; the validated
+parent timeline supplies that boundary without a new admission record. Explicit
+submissions and children without that proof can establish only history strictly
+preceding their retained revision; equal or later history remains pending.
+Missing held opening evidence cannot be reconstructed from later observations.
+There are no automatic submissions, spec changes or label writes to repair these
+gaps. Dispatch continues independently. These checks use existing fresh scoped
+Issue/timeline observations, add no GitHub reads to intake or producer routing,
+and preserve sent/uncertain effects' durable readback and attribution rules.
 
 The presentation handler uses the same validated repository ownership key as the
 pending-work scheduler. Case variants of an accepted repository configuration

@@ -62,6 +62,15 @@ class ManagedReadinessProjection:
     def _schema(db) -> None:
         db.execute("CREATE TABLE IF NOT EXISTS managed_readiness_projections(repository TEXT, issue INTEGER, generation TEXT, progress TEXT NOT NULL, PRIMARY KEY(repository,issue,generation))")
 
+    def retain_admission(self, repository: str, request: str, token: str, snapshot: dict, stamp: datetime) -> None:
+        """Retain the held native admission boundary without outbound I/O."""
+        labels = snapshot.get("labels")
+        names = [label.get("name") if isinstance(label, dict) else label for label in labels] if isinstance(labels, list) else None
+        proof = {"token": token, "stamp": stamp.isoformat(), "revision": snapshot["updated_at"], "labels": sorted({name for name in names if isinstance(name, str)} & _LABELS) if names is not None and all(isinstance(name, str) and name for name in names) else None}
+        with self.plans.work._transaction(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS managed_readiness_admissions(request TEXT, repository TEXT, issue INTEGER, native_id INTEGER, evidence TEXT NOT NULL, PRIMARY KEY(request,repository,issue))")
+            db.execute("INSERT OR IGNORE INTO managed_readiness_admissions VALUES(?,?,?,?,?)", (request, repository.casefold(), snapshot["number"], snapshot["id"], json.dumps(proof, sort_keys=True)))
+
     def _observe(self, plan: FamilyPlan, number: int, expected: FamilyAdmission, actor: int, state: _Progress | None = None) -> tuple[set[str], str]:
         repository = plan.pair.implementation.canonical_name
         gate = family_gates(self.github, plan, store=self.plans)[number]
@@ -84,17 +93,18 @@ class ManagedReadinessProjection:
         if state and state.remove_sent:
             permitted.add(("unlabeled", "review-ready"))
         observed_receipts: list[int] = []
-        labels, events = self._labels(plan, number, actor, baseline, permitted, observed_receipts)
+        root_events: list[tuple] = []
         if plan.root.issue != number:
             _, root_events = self._labels(plan, plan.root.issue, actor, baseline, set(), [])
-            events.extend(root_events)
+        labels, events = self._labels(plan, number, actor, baseline, permitted, observed_receipts, root_events)
+        events.extend(root_events)
         fingerprint = json.dumps(sorted(events), separators=(",", ":"))
         if state and fingerprint == state.owner_events and set(observed_receipts) - set(state.receipts):
             state.receipts = tuple(sorted(set(state.receipts) | set(observed_receipts)))
             self._save(repository, number, state)
         return labels, fingerprint
 
-    def _labels(self, plan: FamilyPlan, number: int, actor: int, baseline: set[tuple[int, int]], permitted: set[tuple[str, str]], receipts: list[int]) -> tuple[set[str], list[tuple]]:
+    def _labels(self, plan: FamilyPlan, number: int, actor: int, baseline: set[tuple[int, int]], permitted: set[tuple[str, str]], receipts: list[int], root_events: list[tuple] | None = None) -> tuple[set[str], list[tuple]]:
         from .managed_issue_intake import _time
 
         repository = plan.pair.implementation.canonical_name
@@ -133,13 +143,12 @@ class ManagedReadinessProjection:
                 external.append((number, event_id, kind, label, user["id"], stamp))
             else:
                 receipts.append(event_id)
-        self._submission_history(plan, number, issue, external)
+        self._submission_history(plan, number, issue, external, root_events)
         if any((kind == "labeled") != (label in names) for label, kind in latest.items()):
             raise ValueError("Readiness labels and native event history disagree")
         return {name for name in names if isinstance(name, str)}, external
 
-    @staticmethod
-    def _submission_history(plan: FamilyPlan, number: int, issue: dict, events: list[tuple]) -> None:
+    def _submission_history(self, plan: FamilyPlan, number: int, issue: dict, events: list[tuple], root_events: list[tuple] | None = None) -> None:
         """Prove first-read ancestry from admitted evidence, never from latest labels."""
         from .managed_issue_intake import _time, _user
 
@@ -152,6 +161,18 @@ class ManagedReadinessProjection:
         if (submitted.repository.casefold(), submitted.issue_number, submitted.native_issue_id) != (repository.casefold(), number, member.native_id) or not submitted.source_identity.startswith(prefix):
             raise FamilyBlocked("The readiness submission evidence belongs to different admitted work")
         cutoff = _time(submitted.source_identity[len(prefix) :])
+        with self.plans.work._transaction() as db:
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_readiness_admissions'").fetchone()
+            retained = db.execute("SELECT native_id,evidence FROM managed_readiness_admissions WHERE request=? AND repository=? AND issue=?", (plan.request_id, repository.casefold(), plan.root.issue)).fetchone() if exists else None
+        proof = json.loads(retained[1]) if retained is not None else None
+        if proof is not None and retained is not None:
+            digest = hashlib.sha256(f"{repository.casefold()}:{proof['token']}".encode()).hexdigest()
+            if retained[0] != plan.root.native_id or plan.request_id != "native-issue-submission:" + digest:
+                raise FamilyBlocked("Readiness admission belongs to different native work")
+            root_submission = plan.root.submission
+            root_prefix = f"managed-family-submission:{plan.request_id}:issue-id={plan.root.native_id}:updated-at="
+            if root_submission is None or root_submission.source_identity != root_prefix + proof["revision"]:
+                raise FamilyBlocked("Readiness admission differs from the retained root revision")
         stamps = [_time(event[5]) for event in events]
         if stamps != sorted(stamps):
             raise ValueError("Readiness submission chronology is unavailable")
@@ -176,9 +197,39 @@ class ManagedReadinessProjection:
                 return
             if request(f"{member.native_id}:opened:{owner}") != plan.request_id or cutoff != _time(issue.get("created_at")):
                 raise ValueError("The exact admitted native submission event is unavailable")
-            if any(stamp > cutoff for stamp in stamps):
-                raise FamilyBlocked("Readiness or lifecycle history changed after the admitted opened submission")
-        # Explicit submissions and captured children have no label-event ID.
+            if proof is not None and proof["labels"] is not None:
+                # Opening labels are held admission evidence. Native creation
+                # and its initial label timeline may have different timestamps.
+                # A remove/re-add or any other action is never folded away.
+                names = set(proof["labels"])
+                if len(events) > len(names) or any(event[2] != "labeled" or event[3] not in names or event[4] != owner for event in events):
+                    raise FamilyBlocked("Opening readiness history contains a different owner action")
+                if {event[3] for event in events} != names:
+                    raise ValueError("The held opening labels await their native timeline evidence")
+                if any(stamp < cutoff for stamp in stamps):
+                    raise ValueError("Opening readiness chronology is unavailable")
+                return
+            raw_labels = issue.get("labels", [])
+            current = {label.get("name") if isinstance(label, dict) else label for label in raw_labels} & _LABELS
+            if events or current:
+                raise ValueError("Opened readiness history lacks held admission label evidence")
+        if number != plan.root.issue:
+            # The authenticated parent submission covers the frozen child
+            # revision, including a label that was that revision's last edit.
+            # _observe already validated this exact parent history. This also
+            # recovers historical plans without inventing admission evidence.
+            parent_anchors = [event for event in root_events or () if event[2] == "labeled" and "native-issue-submission:" + hashlib.sha256(f"{repository.casefold()}:{plan.root.native_id}:event:{event[1]}:{event[4]}".encode()).hexdigest() == plan.request_id]
+            boundary = _time(parent_anchors[0][5]) if len(parent_anchors) == 1 else None
+            # An opened parent need not have a label event. Its held opening
+            # evidence supplies the boundary only after _observe validates the
+            # exact root, current owner, opening request and unchanged history.
+            if boundary is None and root_events is not None and proof is not None and isinstance(proof["labels"], list) and proof["token"].startswith(f"{plan.root.native_id}:opened:") and _time(proof["stamp"]) == _time(proof["revision"]):
+                boundary = _time(proof["stamp"])
+            if boundary is not None and cutoff < boundary:
+                if any(stamp > cutoff for stamp in stamps):
+                    raise FamilyBlocked("Child readiness changed after its admitted revision")
+                return
+        # Explicit submissions and historical children have no proven boundary.
         # Only history strictly preceding their retained revision is proven
         # ancestral. Do not guess whether equal/later history was admitted.
         if any(stamp >= cutoff for stamp in stamps):

@@ -60,3 +60,10 @@ label transport or API failure leaves ordinary
 admitted dispatch and existing slot/trace views unchanged; unfinished presentation
 is diagnosed through `managed-readiness-projection` pending work. No new dashboard
 execution state is inferred from either `review-ready` or `implementation-ready`.
+
+Held native admission labels and parent submission boundaries can establish
+presentation ancestry when native label and Issue timestamps coincide or an
+initial opening-label timeline entry is delayed. These optional reconciliation
+outcomes still leave the existing slot counts and execution traces unchanged;
+missing historical admission evidence remains pending presentation, not occupied
+capacity or an implementation failure.
