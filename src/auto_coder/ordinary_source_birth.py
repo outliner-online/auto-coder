@@ -6,9 +6,12 @@ parallel broad operation to cover it. Recovery can seal, but never enroll.
 """
 
 import hashlib
+import sqlite3
 from dataclasses import asdict
 
-from .canonical_pr_blocker_ledger import BlockerDisposition, PublicationIntentExistsError
+import httpx
+
+from .canonical_pr_blocker_ledger import BlockerDisposition, BlockerLedgerUnavailableError, PublicationIntentExistsError, PublicationSourceProvenance
 from .codex_work_accounting import CodexWorkAccounting, WorkAccountingStatus
 from .implementation_slots import ImplementationOwner, ImplementationSlotSnapshot, ImplementationSlotUnavailable
 from .logger_config import get_logger
@@ -243,67 +246,127 @@ def record_publication_intent(ledger, context, metadata, **intent_args):
         return intent
 
 
+def _publication_witness(ledger, confirmation, snapshot, run):
+    """Validate the exact retained native/canonical witness using local stores."""
+    source = confirmation["source_provenance"]
+    if not isinstance(source, PublicationSourceProvenance) or type(source.version) is not int or source.version != 1 or not source.roots or not source.review_revision:
+        raise ValueError("Ordinary native confirmation is incomplete")
+    if confirmation["api_origin"].rstrip("/") != snapshot["context"]["api_origin"].rstrip("/") or confirmation["intent_id"] != snapshot["intent_id"]:
+        raise ValueError("Ordinary publication namespace changed")
+    if any(asdict(source)[key] != value for key, value in snapshot["publisher_seed"].items() if key in {"version", "publisher_app_id", "publisher_login", "head_sha", "base_sha"}):
+        raise ValueError("Ordinary native source does not match its enrollment")
+    repository, pr_number = confirmation["repository"], confirmation["pr_number"]
+    if (snapshot["repository"], snapshot["pr_number"]) != (repository, pr_number):
+        raise ValueError("Ordinary source target namespace changed")
+    retained = ledger.get_publication_intent(confirmation["api_origin"], repository, pr_number, confirmation["intent_id"])
+    canonical = ledger.get_snapshot(confirmation["api_origin"], repository, pr_number, require_retained_state=True)
+    if (
+        retained is None
+        or retained.status != "CONFIRMED"
+        or (retained.destination_repo, retained.destination_pr, retained.reviewed_head_sha, retained.reviewed_base_sha) != (repository, pr_number, snapshot["head_sha"], snapshot["base_sha"])
+        or retained.payload_hash != snapshot["payload_hash"]
+        or retained.accepted_review_id != source.review_id
+        or retained.source_provenance != source
+        or len(retained.confirmed_roots) != len(source.roots)
+        or set(retained.confirmed_roots) != {(root.blocker_id, root.comment_id) for root in source.roots}
+        or len(source.roots) != len(snapshot["scope_revisions"])
+        or {root.blocker_id for root in source.roots} != set(snapshot["scope_revisions"])
+        or len({root.comment_id for root in source.roots}) != len(source.roots)
+        or any(type(value) is not int or value <= 0 for value in (source.publisher_app_id, source.author_id, source.review_id))
+        or any(type(root.comment_id) is not int or root.comment_id <= 0 or root.author_id != source.author_id or not root.created_at or not root.updated_at or not root.body_sha256 for root in source.roots)
+    ):
+        raise ValueError("Ordinary native membership does not cover the complete publication")
+    for key, revision in snapshot["scope_revisions"].items():
+        blocker = canonical.get_blocker(key)
+        if blocker is None or blocker.disposition not in {BlockerDisposition.OPEN, BlockerDisposition.RECURRENCE} or blocker.reconciliation_needs or correction_scope_fingerprint(blocker) != revision:
+            raise ValueError("Ordinary canonical obligation changed before sealing")
+    members = sorted(f"{repository}#{pr_number}:codex-cloud:{run.task_id}:" + hashlib.sha256(f"comment:{root.comment_id}".encode()).hexdigest() for root in source.roots)
+    return retained, canonical, {"source": asdict(source), "native_membership": members, "canonical_revision": canonical.ledger_revision}
+
+
+def _confirm_canonical_once(ledger, confirmation, *, closed_birth=False):
+    retained = ledger.get_publication_intent(confirmation["api_origin"], confirmation["repository"], confirmation["pr_number"], confirmation["intent_id"])
+    if retained is not None and retained.status == "CONFIRMED" and retained.confirmed_roots:
+        pairs = tuple(confirmation["confirmed_root_aliases"])
+        if len(pairs) != len(retained.confirmed_roots) or set(pairs) != set(retained.confirmed_roots):
+            raise ValueError("Confirmed ordinary canonical membership cannot be replaced")
+        return ledger.get_snapshot(confirmation["api_origin"], confirmation["repository"], confirmation["pr_number"], require_retained_state=True)
+    if closed_birth:
+        raise ValueError("Closed ordinary source has no complete canonical confirmation")
+    # Incomplete canonical receipts retain their existing authenticated native
+    # reconciliation. This never enrolls or repairs ordinary birth evidence.
+    return ledger.confirm_publication_intent(**confirmation)
+
+
 def confirm_publication_intent(ledger, metadata_reader, **confirmation):
-    """Seal only an enrolled birth under the same lock as all reservations."""
+    """Commit canonical publication, then optionally seal without blocking slots.
+
+    Owner serialization spans the read. Only local pin/CAS work holds shared
+    state; unavailable optional evidence never undoes canonical confirmation.
+    """
     repository, pr_number = confirmation["repository"], confirmation["pr_number"]
     try:
         slots, owner, incarnation, run = owner_binding(repository, pr_number)
     except (ValueError, ImplementationSlotUnavailable):
-        return ledger.confirm_publication_intent(**confirmation)
-    with slots.serialize(owner), slots._state_lock():
-        result = ledger.confirm_publication_intent(**confirmation)
+        return _confirm_canonical_once(ledger, confirmation)
+    with slots.serialize(owner):
+        with slots._state_lock():
+            try:
+                known = slots._read().get(owner.key, {}).get(CodexWorkAccounting._FIELD, {}).get(FIELD, {}).get(confirmation["intent_id"])
+                closed_birth = isinstance(known, dict) and (known.get("seal") is not None or "sealed_revision" in known)
+            except (ValueError, TypeError, AttributeError, OSError, ImplementationSlotUnavailable):
+                closed_birth = False  # Unavailable optional evidence cannot seal.
+            # This is canonical authority, outside the optional-evidence catch.
+            # A previously confirmed intent is not rewritten during recovery.
+            result = _confirm_canonical_once(ledger, confirmation, closed_birth=closed_birth)
+            try:
+                record = CodexWorkAccounting._active_record(slots._read(), owner, incarnation)
+                raw = record.get(CodexWorkAccounting._FIELD, {})
+                row = raw.get(FIELD, {}).get(confirmation["intent_id"]) if isinstance(raw, dict) else None
+                if row is None:
+                    return result  # Recovery never enrolls or reconstructs a birth.
+                _validate_row(row, slots, owner, incarnation)
+                snapshot = row["snapshot"]
+                if row["seal"] is None and "sealed_revision" in row:
+                    raise ValueError("Partial ordinary seal cannot be reconstructed")
+                if (owner.number, incarnation, run.task_id, run.launch_identity) != (snapshot["owner_issue"], snapshot["owner_incarnation"], snapshot["task_id"], snapshot["launch_identity"]):
+                    raise ValueError("Ordinary enrollment belongs to another owner run")
+                retained, canonical, seal = _publication_witness(ledger, confirmation, snapshot, run)
+                if row["seal"] is not None:
+                    if row["seal"] != seal:
+                        raise ValueError("Ordinary sealed source is immutable")
+                    return result  # Exact sealed closure needs no optional read.
+                _records, record, _accounting, _inventory, births = _document(slots, owner, incarnation, run, pr_number, snapshot["head_sha"])
+                if owner_binding(repository, pr_number)[1:] != (owner, incarnation, run) or _cycle(repository, pr_number).open_epoch != snapshot["open_epoch"]:
+                    raise ValueError("Ordinary source owner or generation changed before reading")
+                pinned_record, pinned_row = digest(record), digest(row)
+                pinned_intent, pinned_canonical, pinned_run = digest(asdict(retained)), digest(asdict(canonical)), digest(asdict(run))
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error, BlockerLedgerUnavailableError, ImplementationSlotUnavailable) as exc:
+                logger.debug("Optional ordinary source seal unavailable: {}", type(exc).__name__)
+                return result
         try:
-            raw = CodexWorkAccounting._active_record(slots._read(), owner, incarnation).get(CodexWorkAccounting._FIELD, {})
-            if not isinstance(raw, dict) or confirmation["intent_id"] not in raw.get(FIELD, {}):
-                return result
-            head_sha = raw[FIELD][confirmation["intent_id"]]["snapshot"]["head_sha"]
-            records, record, _accounting, _inventory, births = _document(slots, owner, incarnation, run, pr_number, head_sha)
-            row = births.get(confirmation["intent_id"])
-            if row is None:
-                return result  # Recovery never enrolls or reconstructs a birth.
-            _validate_row(row, slots, owner, incarnation)
-            snapshot = row["snapshot"]
-            source = confirmation["source_provenance"]
-            if row["revision"] != digest(snapshot) or source is None or not source.roots or not source.review_revision:
-                raise ValueError("Ordinary source birth or native confirmation is incomplete")
+            # Authenticated publisher HTTP may take 30s. Other owners must not
+            # spend that interval waiting for this repository-wide state lock.
             live = metadata_reader()
-            if (
-                owner_binding(repository, pr_number)[1:] != (owner, incarnation, run)
-                or _binding(repository, pr_number, live, CanonicalCorrectionContext(**snapshot["context"]))[1:] != (owner, incarnation, run)
-                or _cycle(repository, pr_number).open_epoch != snapshot["open_epoch"]
-                or (owner.number, incarnation, run.task_id, run.launch_identity) != (snapshot["owner_issue"], snapshot["owner_incarnation"], snapshot["task_id"], snapshot["launch_identity"])
-                or target_revision(live) != snapshot["target_revision"]
-                or live.get("merged") is True
-            ):
-                raise ValueError("Ordinary source owner or target changed before sealing")
-            if any(asdict(source)[key] != value for key, value in snapshot["publisher_seed"].items() if key in {"version", "publisher_app_id", "publisher_login", "head_sha", "base_sha"}):
-                raise ValueError("Ordinary native source does not match its enrollment")
-            retained = ledger.get_publication_intent(confirmation["api_origin"], repository, pr_number, confirmation["intent_id"])
-            canonical = ledger.get_snapshot(confirmation["api_origin"], repository, pr_number, require_retained_state=True)
-            if (
-                retained.status != "CONFIRMED"
-                or retained.payload_hash != snapshot["payload_hash"]
-                or retained.source_provenance != source
-                or set(retained.confirmed_roots) != {(root.blocker_id, root.comment_id) for root in source.roots}
-                or {root.blocker_id for root in source.roots} != set(snapshot["scope_revisions"])
-                or len({root.comment_id for root in source.roots}) != len(source.roots)
-            ):
-                raise ValueError("Ordinary native membership does not cover the complete publication")
-            for key, revision in snapshot["scope_revisions"].items():
-                blocker = canonical.get_blocker(key)
-                if blocker is None or blocker.disposition not in {BlockerDisposition.OPEN, BlockerDisposition.RECURRENCE} or blocker.reconciliation_needs or correction_scope_fingerprint(blocker) != revision:
-                    raise ValueError("Ordinary canonical obligation changed before sealing")
-            members = sorted(f"{repository}#{pr_number}:codex-cloud:{run.task_id}:" + hashlib.sha256(f"comment:{root.comment_id}".encode()).hexdigest() for root in source.roots)
-            seal = {"source": asdict(source), "native_membership": members, "canonical_revision": canonical.ledger_revision}
-            if row["seal"] is not None:
-                if row["seal"] != seal:
-                    raise ValueError("Ordinary sealed source is immutable")
-                return result
-            row["seal"] = seal
-            row["sealed_revision"] = digest({"birth": row["revision"], "seal": seal})
-            CodexWorkAccounting._advance_revision(record)
-            slots._write(records)
-        except (ValueError, KeyError, TypeError, OSError, ImplementationSlotUnavailable) as exc:
+            with slots._state_lock():
+                fresh_slots, fresh_owner, fresh_incarnation, fresh_run = _binding(repository, pr_number, live, CanonicalCorrectionContext(**snapshot["context"]))
+                if (fresh_owner, fresh_incarnation) != (owner, incarnation) or fresh_slots.repo_name != slots.repo_name or digest(asdict(fresh_run)) != pinned_run or _cycle(repository, pr_number).open_epoch != snapshot["open_epoch"]:
+                    raise ValueError("Ordinary source owner or generation changed before sealing")
+                if (owner.number, incarnation, run.task_id, run.launch_identity) != (snapshot["owner_issue"], snapshot["owner_incarnation"], snapshot["task_id"], snapshot["launch_identity"]) or target_revision(live) != snapshot["target_revision"]:
+                    raise ValueError("Ordinary source target changed before sealing")
+                records, record, _accounting, _inventory, births = _document(slots, owner, incarnation, fresh_run, pr_number, snapshot["head_sha"])
+                row = births.get(confirmation["intent_id"])
+                if row is None or digest(row) != pinned_row or digest(record) != pinned_record:
+                    raise ValueError("Ordinary source enrollment or coverage changed during optional read")
+                _validate_row(row, slots, owner, incarnation)
+                retained, canonical, seal = _publication_witness(ledger, confirmation, snapshot, fresh_run)
+                if digest(asdict(retained)) != pinned_intent or digest(asdict(canonical)) != pinned_canonical:
+                    raise ValueError("Ordinary canonical witness changed during optional read")
+                row["seal"] = seal
+                row["sealed_revision"] = digest({"birth": row["revision"], "seal": seal})
+                CodexWorkAccounting._advance_revision(record)
+                slots._write(records)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error, BlockerLedgerUnavailableError, ImplementationSlotUnavailable) as exc:
             logger.debug("Optional ordinary source seal unavailable: {}", type(exc).__name__)
         return result
 

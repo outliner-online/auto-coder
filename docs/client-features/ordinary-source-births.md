@@ -28,6 +28,23 @@ obligation leaves the birth unsealed. Recovery may seal an enrolled birth; it
 never creates one for an old intent or reconstructs a missing marker. Births and
 seals are immutable after their initial writes.
 
+Canonical confirmation is independent of the optional seal. Owner serialization
+remains held while the authenticated publisher reads current PR metadata, but
+the repository-wide slot state lock is released for that HTTP read. Local state
+pins the enrollment, complete owner/accounting/coverage, run, intent and canonical
+scope before the read; exact CAS rechecks them, target/head/base and open epoch
+under the state lock before sealing. Unrelated owner progress is preserved.
+HTTP timeout/status/parse failures keep committed publication honestly CONFIRMED
+and publicly successful while leaving the birth unsealed. Canonical confirmation
+failure still propagates. Complete confirmed replay is read-only; an exact already-sealed
+witness needs no optional metadata read, and a changed or partial sealed witness
+cannot renew authority or rewrite history. Native review/root reconciliation and
+attachment body/version checks retain their existing strict behavior.
+Canonical-only legacy root reconciliation retains its existing authenticated
+behavior and cannot enroll or repair ordinary birth evidence. Focused
+App, lock-contention, CAS and recovery tests are in
+`tests/test_ordinary_source_seal_io.py`.
+
 Every new `CodexWorkAccounting.register` transaction records possible coverage
 of pending and sealed births atomically with its operation. Generic, unknown or
 unbounded work conservatively covers the source even without matching logical
