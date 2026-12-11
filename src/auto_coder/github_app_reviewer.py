@@ -834,7 +834,12 @@ class GitHubAppReviewer:
                         else ""
                     )
                     source_provenance = PublicationSourceProvenance(publisher_app_id=identity.app_id, publisher_login=identity.login, head_sha=validated_head_sha, base_sha=validated_base) if validated_base else None
-                    effective_ledger.record_publication_intent(
+                    from .ordinary_source_birth import record_publication_intent
+
+                    record_publication_intent(
+                        effective_ledger,
+                        context,
+                        current_pr,
                         api_origin=self._api_url,
                         repository=repo_name,
                         pr_number=pr_number,
@@ -1044,7 +1049,19 @@ class GitHubAppReviewer:
             if comments_json != "[]" and not self._root_payloads_match(comments_json, roots, associations, reviewed_head_sha=retained.reviewed_head_sha):
                 return ReviewPublicationResult(False, event, "Publication root payload does not match the retained request")
             source = self._confirmed_source_provenance(retained.source_provenance, identity, review, roots, associations)
-            ledger.confirm_publication_intent(self._api_url, repo_name, pr_number, intent_id, tuple(sorted(associations.items())), evidence=f"review:{review_id}", source_provenance=source)
+            from .ordinary_source_birth import confirm_publication_intent
+
+            confirm_publication_intent(
+                ledger,
+                lambda: self._request("GET", f"/repos/{repo_name}/pulls/{pr_number}", token).json(),
+                api_origin=self._api_url,
+                repository=repo_name,
+                pr_number=pr_number,
+                intent_id=intent_id,
+                confirmed_root_aliases=tuple(sorted(associations.items())),
+                evidence=f"review:{review_id}",
+                source_provenance=source,
+            )
             return ReviewPublicationResult(True, event, "")
         except Exception:
             return ReviewPublicationResult(False, event, f"Publication root reconciliation is pending for operation {intent_id}", pending_receipt=True)
