@@ -303,7 +303,7 @@ class ManagedIssueIntake:
         for stamp, event_id, event in sorted(latest.values(), key=lambda item: item[:2], reverse=True):
             if submission_barrier is not None and submission_barrier >= stamp:
                 continue
-            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor and not is_controller_readiness_event(self.work, repo, number, native_id, event):
+            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor and not is_controller_readiness_event(self.work, repo, number, native_id, event, timeline=events):
                 return f"{native_id}:event:{event_id}:{actor}", stamp
         if since < created and not current_labels and not readiness_transition and submission_barrier is None:
             return f"{native_id}:opened:{actor}", created

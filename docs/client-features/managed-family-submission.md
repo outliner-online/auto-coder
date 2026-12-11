@@ -246,3 +246,43 @@ The composed-startup scenarios in `tests/test_codex_retry_promotion.py` and its
 release barriers. Both repository variants in
 `tests/test_pending_work_resumption.py::test_production_binding_isolates_equal_issue_due_and_overlapping_recovery`
 check the exact handler set and its repository/client binding.
+
+The first scheduler observation is checked against the captured submission on the
+admitted plan, including its native Issue ID and original revision. For a native
+owner-label submission, the retained request identity identifies the exact
+authenticated timeline event. Later readiness or lifecycle actions, including an
+owner removing and reapplying `review-ready` before the first read, end or defer
+only the old presentation intent. Competing actions at the admitted event's exact
+timestamp remain pending when their ancestry cannot be proved. The original fixed Objective
+anchor is not substituted for the current submission's ancestry.
+
+Explicit submissions and captured children without an exact event receipt can
+prove only history strictly preceding their retained native revision. Equal or
+later history, missing submission evidence, or an unavailable native event leaves
+presentation pending without label writes or a new specification/implementation
+request. This does not block admitted implementation dispatch. The checks use the
+existing fresh Issue/timeline observations and add no GitHub reads to producer
+routing. Sent and uncertain effects retain their existing durable readback rules.
+
+The presentation handler uses the same validated repository ownership key as the
+pending-work scheduler. Case variants of an accepted repository configuration
+therefore consume the canonical plan's obligation; actual repository identities,
+native Issue identities, adopted generations and writer checks remain mandatory.
+
+Retiring a presentation does not settle a possible outbound add. Its persisted
+`add_sent` ambiguity remains attributable after owner withdrawal, scheduler
+reconstruction and presentation completion. Native intake uses the complete
+already-read timeline to exclude the first compatible add's label epoch when the
+controller shares the owner's account, even when that add never received a
+confirmed readback. No registered implementation gate is needed for this source
+event exclusion. A subsequent native removal of `implementation-ready` followed
+by a strictly later owner add proves a new label epoch and remains eligible as
+fresh owner input. Missing or inconsistent ancestry cannot prove that distinction
+and leaves the same-actor event excluded; it does not publish or resend labels.
+
+Direct personal-account authorship cannot distinguish an unconfirmed controller
+add from an owner add in that first compatible epoch. This is conservative
+ambiguity, not a claim of positive attribution. A definitely refused send does
+not create ambiguity; refusal of a later retry cannot erase an earlier possible
+send. Receipt classification performs only local reads over the existing scoped
+journal and supplied native timeline, adding no GitHub requests or worker route.

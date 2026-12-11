@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass
+from datetime import datetime
 
-from .github_pending_work import PendingObligation, PendingReason, StageOutcome, WorkIdentity, get_pending_work_store, is_current_pending_work_claim
+from .github_pending_work import PendingObligation, PendingReason, StageOutcome, WorkIdentity, get_pending_work_store, is_current_pending_work_claim, repository_ownership_key
 from .logger_config import get_logger
-from .managed_family import FamilyBlocked, FamilyPlan, ManagedFamilyStore
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyStore
 from .managed_family_admission import FamilyAdmission, family_gates
-from .managed_issue_projection import ManagedIssueProjector
+from .managed_issue_projection import ManagedIssueProjector, _definitely_refused
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
 from .specification_work_state import WorkStateStore
@@ -29,8 +31,8 @@ class _Progress:
     native_id: int
     actor: int
     owner_events: str
-    done: bool = False
-    add_sent: bool = False
+    done: bool = False  # Retires mutating presentation, not effect attribution.
+    add_sent: bool = False  # An unresolved possible add survives retirement.
     remove_sent: bool = False
     receipts: tuple[int, ...] = ()
 
@@ -131,9 +133,56 @@ class ManagedReadinessProjection:
                 external.append((number, event_id, kind, label, user["id"], stamp))
             else:
                 receipts.append(event_id)
+        self._submission_history(plan, number, issue, external)
         if any((kind == "labeled") != (label in names) for label, kind in latest.items()):
             raise ValueError("Readiness labels and native event history disagree")
         return {name for name in names if isinstance(name, str)}, external
+
+    @staticmethod
+    def _submission_history(plan: FamilyPlan, number: int, issue: dict, events: list[tuple]) -> None:
+        """Prove first-read ancestry from admitted evidence, never from latest labels."""
+        from .managed_issue_intake import _time, _user
+
+        member = plan.member(number)
+        submitted = member.submission
+        repository = plan.pair.implementation.canonical_name
+        if submitted is None:
+            raise ValueError("Readiness presentation awaits attributable original submission evidence")
+        prefix = f"managed-family-submission:{plan.request_id}:issue-id={member.native_id}:updated-at="
+        if (submitted.repository.casefold(), submitted.issue_number, submitted.native_issue_id) != (repository.casefold(), number, member.native_id) or not submitted.source_identity.startswith(prefix):
+            raise FamilyBlocked("The readiness submission evidence belongs to different admitted work")
+        cutoff = _time(submitted.source_identity[len(prefix) :])
+        stamps = [_time(event[5]) for event in events]
+        if stamps != sorted(stamps):
+            raise ValueError("Readiness submission chronology is unavailable")
+        if number == plan.root.issue and plan.request_id.startswith("native-issue-submission:"):
+            owner = _user(issue.get("user"))
+            if owner is None:
+                raise ValueError("The admitted native submission owner is unavailable")
+
+            def request(token: str) -> str:
+                digest = hashlib.sha256(f"{repository.casefold()}:{token}".encode()).hexdigest()
+                return "native-issue-submission:" + digest
+
+            anchors = [index for index, event in enumerate(events) if event[2] == "labeled" and event[4] == owner and request(f"{member.native_id}:event:{event[1]}:{owner}") == plan.request_id]
+            if len(anchors) == 1:
+                anchor = anchors[0]
+                if cutoff > stamps[anchor]:
+                    raise ValueError("The native submission event does not cover its admitted revision")
+                if any(index != anchor and stamp == stamps[anchor] for index, stamp in enumerate(stamps)):
+                    raise ValueError("Native readiness history at the submission timestamp awaits exact submission ancestry")
+                if anchor != len(events) - 1:
+                    raise FamilyBlocked("A later native readiness or lifecycle action superseded this presentation")
+                return
+            if request(f"{member.native_id}:opened:{owner}") != plan.request_id or cutoff != _time(issue.get("created_at")):
+                raise ValueError("The exact admitted native submission event is unavailable")
+            if any(stamp > cutoff for stamp in stamps):
+                raise FamilyBlocked("Readiness or lifecycle history changed after the admitted opened submission")
+        # Explicit submissions and captured children have no label-event ID.
+        # Only history strictly preceding their retained revision is proven
+        # ancestral. Do not guess whether equal/later history was admitted.
+        if any(stamp >= cutoff for stamp in stamps):
+            raise ValueError("Readiness history awaits exact submission ancestry at the admitted revision")
 
     def reconcile(self, plan: FamilyPlan, number: int, gate: FamilyAdmission, *, obligation: PendingObligation | None = None) -> None:
         """Execute optional effects only under the existing scheduler's claim."""
@@ -153,6 +202,14 @@ class ManagedReadinessProjection:
             try:
                 self._project(plan, number, gate)
             except FamilyBlocked:
+                # Retire only this generation's presentation intent. Dispatch
+                # and the owner's fresh submission retain their existing owners.
+                with self.plans.work._transaction(write=True) as db:
+                    row = db.execute("SELECT progress FROM managed_readiness_projections WHERE repository=? AND issue=? AND generation=?", (repository.casefold(), number, gate.generation)).fetchone()
+                    if row is not None:
+                        stopped = _Progress(**json.loads(row[0]))
+                        stopped.done = True
+                        db.execute("UPDATE managed_readiness_projections SET progress=? WHERE repository=? AND issue=? AND generation=?", (json.dumps(asdict(stopped), sort_keys=True), repository.casefold(), number, gate.generation))
                 pending.supersede(identity)
             except Exception as exc:
                 pending.ensure_reevaluation(identity, (EFFECT,))
@@ -182,18 +239,13 @@ class ManagedReadinessProjection:
         actor = state.actor if state else ManagedIssueProjector(self.github, self.plans.work.path)._actor_id(repository)
         labels, events = self._observe(plan, number, gate, actor, state)
         if state is None:
-            # An owner withdrawal before the first projection is authoritative.
-            from .managed_issue_intake import _time
-
+            # Only proven ancestry reaches this baseline. A historical label
+            # withdrawal still must not be undone by the presentation layer.
             latest = {}
-            withdrawn = False
-            for subject, _, kind, label, _, stamp in json.loads(events):
+            for subject, _, kind, label, _, _ in json.loads(events):
                 if label in _LABELS:
                     latest[subject] = kind
-                elif kind in {"closed", "reopened"}:
-                    source = plan.member(subject).source_identity.rsplit(":updated-at=", 1)[-1]
-                    withdrawn |= _time(stamp) > _time(source)
-            withdrawn |= any(kind == "unlabeled" for kind in latest.values())
+            withdrawn = any(kind == "unlabeled" for kind in latest.values())
             state = _Progress(plan.plan_id, gate.generation, gate.native_id, actor, events, withdrawn)
             self._save(repository, number, state)
         if state.done:
@@ -209,9 +261,18 @@ class ManagedReadinessProjection:
 
         labels = observe()
         if "implementation-ready" not in labels:
+            prior_possible_add = state.add_sent
             state.add_sent = True
             self._save(repository, number, state)
-            self.github.add_labels(repository, number, ["implementation-ready"])
+            try:
+                self.github.add_labels(repository, number, ["implementation-ready"])
+            except Exception as exc:
+                if _definitely_refused(exc):
+                    # A definite refusal settles this send only. Never erase
+                    # the ambiguity of an earlier possible send in this intent.
+                    state.add_sent = prior_possible_add
+                    self._save(repository, number, state)
+                raise
         labels = observe()
         if "implementation-ready" not in labels:
             raise ValueError("The added readiness label has not been confirmed")
@@ -230,12 +291,56 @@ class ManagedReadinessProjection:
             db.execute("INSERT OR REPLACE INTO managed_readiness_projections VALUES(?,?,?,?)", (repository.casefold(), number, state.generation, json.dumps(asdict(state), sort_keys=True)))
 
 
-def is_controller_readiness_event(work: WorkStateStore, repository: str, number: int, native_id: int, event: dict) -> bool:
-    """A recorded controller effect cannot become a fresh owner submission.
+def _indistinguishable_add(state: _Progress, number: int, event_id: int, timeline: list[dict]) -> bool:
+    """Exclude the possible add's label epoch, while allowing proven later input."""
+    from .managed_issue_intake import _time
 
-    An unresolved send sharing the owner's account remains ambiguous until
-    readback; it cannot positively authorize native work. A later owner action
-    after confirmed publication remains a distinct submission.
+    try:
+        baseline = {row[1]: row for row in json.loads(state.owner_events) if row[0] == number}
+        if event_id in baseline:
+            return False
+        history: list[tuple[int, str, str | None, int, datetime]] = []
+        positions: dict[int, int] = {}
+        for item in timeline:
+            kind = item.get("event")
+            label = item.get("label", {}).get("name")
+            if kind not in {"labeled", "unlabeled", "closed", "reopened"} or kind in {"labeled", "unlabeled"} and label not in _LABELS:
+                continue
+            key, actor = item.get("id"), item.get("actor")
+            if type(key) is not int or key <= 0 or key in positions or not isinstance(actor, dict):
+                return True
+            actor_id = actor.get("id")
+            if type(actor_id) is not int or actor_id <= 0:
+                return True
+            stamp = _time(item.get("created_at"))
+            positions[key] = len(history)
+            history.append((key, kind, label, actor_id, stamp))
+        if [row[4] for row in history] != sorted(row[4] for row in history):
+            return True
+        for key, row in baseline.items():
+            if key not in positions or history[positions[key]][1:] != (row[2], row[3], row[4], _time(row[5])):
+                return True
+        boundary = max((positions[key] for key in baseline), default=-1)
+        selected = positions.get(event_id, -1)
+        candidates = [index for index, row in enumerate(history) if index > boundary and row[1:4] == ("labeled", "implementation-ready", state.actor)]
+        if not candidates or selected < candidates[0]:
+            return True
+        first = candidates[0]
+        # Same-account authorship cannot identify this first possible effect.
+        # A subsequent native removal and strictly later re-add establish a new
+        # label epoch that the retired add must not suppress.
+        return not any(row[1:3] == ("unlabeled", "implementation-ready") and history[first][4] <= row[4] < history[selected][4] for row in history[first + 1 : selected])
+    except (FamilyDeferred, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return True
+
+
+def is_controller_readiness_event(work: WorkStateStore, repository: str, number: int, native_id: int, event: dict, *, timeline: list[dict]) -> bool:
+    """Known receipts and indistinguishable adds cannot authorize owner submission.
+
+    Presentation retirement does not settle a possible send. The complete native
+    history can prove a later owner remove/re-add without reissuing any write.
+    Missing or ambiguous history retains exclusion only where attribution remains
+    indistinguishable from that possible controller effect.
     """
     with work._transaction() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_readiness_projections'").fetchone():
@@ -246,23 +351,24 @@ def is_controller_readiness_event(work: WorkStateStore, repository: str, number:
         if state.native_id != native_id or event.get("actor", {}).get("id") != state.actor or event.get("event") != "labeled" or event.get("label", {}).get("name") != "implementation-ready":
             continue
         event_id = event.get("id")
+        if type(event_id) is not int or event_id <= 0:
+            return True
         if event_id in state.receipts:
             return True
-        baseline = {(item[0], item[1]) for item in json.loads(state.owner_events)}
-        if not state.done and state.add_sent and (number, event_id) not in baseline:
+        if state.add_sent and _indistinguishable_add(state, number, event_id, timeline):
             return True
     return False
 
 
 class ManagedReadinessHandler:
     def __init__(self, github: GitHubClient, repository: str) -> None:
-        self.github, self.repository = github, repository
+        self.github, self.repository = github, repository_ownership_key(repository)
 
     def dispatch(self, obligation: PendingObligation) -> StageOutcome:
         identity = obligation.identity
-        if identity.repository != self.repository or identity.stage != STAGE or not identity.entity.startswith("issue:"):
-            return StageOutcome(superseded=True)
         try:
+            if repository_ownership_key(identity.repository) != self.repository or identity.stage != STAGE or not identity.entity.startswith("issue:"):
+                return StageOutcome(superseded=True)
             number = int(identity.entity.split(":", 1)[1])
             plans = ManagedFamilyStore()
             plan = plans.for_issue(self.repository, number)

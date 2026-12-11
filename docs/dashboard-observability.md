@@ -5480,3 +5480,39 @@ implementation start from handler registration. Runnable selection:
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_codex_retry_promotion.py::test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_retained_state tests/test_issue_lifecycle_contract.py::test_composed_startup_recovers_without_early_admission_or_foreign_mutation tests/test_pending_work_resumption.py::test_production_binding_isolates_equal_issue_due_and_overlapping_recovery
 ```
+
+First-read presentation ancestry uses the admitted member's captured submission,
+not a fold of the latest labels or the oldest Objective anchor. Exact native
+submission events anchor the admitted action; competing equal-time actions stay
+pending when their ancestry is ambiguous. Unproven ancestry stays pending without writes; proven later native actions
+supersede only presentation. Case-equivalent repository configuration names share
+the existing validated ownership key and canonical transport destination. Native
+repository/Issue/generation/writer checks remain unchanged. These local checks add
+no GitHub requests to the producer and no trace origin, stage schema or dispatch
+route: `implementation-lane-pump` continues independently of presentation.
+
+`tests/test_managed_readiness_projection.py` now holds the first timeline read
+while the owner removes/reapplies `review-ready`, checks same-second and
+owner/writer-overlap cases, root/child histories, missing evidence, own uncertain
+effects and a case-variant bound scheduler. It asserts unchanged admitted work
+and one specification request, preserves the fresh label, and verifies that
+reentry does not repeat the held history read. Run the existing #3165 selection
+above for these cases together with full-slot and blocked-label dispatch controls.
+
+Unresolved readiness-add attribution survives retirement of mutating
+presentation. Native source classification consults that durable ambiguity and
+its already-read complete timeline independently of the current managed gate.
+The first compatible same-account label epoch cannot mint a new owner submission
+from an unconfirmed controller add; a proven later owner remove/re-add remains
+valid input. Missing chronology stays conservative, and a later definite refusal
+cannot settle an earlier possible add. This adds no wire request, trace origin,
+provider send or implementation admission. The existing pending-work and
+`implementation-lane-pump` meanings are unchanged.
+
+The `retired_uncertain_same_actor_add`, `definitely_unsent_add` and
+`definite_refusal_of_later_retry` cases in
+`tests/test_managed_readiness_projection.py` drive real routing, the normal
+durable scheduler's reload/retry and the authoritative native event classifier.
+They assert exact label effects, no reissue after withdrawal, retained ambiguity,
+later owner input and unchanged adopted work/specification counts. The ordinary
+selection above also retains first-read, family, alias and blocked-POST controls.

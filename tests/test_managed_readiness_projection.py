@@ -3,6 +3,7 @@
 import asyncio
 from contextvars import copy_context
 from copy import deepcopy
+from datetime import datetime, timedelta
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -66,6 +67,7 @@ class NativeLabels:
         self.events = {n: [] for n in env.github.issues}
         self.writes = []
         self.fail_add = False
+        self.add_error = None
         self.fail_remove = False
         self.remove_error = None
         self.lose_add = False
@@ -81,6 +83,10 @@ class NativeLabels:
             issue["labels"] = [{"name": "review-ready"}, {"name": "keep-me"}]
             issue["created_at"] = "2026-11-01T00:00:00Z"
             self.event(n, "labeled", "review-ready", 7001)
+            # This explicit-submission fixture has an Issue revision after its
+            # original label event. Later events retain their later timestamps.
+            initial = datetime.fromisoformat(issue["updated_at"].replace("Z", "+00:00")) - timedelta(seconds=1)
+            self.events[n][0]["created_at"] = initial.isoformat()
 
     def event(self, n, kind, label, actor):
         event = {"id": 1 + len(self.events[n]), "event": kind, "label": {"name": label}, "actor": {"id": actor, "login": "controller[bot]" if actor == BOT.account_id else "owner", "type": "Bot" if actor == BOT.account_id else "User"}, "created_at": f"2026-11-04T00:00:{len(self.events[n]):02d}Z"}
@@ -94,6 +100,8 @@ class NativeLabels:
         assert owner + "/" + repo == PRODUCT and labels == ["implementation-ready"]
         self.writes.append(("add", n))
         if self.fail_add:
+            if self.add_error is not None:
+                raise self.add_error
             raise TimeoutError("Synthetic label API failure")
         self.env.github.issues[n]["labels"].append({"name": labels[0]})
         self.event(n, "labeled", labels[0], self.actor_id)
@@ -657,3 +665,417 @@ async def test_queued_intent_cannot_project_a_replaced_adopted_generation(tmp_pa
     await reconcile(env)
     assert native.writes == [("add", 13), ("remove", 13)]
     assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 13).generation == current.generation
+
+
+async def adopt_native_submission(env, native):
+    from datetime import datetime, timezone
+
+    # The native intake's exact owner event is the source of this admission.
+    native.events[7][0]["created_at"] = env.github.issues[7]["updated_at"]
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    admitted = intake.observe(env.workflow, PRODUCT, 7, lambda _: True)
+    assert admitted.plan_id and env.planning.creations == 1
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    assert managed_family_gate(env.github, PRODUCT, 7).eligible
+    plan = env.workflow.plans.for_issue(PRODUCT, 7)
+    assert plan.request_id.startswith("native-issue-submission:")
+    return plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer_is_owner", [False, True])
+@pytest.mark.parametrize("same_second", [False, True])
+@pytest.mark.parametrize("native_submission", [False, True])
+async def test_fresh_owner_readd_before_first_scheduler_read_preserves_submission(tmp_path, monkeypatch, writer_is_owner, same_second, native_submission):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    if native_submission:
+        plan = await adopt_native_submission(env, native)
+    else:
+        await adopt(env)
+        plan = env.workflow.plans.for_issue(PRODUCT, 7)
+    if writer_is_owner:
+        native.actor_id = 7001
+        monkeypatch.setattr(env.github, "get_authenticated_controller_identity", lambda _: ControllerIdentity("owner", 7001))
+    gate = managed_family_gate(env.github, PRODUCT, 7)
+    before = WorkStateStore().work(PRODUCT, 7)
+    await reconcile(env, dispatch=False)
+    [queued] = get_pending_work_store(PRODUCT).all_pending()
+    assert queued.identity.revision == gate.generation and native.names(7) == {"review-ready", "keep-me"}
+    entered, release = Event(), Event()
+    original_timeline = env.github.get_issue_timeline_strict
+    history_reads = []
+
+    def held_first_read(repository, number):
+        history_reads.append((repository, number))
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5), "first scheduler read was not released"
+        return original_timeline(repository, number)
+
+    async def offload(function, *args, **kwargs):
+        if function.__qualname__ == "ManagedReadinessHandler.dispatch":
+            return await thread_offload(function, *args, **kwargs)
+        return await inline_offload(function, *args, **kwargs)
+
+    monkeypatch.setattr(env.github, "get_issue_timeline_strict", held_first_read)
+    monkeypatch.setattr(asyncio, "to_thread", offload)
+    running = asyncio.create_task(dispatch_pending(env))
+    try:
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert entered.is_set() and native.writes == []
+        env.github.issues[7]["labels"] = [{"name": "keep-me"}]
+        native.event(7, "unlabeled", "review-ready", 7001)
+        env.github.issues[7]["labels"].append({"name": "review-ready"})
+        native.event(7, "labeled", "review-ready", 7001)
+        if same_second:
+            for event in native.events[7][-2:]:
+                event["created_at"] = env.github.issues[7]["updated_at"]
+        release.set()
+        await asyncio.wait_for(running, 5)
+    finally:
+        release.set()
+        if not running.done():
+            await asyncio.wait_for(running, 5)
+    assert native.writes == []
+    assert native.names(7) == {"review-ready", "keep-me"}
+    assert env.workflow.plans.for_issue(PRODUCT, 7) == plan
+    assert WorkStateStore().work(PRODUCT, 7) == before
+    assert managed_family_gate(env.github, PRODUCT, 7) == gate
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 7).generation == gate.generation
+    assert env.planning.creations == len(env.sends) == 1
+    pending = get_pending_work_store(PRODUCT)
+    retained = pending.get(queued.identity)
+    if same_second or not native_submission:
+        assert retained is not None and retained.reason is PendingReason.EVALUATION_FAILED
+        assert "exact submission ancestry" in retained.last_error
+    else:
+        assert retained is None
+    await reconcile(env)
+    assert native.writes == [] and pending.get(queued.identity) == retained
+    assert history_reads == [(PRODUCT, 7)]
+
+
+@pytest.mark.asyncio
+async def test_case_variant_repository_bound_scheduler_projects_canonical_plan(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    plan = await adopt_native_submission(env, native)
+    configured = PRODUCT.swapcase()
+    assert configured != PRODUCT and configured.casefold() == PRODUCT.casefold()
+    await env.engine._reconcile_managed_families(configured)
+    [intent] = get_pending_work_store(configured).all_pending()
+    assert intent.identity.repository == plan.pair.implementation.canonical_name
+    env.engine._bind_pending_work_scheduler(configured)
+    await dispatch_pending(env)
+    assert native.names(7) == {"implementation-ready", "keep-me"}
+    assert native.writes == [("add", 7), ("remove", 7)]
+    assert get_pending_work_store(configured).get(intent.identity) is None
+    assert env.engine.issue_stage_routing.get(configured, "implementation", 7).generation == intent.identity.revision
+    assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effect", ["add", "remove"])
+async def test_native_submission_ancestry_survives_its_own_uncertain_label_effect(tmp_path, monkeypatch, effect):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    plan = await adopt_native_submission(env, native)
+    gate = managed_family_gate(env.github, PRODUCT, 7)
+    before = WorkStateStore().work(PRODUCT, 7)
+    setattr(native, "lose_" + effect, True)
+    await reconcile(env)
+    pending = get_pending_work_store(PRODUCT)
+    [uncertain] = pending.all_pending()
+    assert uncertain.reason is PendingReason.EVALUATION_FAILED
+    retry = pending.manual_retry(uncertain.identity)
+    assert retry is not None
+    env.engine.pending_work_scheduler._clock = lambda: retry.not_before + 1
+    await dispatch_pending(env)
+    assert pending.get(uncertain.identity) is None
+    assert native.writes == [("add", 7), ("remove", 7)]
+    assert native.names(7) == {"implementation-ready", "keep-me"}
+    assert env.workflow.plans.for_issue(PRODUCT, 7) == plan
+    assert managed_family_gate(env.github, PRODUCT, 7) == gate
+    assert WorkStateStore().work(PRODUCT, 7) == before
+    await reconcile(env)
+    assert native.writes == [("add", 7), ("remove", 7)]
+    assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_native_submission_ancestry_remains_pending_without_writes(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    plan = await adopt_native_submission(env, native)
+    gate = managed_family_gate(env.github, PRODUCT, 7)
+    original = deepcopy(native.events[7])
+    native.events[7] = []
+    await reconcile(env)
+    pending = get_pending_work_store(PRODUCT)
+    [unavailable] = pending.all_pending()
+    assert unavailable.reason is PendingReason.EVALUATION_FAILED
+    assert "exact admitted native submission event" in unavailable.last_error
+    assert native.writes == [] and native.names(7) == {"review-ready", "keep-me"}
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 7).generation == gate.generation
+    native.events[7] = original
+    retry = pending.manual_retry(unavailable.identity)
+    assert retry is not None
+    env.engine.pending_work_scheduler._clock = lambda: retry.not_before + 1
+    await dispatch_pending(env)
+    assert native.writes == [("add", 7), ("remove", 7)]
+    assert env.workflow.plans.for_issue(PRODUCT, 7) == plan
+    assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_opened_native_submission_projects_with_full_slots_without_label_event_ancestry(tmp_path, monkeypatch):
+    from datetime import timezone
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    native.events[7] = []
+    env.github.issues[7].update(created_at=env.github.issues[7]["updated_at"], labels=[{"name": "keep-me"}])
+    intake = ManagedIssueIntake(WorkStateStore())
+    intake.activate(PRODUCT, since=datetime(2026, 11, 2, tzinfo=timezone.utc))
+    assert intake.observe(env.workflow, PRODUCT, 7, lambda _: True).plan_id
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+    assert slots.reserve_new(ImplementationOwner("issue", 99))
+    env.engine.implementation_slots = slots
+    await reconcile(env)
+    assert slots.available_normal_slots() == 0
+    assert native.names(7) == {"implementation-ready", "keep-me"}
+    assert native.writes == [("add", 7)]
+    await reconcile(env)
+    assert native.writes == [("add", 7)] and env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subject", [7, 17], ids=["tracking-owner-submission", "child-owner-submission"])
+async def test_family_owner_readd_before_first_projection_preserves_fresh_review_label(tmp_path, monkeypatch, subject):
+    env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    native = NativeLabels(env, monkeypatch)
+    await adopt(env)
+    gate = managed_family_gate(env.github, PRODUCT, 17)
+    plan = env.workflow.plans.for_issue(PRODUCT, 17)
+    before = WorkStateStore().work(PRODUCT, 17)
+    await reconcile(env, dispatch=False)
+    [intent] = get_pending_work_store(PRODUCT).all_pending()
+    assert intent.identity.revision == gate.generation and native.writes == []
+    env.github.issues[subject]["labels"] = [{"name": "keep-me"}]
+    native.event(subject, "unlabeled", "review-ready", 7001)
+    env.github.issues[subject]["labels"].append({"name": "review-ready"})
+    native.event(subject, "labeled", "review-ready", 7001)
+    await dispatch_pending(env)
+    assert native.writes == []
+    assert native.names(subject) == native.names(17) == {"review-ready", "keep-me"}
+    [pending] = get_pending_work_store(PRODUCT).all_pending()
+    assert pending.reason is PendingReason.EVALUATION_FAILED
+    assert "exact submission ancestry" in pending.last_error
+    assert env.workflow.plans.for_issue(PRODUCT, 17) == plan
+    assert managed_family_gate(env.github, PRODUCT, 17) == gate
+    assert WorkStateStore().work(PRODUCT, 17) == before
+    assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_current_native_submission_after_prior_lifecycle_projects_its_exact_ancestry(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    issue = env.github.issues[7]
+    native.events[7] = [
+        {"id": 10, "event": "closed", "actor": {"id": 7001}, "created_at": "2026-11-02T00:00:00Z"},
+        {"id": 11, "event": "reopened", "actor": {"id": 7001}, "created_at": "2026-11-02T00:00:01Z"},
+        {**native.events[7][0], "id": 12, "created_at": issue["updated_at"]},
+    ]
+    # Seed the current label event after the preserved lifecycle records; the
+    # native intake must authenticate that exact event as the new submission.
+    intake = ManagedIssueIntake(WorkStateStore())
+    from datetime import timezone
+
+    intake.activate(PRODUCT, since=datetime(2026, 11, 1, tzinfo=timezone.utc))
+    assert intake.observe(env.workflow, PRODUCT, 7, lambda _: True).plan_id
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    plan = env.workflow.plans.for_issue(PRODUCT, 7)
+    assert plan.request_id.startswith("native-issue-submission:")
+    gate = managed_family_gate(env.github, PRODUCT, 7)
+    assert gate.eligible, (gate, WorkStateStore().work(PRODUCT, 7), env.planning.creations, env.sends)
+    await reconcile(env)
+    assert native.writes == [("add", 7), ("remove", 7)], get_pending_work_store(PRODUCT).all_pending()
+    assert native.names(7) == {"implementation-ready", "keep-me"}
+    assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_operator_submission_with_unproven_initial_label_ancestry_defers_only_presentation(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    # A retained Issue revision alone cannot place this event on the admitted
+    # side of an explicit operator request. Do not turn the first read into proof.
+    native.events[7][0]["created_at"] = "2026-11-04T00:00:00Z"
+    await adopt(env)
+    plan = env.workflow.plans.for_issue(PRODUCT, 7)
+    gate = managed_family_gate(env.github, PRODUCT, 7)
+    before = WorkStateStore().work(PRODUCT, 7)
+    await reconcile(env)
+    [pending] = get_pending_work_store(PRODUCT).all_pending()
+    assert pending.reason is PendingReason.EVALUATION_FAILED
+    assert "exact submission ancestry" in pending.last_error
+    assert native.writes == [] and native.names(7) == {"review-ready", "keep-me"}
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 7).generation == gate.generation
+    assert env.workflow.plans.for_issue(PRODUCT, 7) == plan
+    assert WorkStateStore().work(PRODUCT, 7) == before
+    assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdrawal_same_second", [False, True])
+async def test_retired_uncertain_same_actor_add_cannot_mint_submission_but_later_owner_readd_can(tmp_path, monkeypatch, withdrawal_same_second):
+    import json
+    from datetime import timezone
+
+    from auto_coder.managed_family import FamilyDeferred
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    plan = await adopt_native_submission(env, native)
+    gate = managed_family_gate(env.github, PRODUCT, 7)
+    before = WorkStateStore().work(PRODUCT, 7)
+    native.actor_id = 7001
+    monkeypatch.setattr(env.github, "get_authenticated_controller_identity", lambda _: ControllerIdentity("owner", 7001))
+    native.lose_add = True
+    await reconcile(env)
+    assert native.writes == [("add", 7)]
+    assert native.names(7) == {"review-ready", "implementation-ready", "keep-me"}
+    source = env.github.issues[7]
+    source["labels"] = [label for label in source["labels"] if label["name"] != "review-ready"]
+    native.event(7, "unlabeled", "review-ready", 7001)
+    if withdrawal_same_second:
+        native.events[7][-1]["created_at"] = native.events[7][1]["created_at"]
+    source["updated_at"] = native.events[7][-1]["created_at"]
+    # Reconstruct the ordinary engine and durable scheduler for the retry.
+    identity = await retry(env)
+    assert get_pending_work_store(PRODUCT).get(identity) is None
+    assert native.writes == [("add", 7)]
+    assert native.names(7) == {"implementation-ready", "keep-me"}
+    with WorkStateStore()._transaction() as db:
+        row = db.execute("SELECT progress FROM managed_readiness_projections WHERE repository=? AND issue=? AND generation=?", (PRODUCT.casefold(), 7, gate.generation)).fetchone()
+        retired = json.loads(row[0])
+    assert retired["done"] and retired["add_sent"]
+    assert retired["receipts"] == []  # The response/readback never settled attribution.
+    intake = ManagedIssueIntake(WorkStateStore())
+    since = datetime(2026, 11, 2, tzinfo=timezone.utc)
+    with pytest.raises(FamilyDeferred, match="Submit the fixed Objective"):
+        intake._event(env.workflow, PRODUCT, source, since, lambda _: True)
+    # A second read through freshly opened durable state keeps the exclusion.
+    with pytest.raises(FamilyDeferred, match="Submit the fixed Objective"):
+        ManagedIssueIntake(WorkStateStore())._event(env.workflow, PRODUCT, source, since, lambda _: True)
+    source["labels"] = [{"name": "keep-me"}]
+    native.event(7, "unlabeled", "implementation-ready", 7001)
+    if withdrawal_same_second:
+        native.events[7][-1]["created_at"] = native.events[7][1]["created_at"]
+    source["labels"].append({"name": "implementation-ready"})
+    native.event(7, "labeled", "implementation-ready", 7001)
+    source["updated_at"] = native.events[7][-1]["created_at"]
+    complete_history = deepcopy(native.events[7])
+    native.events[7] = [event for event in complete_history if event["id"] != 1]
+    with pytest.raises(FamilyDeferred, match="Submit the fixed Objective"):
+        ManagedIssueIntake(WorkStateStore())._event(env.workflow, PRODUCT, source, since, lambda _: True)
+    native.events[7] = complete_history
+    event, _ = ManagedIssueIntake(WorkStateStore())._event(env.workflow, PRODUCT, source, since, lambda _: True)
+    assert event == f"10007:event:{native.events[7][-1]['id']}:7001"
+    assert WorkStateStore().work(PRODUCT, 7) == before
+    assert env.workflow.plans.for_issue(PRODUCT, 7) == plan
+    assert env.engine.issue_stage_routing.get(PRODUCT, "implementation", 7).generation == gate.generation
+    assert env.planning.creations == len(env.sends) == 1
+    assert native.writes == [("add", 7)]
+
+
+@pytest.mark.asyncio
+async def test_definitely_unsent_add_does_not_suppress_a_genuine_owner_submission(tmp_path, monkeypatch):
+    import json
+    from datetime import timezone
+
+    from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome
+    from tests.test_github_pending_work import _error
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    plan = await adopt_native_submission(env, native)
+    native.actor_id = 7001
+    monkeypatch.setattr(env.github, "get_authenticated_controller_identity", lambda _: ControllerIdentity("owner", 7001))
+    native.fail_add = True
+    native.add_error = _error(GitHubApiOutcome.REFUSED, delivery=DeliveryCertainty.DEFINITELY_NOT_SENT)
+    await reconcile(env)
+    assert native.writes == [("add", 7)] and native.names(7) == {"review-ready", "keep-me"}
+    with WorkStateStore()._transaction() as db:
+        row = db.execute("SELECT progress FROM managed_readiness_projections WHERE repository=? AND issue=?", (PRODUCT.casefold(), 7)).fetchone()
+    assert not json.loads(row[0])["add_sent"]
+    source = env.github.issues[7]
+    source["labels"] = [{"name": "keep-me"}]
+    native.event(7, "unlabeled", "review-ready", 7001)
+    source["labels"].append({"name": "implementation-ready"})
+    native.event(7, "labeled", "implementation-ready", 7001)
+    source["updated_at"] = native.events[7][-1]["created_at"]
+    await retry(env)
+    assert native.writes == [("add", 7)]
+    intake = ManagedIssueIntake(WorkStateStore())
+    event, _ = intake._event(env.workflow, PRODUCT, source, datetime(2026, 11, 2, tzinfo=timezone.utc), lambda _: True)
+    assert event == f"10007:event:{native.events[7][-1]['id']}:7001"
+    assert env.workflow.plans.for_issue(PRODUCT, 7) == plan
+    assert env.planning.creations == len(env.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_definite_refusal_of_later_retry_keeps_an_earlier_possible_add_attributed(tmp_path, monkeypatch):
+    import json
+    from datetime import timezone
+
+    from auto_coder.managed_family import FamilyDeferred
+    from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome
+    from tests.test_github_pending_work import _error
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    native = NativeLabels(env, monkeypatch)
+    await adopt_native_submission(env, native)
+    native.actor_id = 7001
+    monkeypatch.setattr(env.github, "get_authenticated_controller_identity", lambda _: ControllerIdentity("owner", 7001))
+    native.lose_add = True
+    await reconcile(env)
+    assert native.writes == [("add", 7)]
+    original_snapshot = env.github.get_issue_dispatch_snapshot_strict
+    original_timeline = env.github.get_issue_timeline_strict
+
+    def unconfirmed_snapshot(repository, number, *, fresh=False):
+        snapshot = original_snapshot(repository, number, fresh=fresh)
+        return {**snapshot, "labels": [label for label in snapshot["labels"] if label["name"] != "implementation-ready"]}
+
+    monkeypatch.setattr(env.github, "get_issue_dispatch_snapshot_strict", unconfirmed_snapshot)
+    monkeypatch.setattr(env.github, "get_issue_timeline_strict", lambda repository, number: [event for event in original_timeline(repository, number) if event["id"] != 2])
+    native.fail_add = True
+    native.add_error = _error(GitHubApiOutcome.REFUSED, delivery=DeliveryCertainty.DEFINITELY_NOT_SENT)
+    await retry(env)
+    assert native.writes == [("add", 7), ("add", 7)]
+    with WorkStateStore()._transaction() as db:
+        row = db.execute("SELECT progress FROM managed_readiness_projections WHERE repository=? AND issue=?", (PRODUCT.casefold(), 7)).fetchone()
+    assert json.loads(row[0])["add_sent"]
+    monkeypatch.setattr(env.github, "get_issue_dispatch_snapshot_strict", original_snapshot)
+    monkeypatch.setattr(env.github, "get_issue_timeline_strict", original_timeline)
+    source = env.github.issues[7]
+    source["labels"] = [label for label in source["labels"] if label["name"] != "review-ready"]
+    native.event(7, "unlabeled", "review-ready", 7001)
+    source["updated_at"] = native.events[7][-1]["created_at"]
+    await retry(env)
+    with pytest.raises(FamilyDeferred, match="Submit the fixed Objective"):
+        ManagedIssueIntake(WorkStateStore())._event(env.workflow, PRODUCT, source, datetime(2026, 11, 2, tzinfo=timezone.utc), lambda _: True)
+    assert native.writes == [("add", 7), ("add", 7)]
+    assert native.names(7) == {"implementation-ready", "keep-me"}
+    assert env.planning.creations == len(env.sends) == 1
