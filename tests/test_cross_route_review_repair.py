@@ -11,7 +11,7 @@ from auto_coder import pr_processor as processor
 from auto_coder.adversarial_validation_attempts import AdversarialValidationAttemptRepository
 from auto_coder.adversarial_validator import format_adversarial_finding_comment, format_adversarial_validation_comment, format_test_oracle_gap_comment, parse_adversarial_validation_response
 from auto_coder.automation_config import AutomationConfig
-from auto_coder.canonical_pr_blocker_ledger import CanonicalPRBlockerLedger
+from auto_coder.canonical_pr_blocker_ledger import AssociationAmbiguityError, BlockerDisposition, CanonicalPRBlockerLedger
 from auto_coder.cloud_manager import CloudTaskBinding
 from auto_coder.codex_cloud_client import CodexCloudClient
 from auto_coder.codex_wham_client import CodexWhamClient, FollowUpDeliveryOutcome, FollowUpDeliveryResult, WhamTurn
@@ -30,7 +30,33 @@ TASK = "task_e_review5262"
 HEAD = "a" * 40
 
 
-@pytest.mark.parametrize("case", ["same", "absent", "unverified", "other_task", "later", "matched_later", "unrelated_graph", "ambiguous", "unavailable_history", "edited_wording", "tampered_binding", "running", "distinct", "gap", "forged_root", "unknown", "unknown_later", "unknown_native_lost"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same",
+        "absent",
+        "unverified",
+        "other_task",
+        "later",
+        "matched_later",
+        "unrelated_graph",
+        "ambiguous",
+        "unavailable_history",
+        "edited_wording",
+        "tampered_binding",
+        "running",
+        "distinct",
+        "gap",
+        "forged_root",
+        "unknown",
+        "unknown_later",
+        "unknown_native_lost",
+        "settled_sibling",
+        "settled_sibling_overlap",
+        "settled_gap",
+        "settled_gap_overlap",
+    ],
+)
 def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monkeypatch, case):
     pr = _pr_data(HEAD)
     github = _github_client(HEAD)
@@ -114,16 +140,18 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
         if case != "absent":
             finding["original_native_finding_id"] = 900 if case == "unverified" and i == 0 else 100 + i
         findings.append(finding)
+    if case == "settled_sibling_overlap":
+        findings[1]["original_native_finding_id"] = 100
     if case == "distinct":
         finding = _demonstrated_finding_with_anchor(40)
         finding.update(finding_identity="pagination", correction_identity="read-next-page", actual_behavior="Pagination ignores the second page", required_behavior="Return all pages")
         findings.append(finding)
     gaps = []
-    if case == "gap":
+    if case in {"gap", "settled_gap", "settled_gap_overlap"}:
         findings.pop()
         gaps.append(
             {
-                "original_native_finding_id": 101,
+                "original_native_finding_id": 100 if case == "settled_gap_overlap" else 101,
                 "requirement_id": "REQ-001",
                 "requirement_text": "Preserve saved state",
                 "authoritative_boundary": "Read path",
@@ -157,6 +185,54 @@ def test_confirmed_cross_route_review_repair_after_reconstruction(tmp_path, monk
     assert [finding.original_native_finding_id for finding in result.findings] == [item.get("original_native_finding_id") for item in findings]
 
     assert [gap.original_native_finding_id for gap in result.open_test_oracle_gaps] == [item.get("original_native_finding_id") for item in gaps]
+    if case.startswith("settled_"):
+        from auto_coder.pr_finding_reconciliation import ordinary_observation_owners
+
+        state = ledger.get_snapshot(API, REPO, PR)
+        first_owner, second_owner = ordinary_observation_owners(state, REPO, PR, HEAD, "base-1", result)
+        state = ledger.record_transition(
+            API,
+            REPO,
+            PR,
+            "verified-sibling",
+            state.ledger_revision,
+            second_owner,
+            BlockerDisposition.VERIFIED_CORRECTION,
+            "Independent current correction verified.",
+            reviewed_head_sha=HEAD,
+            reviewed_base_sha="base-1",
+            review_attempt_id=attempt.attempt_id,
+        )
+        original = state.get_blocker(second_owner)
+        selected = [thread for thread in app_threads if thread.comments[0].database_id in state.get_blocker(first_owner).get_root_comment_ids()]
+        origin = processor.CloudTaskOrigin("codex-cloud", task, client)
+        original_result = serialize_ordinary_result(result)
+        original_receipts = json.loads(native_path.read_text())
+        original_publication = router.posted_reviews.copy()
+        with pytest.raises(AssociationAmbiguityError, match="owner is no longer open"):
+            processor._cross_route_source_receipts(REPO, pr, HEAD, github, origin, result, sources + app_threads, selected, snapshot, set())
+        confirmed, unresolved = processor._cross_route_source_receipts(
+            REPO,
+            pr,
+            HEAD,
+            github,
+            origin,
+            result,
+            sources + app_threads,
+            selected,
+            snapshot,
+            set(),
+            projected_settlement=True,
+        )
+        expected_confirmed = set() if case.endswith("_overlap") else {selected[0].comments[0].database_id}
+        assert confirmed == expected_confirmed and unresolved == set()
+        assert transport.call_count == 1
+        assert ledger.get_snapshot(API, REPO, PR).get_blocker(second_owner) == original
+        assert serialize_ordinary_result(result) == original_result
+        assert json.loads(native_path.read_text()) == original_receipts
+        assert router.posted_reviews == original_publication
+        return
+
     if case == "edited_wording":
         sources[0].comments[0].body = "Preserve the confirmed value on the update path"
     if case == "tampered_binding":
