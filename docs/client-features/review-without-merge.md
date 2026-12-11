@@ -1,0 +1,73 @@
+# Single-PR development review without merge
+
+`process-issues --review-without-merge --no-auto-merge --only
+https://github.com/owner/repo/pull/123` opts one invocation into ordinary PR
+review and eligible repair while prohibiting merge. The target must be exactly
+one canonical GitHub PR URL bound to the authenticated selected repository.
+Missing targets, Issues, bare numbers, repeated `--only` options, URL suffixes,
+repository mismatches, auto-merge, force (including forced checkout cleanup),
+retry and resume are rejected before target work. The capability is never
+loaded from saved operator configuration and does not apply to another PR.
+
+For the isolated Outliner developer checkout, the targeted command is:
+
+```sh
+auto-coder process-issues --repo outliner-online/outliner \
+  --only https://github.com/outliner-online/outliner/pull/6107 \
+  --no-auto-merge --review-without-merge
+```
+
+This command does not require publishing the development binary or waiting for
+its CI. The selected product PR must still meet ordinary current CI eligibility.
+Repository admission, adopted specifications, reviewer identity and approval
+rules, review admission, pending-worker controls, repair ownership, receipts,
+duplicate suppression and unknown-delivery reconciliation retain their authority.
+Both the checkout lock and shared execution lock remain required. The mode does
+not inspect or settle unrelated work on the checkout's current branch.
+
+Ordinary `--no-auto-merge` without this opt-in retains its existing early review
+exit. The opt-in passes that configuration gate only for the bound PR. Existing
+review/repair stage events report actual progress or refusal. Reaching the merge
+boundary emits `pr.merge-gate` / `Blocked` with `review_without_merge=true`, the
+examined head and a bounded reason. The explicit result remains Deferred because
+merge is prohibited; this is not evidence of provider acceptance or merge success.
+Unknown repair delivery retains its ordinary failure and duplicate-send controls.
+
+Every merge entry is fenced before durable merge reconciliation, approval,
+merge/auto-merge or post-merge Issue closure. Closed-product settlement and PR
+closure recovery are also held in this mode. A passing review grants no merge
+permission, and neither CI policy nor normal daemon defaults change.
+
+Offline regression coverage in `tests/test_review_without_merge.py` joins the
+actual CLI, strict candidate lookup, ownership admission and PR coordinator with
+existing adopted-specification, CI and synthetic review fixtures. It covers
+ordinary review, correction delivery and receipt suppression, pass without merge,
+invalid input, target confinement, both lock layers, pending controls, pending CI
+and the mounted dashboard merge-gate event.
+
+The Python parser and callback retain the scalar `only_target` argument. Ordinary
+repeated `--only` options select the last value. A Click option callback records
+the occurrence count in context metadata so the opt-in can reject repeated
+selections without changing the parser's parameter name or scanning argv.
+
+Synchronous mergeability remediation carries the selected PR scope through base
+update and conflict resolution. Failure still aborts the local Git merge, but
+scoped conflict fallback returns before reading linked Issues, reopening them or
+incrementing their attempts. Ordinary fallback and successful exact-PR conflict
+repair retain their existing behavior. The real local-Git scoped/ordinary
+regression is in `tests/test_base_update_execution_git.py`; it enters remediation,
+base update, conflict resolution and the unmocked fallback helper. Provider
+response and GitHub effects are controlled synthetic boundaries.
+
+Scoped target discovery is read-only until the authenticated strict PR reader
+identifies the requested product PR. A native 404, including a number belonging
+to an Issue, reports an absent or unavailable PR without recording absence,
+retiring CI watches, reclaiming ownership/checkpoints or initializing pending-work
+admission. Forbidden, transport, credential and mismatched-identity failures also
+leave that bookkeeping untouched. There is no fallback to Issue discovery.
+Once the PR is identified, pending-work admission and all ordinary CI, ownership,
+adoption and review gates still apply. Ordinary explicit/worker authenticated 404
+handling retains its existing absence observation and reclamation behavior.
+`tests/test_review_without_merge.py` covers both routes through the actual CLI,
+strict controller reader and engine using isolated SQLite stores and mock native
+HTTP, including successful review and admission/CI refusal controls.

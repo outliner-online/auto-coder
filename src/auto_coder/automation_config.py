@@ -783,6 +783,9 @@ class AutomationConfig:
     # Default: True (auto-merge enabled)
     AUTO_MERGE: bool = True
 
+    # Invocation-only capability, never loaded from operator configuration.
+    review_without_merge_pr_url: Optional[str] = None
+
     # Pipeline feature switches (defaults to True)
     issue_specification_validation: bool = True
     issue_decomposition_validation: bool = True

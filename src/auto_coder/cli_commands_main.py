@@ -29,6 +29,12 @@ from .utils import VERBOSE_ENV_FLAG
 logger = get_logger(__name__)
 
 
+def _last_only_target(ctx: click.Context, _parameter: click.Parameter, targets: tuple[str, ...]) -> Optional[str]:
+    """Retain the scalar parser/callback API and count explicit selections."""
+    ctx.meta["process_issues_only_count"] = len(targets)
+    return targets[-1] if targets else None
+
+
 def _force_exit_after_second_sigint() -> None:
     """Exit without asyncio's executor drain; this is the explicit unsafe path."""
     os._exit(130)
@@ -162,6 +168,8 @@ async def _run_process_issues_daemon(
 @click.option(
     "--only",
     "only_target",
+    multiple=True,
+    callback=_last_only_target,
     help="Process only a specific issue/PR by URL or number (e.g., https://github.com/owner/repo/issues/123 or 123)",
 )
 @click.option(
@@ -170,6 +178,7 @@ async def _run_process_issues_daemon(
     help="Authorize one durable, request-scoped Issue implementation attempt; requires --only and --force and preserves existing safety gates.",
 )
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
+@click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
 @click.option(
     "--log-level",
     default="INFO",
@@ -205,11 +214,18 @@ def process_issues(
     result_file: Optional[Path],
     retry: bool = False,
     resume: bool = False,
+    review_without_merge: bool = False,
 ) -> None:
     """Process GitHub issues and PRs using AI CLI (codex or gemini)."""
 
     parent_context = click.get_current_context().parent
     operator_force = bool(parent_context and parent_context.params.get("force"))
+
+    if review_without_merge:
+        if operator_force or retry or resume or auto_merge or force_clean_before_checkout:
+            raise click.UsageError("--review-without-merge requires --no-auto-merge and cannot be combined with force, retry or resume operations")
+        if click.get_current_context().meta.get("process_issues_only_count", int(only_target is not None)) != 1 or not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*", only_target or ""):
+            raise click.UsageError("--review-without-merge requires exactly one canonical GitHub PR URL via --only")
 
     if retry and not (only_target and operator_force):
         raise click.UsageError("--retry requires --only and --force")
@@ -218,6 +234,8 @@ def process_issues(
 
     # Get repository name (from parameter, auto-detect, or --only URL)
     repo_name = get_repo_or_detect(repo, fallback_url=only_target)
+    if review_without_merge and (only_target is None or only_target != f"https://github.com/{repo_name}/pull/{only_target.rsplit('/', 1)[-1]}"):
+        raise click.UsageError("--review-without-merge target must belong to the selected repository")
     from .deployment_channel import validate_repository_ownership
 
     validate_repository_ownership(repo_name)
@@ -378,6 +396,7 @@ def process_issues(
     engine_config.SKIP_MAIN_UPDATE_WHEN_CHECKS_FAIL = bool(skip_main_update)
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
+    engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
     engine_config.AUTO_MERGE_DEPENDABOT_PRS = bool(auto_merge_dependabot_prs)
     engine_config.DISABLE_LABELS = bool(disable_labels)
     engine_config.FORCE_CLEAN_BEFORE_CHECKOUT = bool(force_clean_before_checkout)

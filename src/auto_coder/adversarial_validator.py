@@ -33,6 +33,8 @@ from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObser
 from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, require_review_workspace_binding
+from .github_ci_observer import ci_read_phase, end_ci_read_phase, has_ci_read_phase
+from .github_request_governor import GitHubRequestDeferred
 from .invocation_admission import pr_review_designated
 from .issue_context import IssueOracleResolution, get_linked_issues_context, resolve_issue_oracles
 from .logger_config import get_logger
@@ -183,6 +185,7 @@ class AdversarialValidationFinding:
     anchor_line: Optional[int] = None
     anchor_side: str = "RIGHT"
     anchor_start_line: Optional[int] = None
+    original_native_finding_id: Optional[int] = None
 
     @property
     def all_requirement_ids(self) -> List[str]:
@@ -2292,6 +2295,8 @@ def _extract_test_oracle_gaps(
         resolution_evidence = resolution_value.strip()
         if status in {"RESOLVED", "INVALID"} and not resolution_evidence:
             return [], _parse_error(raw_response, "schema_error", "Resolved test-oracle gap lacks evidence", f"{status} requires resolution_evidence")
+        original_id = item.get("original_native_finding_id")
+        original_id = original_id if type(original_id) is int and original_id > 0 and status == "OPEN" and all(isinstance(item.get(name), str) and item[name].strip() for name in required_fields) else None
 
         if recorded is not None:
             explicit_requirement = item.get("requirement_id")
@@ -2306,6 +2311,7 @@ def _extract_test_oracle_gaps(
                 correction_identity=str(item.get("correction_identity", "")).strip(),
                 correction_scope_fingerprint=str(item.get("correction_scope_fingerprint", "")).strip(),
                 correction_context_fingerprint=str(item.get("correction_context_fingerprint", "")).strip(),
+                original_native_finding_id=original_id if all(str(item.get(name, "")).strip() == getattr(recorded, name) for name in ("authoritative_boundary", "invariant", "focused_regression_scenario")) else None,
             )
             previous = updates_by_id.get(supplied_id)
             if previous is not None:
@@ -2313,6 +2319,8 @@ def _extract_test_oracle_gaps(
                     return [], _parse_error(raw_response, "correction_reference_invalid", "Conflicting recorded correction bindings", f"gap_id {supplied_id} has contradictory canonical references")
                 if (previous.status, previous.resolution_evidence, previous.requirement_id) != (update.status, update.resolution_evidence, update.requirement_id):
                     return [], _parse_error(raw_response, "schema_error", "Conflicting recorded test-oracle gap updates", f"gap_id {supplied_id} has conflicting lifecycle updates")
+                if previous.original_native_finding_id != update.original_native_finding_id:
+                    previous.original_native_finding_id = None
                 continue
             updates_by_id[supplied_id] = update
             gaps.append(update)
@@ -2343,6 +2351,7 @@ def _extract_test_oracle_gaps(
             correction_identity=str(item.get("correction_identity", "")).strip(),
             correction_scope_fingerprint=str(item.get("correction_scope_fingerprint", "")).strip(),
             correction_context_fingerprint=str(item.get("correction_context_fingerprint", "")).strip(),
+            original_native_finding_id=original_id,
             **values,
             anchor_line=_optional_positive_int(item.get("anchor_line")),
             anchor_side=str(item.get("anchor_side", "RIGHT")).strip().upper(),
@@ -2770,11 +2779,13 @@ def parse_adversarial_validation_response(
                         gap = str(item.get("test_gap", "")).strip() or "Existing tests do not assert this condition"
                         scen = str(item.get("suggested_regression_scenario", "")).strip() or "Add regression test covering counterexample"
 
+                        original_id = item.get("original_native_finding_id")
                         findings.append(
                             AdversarialValidationFinding(
                                 requirement_id=finding_requirement_ids[0],
                                 requirement_ids=finding_requirement_ids,
                                 finding_identity=required_fields["finding_identity"],
+                                original_native_finding_id=original_id if type(original_id) is int and original_id > 0 else None,
                                 correction_identity=required_fields["correction_identity"],
                                 correction_scope_fingerprint=str(item.get("correction_scope_fingerprint", "")).strip(),
                                 correction_context_fingerprint=str(item.get("correction_context_fingerprint", "")).strip(),
@@ -2809,6 +2820,8 @@ def parse_adversarial_validation_response(
                         findings_by_counterexample[identity] = finding
                         compacted_findings.append(finding)
                         continue
+                    if existing.original_native_finding_id != finding.original_native_finding_id:
+                        existing.original_native_finding_id = None
                     if (existing.correction_scope_fingerprint, existing.correction_context_fingerprint) != (finding.correction_scope_fingerprint, finding.correction_context_fingerprint):
                         return _parse_error(raw_response, "correction_reference_invalid", "Conflicting canonical correction bindings", "Repeated correction identity has contradictory scope or context bindings")
                     if finding.correction_identity.startswith(CANONICAL_CORRECTION_PREFIX) and (existing.anchor_path != finding.anchor_path or set(existing.all_requirement_ids) != set(finding.all_requirement_ids)):
@@ -3977,6 +3990,7 @@ def _deliverable_finding_from_gap(gap: TestOracleGap, requirement_text: str) -> 
         requirement_id=gap.requirement_id,
         finding_identity=gap.gap_id,
         correction_identity=gap.correction_identity or gap.gap_id,
+        original_native_finding_id=gap.original_native_finding_id,
         correction_scope_fingerprint=gap.correction_scope_fingerprint,
         correction_context_fingerprint=gap.correction_context_fingerprint,
         violated_requirement=requirement_text,
@@ -4123,6 +4137,7 @@ def _normalize_findings_and_gaps(
                         correction_identity=finding.correction_identity if finding.correction_identity.startswith(CANONICAL_CORRECTION_PREFIX) else "",
                         correction_scope_fingerprint=finding.correction_scope_fingerprint,
                         correction_context_fingerprint=finding.correction_context_fingerprint,
+                        original_native_finding_id=finding.original_native_finding_id,
                         requirement_id=primary_req,
                         requirement_text=req_text_by_id.get(primary_req, ""),
                         authoritative_boundary=boundary,
@@ -4777,6 +4792,7 @@ def run_adversarial_validation(
     execution_cwd: Optional[str] = None,
     defer_session_persistence: bool = False,
     ci_status: Optional["GitHubActionsStatusResult"] = None,
+    read_initial_ci_status: Optional[Callable[[], "GitHubActionsStatusResult"]] = None,
     refresh_ci_status: Optional[Callable[[], "GitHubActionsStatusResult"]] = None,
     closure_input: Optional[ReviewExecutionInput] = None,
     accepted_finding_bridge: Optional[AcceptedFindingBridge] = None,
@@ -4924,16 +4940,16 @@ def run_adversarial_validation(
             )
         )
 
-    def current_ci_review_evidence(phase: str = "initial") -> str:
+    def current_ci_review_evidence(status: Optional["GitHubActionsStatusResult"], phase: str) -> str:
+        observation = status.observation if status else None
         evidence = collect_ci_review_evidence(
             github_client,
-            ci_status.observation if ci_status else None,
+            observation,
             repo_name,
             pr_number,
             head_sha,
             retrieval_hints="\n".join([*context.all_changed_files, *context.changed_tests, *(requirement.text for requirement in context.issue_requirements), context.issue_context]),
         )
-        observation = ci_status.observation if ci_status else None
         summary = ci_review_evidence_metadata(
             evidence,
             phase=phase,
@@ -4944,7 +4960,7 @@ def run_adversarial_validation(
         if len(ci_review_history) < 4:
             ci_review_history.append(summary)
             validation_evidence.observe_ci_review_evidence(summary)
-        payload = json.loads(format_ci_execution_evidence(ci_status))
+        payload = json.loads(format_ci_execution_evidence(status))
         if evidence.disposition == "superseded":
             # A read invalidated during log collection cannot retain authority
             # merely because the earlier aggregate observation looked current.
@@ -4955,6 +4971,28 @@ def run_adversarial_validation(
                 payload["observation"]["availability"] = "superseded"
         payload["job_execution_evidence"] = asdict(evidence)
         return json.dumps(payload, sort_keys=True)
+
+    def initial_ci_review_evidence() -> str:
+        observation = ci_status.observation if ci_status else None
+        if (
+            read_initial_ci_status is not None
+            and not has_ci_read_phase()
+            and observation is not None
+            and observation.availability is ObservationAvailability.KNOWN
+            and (observation.subject.repository, observation.subject.pr_number, observation.subject.head_sha) == (repo_name, pr_number, head_sha)
+            and any(isinstance(fact, WorkflowObservation) for fact in observation.facts)
+        ):
+            # Public PR eligibility has already run outside a phase. Bind one
+            # fresh exact-head read to collection, then close before dispatch.
+            with ci_read_phase("pr-initial-review-ci-evidence"):
+                try:
+                    evidence_status = read_initial_ci_status()
+                except GitHubRequestDeferred:
+                    evidence_status = None
+                return current_ci_review_evidence(evidence_status, "initial")
+        evidence = current_ci_review_evidence(ci_status, "initial")
+        end_ci_read_phase("initial review evidence collected before reviewer dispatch")
+        return evidence
 
     def verify_execution_target(boundary: str) -> None:
         try:
@@ -5174,7 +5212,7 @@ def run_adversarial_validation(
     if lifecycle_session is not None:
         # A previous invocation's reference proves retained identity, not a new
         # current observation. The ledger supplies fresh references separately.
-        lifecycle_session = replace(lifecycle_session, test_oracle_gaps=[replace(gap, correction_identity="", correction_scope_fingerprint="", correction_context_fingerprint="") for gap in lifecycle_session.test_oracle_gaps])
+        lifecycle_session = replace(lifecycle_session, test_oracle_gaps=[replace(gap, correction_identity="", correction_scope_fingerprint="", correction_context_fingerprint="", original_native_finding_id=None) for gap in lifecycle_session.test_oracle_gaps])
     # The accepted review lifecycle selects review policy. Provider-session
     # resumability only selects the transport used below; a fresh invocation
     # must still adjudicate the same recorded obligations incrementally.
@@ -5216,7 +5254,7 @@ def run_adversarial_validation(
         prior_requirement_observations=retained_observation_projection,
         accepted_strong_findings=render_accepted_findings(accepted_projection),
         correction_references=json.dumps({"context_fingerprint": context.correction_reference_context.fingerprint, **asdict(context.correction_reference_context)}, indent=2) if context.correction_reference_context is not None else "null",
-        ci_execution_evidence=current_ci_review_evidence(),
+        ci_execution_evidence=initial_ci_review_evidence(),
         runner_capabilities=runner_capabilities,
         probe_capabilities=probe_capabilities,
         adjacent_exploration_budget=ADVERSARIAL_ADJACENT_EXPLORATION_BUDGET,
@@ -5499,7 +5537,7 @@ def run_adversarial_validation(
                 correction_used = True
                 verification_state("target_correction")
                 correction_ci_status = ci_status
-                correction_ci_evidence = current_ci_review_evidence("target_correction")
+                correction_ci_evidence = current_ci_review_evidence(ci_status, "target_correction")
                 correction_prompt = (
                     render_prompt(
                         "pr.adversarial_validation_target_correction",
@@ -5574,7 +5612,7 @@ def run_adversarial_validation(
                         if refresh_ci_status is not None:
                             ci_status = refresh_ci_status()
                         correction_ci_status = ci_status
-                        correction_ci_evidence = current_ci_review_evidence("target_selection_correction")
+                        correction_ci_evidence = current_ci_review_evidence(ci_status, "target_selection_correction")
                         correction_prompt = (
                             render_prompt(
                                 "pr.adversarial_validation_target_correction",
@@ -5890,7 +5928,7 @@ def run_adversarial_validation(
             prior_adjudication=result.raw_response,
             changed_tests=changed_tests_str,
             changed_files=changed_files_str,
-            ci_execution_evidence=current_ci_review_evidence("test_oracle_gap_completion"),
+            ci_execution_evidence=current_ci_review_evidence(ci_status, "test_oracle_gap_completion"),
         )
         validation_evidence.observe_prompt("test_oracle_gap_completion", completion_prompt, _manifest_input(context))
         try:
@@ -6024,7 +6062,7 @@ def run_adversarial_validation(
                 selected_observations=json.dumps([asdict(entry) for entry in selected_observations], indent=2, sort_keys=True),
                 changed_tests=changed_tests_str,
                 changed_files=changed_files_str,
-                ci_execution_evidence=current_ci_review_evidence("requirement_observation_completion"),
+                ci_execution_evidence=current_ci_review_evidence(ci_status, "requirement_observation_completion"),
             )
             validation_evidence.observe_prompt("requirement_observation_completion", observation_prompt, _manifest_input(context))
             try:
