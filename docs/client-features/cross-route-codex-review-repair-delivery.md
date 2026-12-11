@@ -37,6 +37,15 @@ or replace its recorded token. Unavailable or ambiguous native evidence grants
 no new repair authorization. A proved completion followed by a fresh accepted
 independent rejection permits one further follow-up.
 
+On retained mixed-settlement reentry, the authorized canonical projection
+also bounds source receipt matching. A verified settled sibling stays outside
+the outgoing correction while the open owner's exact source receipt can still
+suppress a duplicate request. The complete original review remains the native
+publication proof. Source uniqueness is checked across all original accepted
+finding and test-oracle-gap associations before selecting open owners. A source
+shared with a settled owner remains ambiguous and supplies no confirmed receipt
+for the selected correction.
+
 Publication, closure, review quality and merge checks use their existing
 authority. A distinct repair in the same review retains its own provider
 request scope, even when it shares a requirement or source file.

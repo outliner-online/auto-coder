@@ -864,7 +864,7 @@ def classify_repair_handoff(result: Sequence[str]) -> tuple[str, str]:
     text = " ".join(result).lower()
     disposition = str(getattr(result, "route_disposition", "CLOUD"))
     declared = str(getattr(result, "wait_reason", ""))
-    if declared == WAIT_ASSOCIATION_EVIDENCE and getattr(result, "diagnostic_reason", "") in {"resolved_root_authority_not_sent", "incomplete_generation_coverage"}:
+    if declared == WAIT_ASSOCIATION_EVIDENCE and getattr(result, "diagnostic_reason", "") in {"resolved_root_authority_not_sent", "retained_settlement_authority_not_sent", "incomplete_generation_coverage"}:
         return HANDOFF_WAITING, declared
     if declared in {WAIT_ROUTE_UNAVAILABLE, WAIT_QUOTA, WAIT_INDETERMINATE, WAIT_ALLOWANCE_EXHAUSTED}:
         return HANDOFF_WAITING, declared

@@ -2284,7 +2284,10 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
     evidence = payload["job_execution_evidence"]
     assert (evidence["repository"], evidence["pr_number"], evidence["admitted_head_sha"]) == (REPO, flow.pr, flow.head)
     assert evidence["disposition"] == disposition
-    assert evidence["observation_cycle"] == observations[2].cycle_id
+    # This flow stubs provider-origin preflight. The remaining observations
+    # belong to review eligibility and its fresh initial evidence collection.
+    assert len(observations) == 2
+    assert evidence["observation_cycle"] == observations[1].cycle_id
     if disposition == "superseded":
         assert evidence["runs"] == []
         expected_reason = "identity mismatch" if condition == "new-attempt" else "invalidated during collection"
@@ -2301,8 +2304,7 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
         assert payload["provider_facts"][0]["successful_test_targets"] == []
     if condition != "stable":
         assert "HTTP 403 reproduced" not in prompt
-    assert reviewer_boundaries == [(False, downloads, run_reads, 3)]
-    assert len(observations) == 3
+    assert reviewer_boundaries == [(False, downloads, run_reads, 2)]
     assert all(observation is not None and not is_current_ci_observation(observation) for observation in observations)
     assert native.downloads == downloads
     flow.client.api_for.assert_called_once_with(REPO, required_permissions={"actions": "read"}, extra_headers={"Cache-Control": "no-cache"}, subsystem="adversarial-ci-evidence")

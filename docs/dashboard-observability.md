@@ -1,5 +1,30 @@
 # Dashboard observability verification
 
+Issue #3140 uses the existing `pr.repair-delegation` replay emission and
+Decision Log renderer. A confirmed mixed-settlement request shows
+`CORRECTIVE_HANDOFF`, `handoff=DISPATCHED`, and only the open canonical
+`blocker_ids`. An empty selection or missing ownership waits for reconciliation.
+A final authority refusal displays `CORRECTION_WAITING` with
+`WAITING_FOR_ASSOCIATION_EVIDENCE`, and an unresolved request for a selected root
+keeps `INDETERMINATE_DELIVERY`. No approval, closure, or merge event is produced
+by this handoff. The regression drives the public PR coordinator, reads the
+rendered facts, and uses synthetic transports and reconstructed stores. Run
+`bash scripts/test.sh --ci-tests-only tests/test_resolved_ordinary_repair_delivery.py`
+for the mixed-settlement cases and the existing ordinary delivery controls.
+The final provider callback tests a native-only reopening, disappearance, and
+duplicate of an excluded root while canonical settlement remains verified. The
+same correction wait is rendered with zero provider requests. The action text
+distinguishes changed evidence from incomplete or ambiguous provenance. An
+unchanged unresolved compound root allows delivery of the independent open
+correction.
+The integrated cross-route receipt regression also retains confirmation of an
+open owner's original source request when its review contains a verified settled
+sibling. Pre-publication shared-source cases cover findings and test-oracle gaps.
+Their original association ambiguity withholds receipt confirmation even after
+one owner settles. Existing `cross_route_confirmed` and handoff facts keep their meanings.
+Run `bash scripts/test.sh --ci-tests-only tests/test_cross_route_review_repair.py`
+for that boundary and the original confirmed, unknown and distinct-work controls.
+
 Mixed ordinary reviews can bind their resolved-root repair to a completed exact
 publisher receipt without changing publication or rendering. The existing
 `pr.repair-delegation` stage still exposes `handoff`, `wait_reason`, canonical
