@@ -5127,3 +5127,24 @@ or renderer is required. Runnable cases are
 `tests/test_initial_issue_read_recovery.py`. They distinguish bound empty/revision
 keys, stale supersession, shared retry limits, retained receipts, normal recovery
 and same-GET/mutation/unknown post-effect dispositions.
+
+### Release received initial Issue HTTP 503 (#3177)
+
+The existing `issue.strict-refresh` Deferred event now also represents the exact
+initial native Issue resource GET receiving 503. Its delivery fact remains
+`http_response_received`; pending diagnostics preserve `remote_error`, status
+503 and the retry deadline. No dispatch event, slot or provider action is
+inferred from the failure. The existing renderer and pending snapshot need no
+schema change. Later or post-effect reads and other response policies retain
+their previous dispositions; existing intervention records remain untouched.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_received_issue_503_recovery.py tests/test_initial_issue_read_recovery.py`.
+The independent received-response test drives the actual strict adapter,
+governor, refill, reopened pending store and scheduler without restarting the
+controller. It asserts no early target read/effect, independent target progress,
+response classification/status, and one healthy ordinary dispatch. The shared
+matrix covers fresh closed/not-ready/ownership/dependency evidence, repeated
+broadcast coalescing, exhaustion, persistence failure and post-effect errors for
+both received 503 and no-response delivery. Separate real-wire 403/429 controls
+and retained Retry-After/deadline assertions prevent conflating received errors
+with throttle or no-contact evidence.

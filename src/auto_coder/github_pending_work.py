@@ -20,7 +20,7 @@ from typing import Callable, Protocol
 from urllib.parse import quote
 
 from .logger_config import get_logger
-from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, RequestProvenance, is_issue_resource_read
+from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, is_unavailable_issue_read
 
 logger = get_logger(__name__)
 _LOCK = threading.Lock()
@@ -443,16 +443,7 @@ class PendingWorkStore:
         self._require_owned(identity)
         current_time = time.time() if now is None else now
         classification = error.outcome.classification
-        if read_reevaluation and not (
-            classification is GitHubApiOutcome.TRANSPORT_FAILURE
-            and error.outcome.status is None
-            and error.outcome.provenance is RequestProvenance.NETWORK
-            and error.outcome.context.kind == "read"
-            and identity.stage == "issue-processing"
-            and identity.entity.startswith("issue:")
-            and identity.entity[6:].isdigit()
-            and is_issue_resource_read(error.outcome.context, identity.repository, int(identity.entity[6:]))
-        ):
+        if read_reevaluation and not (identity.stage == "issue-processing" and identity.entity.startswith("issue:") and identity.entity[6:].isdigit() and is_unavailable_issue_read(error.outcome, identity.repository, int(identity.entity[6:]))):
             raise ValueError("Read reevaluation requires exact pre-effect Issue GET evidence")
         if read_reevaluation:
             reason = PendingReason.READ_UNAVAILABLE
@@ -470,7 +461,7 @@ class PendingWorkStore:
             reason = PendingReason.EVALUATION_FAILED
         last_error = str(error)
         if read_reevaluation:
-            last_error += f"; delivery={error.outcome.delivery.value}"
+            last_error += f"; status={error.outcome.status}; delivery={error.outcome.delivery.value}"
         if reason is PendingReason.EVALUATION_FAILED:
             # Only typed classification/status are safe diagnostic evidence;
             # request context and provider messages may contain raw data.

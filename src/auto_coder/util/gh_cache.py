@@ -46,6 +46,7 @@ from .github_request_outcome import (
     github_http_client,
     guard_github_mutations,
     instrument_github_client,
+    is_unavailable_issue_read,
     log_outcome,
     response_metadata,
     take_wire_outcomes,
@@ -511,6 +512,7 @@ def _caching_request(client: httpx.Client, method: str, url: str, *, path_templa
         raise
     outcome = _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
     resp.extensions["auto_coder_request_provenance"] = outcome.provenance
+    resp.extensions["auto_coder_request_outcome"] = outcome
     return resp
 
 
@@ -2050,6 +2052,11 @@ class GitHubClient:
                     path_template="/repos/{owner}/{repo}/issues/{issue_number}" + (f"/{relation}" if relation else ""),
                     extensions={"auto_coder_invalidate_issue_read": revalidate},
                 )
+                # Preserve received 503 evidence only for the strict Issue resource.
+                # Other operations and response policies retain their existing errors.
+                outcome = response.extensions.get("auto_coder_request_outcome")
+                if not relation and isinstance(outcome, GitHubRequestOutcome) and outcome.status == 503 and is_unavailable_issue_read(outcome, repo_name, issue_number):
+                    raise GitHubRequestError(outcome)
                 if require_native_absence and response.status_code == 404:
                     provenance = response.extensions.get("auto_coder_request_provenance")
                     if provenance is not RequestProvenance.NETWORK:
