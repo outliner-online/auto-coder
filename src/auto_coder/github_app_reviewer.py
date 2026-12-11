@@ -8,7 +8,7 @@ import threading
 import time
 import tomllib
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -30,7 +30,9 @@ from .adversarial_validator import (
 from .canonical_pr_blocker_ledger import (
     BlockerLedgerSnapshot,
     CanonicalPRBlockerLedger,
+    NativePublicationRoot,
     PublicationContentionError,
+    PublicationSourceProvenance,
     StaleLedgerRevisionError,
 )
 from .github_quota_identity import register_app_quota_identity
@@ -816,6 +818,22 @@ class GitHubAppReviewer:
                     return ReviewPublicationResult(False, event, refusal, policy_refusal=True, definitely_not_sent=not effect_entered)
             if effective_ledger is not None and unrooted_blocker_ids and reconciled_snapshot:
                 try:
+                    # Native observation alone is not validated scope. Enroll
+                    # only future invocations with a matching typed base context.
+                    context = result.correction_reference_context
+                    base_metadata = current_pr.get("base") if isinstance(current_pr, dict) else None
+                    native_base = base_metadata.get("sha") if isinstance(base_metadata, dict) else None
+                    validated_base = (
+                        context.base_sha
+                        if context is not None
+                        and context.api_origin.rstrip("/") == self._api_url.rstrip("/")
+                        and (context.repository, context.pr_number, context.head_sha) == (repo_name, pr_number, validated_head_sha)
+                        and isinstance(context.base_sha, str)
+                        and context.base_sha
+                        and context.base_sha == native_base
+                        else ""
+                    )
+                    source_provenance = PublicationSourceProvenance(publisher_app_id=identity.app_id, publisher_login=identity.login, head_sha=validated_head_sha, base_sha=validated_base) if validated_base else None
                     effective_ledger.record_publication_intent(
                         api_origin=self._api_url,
                         repository=repo_name,
@@ -826,11 +844,12 @@ class GitHubAppReviewer:
                         destination_repo=repo_name,
                         destination_pr=pr_number,
                         reviewed_head_sha=validated_head_sha,
-                        reviewed_base_sha="",
+                        reviewed_base_sha=validated_base,
                         review_attempt_id=result.attempt_id,
                         submitted_event=event,
                         submitted_body=review_body,
                         submitted_comments_json=comments_json,
+                        source_provenance=source_provenance,
                     )
                 except (PublicationContentionError, StaleLedgerRevisionError) as exc:
                     return ReviewPublicationResult(False, event, f"Publication authority refused: {exc}", definitely_not_sent=True)
@@ -1024,10 +1043,48 @@ class GitHubAppReviewer:
                 return ReviewPublicationResult(False, event, "Publication root association is incomplete or conflicting")
             if comments_json != "[]" and not self._root_payloads_match(comments_json, roots, associations, reviewed_head_sha=retained.reviewed_head_sha):
                 return ReviewPublicationResult(False, event, "Publication root payload does not match the retained request")
-            ledger.confirm_publication_intent(self._api_url, repo_name, pr_number, intent_id, tuple(sorted(associations.items())), evidence=f"review:{review_id}")
+            source = self._confirmed_source_provenance(retained.source_provenance, identity, review, roots, associations)
+            ledger.confirm_publication_intent(self._api_url, repo_name, pr_number, intent_id, tuple(sorted(associations.items())), evidence=f"review:{review_id}", source_provenance=source)
             return ReviewPublicationResult(True, event, "")
         except Exception:
             return ReviewPublicationResult(False, event, f"Publication root reconciliation is pending for operation {intent_id}", pending_receipt=True)
+
+    @staticmethod
+    def _confirmed_source_provenance(seed, identity, review, roots, associations) -> Optional[PublicationSourceProvenance]:
+        """Capture optional trust only from the publisher's authenticated reads."""
+        import hashlib
+
+        try:
+            if seed is None or not seed.base_sha or (seed.publisher_app_id, seed.publisher_login) != (identity.app_id, identity.login):
+                return None
+            author = review.get("user") or {}
+            if type(author.get("id")) is not int or author["id"] <= 0 or type(review.get("id")) is not int or review["id"] <= 0:
+                return None
+            source = replace(seed, review_id=review["id"], author_id=author["id"])
+            revision = source.native_review_revision(review)
+            retained_roots = []
+            for blocker, root_id in sorted(associations.items()):
+                matches = [root for root in roots if root.get("id") == root_id]
+                if len(matches) != 1 or type(root_id) is not int or root_id <= 0:
+                    return None
+                root = matches[0]
+                actor = root.get("user") or {}
+                if (
+                    root.get("pull_request_review_id") != source.review_id
+                    or root.get("commit_id") != source.head_sha
+                    or root.get("in_reply_to_id") is not None
+                    or (actor.get("id"), actor.get("login"), actor.get("type")) != (source.author_id, source.publisher_login, "Bot")
+                    or not root.get("created_at")
+                    or not root.get("updated_at")
+                    or not isinstance(root["created_at"], str)
+                    or not isinstance(root["updated_at"], str)
+                    or not isinstance(root.get("body"), str)
+                ):
+                    return None
+                retained_roots.append(NativePublicationRoot(blocker, root_id, source.author_id, root["created_at"], root["updated_at"], hashlib.sha256(root["body"].encode()).hexdigest()))
+            return replace(source, review_revision=revision, roots=tuple(retained_roots))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
 
     def _review_root_comments(self, repo_name: str, pr_number: int, review_id: int, token: str) -> list[dict[str, object]]:
         roots: list[dict[str, object]] = []

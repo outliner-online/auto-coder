@@ -3217,6 +3217,18 @@ exercises production dispatch with the real ledger and bundle, verifies that
 both identities reach the provider, and checks that no thread is resolved.
 See [External review feedback tracking](client-features/external-review-feedback-tracking.md).
 
+Ordinary Codex producer provenance remains private to the existing native
+reservation. It adds no processing origin, event fields, provider route or
+resumption authority. Optional freshness failures downgrade private capture without
+changing the existing send outcome. Request-envelope integrity refusal uses the existing
+failed `pr.repair-delegation` / `review-thread-repair` result; capture completeness
+is never a dashboard receipt or separation verdict. The unchanged stage/outcome
+mapping is exercised by `tests/test_codex_app_review_repair.py`; exact pre-wire
+source/scope binding, unknown response retention and restart are exercised by
+`tests/test_ordinary_repair_provenance.py`. Run both through
+`bash scripts/test.sh --ci-tests-only tests/test_codex_app_review_repair.py
+tests/test_ordinary_repair_provenance.py`.
+
 Private runtime allocation for supervised no-edit providers is observability-neutral:
 it changes only the HOME/TMPDIR writable roots supplied to the existing supervisor,
 without changing admission, provider selection, outcomes, durable resumption, or trace

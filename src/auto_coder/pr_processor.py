@@ -132,6 +132,7 @@ from .local_review_repair import LocalReviewRepairOutcome
 from .logger_config import get_gh_logger, get_logger
 from .ordinary_closure_evidence import ApplicationStatus, ClosureEvidenceRecord, EvidenceState, ObservedTarget, restore_ordinary_result
 from .ordinary_correction_references import build_correction_reference_context
+from .ordinary_repair_provenance import OrdinaryRepairRequest, capture_ordinary_request
 from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
 from .pr_blocker_closure import _BLOCKER_ID_RE, _GAP_ID_RE
 from .pr_processing_evidence import FinalGateEvidence
@@ -2864,6 +2865,7 @@ class _NativeFollowupAuthority(TypedDict, total=False):
     strong_source: Optional[str]
     strong_revision: Optional[str]
     ordinary_review_no_send_proof: bool
+    ordinary_request: OrdinaryRepairRequest
 
 
 def _send_followup_with_quota_admission(
@@ -2880,11 +2882,14 @@ def _send_followup_with_quota_admission(
     strong_source: Optional[str] = None,
     strong_revision: Optional[str] = None,
     ordinary_review_no_send_proof: bool = False,
+    ordinary_request: Optional[OrdinaryRepairRequest] = None,
 ) -> bool:
     """Keep accepted PR correction checkpoints on the normal authenticated sender."""
     from .pr_no_commit_recovery import SUPPORTED_PROVIDERS
 
     authority: _NativeFollowupAuthority = {}
+    if ordinary_request is not None:
+        authority["ordinary_request"] = ordinary_request
     if ordinary_review_no_send_proof:
         authority["ordinary_review_no_send_proof"] = True
     if final_authority_check is not None:
@@ -2945,6 +2950,7 @@ def _send_followup_with_quota_admission_impl(
     strong_source: Optional[str] = None,
     strong_revision: Optional[str] = None,
     ordinary_review_no_send_proof: bool = False,
+    ordinary_request: Optional[OrdinaryRepairRequest] = None,
 ) -> bool:
     """Serialize Claude usage rechecks and fence final provider assignment."""
     github = (_controller_feedback_client.get() or GitHubClient.get_instance()) if repair_target is not None else None
@@ -2971,6 +2977,7 @@ def _send_followup_with_quota_admission_impl(
                 new_effect_authorizer=guard_current,
                 **({"github": github} if isinstance(client, CodexCloudClient) else {}),
                 **({"ordinary_review_no_send_proof": True} if ordinary_review_no_send_proof and isinstance(client, CodexCloudClient) else {}),
+                **({"ordinary_request": ordinary_request} if ordinary_request is not None and isinstance(client, CodexCloudClient) else {}),
                 **({"final_authority_check": final_authority_check} if final_authority_check is not None else {}),
                 **({"strong_source": strong_source, "strong_revision": strong_revision} if strong_source is not None else {}),
             )
@@ -11994,6 +12001,7 @@ def _deliver_cloud_review_thread_feedback(
         # An admission failure before entering the native sender must not consume
         # a one-use receipt left by an earlier invocation of the same request.
         client.consume_followup_rejection(task_id, tuple(sorted(pending_identities)))
+    ordinary_request = capture_ordinary_request(repo_name, target, pending, prompt, bundle_to_bind, ledger, pr_data, task_id, snapshot) if provider == "codex-cloud" else None
     from .codex_cloud_client import CodexFollowupFenceNotSent
 
     try:
@@ -12003,7 +12011,7 @@ def _deliver_cloud_review_thread_feedback(
                 _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
         with _pr_automation_client_scope(github_client):
-            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, ordinary_review_no_send_proof=provider == "codex-cloud")
+            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, ordinary_review_no_send_proof=provider == "codex-cloud", ordinary_request=ordinary_request)
     except CodexFollowupFenceNotSent as exc:
         if provider != "codex-cloud" or exc.task_id != task_id or exc.identities != tuple(sorted(pending_identities)):
             raise
