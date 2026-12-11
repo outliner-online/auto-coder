@@ -22,6 +22,23 @@ part of its unfinished generation. Definitely-not-sent governor deferrals retain
 their existing independent deadlines, and cancellation still releases interrupted
 work for recovery.
 
+For a previously verified managed Codex publication whose required source
+Issue GET returns HTTP 500, 502, 503 or 504, or a classified 403/429 throttle,
+the worker retains the same PR invalidation with the HTTP status and a deadline
+at least 60 seconds away. GitHub's existing response classifier distinguishes
+primary and secondary throttles from access denial. A later Retry-After,
+primary rate-limit reset or existing queue bound takes precedence. The normal
+HTTP governor continues to enforce its shared cooldown and episode backoff
+before another request can send. At the deadline
+the ordinary worker reads current authority again before eligibility checks.
+The processor also propagates this retry when a later revalidation fails after
+healthy ingress, before projection, empty-diff closure, or label handling.
+The same exact managed-source retry is retained before any retired-Jules
+history has been initialized. Missing installation history supplies no ordinary
+authority; recovery still revalidates the accepted task, current native PR,
+adoption and execution receipt. Retained Jules associations and conflicting or
+unaccepted Codex launches keep their existing ownership fence.
+
 Native managed-intake Bot denials do not participate in webhook custody. The
 ordinary `invalidate_entity` path writes its existing durable transition without
 opening or revoking the optional denial store. During later intake, an indexed

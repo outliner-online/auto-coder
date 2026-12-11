@@ -27,3 +27,18 @@ Claude, local, dependency-bot, CI, review, and merge events retain their schemas
 
 Focused regressions are in
 `tests/test_retired_jules_pr_noninterference.py`.
+
+A previously verified Codex PR with matching current native publication
+coordinates and a confirmed product role can retain its ordinary reevaluation
+when the required source Issue GET temporarily fails. The retained evidence
+identifies the PR for retry. Ordinary ingress still requires successful current
+family, adoption, execution and publication checks. Unknown or conflicting
+ownership, access denial and untyped errors do not qualify for this retry.
+Classified 403 and 429 throttles retain the same reevaluation, with Retry-After
+and primary quota reset bounds enforced alongside the existing HTTP governor.
+
+The PR processor reapplies the fence when attribution after the unsafe-branch
+check reports a managed Codex revalidation problem. This happens before
+projection, empty-diff closure, or label handling.
+When retained Jules evidence leaves ownership ambiguous, the Jules diagnostic
+remains authoritative and the Codex read failure schedules no retry.
