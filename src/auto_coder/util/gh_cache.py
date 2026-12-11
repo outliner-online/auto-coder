@@ -1405,14 +1405,25 @@ class GitHubClient:
     @retry_with_backoff()
     def get_open_pull_requests_strict(self, repo_name: str) -> List[Dict[str, Any]]:
         """Enumerate every open PR from live REST pages, bypassing caches."""
+        return self._enumerate_pull_requests_strict(repo_name, "state=open&per_page=100")
+
+    def get_pull_requests_for_head_strict(self, repo_name: str, head_repository: str, head_ref: str) -> list[dict[str, object]]:
+        """Read all lifecycle states for the exact publication head, without cache."""
+        head_owner, separator, head_name = head_repository.partition("/")
+        if not separator or not head_owner or not head_name or not head_ref:
+            raise ValueError("Exact publication head coordinates are required")
+        query = urlencode({"state": "all", "head": f"{head_owner}:{head_ref}", "per_page": 100})
+        return self._enumerate_pull_requests_strict(repo_name, query)
+
+    def _enumerate_pull_requests_strict(self, repo_name: str, query: str) -> list[dict[str, object]]:
         owner, repo = repo_name.split("/")
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-        url: Optional[str] = f"https://api.github.com/repos/{owner}/{repo}/pulls?state=open&per_page=100"
-        result: List[Dict[str, Any]] = []
+        url: Optional[str] = f"https://api.github.com/repos/{owner}/{repo}/pulls?{query}"
+        result: list[dict[str, object]] = []
         visited: set[str] = set()
         while url:
             if url in visited or len(visited) >= 1000:
-                raise RuntimeError("GitHub open-PR pagination did not terminate safely")
+                raise RuntimeError("GitHub PR pagination did not terminate safely")
             visited.add(url)
             credential = self._credential_for(repo_name, {"pull_requests": "read"})
             if credential.token:
@@ -1421,12 +1432,12 @@ class GitHubClient:
             response.raise_for_status()
             page = response.json()
             if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
-                raise RuntimeError("GitHub open-PR response was malformed")
+                raise RuntimeError("GitHub PR response was malformed")
             result.extend(page)
             link = response.links.get("next", {})
             next_url = link.get("url") if isinstance(link, Mapping) else None
             if next_url is not None and not isinstance(next_url, str):
-                raise RuntimeError("GitHub open-PR pagination link was invalid")
+                raise RuntimeError("GitHub PR pagination link was invalid")
             url = next_url
         return result
 
