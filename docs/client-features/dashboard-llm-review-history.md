@@ -435,3 +435,15 @@ The same-repository multi-owner birth correction remains private evidence:
 verified foreign native work no longer appears as missing current-owner history,
 and no new handoff or pair authority is projected. Captured sender and held
 controls are in `tests/test_ordinary_source_birth_multi_owner.py`.
+
+[Prepared ordinary proposals](prepared-ordinary-repair-proposals.md) are private
+pre-effect evidence. Staging does not turn the existing mixed-feedback wait into
+a handoff, acceptance or completion event, including after a separate native
+DISJOINT decision. Existing receipt/delegation outcomes and dashboard projection
+remain unchanged. The captured controller and native-proof controls are in
+`tests/test_ordinary_repair_proposal.py`.
+Repeated prepared-proposal polls now perform only historical integrity checks
+and remain the same held outcome. A stale or corrupt record is not refreshed
+into current authority. Scoped artifact-byte reuse and the unlocked live-read
+phase change no public receipt or review-history fact; production counting and
+no-wire controls are in `tests/test_ordinary_repair_proposal_cost.py`.

@@ -11893,6 +11893,16 @@ def _deliver_cloud_review_thread_feedback(
         return strong_delivery
 
     if provider == "codex-cloud" and any(identity.startswith(prefix) for identity in indeterminate):
+        from .ordinary_repair_proposal import stage_ordinary_proposal
+
+        try:
+            # Preparation is observational: it neither claims feedback nor
+            # supplies independent authority to bypass this existing hold.
+            stage_ordinary_proposal(repo_name, pr_data, github_client, selected_origin, pending, indeterminate)
+        except Exception as exc:
+            # Preparation is optional evidence; any unavailable source retains
+            # the pre-existing no-wire outcome without claiming feedback.
+            logger.debug("Ordinary prepared proposal unavailable: {}", type(exc).__name__)
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: local duplicate guard held mixed feedback for independent scope resolution; no provider request was made"], wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
 
     pending_identities = {identity for _thread, _comment, identity in pending}
@@ -11971,32 +11981,37 @@ def _deliver_cloud_review_thread_feedback(
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: canonical blocker bundle data is absent"])
     matched_bids.update(managed_bids)
 
-    if matched_bids and snapshot is not None:
-        bundle_to_bind = build_repair_handoff_bundle(
-            snapshot=snapshot,
-            repo_name=repo_name,
-            pr_number=pr_number,
-            head_branch=target.head_branch,
-            base_branch=target.base_branch,
-            reviewed_head_sha=target.head_sha,
-            requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
-            target_blocker_ids=sorted(matched_bids),
-        )
-        val_res = validate_repair_handoff_bundle(bundle_to_bind, target.head_sha, pr_data.get("requirement_manifest_revision", ""), snapshot)
-        if not val_res.is_valid:
-            return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: bundle {bundle_to_bind.bundle_id} is stale ({val_res.reason})"])
+    from contextlib import nullcontext
 
-        rendered_bundle = render_bounded_repair_payload(bundle_to_bind)
-        external_feedback = "\n\n".join(f"Thread `{thread.id}`:\n{comment.body}" for thread, comment, _identity in pending if not comment.body.startswith(("### Auto-Coder adversarial finding", "### Auto-Coder material test-oracle gap")))
-        if external_feedback:
-            rendered_bundle += "\n\n" + external_feedback
-        ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered_bundle)
-        details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=rendered_bundle)
-        prompt = build_existing_pr_repair_prompt(target, details, bundle=bundle_to_bind, github_client=github_client)
-    else:
-        feedback = "\n\n".join(f"Thread `{thread.id}`:\n{comment.body}" for thread, comment, _identity in pending)
-        details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=feedback)
-        prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
+    from .managed_implementation_contract import reuse_verified_implementation_artifacts
+
+    # Reuse verified immutable source bytes only within this canonical render;
+    # the existing native target and provider admission rechecks remain fresh.
+    with reuse_verified_implementation_artifacts() if provider == "codex-cloud" and canonical_pending and matched_bids and snapshot is not None else nullcontext():
+        if matched_bids and snapshot is not None:
+            from .ordinary_repair_proposal import ordinary_requirement_texts
+
+            bundle_to_bind = build_repair_handoff_bundle(
+                snapshot=snapshot,
+                repo_name=repo_name,
+                pr_number=pr_number,
+                head_branch=target.head_branch,
+                base_branch=target.base_branch,
+                reviewed_head_sha=target.head_sha,
+                requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
+                target_blocker_ids=sorted(matched_bids),
+                requirement_texts=ordinary_requirement_texts(repo_name, pr_number, github_client, target) if provider == "codex-cloud" and canonical_pending else None,
+            )
+            val_res = validate_repair_handoff_bundle(bundle_to_bind, target.head_sha, pr_data.get("requirement_manifest_revision", ""), snapshot)
+            if not val_res.is_valid:
+                return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: bundle {bundle_to_bind.bundle_id} is stale ({val_res.reason})"])
+
+        from .ordinary_repair_proposal import render_ordinary_repair
+
+        rendered = render_ordinary_repair(target, pending, bundle_to_bind, github_client)
+    if bundle_to_bind is not None:
+        ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered.rendered_scope)
+    prompt = rendered.message
     if provider == "codex-cloud":
         # An admission failure before entering the native sender must not consume
         # a one-use receipt left by an earlier invocation of the same request.

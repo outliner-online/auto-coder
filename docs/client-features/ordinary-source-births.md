@@ -97,14 +97,12 @@ survives reconstructed publication reads. Negative cases corrupt each required
 binding independently. A lock assertion forbids acquisition of the foreign owner
 lock during enrollment or sealing.
 
-The dependent pair step still requires one immutable, fully rendered ordinary
-proposal (including the prepared wire fingerprint, exact birth/membership and
-complete old operation inventory) staged before the mixed-feedback hold. That
-same proposal must supply the independent native pair digest and be claimed,
-with just-in-time source/owner/target revalidation, in the existing reservation
-transaction. Today `capture_ordinary_request` occurs after the mixed guard and
-`review_repair_separation.pair_context` accepts only sealed Strong v2 sources.
-A birth or a post-reservation provenance capture cannot replace this missing
-pre-adjudication proposal binding. The explicit no-authority regression retains
-complete #3146 old evidence and proves no extra wire or replay across restart.
-No ordinary pair admission is enabled by the multi-owner correction.
+[Prepared ordinary repair proposals](prepared-ordinary-repair-proposals.md) now
+freeze the narrow single-root/current and single-operation/older comparison
+before the mixed-feedback hold. This separate private record is still not send
+authority. The dependent admission step must bind that exact prepared request
+to the established independent pair digest and atomically revalidate/claim it
+at the existing native reservation fence. The physical #3146 capture remains
+separate, and the current pair/fence authority still accepts Strong v2 sources
+only. No birth or prepared record can substitute for the missing ordinary
+admission binding. All legacy holds and normal sender behavior remain controlling.
