@@ -1,7 +1,8 @@
 # Submitting a standalone Issue or tracking family
 
-An operator can submit the current fixed Objective of a product Issue, or submit
-a tracking Issue together with the Objectives of its native direct children.
+An operator can submit a product Issue or a tracking Issue with its native direct
+children. The submitted plan records each member's fixed Objective, complete
+original title and Markdown body, native Issue ID, and submission revision.
 Configure the product's [dedicated specification repository](dedicated-specification-repository-bindings.md)
 and establish the native parent and dependency relationships before submission.
 Each dependency must be a direct sibling. If an Issue contains a parent or
@@ -27,6 +28,23 @@ accepted groups across restarts and reviews each registered PR. Structural
 contradictions block a family. Incomplete native evidence defers it. To revise
 a submitted family, explicitly submit its new membership and grouping with a
 new request ID and `--expected-plan` naming the plan being replaced.
+
+Management records the request ID before resolving the repository pair. If the
+request stops before a plan accepts the original snapshot, retrying that ID
+cannot take a new snapshot. Resolve the original deferral and submit the current
+Issue with a new request ID. Once a plan has accepted a request, the original
+request ID continues to resume that plan.
+
+Native owner intake retains the original title and body for every member before
+resolving the repository pair. If the pair is temporarily unavailable, a later
+worker can resume the same owner event and use those retained bytes after a
+title or context edit. Resumption requires current owner authority, an
+applicable submission event, open members, the same fixed Objectives, and the
+same membership and prerequisites. On pre-plan replay, the controller checks
+the complete native timeline for each changed child. Closing or reopening the
+root or a changed child after submission requires a fresh owner submission.
+Missing or unverifiable original evidence defers admission and may require a
+new owner submission.
 
 Each child owns one file and one adopted revision. A shared candidate receives
 a review of the individual documents and of the family at the same commit.

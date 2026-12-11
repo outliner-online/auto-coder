@@ -21,7 +21,7 @@ pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 ATTEMPT = "issue-17-attempt"
 OBJECTIVE = "Retry cancelled jobs."
-SOURCE = "github-issue-submission:17:original"
+SOURCE = "github-issue-submission:17:original:issue-id=350:updated-at=2026-08-01"
 DOCUMENT = f"""## Objective
 {OBJECTIVE}
 
@@ -137,7 +137,7 @@ class Scenario:
         self.service.publisher = SpecificationCandidatePublisher(self.planning, reviewer_for=lambda _repo: self.planning.reviewer)
 
     def confirm(self):
-        ObjectiveAnchorStore(PRODUCT).capture_submission(17, self.product.body, SOURCE)
+        ObjectiveAnchorStore(PRODUCT).capture_submission(17, self.product.body, SOURCE, title="Retry cancelled jobs")
 
     def expect(self, operation, status, **kwargs):
         self.responses.append((operation, {"status": status, "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "jobs.py", "excerpt": "return job.input"}], **kwargs}))
@@ -417,7 +417,7 @@ def test_scope_expansion_resumes_only_after_explicit_fresh_scope_preflight(scena
     result = env.service.author((17,), ATTEMPT)
     assert result.status == "decision_required" and env.planning.pr is None and not env.prompts
     now = datetime(2026, 8, 1, tzinfo=timezone.utc)
-    owner = ObjectiveScopeSelection(issue_number=17, issue_id=350, request_id="scope-1", revision="issue-edit:4", objective=revised, owner_identity="owner", comment_id=800, comment_created_at=now.isoformat())
+    owner = ObjectiveScopeSelection(issue_number=17, issue_id=350, request_id="scope-1", revision="issue-edit:4", objective=revised, owner_identity="owner", comment_id=800, comment_created_at=now.isoformat(), title="Broad retry", body=env.product.body)
     anchors = ObjectiveAnchorStore(PRODUCT)
     preflight = anchors.prepare_scope_decision(owner, now.timestamp())
     assert preflight.assessment == "replace_scope" and preflight.previous_text == OBJECTIVE

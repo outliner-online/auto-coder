@@ -14,7 +14,7 @@ from typing import Literal
 from markdown_it import MarkdownIt
 
 from .git_info import parse_github_repo_from_url
-from .objective_evidence import extract_objective
+from .objective_evidence import SubmittedIssueText, extract_objective
 from .prompt_loader import render_prompt
 from .requirement_contract import NormativeRequirement, build_normative_issue_manifest
 from .specification_artifact import _artifact_contract_body, canonical_specification_path
@@ -22,6 +22,14 @@ from .specification_candidate_family import CandidateFamilyEvidence
 from .specification_candidate_publication import _checkout_objects
 from .util.gh_cache import GitHubClient
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
+
+# Keep the entire prompt below the Linux single-argument limit even on
+# review routes that transport their task via argv instead of stdin.
+_CANDIDATE_PROMPT_MAX_BYTES = 96 * 1024
+
+
+class CandidateInputTooLarge(ValueError):
+    """The complete evidence cannot fit the candidate prompt transport budget."""
 
 
 @dataclass(frozen=True)
@@ -310,6 +318,7 @@ def evaluate_candidate(
     candidate_head: str | None,
     intents: tuple[CandidateIntent, ...],
     documents: Mapping[int, str],
+    submitted_issues: tuple[SubmittedIssueText, ...],
     findings: tuple[str, ...] = (),
     selection: str | None = None,
     previous_documents: Mapping[int, str] | None = None,
@@ -321,6 +330,10 @@ def evaluate_candidate(
     members = {item.issue_number for item in intents}
     if not members or len(members) != len(intents) or any(not item.objective.strip() or not item.source_identity.strip() for item in intents):
         raise ValueError("Every distinct candidate member needs confirmed intent")
+    if tuple(item.issue_number for item in submitted_issues) != tuple(item.issue_number for item in intents) or any(
+        not source.matches(implementation_repository, intent.issue_number, source.native_issue_id, intent.source_identity, intent.objective) for source, intent in zip(submitted_issues, intents)
+    ):
+        raise ValueError("Every candidate member needs its complete original submitted Issue text")
     for number in members:
         canonical_specification_path(number)
     full_sha = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
@@ -342,6 +355,7 @@ def evaluate_candidate(
         "specification_repository": specification_repository,
         "candidate_head": candidate_head,
         "members": [asdict(item) for item in intents],
+        "original_submitted_issues": [asdict(item) for item in submitted_issues],
         "documents": dict(documents),
         "previous_documents": dict(previous_documents or {}),
         "findings": findings,
@@ -350,7 +364,7 @@ def evaluate_candidate(
     if family:
         if family.implementation_repository != implementation_repository or family.specification_repository != specification_repository or set(family.selected) != members:
             raise ValueError("Candidate family input differs from its selected repository and Issue group")
-        data["family"] = asdict(family)
+        data["family"] = family.review_scope()
     if product_client is not None:
         # A runtime object cache can be empty when the controller starts outside P.
         # Fetch only the pinned product commit with P's scoped read credential.
@@ -369,7 +383,12 @@ def evaluate_candidate(
             raise ValueError("Identified product revision is not a commit")
         _git(checkout, "checkout", "--detach", source_revision)
         data["product_files"] = _source_preview(checkout, source_revision)
-        prompt = render_prompt("specification_candidate.assess", evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))
+        # Backends escape literal @ mentions. Encoding them as JSON escapes
+        # preserves the decoded Issue bytes across those transports.
+        evidence = json.dumps(data, ensure_ascii=False, sort_keys=True).replace("@", r"\u0040")
+        prompt = render_prompt("specification_candidate.assess", evidence=evidence)
+        if len(prompt.encode("utf-8")) > _CANDIDATE_PROMPT_MAX_BYTES:
+            raise CandidateInputTooLarge(f"Complete specification candidate {operation} prompt exceeds the {_CANDIDATE_PROMPT_MAX_BYTES}-byte transport budget for Issues {sorted(members)}")
         token = bind_command_execution_cwd(str(checkout))
         try:
             response = (prompt_runner or _model_response)(prompt)

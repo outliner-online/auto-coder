@@ -64,6 +64,8 @@ class ManagedSpecificationWorkflow:
         expected_plan_id: str | None = None,
         capture_submission: bool = False,
     ) -> FamilySubmission:
+        if capture_submission:
+            self.plans.begin_management_request(repository, root, request_id, groups, expected_plan_id)
         plan = self.authority.submit(repository, root, request_id, pair=self._pair(repository, root), groups=groups, expected_plan_id=expected_plan_id, capture_submission=capture_submission)
         return self.advance(plan)
 
