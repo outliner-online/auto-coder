@@ -7,6 +7,7 @@ GitHub/provider boundaries are controlled by the shared joined-flow fixture.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -177,9 +178,13 @@ def test_prevalidation_completed_repair_survives_deferred_resolved_correction(fl
         # the authoritative acceptance head check can defer its returned result.
         snapshots = pr_processor._load_review_validation_snapshots(path)
         assert sum(snapshot.get(fid) == original_token for snapshot in snapshots.values()) == 1
-        flow.provider.completed_repairs[(flow.task_id, fid)] = "synthetic-later-completed-turn"
-        flow.activity = {fid: pr_processor._cloud_task_remediation_token(flow.provider, flow.task_id, fid)}
+        # C is an unrelated current observation, not completion of the original
+        # request. Keep the provider's accepted-request proof for B available.
+        late_token = hashlib.sha256(f"{flow.task_id}\ncompleted_assistant_turn:synthetic-later-completed-turn".encode()).hexdigest()
+        flow.activity = {fid: late_token}
         assert flow.activity[fid] != original_token
+        assert flow.provider.has_followup_remediation_generation(flow.task_id, fid, original_token)
+        assert not flow.provider.has_followup_remediation_generation(flow.task_id, fid, late_token)
         endpoint.error = _outage(flow, deadline)
 
     actions = flow.run(public_origin=True, on_review=defer_after_capture)
@@ -200,6 +205,8 @@ def test_prevalidation_completed_repair_survives_deferred_resolved_correction(fl
     endpoint.error = None
     clock[0] = deadline + 1
     with get_trace_collector().start_execution(REPO, "pr", flow.pr, "deferred-resolved-correction"):
+        assert flow.provider.has_followup_remediation_generation(flow.task_id, fid, original_token)
+        assert not flow.provider.has_followup_remediation_generation(flow.task_id, fid, flow.activity[fid])
         resumed = flow.run(public_origin=True)
     assert flow.model_calls == 2 and flow.provider.requests == [(old_generation,), (new_generation,)], list(resumed)
     assert flow.retained().handoff == pr_processor.HANDOFF_DISPATCHED

@@ -431,6 +431,30 @@ class CodexWhamClient:
         if not turns:
             task = self.get_task(task_id)
             turns = task.turns if task else []
+        return self._completed_assistant_turn_after(task_id, baseline_turn_id, turns)
+
+    def observe_unchanged_review_baselines(self, task_id: str, sources: Mapping[str, tuple[str, str]]) -> set[str]:
+        """Preserve source receipts unless their exact accepted request completed."""
+        return set(sources) - self.observe_completed_review_requests(task_id, sources).keys()
+
+    def observe_completed_review_requests(self, task_id: str, sources: Mapping[str, tuple[str, str]]) -> dict[str, str]:
+        """Observe exact completed repair requests in the complete native graph."""
+        from .codex_followup_causality import followup_completion
+
+        try:
+            turns = self.get_task_turns(task_id, require_complete=True)
+        except Exception as exc:
+            logger.warning("Review repair completion history is unavailable: {}", type(exc).__name__)
+            return {}
+        completed: dict[str, str] = {}
+        for identity, (baseline, fingerprint) in sources.items():
+            chain = followup_completion(task_id, baseline, fingerprint, turns)
+            if chain is not None and any(turn.id == chain[1] and turn.status.lower() in {"completed", "finished", "success", "succeeded", "ready"} for turn in turns):
+                completed[identity] = chain[1]
+        return completed
+
+    @staticmethod
+    def _completed_assistant_turn_after(task_id: str, baseline_turn_id: str, turns: list[WhamTurn]) -> Optional[str]:
         normalized_baseline = baseline_turn_id.split("~", 1)[-1]
         baseline = next((turn for turn in turns if turn.id == baseline_turn_id or turn.id.split("~", 1)[-1] == normalized_baseline), None)
         if baseline is None:

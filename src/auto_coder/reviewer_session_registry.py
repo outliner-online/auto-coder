@@ -78,6 +78,7 @@ class TestOracleGap:
     resolution_head_sha: str = ""
     historical_resolution_head_sha: str = ""
     historical_resolution_evidence: str = ""
+    original_native_finding_id: Optional[int] = None
 
 
 @dataclass

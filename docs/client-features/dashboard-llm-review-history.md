@@ -292,6 +292,15 @@ approval or completion. Replaying a previously blocked decision uses the existin
 `additional_model_execution=false`. Reconstructed polling reuses a confirmed
 handoff rather than adding another model review or provider request.
 
+For a Codex corrective handoff, `cross_route_confirmed` counts findings covered
+by a confirmed ordinary source receipt under the accepted review's exact task
+and generation. The repair-delegation detail shows the count alongside the
+handoff and wait reason. App publication and thread closure have separate
+evidence.
+An unrelated completed turn or ambiguous request history preserves this count
+for the accepted repair. A fresh failed-correction handoff requires the original
+request fingerprint's native causal completion and a new independent rejection.
+
 When acknowledged cloud corrections leave ordinary review threads unresolved,
 the current head can enter its first independent review even without an authentic
 older-head finding. An existing authentic older-head finding can also continue
