@@ -36,3 +36,47 @@ collection. Each entry includes repository, optional target, phase, exception
 class, disposition, and a UTC epoch `retry_not_before` (or `null`). The first
 observation of a changed fault is also logged at ERROR with its traceback.
 Cancellation and process stop signals are never converted into refill faults.
+
+On the Release maintenance path, a typed network transport failure from the
+ordinary initial strict Issue resource GET is unavailable read evidence. Only
+the exact GET operation, repository and Issue identity at that pre-effect call
+site qualify. The controller retains one coalesced `issue-processing` obligation
+with reason `read_unavailable`. Fresh intake uses an unknown content revision;
+a pending handler whose first strict read confirms its retained revision binds
+its second-read handoff to that exact claimed identity. It preserves the existing
+retry count and unfinished effects, including completed-effect receipts, rather
+than creating a second empty-revision owner. The binding is scoped to the engine,
+repository, Issue and stage and is reset on return or exception. It emits a
+Deferred `issue.strict-refresh` result carrying the original delivery certainty.
+An indeterminate GET remains indeterminate delivery, without implying that GitHub
+never received it. No admission, ownership reservation, label write or provider
+handoff is authorized by the failed read.
+
+The existing pending store applies its one-second retry floor, maximum retained
+deadline and existing three-attempt budget. Duplicate automatic intake leaves the
+retained read to the pending scheduler even after its deadline; read exhaustion
+is retained as `read_unavailable_retries_exhausted` and stays blocked. This reason
+distinguishes this bounded handoff from pre-existing empty-revision operational
+blocks, whose intake dispositions remain unchanged. The existing selected
+pending-work retry can rearm this read-specific exhausted row; it resets only
+that selected budget and still resumes through fresh ordinary admission. A reopened store and new controller resume through the strict reader and
+ordinary readiness, relationship, dependency and ownership gates. Edited content
+is freshly evaluated, never restored from the carried candidate. Closure, lost
+readiness, new unresolved children or another active owner prevent implementation.
+
+The exception does not cover refill enumeration, later serialized/final snapshots,
+relationship reads, explicit retries, lifecycle continuation, attempt advancement,
+mutations, PR reads, generic failures, or failed persistence.
+Those retain their existing dispositions; no historical intervention record is
+cleared. Main has a different ordinary Issue identity-validation boundary and
+requires a separate reachability assessment and port. Scheduled page overlap
+(#3158), historical fault replay, production operations and deployment are outside
+this change. Offline regressions live in `tests/test_initial_issue_read_recovery.py`.
+
+Revision-scoped coalescing and sustained-failure regressions use the real strict
+HTTP adapter and handler/store settlement boundary in
+`tests/test_initial_issue_read_recovery.py`. The threaded second-read cases also
+drive the real scheduler. A stale retained revision is superseded after one fresh
+GET, before common dispatch; recovery after a retained second-read failure
+consumes one ordinary evaluation. Later same-resource reads, mutations and
+unknown post-effect failures retain their previous non-automatic dispositions.

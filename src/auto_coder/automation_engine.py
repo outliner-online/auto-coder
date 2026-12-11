@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
@@ -186,7 +187,7 @@ from .update_manager import check_for_updates_and_restart
 from .util.gh_cache import IMPLEMENTATION_READY_LABEL, GitHubClient, InvalidOpenEntitiesObservation, InvalidSubIssueRelationshipError, get_ghapi_client, is_implementation_ready, parse_parent_issue_number, parse_parent_issue_url_number, resolve_authoritative_item_type
 from .util.github_action import check_and_handle_closed_state, get_github_actions_logs_from_url, is_item_closed_on_github
 from .util.github_cache import get_github_cache
-from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read
+from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, RequestProvenance, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
@@ -255,6 +256,7 @@ STARTUP_RECONCILIATION_EFFECT = "startup-scan"
 # a GitHub operational failure. See PR_PROCESSING_STAGE in pr_processor.py for
 # the equivalent PR-side stage.
 ISSUE_PROCESSING_STAGE = "issue-processing"
+_INITIAL_ISSUE_READ_OWNER: ContextVar[tuple["AutomationEngine", WorkIdentity] | None] = ContextVar("initial_issue_read_owner", default=None)
 ISSUE_PROCESSING_REFRESH_EFFECT = "authoritative-refresh"
 CODEX_RETRY_HANDOFF_STAGE = "codex-retry-handoff"
 CODEX_RETRY_HANDOFF_EFFECT = "joined-bookkeeping"
@@ -619,6 +621,13 @@ class _MergeOperationResumeHandler:
         return _map_candidate_result_outcome(result)
 
 
+def _initial_issue_read_unavailable(error: GitHubRequestError, repository: str, number: int) -> bool:
+    """Evidence for reevaluating one pre-effect Issue GET, never for replaying effects."""
+    outcome = error.outcome
+    context = outcome.context
+    return outcome.classification is GitHubApiOutcome.TRANSPORT_FAILURE and outcome.status is None and outcome.provenance is RequestProvenance.NETWORK and context.kind == "read" and is_issue_resource_read(context, repository, number)
+
+
 class _IssueProcessingStageHandler:
     """Resumes an Issue hierarchy/readiness evaluation deferred by a GitHub failure.
 
@@ -651,6 +660,8 @@ class _IssueProcessingStageHandler:
         if issue_number is None:
             logger.warning("Malformed Issue pending-work identity {!r}; discarding obligation", entity)
             return StageOutcome(superseded=True)
+        if obligation.reason is PendingReason.READ_RETRIES_EXHAUSTED and obligation.not_before == 0:
+            return StageOutcome()
         if engine._refill_admission_paused(self._repo_name, issue_number, "issue"):
             logger.info(
                 "Issue pending-work evaluation remains unfinished behind refill fault repository={} issue={} stage={}",
@@ -662,7 +673,7 @@ class _IssueProcessingStageHandler:
         try:
             fresh_issue = engine.github.get_issue_dispatch_snapshot_strict(self._repo_name, issue_number)
         except GitHubRequestError as exc:
-            return StageOutcome(error=exc)
+            return StageOutcome(error=exc, read_reevaluation=_initial_issue_read_unavailable(exc, self._repo_name, issue_number))
         except Exception as exc:
             logger.opt(exception=True).warning("Issue pending-work initial refresh failed repository={} issue={}", self._repo_name, issue_number)
             return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error=str(exc))
@@ -675,7 +686,14 @@ class _IssueProcessingStageHandler:
             return StageOutcome(superseded=True)
         candidate = Candidate(type="issue", data=fresh_issue, priority=0, issue_number=issue_number)
         try:
-            result = engine._process_single_candidate(self._repo_name, candidate, origin="issue-pending-work-resumption")
+            # Bind only this claimed obligation after fresh identity validation.
+            # Context propagation retains the binding across controller threads;
+            # nested targets cannot adopt another Issue's retained retry budget.
+            token = _INITIAL_ISSUE_READ_OWNER.set((engine, obligation.identity))
+            try:
+                result = engine._process_single_candidate(self._repo_name, candidate, origin="issue-pending-work-resumption")
+            finally:
+                _INITIAL_ISSUE_READ_OWNER.reset(token)
         except GitHubRequestError as exc:
             return StageOutcome(error=exc)
         except Exception as exc:
@@ -691,6 +709,9 @@ class _IssueProcessingStageHandler:
                     result.error,
                 )
             if isinstance(result.failure, GitHubRequestError):
+                if result.initial_read_reevaluation_retained:
+                    # Common dispatch already persisted this pre-effect handoff.
+                    return StageOutcome()
                 return StageOutcome(error=result.failure)
             if result.error:
                 return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error=result.error)
@@ -4573,7 +4594,7 @@ class AutomationEngine:
                         continue
                     pending_identity = WorkIdentity(repo_name, f"issue:{observed.number}", ISSUE_PROCESSING_STAGE, _issue_content_revision(snapshot))
                     pending_reconciliation = get_pending_work_store(repo_name).get(pending_identity)
-                    if pending_reconciliation is not None and pending_reconciliation.reason is PendingReason.ADMISSION_DEFERRED:
+                    if pending_reconciliation is not None and pending_reconciliation.reason in {PendingReason.ADMISSION_DEFERRED, PendingReason.READ_UNAVAILABLE}:
                         blocked_issue_numbers.add(observed.number)
                         continue
                     if isinstance(self.github, GitHubClient) and isinstance(snapshot.get("id"), int) and parse_parent_declaration(snapshot.get("body")).status is not ParentDeclarationStatus.ABSENT:
@@ -6667,7 +6688,7 @@ class AutomationEngine:
                 )
             cache_issue = candidate.type == "issue" and isinstance(item_number, int) and not isinstance(item_number, bool) and not continue_execution and not retry
             if cache_issue:
-                retained = self._future_issue_admission_deferral(repo_name, cast(int, item_number))
+                retained = self._future_issue_admission_deferral(repo_name, cast(int, item_number), resume_read=origin == "issue-pending-work-resumption")
                 if retained is not None:
                     reason = f"Deferred evaluation for {repo_name} issue #{item_number}: " f"stage={ISSUE_PROCESSING_STAGE}; reason={retained.reason.value}; " f"retry_at={retained.not_before}"
                     logger.info(reason)
@@ -6911,7 +6932,20 @@ class AutomationEngine:
                 return result
             if isinstance(self.github, GitHubClient):
                 try:
-                    observed = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
+                    try:
+                        observed = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
+                    except GitHubRequestError as exc:
+                        if continue_execution or generation_serialized or retry or advance_issue_attempt or not _initial_issue_read_unavailable(exc, repo_name, item_number):
+                            raise
+                        return self._defer_issue_evaluation(
+                            repo_name,
+                            item_number,
+                            candidate.data,
+                            exc,
+                            result,
+                            revision_known=False,
+                            read_reevaluation=True,
+                        )
                     if not isinstance(observed, dict) or observed.get("number") != item_number or "pull_request" in observed:
                         result.error = f"Refusing Issue dispatch for {repo_name}#{item_number}: GitHub returned an ambiguous item snapshot"
                         return result
@@ -8670,6 +8704,7 @@ class AutomationEngine:
         result: CandidateProcessingResult,
         *,
         revision_known: bool = True,
+        read_reevaluation: bool = False,
     ) -> CandidateProcessingResult:
         """Retain an Issue hierarchy/readiness evaluation interrupted by GitHub.
 
@@ -8684,10 +8719,20 @@ class AutomationEngine:
         # pretending the number-only placeholder was authoritative content.
         revision = _issue_content_revision(issue_data) if revision_known else ""
         identity = WorkIdentity(repo_name, f"issue:{item_number}", ISSUE_PROCESSING_STAGE, revision)
+        effects: tuple[str, ...] = (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE)
+        if read_reevaluation:
+            binding = _INITIAL_ISSUE_READ_OWNER.get()
+            owner = binding[1] if binding is not None and binding[0] is self else None
+            if owner is not None and owner.repository == repo_name and owner.entity == identity.entity and owner.stage == ISSUE_PROCESSING_STAGE:
+                # A failed second GET retains its caller's exact claimed key.
+                # Do not create an empty-revision owner or resurrect receipts.
+                identity = owner
+                effects = ()
         obligation = get_pending_work_store(repo_name).defer(
             identity,
             error,
-            (ISSUE_PROCESSING_REFRESH_EFFECT, ISSUE_PROCESSING_STAGE),
+            effects,
+            read_reevaluation=read_reevaluation,
         )
         logger.warning(
             "Deferred GitHub reconciliation repository={} issue={} stage={} reason={} api_origin={} retry_at={} delivery={}",
@@ -8701,6 +8746,10 @@ class AutomationEngine:
         )
         self._wake_pending_work()
         result.error = str(error)
+        if read_reevaluation:
+            result.initial_read_reevaluation_retained = True
+            result.failure = error
+            _record_issue_stage_result(item_number, "issue.strict-refresh", f"issue#{item_number} strict refresh", Outcome.DEFERRED, {"reason": obligation.reason.value, "delivery": error.outcome.delivery.value})
         result.target_outcome = ExplicitTargetOutcome.DEFERRED
         result.target_reason = (
             f"Deferred reconciliation for {repo_name} issue #{item_number}: "
@@ -8982,12 +9031,20 @@ class AutomationEngine:
             origin=origin,
         )
 
-    def _future_issue_admission_deferral(self, repo_name: str, issue_number: int) -> PendingObligation | None:
-        """Return the target's retained admission deadline while it is closed."""
+    def _future_issue_admission_deferral(self, repo_name: str, issue_number: int, *, resume_read: bool = False) -> PendingObligation | None:
+        """Keep timed admission and unavailable initial reads with their pending owner."""
         now = time.time()
         entity = f"issue:{issue_number}"
         for obligation in get_pending_work_store(repo_name).all_pending():
-            if obligation.identity.entity == entity and obligation.identity.stage == ISSUE_PROCESSING_STAGE and obligation.reason is PendingReason.ADMISSION_DEFERRED and obligation.not_before > now:
+            if (
+                obligation.identity.entity == entity
+                and obligation.identity.stage == ISSUE_PROCESSING_STAGE
+                and (
+                    (obligation.reason is PendingReason.ADMISSION_DEFERRED and obligation.not_before > now)
+                    or (obligation.reason is PendingReason.READ_UNAVAILABLE and (not resume_read or obligation.not_before > now))
+                    or (obligation.reason is PendingReason.READ_RETRIES_EXHAUSTED and (not resume_read or obligation.not_before > now or obligation.not_before == 0))
+                )
+            ):
                 return obligation
         return None
 

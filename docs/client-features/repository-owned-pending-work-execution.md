@@ -116,9 +116,13 @@ retry it; the existing selected manual retry preserves identity and effects.
 The initial-refresh regression also injects failures at both actual candidate
 boundaries through the production handler and scheduler/store.
 
-Typed GitHub request failures retain provider classification authority: only
-primary, secondary, or generic typed throttle outcomes spend the deliberate
-three-retry budget. Local admission deferrals remain separately scheduled.
+Typed GitHub request failures retain provider classification authority: primary,
+secondary, or generic typed throttle outcomes spend the deliberate three-retry
+budget. Release initial Issue resource GET interruptions may also spend this
+existing budget only with exact caller-local pre-effect read evidence, retained
+as `read_unavailable` with the original delivery certainty. This exception is
+documented in `capacity-refill-fault-isolation.md`; unrelated requests retain
+their existing dispositions. Local admission deferrals remain separately scheduled.
 Determinate remote errors (including HTTP 404 or 5xx) and other non-throttle
 failures use the existing `evaluation_failed` operational block, with no timed
 retry and no throttle increment or reset. Authentication, forbidden, and
@@ -171,3 +175,13 @@ seconds before/after task scheduling; recurring waves independently record the
 preceding controller arms and verify immediate eligibility for elapsed waits,
 future-wait enforcement, and no unbounded self-redispatch. This is the timing
 origin explicitly confirmed by the user for #2746/REQ-001 on 2026-11-04 JST.
+
+Release Issue read reevaluation keeps an existing claimed revision-scoped
+identity when the handler refresh succeeds and the common initial snapshot
+fails. The handler binds that ownership only after its freshness comparison;
+it does not adopt a row by scanning for another target or revision. Retention
+preserves its retry accounting and unfinished effects. Read-specific exhaustion
+is `read_unavailable_retries_exhausted`; other empty-revision nonretryable reasons
+retain their previous intake dispositions. See `capacity-refill-fault-isolation.md`
+and `test_owned_second_snapshot_retains_one_identity_and_budget` in the maintained
+initial-read regression file.
