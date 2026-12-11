@@ -390,15 +390,15 @@ class ManagedIssueIntake:
             # Registered work always takes precedence. An unregistered Bot's
             # completed automatic denial needs no repeated family topology read;
             # it cannot grant any specification or implementation authority.
-            retained = False
+            retained_denial = False
             if self._denials_available and not fresh_invalidation and invalidation_revision is not None and workflow.plans.for_issue(repository, issue) is None:
                 try:
-                    retained = self._retained_denial(repository, issue, observation, invalidation_revision)
+                    retained_denial = self._retained_denial(repository, issue, observation, invalidation_revision)
                 except sqlite3.Error:
                     # Failure of negative acceleration must reach native intake.
                     self._denials_available = False
-                    retained = False
-            if retained:
+                    retained_denial = False
+            if retained_denial:
                 # A management submission may have arrived during the state read.
                 if workflow.plans.for_issue(repository, issue) is None:
                     return FamilyAdmission("blocked", NON_HUMAN_DENIAL)
