@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -18,6 +20,31 @@ from .specification_work_state import WorkStateStore
 
 SUBMISSION_LABELS = frozenset({"implementation-ready", "review-ready"})
 SUBMIT_AGAIN = "Submit the fixed Objective with management submit-work or apply a submission label as the Issue owner"
+NON_HUMAN_DENIAL = "A positively identified non-human Issue author cannot submit native work"
+DENIAL_FRESHNESS = timedelta(minutes=5)
+
+
+class _NonHumanSubmission(FamilyBlocked):
+    """Complete native evidence denies this automatic submission."""
+
+
+def _bot_evidence(repository: str, snapshot: object) -> str | None:
+    """Bind a denial only to complete native Bot identity and source revision."""
+    if not isinstance(snapshot, dict) or snapshot.get("state") != "open":
+        return None
+    try:
+        number, native_id = _link(repository, snapshot)
+        updated = _time(snapshot.get("updated_at"))
+        created = _time(snapshot.get("created_at"))
+    except (FamilyBlocked, FamilyDeferred):
+        return None
+    user = snapshot.get("user")
+    if not isinstance(user, Mapping) or user.get("type") != "Bot":
+        return None
+    actor, login = user.get("id"), user.get("login")
+    if type(actor) is not int or actor <= 0 or not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?", login) or created > updated:
+        return None
+    return json.dumps((repository.casefold(), number, native_id, updated.isoformat(), created.isoformat(), actor, login), separators=(",", ":"))
 
 
 class _OwnerSubmissionRequired(FamilyDeferred):
@@ -50,6 +77,20 @@ class ManagedIssueIntake:
             db.execute("CREATE TABLE IF NOT EXISTS specification_intake_activation(repository TEXT PRIMARY KEY, since TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS specification_intake_cursor(repository TEXT PRIMARY KEY, observed TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS specification_intake_events(request TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
+        # Mandatory intake schema must commit independently. A denied optional
+        # CREATE/ALTER must not roll it back or prevent discovery/admission.
+        self._denials_available = False
+        try:
+            with self.work._transaction(write=True) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS specification_intake_denials(repository TEXT NOT NULL, issue INTEGER NOT NULL, evidence TEXT NOT NULL, verified_at TEXT NOT NULL DEFAULT '', invalidation_revision INTEGER NOT NULL DEFAULT -1, PRIMARY KEY(repository,issue))")
+                columns = {row[1] for row in db.execute("PRAGMA table_info(specification_intake_denials)")}
+                if "verified_at" not in columns:
+                    db.execute("ALTER TABLE specification_intake_denials ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''")
+                if "invalidation_revision" not in columns:
+                    db.execute("ALTER TABLE specification_intake_denials ADD COLUMN invalidation_revision INTEGER NOT NULL DEFAULT -1")
+            self._denials_available = True
+        except sqlite3.Error:
+            pass
 
     def activate(self, repository: str, *, since: datetime | None = None) -> datetime:
         """Keep the first activation instant across restarts and overlapping consumers."""
@@ -77,12 +118,12 @@ class ManagedIssueIntake:
                 (repository.casefold(), through.astimezone(timezone.utc).isoformat()),
             )
 
-    def changed(self, github: Any, repository: str, after: datetime, through: datetime) -> tuple[tuple[int, int, str], ...]:
-        """Enumerate changed Issues in the observation window; incomplete pages never advance the cursor."""
+    def _open_snapshots(self, github: Any, repository: str, after: datetime) -> tuple[dict[str, Any], ...]:
+        """Read complete fresh native list evidence, also used by regular discovery."""
         owner, repo = repository.split("/")
         api = github.api_for(repository, required_permissions={"issues": "read"}, extra_headers={"Cache-Control": "no-cache"})
         since = after.replace(microsecond=0).isoformat()
-        result: dict[int, tuple[int, int, str]] = {}
+        result: dict[int, dict[str, Any]] = {}
         for page in range(1, 101):
             rows = api.issues.list_for_repo(owner, repo, state="open", sort="updated", direction="asc", since=since, per_page=100, page=page)
             if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or len(rows) > 100:
@@ -92,16 +133,101 @@ class ManagedIssueIntake:
                     raise FamilyDeferred("The changed Issue collection contains an unidentified item")
                 if "pull_request" in raw:
                     continue
-                number, native_id = _link(repository, raw)
-                stamp = _time(raw.get("updated_at"))
-                if after <= stamp <= through:
-                    result[number] = number, native_id, stamp.isoformat()
+                number, _ = _link(repository, raw)
+                _time(raw.get("updated_at"))
+                if number in result:
+                    raise FamilyDeferred("The changed Issue collection contains duplicate identities")
+                result[number] = dict(raw)
             if len(rows) < 100:
                 return tuple(result.values())
         raise FamilyDeferred("The changed Issue collection exceeded the complete observation bound")
 
+    def changed(self, github: Any, repository: str, after: datetime, through: datetime) -> tuple[tuple[int, int, str], ...]:
+        """Enumerate changed Issues; incomplete pages never advance the cursor."""
+        try:
+            snapshots = self._open_snapshots(github, repository, after)
+        except Exception:
+            # A failed/partial scheduled collection cannot keep negative scope
+            # current. The next entry uses a targeted strict read, never a scan.
+            try:
+                self.invalidate(repository)
+            except sqlite3.Error:
+                self._denials_available = False
+            raise
+        current = {raw["number"]: raw for raw in snapshots if after <= _time(raw["updated_at"]) <= through}
+        if self._denials_available:
+            try:
+                self._refresh_denials(repository, current)
+            except sqlite3.Error:
+                # Native rows belong to the ordinary durable handoff even when
+                # optional bookkeeping cannot read, refresh or revoke a denial.
+                self._denials_available = False
+        return tuple((raw["number"], raw["id"], _time(raw["updated_at"]).isoformat()) for raw in current.values())
+
+    def _refresh_denials(self, repository: str, current: Mapping[int, dict[str, Any]]) -> None:
+        with self.work._transaction(write=True) as db:
+            rows = db.execute("SELECT issue,evidence FROM specification_intake_denials WHERE repository=?", (repository.casefold(),)).fetchall()
+            for row in rows:
+                raw = current.get(row["issue"])
+                if raw is None:
+                    # Absence from this incremental open list proves nothing.
+                    continue
+                if _bot_evidence(repository, raw) == row["evidence"]:
+                    db.execute("UPDATE specification_intake_denials SET verified_at=? WHERE repository=? AND issue=?", (datetime.now(timezone.utc).isoformat(), repository.casefold(), row["issue"]))
+                else:
+                    db.execute("DELETE FROM specification_intake_denials WHERE repository=? AND issue=?", (repository.casefold(), row["issue"]))
+
+    def invalidate(self, repository: str, issue: int | None = None) -> None:
+        """Revoke negative evidence only; an invalidation cannot authorize work."""
+        if not self._denials_available:
+            return
+        try:
+            with self.work._transaction(write=True) as db:
+                if issue is None:
+                    db.execute("DELETE FROM specification_intake_denials WHERE repository=?", (repository.casefold(),))
+                else:
+                    db.execute("DELETE FROM specification_intake_denials WHERE repository=? AND issue=?", (repository.casefold(), issue))
+        except sqlite3.Error:
+            self._denials_available = False
+
+    def _retained_denial(self, repository: str, issue: int, observation: Mapping[str, object] | None, invalidation_revision: int) -> bool:
+        with self.work._transaction() as db:
+            row = db.execute("SELECT evidence,verified_at,invalidation_revision FROM specification_intake_denials WHERE repository=? AND issue=?", (repository.casefold(), issue)).fetchone()
+        if row is None:
+            return False
+        if row[2] != invalidation_revision:
+            # The queue's native receipt survives acknowledgement and restart.
+            # No deletion in this optional store is needed to fence old evidence.
+            return False
+        try:
+            evidence = row[0]
+            repo, number, native_id, updated, created, actor, login = json.loads(evidence)
+            stored = {"number": number, "id": native_id, "url": f"https://api.github.com/repos/{repository}/issues/{number}", "state": "open", "updated_at": updated, "created_at": created, "user": {"id": actor, "login": login, "type": "Bot"}}
+            if repo != repository.casefold() or number != issue or _bot_evidence(repository, stored) != evidence:
+                raise ValueError("Incomplete denial scope")
+            verified = _time(row[1])
+            if not verified <= datetime.now(timezone.utc) < verified + DENIAL_FRESHNESS:
+                raise ValueError("Expired denial scope")
+            if observation is not None:
+                # Lossy/cached collector facts may revoke a negative decision,
+                # but never create or renew one. Native snapshots are compared
+                # in full when available; summaries require known matching hints.
+                if "user" in observation or "id" in observation:
+                    if _bot_evidence(repository, dict(observation)) != evidence:
+                        raise ValueError("Changed or incomplete native hint")
+                elif observation.get("number") != issue or observation.get("state") != "open" or _time(observation.get("updated_at")) != _time(updated) or type(observation.get("author_id")) is not int or observation["author_id"] != actor:
+                    raise ValueError("Changed or incomplete collector hint")
+            return True
+        except (ValueError, TypeError, FamilyBlocked, FamilyDeferred):
+            pass
+        with self.work._transaction(write=True) as db:
+            db.execute("DELETE FROM specification_intake_denials WHERE repository=? AND issue=? AND evidence=?", (repository.casefold(), issue, row[0]))
+        return False
+
     def _event(self, workflow: ManagedSpecificationWorkflow, repo: str, snapshot: dict[str, Any], since: datetime, allowed: Callable[[dict[str, Any]], bool]) -> tuple[str, datetime]:
         number, native_id = _link(repo, snapshot)
+        if _bot_evidence(repo, snapshot) is not None:
+            raise _NonHumanSubmission(NON_HUMAN_DENIAL)
         actor = _user(snapshot.get("user"))
         if actor is not None and not allowed(snapshot):
             raise FamilyBlocked("An allowed owner must submit the Issue")
@@ -180,9 +306,24 @@ class ManagedIssueIntake:
             if db.execute("SELECT snapshot FROM specification_intake_events WHERE request=?", (request,)).fetchone()[0] != snapshot_key:
                 raise FamilyBlocked("The owner submission already identifies a different family or Objective")
 
-    def observe(self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool]) -> FamilyAdmission:
+    def observe(self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool], *, observation: Mapping[str, object] | None = None, invalidation_revision: int | None = None, fresh_invalidation: bool = False) -> FamilyAdmission:
         try:
             since = self.activate(repository)
+            # Registered work always takes precedence. An unregistered Bot's
+            # completed automatic denial needs no repeated family topology read;
+            # it cannot grant any specification or implementation authority.
+            retained = False
+            if self._denials_available and not fresh_invalidation and invalidation_revision is not None and workflow.plans.for_issue(repository, issue) is None:
+                try:
+                    retained = self._retained_denial(repository, issue, observation, invalidation_revision)
+                except sqlite3.Error:
+                    # Failure of negative acceleration must reach native intake.
+                    self._denials_available = False
+                    retained = False
+            if retained:
+                # A management submission may have arrived during the state read.
+                if workflow.plans.for_issue(repository, issue) is None:
+                    return FamilyAdmission("blocked", NON_HUMAN_DENIAL)
             existing = managed_family_gate(workflow.github, repository, issue, work=self.work)
             if existing is not None:
                 return existing
@@ -195,7 +336,21 @@ class ManagedIssueIntake:
             raw = fetch(repository, issue)
             if not isinstance(raw, dict) or raw.get("number") != issue:
                 raise FamilyDeferred("The native submission Issue is unavailable")
-            event, stamp = self._event(workflow, repository, raw, since, allowed)
+            try:
+                event, stamp = self._event(workflow, repository, raw, since, allowed)
+            except _NonHumanSubmission:
+                if self._denials_available and invalidation_revision is not None:
+                    try:
+                        with self.work._transaction(write=True) as db:
+                            db.execute(
+                                "INSERT INTO specification_intake_denials(repository,issue,evidence,verified_at,invalidation_revision) VALUES(?,?,?,?,?) "
+                                "ON CONFLICT(repository,issue) DO UPDATE SET evidence=excluded.evidence,verified_at=excluded.verified_at,invalidation_revision=excluded.invalidation_revision",
+                                (repository.casefold(), issue, _bot_evidence(repository, raw), datetime.now(timezone.utc).isoformat(), invalidation_revision),
+                            )
+                    except sqlite3.Error:
+                        # The native denial is complete even without acceleration.
+                        self._denials_available = False
+                raise
             digest = hashlib.sha256(f"{repository.casefold()}:{event}".encode()).hexdigest()
             request = f"native-issue-submission:{digest}"
             # Preserve the exact accepted intent even if the specification pair
