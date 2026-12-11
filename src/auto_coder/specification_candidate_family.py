@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, FamilyMember, FamilyPlan, ManagedFamilyAuthority
+from .objective_evidence import SubmittedIssueText
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher, _checkout_objects, _missing_ref, _sha
 from .specification_candidate_state import CandidateFamilyReceipt
@@ -35,15 +36,36 @@ class CandidateFamilyEvidence:
     selected: tuple[int, ...]
     sibling_contracts: tuple[FamilyContract, ...]
     unconfirmed_siblings: tuple[int, ...] = ()
+    submission_request: str = ""
+
+    def review_scope(self) -> dict:
+        scope = asdict(self)
+        scope.pop("submission_request")
+        for member in (scope["parent"], *scope["children"]):
+            member.pop("submission")
+        return scope
 
     def receipt(self, checks: dict[str, str]) -> CandidateFamilyReceipt:
-        scope = asdict(self)
+        scope = self.review_scope()
         for contract in scope["sibling_contracts"]:
             contract["document_sha256"] = hashlib.sha256(contract.pop("document").encode()).hexdigest()
         return CandidateFamilyReceipt(scope, checks)
 
     def digest(self) -> str:
         return self.receipt({}).scope_digest()
+
+
+def selected_original_issues(family: CandidateFamilyEvidence) -> tuple[SubmittedIssueText, ...]:
+    members = {item.issue: item for item in (family.parent, *family.children)}
+    sources = []
+    for number in family.selected:
+        member = members[number]
+        source = member.submission
+        prefix = f"managed-family-submission:{family.submission_request}:issue-id={member.native_id}:updated-at="
+        if source is None or not source.source_identity.startswith(prefix) or not source.source_identity.removeprefix(prefix) or not source.matches(family.implementation_repository, number, member.native_id, source.source_identity, member.objective):
+            raise FamilyDeferred(f"Complete original submitted Issue text is unavailable for {family.implementation_repository}#{number} in plan {family.plan_id}")
+        sources.append(source)
+    return tuple(sources)
 
 
 def _integrated_contract(plan: FamilyPlan, number: int, pr: int, head: str, commit: str, publisher: SpecificationCandidatePublisher, checkout: Path) -> FamilyContract:
@@ -162,4 +184,4 @@ def family_evidence(authority: ManagedFamilyAuthority, repository: str, members:
         raise FamilyBlocked(f"Invalid sibling candidate: {exc}") from exc
     except Exception as exc:
         raise FamilyDeferred(f"Cannot read the submitted sibling specification: {exc}") from exc
-    return CandidateFamilyEvidence(plan.plan_id, repository, pair.specification.canonical_name, plan.root, plan.children, plan.groups, members, evidence, unconfirmed)
+    return CandidateFamilyEvidence(plan.plan_id, repository, pair.specification.canonical_name, plan.root, plan.children, plan.groups, members, evidence, unconfirmed, plan.request_id)

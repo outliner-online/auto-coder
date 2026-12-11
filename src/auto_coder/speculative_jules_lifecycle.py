@@ -65,8 +65,9 @@ class RetiredJulesReader:
 class UnavailableSpeculativeClassifier:
     """Retain an explicit unknown decision when history cannot be opened."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, empty_unassociated_history: bool = False):
         self.reason = reason
+        self.empty_unassociated_history = empty_unassociated_history
 
     def classify(
         self,
@@ -78,6 +79,7 @@ class UnavailableSpeculativeClassifier:
         return ClassificationResult(
             ArtifactClassification.UNKNOWN,
             diagnostics=(self.reason,),
+            empty_unassociated_history=self.empty_unassociated_history,
         )
 
     def classify_pr(
@@ -480,8 +482,10 @@ def get_speculative_jules_lifecycle(
             # A fresh worker can process an existing repository with retired
             # candidates. Installation identity is therefore never PR-origin
             # evidence. Retain UNKNOWN until this PR has independent provenance.
+            # Absence of every local history store permits only the existing
+            # exact managed-source retry, without supplying ordinary authority.
             return SpeculativeJulesLifecycle(
-                UnavailableSpeculativeClassifier("retired Jules history is unavailable before migration"),
+                UnavailableSpeculativeClassifier("retired Jules history is unavailable before migration", empty_unassociated_history=True),
                 SpeculativeCleanupStore(cleanup_path, initialize=False),
             )
         try:

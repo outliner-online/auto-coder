@@ -287,3 +287,44 @@ and requested retry time in dashboard detail evidence. The production worker
 regression in `tests/test_managed_codex_app_pr_attribution.py` checks the rendered
 deferred outcome and the pending invalidation, then restores the source read
 and observes ordinary eligibility on the same PR.
+`test_native_worker_revalidation_without_retired_history` in that file also
+drives native Issue HTTP responses through the real worker and author allowlist
+before any Jules history exists. Temporary 503/429/quota failures emit
+`pr.codex-origin-revalidation` with their original status and deadline. Recovery
+reenters ordinary admission on the same PR. Plain 401/403, unaccepted or
+conflicting launches, and retained Jules ownership produce no retry authority.
+
+`tests/test_native_bot_intake.py::test_bot_regular_cycles_restart_and_unrelated_human`
+drives the ordinary collector and real worker through the native intake gate,
+including controller reconstruction. It asserts `issue.specification-intake`
+BLOCKED with the confirmed non-human reason and renders that stage in the mounted
+Issue detail. Retention is bounded to five minutes, with no per-candidate list
+read; existing complete scheduled evidence can renew only its exact scope.
+The total-read and multi-page/multiple-Bot regressions in the same file prevent
+moving strict-read work into independent paginated repository scans.
+The existing schema and generic renderer carry the distinction;
+unknown authors remain DEFERRED, covered by
+`test_unknown_author_retries_and_recovers` in the same file.
+
+`tests/test_native_bot_webhook_handoff.py` retains real webhook/queue custody
+when optional denial cleanup fails, and fences an old Bot refusal for fresh
+human work after restart even if collector data is stale. Native-delivery and
+claim metadata disable negative reuse without supplying submission authority.
+This reaches the existing intake stage and preserves the mounted-stage contract
+above; it adds no trace schema, processing origin or success claim at webhook
+receipt.
+
+`tests/test_native_bot_polling_handoff.py` exercises the production scheduled
+native-list -> durable invalidation -> cursor boundary under real isolated
+SQLite authorization failures. Successful native evidence remains available for
+ordinary human intake when optional denial bookkeeping fails. Primary native
+collection errors and mandatory state/cursor failures retain their existing
+meaning. These tests preserve the same intake facts and mounted-stage contract;
+optional cache failure cannot fabricate source failure, admission or completion.
+
+`tests/test_managed_issue_polling_overlap.py` verifies frozen-window discovery and
+durable handoff through successful offset-page overlap, and the unrelated human
+control asserts the existing `issue.specification-intake` facts from the real
+controller. The mounted Bot and owner-wait controls continue to cover the same
+generic detail renderer. Only observation coalescing and negative-refresh trust
+change; no origin, stage schema, provider routing or completion meaning changes.

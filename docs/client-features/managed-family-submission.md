@@ -1,7 +1,8 @@
 # Submitting a standalone Issue or tracking family
 
-An operator can submit the current fixed Objective of a product Issue, or submit
-a tracking Issue together with the Objectives of its native direct children.
+An operator can submit a product Issue or a tracking Issue with its native direct
+children. The submitted plan records each member's fixed Objective, complete
+original title and Markdown body, native Issue ID, and submission revision.
 Configure the product's [dedicated specification repository](dedicated-specification-repository-bindings.md)
 and establish the native parent and dependency relationships before submission.
 Each dependency must be a direct sibling. If an Issue contains a parent or
@@ -28,6 +29,23 @@ contradictions block a family. Incomplete native evidence defers it. To revise
 a submitted family, explicitly submit its new membership and grouping with a
 new request ID and `--expected-plan` naming the plan being replaced.
 
+Management records the request ID before resolving the repository pair. If the
+request stops before a plan accepts the original snapshot, retrying that ID
+cannot take a new snapshot. Resolve the original deferral and submit the current
+Issue with a new request ID. Once a plan has accepted a request, the original
+request ID continues to resume that plan.
+
+Native owner intake retains the original title and body for every member before
+resolving the repository pair. If the pair is temporarily unavailable, a later
+worker can resume the same owner event and use those retained bytes after a
+title or context edit. Resumption requires current owner authority, an
+applicable submission event, open members, the same fixed Objectives, and the
+same membership and prerequisites. On pre-plan replay, the controller checks
+the complete native timeline for each changed child. Closing or reopening the
+root or a changed child after submission requires a fresh owner submission.
+Missing or unverifiable original evidence defers admission and may require a
+new owner submission.
+
 Each child owns one file and one adopted revision. A shared candidate receives
 a review of the individual documents and of the family at the same commit.
 Every included document must pass before the controller adopts any member.
@@ -45,3 +63,122 @@ Specification cleanup can continue while a dependent starts. The tracking
 Issue completes after every intended child has successful product delivery
 and its specification cleanup has settled. A cancelled child keeps that family
 pending for owner disposition.
+
+Ordinary native intake refuses a positively identified GitHub `Bot` author with
+`A positively identified non-human Issue author cannot submit native work`.
+This is a blocked automatic submission, even when owner policy would otherwise
+allow that account. A valid repository-qualified Issue, positive native Issue
+and account IDs, explicit `Bot` type, valid login and source timestamps are
+required. Missing or contradictory author evidence remains deferred and can
+recover on the next strict observation.
+
+The existing specification work database retains the exact denied repository,
+native Issue identity, author identity and source revision across routine wakes
+and restart, with a five-minute freshness bound. An unchanged worker entry within
+that bound performs no denial-related GitHub read. Expiry, malformed stored scope,
+missing observation time or a clock rollback requires a targeted strict intake
+read. A successful complete Bot reread starts a new bounded interval; unavailable
+or unknown native evidence does not. Records from the untimed first candidate
+are stale until strictly reread.
+
+The already scheduled changed-Issue producer can renew a denial only after its
+entire native paginated collection completes and the exact observed Bot scope
+matches. Changed native identity, revision or author revokes it. Failed or partial
+scheduled collections revoke retained repository denials for targeted reevaluation;
+they never launch another collection from an individual candidate. Absence from
+an incremental open list proves nothing and never renews freshness. Native Issue
+and comment invalidations fence a denial through the existing durable queue's
+scoped native delivery journal; webhook handoff never opens or cleans the denial
+store. The denial records the scoped journal revision read before strict intake.
+Each accepted distinct native delivery advances that revision, including edits
+coalesced into one pending generation. Its evidence survives acknowledgement and
+restart. Other Issues, PRs and unchanged scheduled specification observations do
+not advance this fence. Delivery IDs cannot create or renew submission authority.
+Claimed invalidations always force fresh native intake, including notifications
+without delivery IDs. Authoritative close/reopen observations therefore reach normal
+strict handling. If a change has no observed signal, bounded expiry supplies the
+targeted recheck.
+
+Lossy, hour-cached ordinary collector summaries are only negative hints: a changed
+or incomplete state/revision/author hint revokes the denial, while matching hints
+cannot renew it. When a native snapshot is already present, its complete identity
+and author scope must match. The ordinary collector and scheduled changed-Issue
+pages still repeat for repository discovery; there is no independent paginated
+scan per denied Issue. Registered accepted work always receives normal family
+verification and supersedes the automatic denial. Throttles retain their existing
+handling. Labels, owner policy, specification pairs and provider policy are unchanged.
+
+`tests/test_native_bot_intake.py` drives the real ordinary collector and worker
+with deterministic native GitHub doubles and the actual work store. It counts
+strict reads, native lists, planning, implementation reservation and provider
+dispatch, including restart, human recovery, unrelated human admission, explicit
+operator submission and authoritative close/reopen. These are local integration
+regressions; they perform no GitHub/provider writes.
+The 250-newer-Issue reproduction counts the total strict reads plus collection
+page requests. The multiple-Bot control shares one scheduled three-page collection
+and proves that six later Bot entries add zero native reads, while an unrelated
+human still reaches planning. Expiry, partial pagination, absence, matching shared
+renewal, source/identity changes and untimed-state migration have separate cases.
+The discovery regression executes its thread offloads inline for deterministic
+scheduling; it tests the real discovery/queue/store methods rather than OS thread
+handoff. Registered work still receives normal family verification. An unrelated
+accepted tracking family does not force repeated topology reads of a denied Bot.
+
+`tests/test_native_bot_webhook_handoff.py` enters through
+`process_github_payload` and the real durable queue adapter. An injected failure
+of optional denial cleanup cannot prevent a human edit from reaching the queue.
+The old denial can remain physically present while its durable native-delivery
+fence requires fresh evaluation after restart, even with stale collector data.
+The normal claim also forces freshness without a delivery ID. An unreadable reuse
+fence loses acceleration and follows strict native intake; it does not substitute
+a retained refusal for current work. No queue transition, generation/coalescing
+semantics or admission authority is changed. The native delivery journal has a
+scoped index for this local read; no new journal or network observer is added.
+
+All denial bookkeeping is optional acceleration. Mandatory activation, cursor and
+submission-pin schema commits before a separate denial-schema transaction. A
+denied optional CREATE, metadata read or migration disables reuse for that intake
+instance; it cannot roll back mandatory schema or gate strict human admission.
+Complete native polling still returns its authentic rows when denial SELECT,
+refresh or revoke fails. The normal durable handoff and cursor update then run
+unchanged. Cache maintenance is atomic across its rows: a failed later revoke
+does not leave an earlier refresh committed. Actual failed/partial native
+collection yields no rows and does not advance the cursor; optional cleanup
+cannot mask its original exception or renew freshness. Mandatory work-state,
+schema and cursor failures retain their original error semantics. The optional
+journal index may also fail without preventing ordinary queue initialization.
+
+`tests/test_native_bot_polling_handoff.py` drives the production scheduled
+discovery, native list double, real durable outputs, cursor and queue adapter
+under isolated SQLite authorizer failures. It includes optional schema creation,
+metadata and both migration fields, cache SELECT/UPDATE/DELETE, transaction
+rollback, partial collection, a real locked mandatory database, mandatory cursor
+failure, optional indexing and an actual journal-read fallback to strict human
+admission. These controls complement the webhook, failed optional INSERT and
+zero-additional-GET regressions above.
+
+Successful offset pages can overlap: an edit can move an already returned Issue
+to a later page, and equal updated timestamps need not retain their inter-page
+order. Discovery validates every returned native row, applies the frozen polling
+window, then coalesces by Issue number using the last in-window observation, as
+ordinary intake did before denial caching. A later post-window row cannot erase
+an earlier in-window row or enter the current handoff; the existing next polling
+window can observe its new revision. This adds no page requests. Failed, missing,
+oversized or malformed native pages still prevent handoff and cursor advancement.
+
+Denial refresh independently examines every observed snapshot, including those
+outside the frozen window. Identical complete Bot observations can renew only
+their exact in-window denial scope. Changed revisions, author evidence or native
+identity, conflicting snapshots at one revision, and a native ID associated with
+different numbers revoke that cached scope rather than renew it. Exact evidence
+seen only outside the window cannot extend freshness. Durable invalidation fences,
+expiry and restart checks remain unchanged. These are negative-cache decisions;
+ordinary observations still require strict native admission before any work.
+
+`tests/test_managed_issue_polling_overlap.py` drives actual scheduled discovery
+and the durable queue/cursor with two successful pages and an edit after the
+frozen cutoff. It covers same-revision overlap, both revision orders, later-window
+liveness, cache revocation/renewal, unavailable authors, expiry, restart and native
+invalidation, plus real page errors and malformed identity. The ordinary 103-row
+movement example returns 102 distinct observations; discovery does not reconstruct
+an item omitted by the server's offset movement or claim an atomic snapshot.

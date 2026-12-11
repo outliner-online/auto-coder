@@ -33,6 +33,36 @@ before another request can send. At the deadline
 the ordinary worker reads current authority again before eligibility checks.
 The processor also propagates this retry when a later revalidation fails after
 healthy ingress, before projection, empty-diff closure, or label handling.
+The same exact managed-source retry is retained before any retired-Jules
+history has been initialized. Missing installation history supplies no ordinary
+authority; recovery still revalidates the accepted task, current native PR,
+adoption and execution receipt. Retained Jules associations and conflicting or
+unaccepted Codex launches keep their existing ownership fence.
+
+Native managed-intake Bot denials do not participate in webhook custody. The
+ordinary `invalidate_entity` path writes its existing durable transition without
+opening or revoking the optional denial store. During later intake, an indexed
+read of the scoped native Issue/comment delivery history fences older denials.
+That history survives queue completion and restart; distinct native deliveries
+remain distinguishable when their pending generations coalesce. Duplicate
+deliveries, unrelated entities and ordinary unchanged specification observations
+do not advance the scoped fence. A claimed invalidation always requires fresh
+native intake, including when no delivery identifier was supplied. These facts
+only disable negative reuse; they cannot authorize a submission or provider call.
+See `tests/test_native_bot_webhook_handoff.py` for actual webhook/queue handoff,
+optional-cleanup failure, stale-denial restart and claim controls. Existing queue
+write, acknowledgement, coalescing and recovery semantics are unchanged.
+
+Scheduled changed-Issue custody is likewise independent of optional Bot-denial
+bookkeeping. A successful complete native list produces ordinary durable
+invalidations and the normal cursor update even when the denial table cannot be
+created, migrated, read or maintained. Optional schema work uses its own
+transaction after mandatory intake schema commits. Failed/partial native
+enumeration produces no handoff or cursor advancement, and retains its primary
+error if optional cleanup also fails. Real mandatory state and cursor failures
+still propagate. `tests/test_native_bot_polling_handoff.py` verifies those exact
+producer/queue/cursor boundaries with SQLite authorizers and an actual mandatory
+database lock, plus optional change-journal indexing/read controls.
 
 If the retry transaction fails, the affected worker exits with its processing
 claim retained; it neither acknowledges the entity nor immediately releases it

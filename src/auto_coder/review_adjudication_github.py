@@ -11,6 +11,7 @@ import hashlib
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Sequence
@@ -160,6 +161,26 @@ class AdjudicationContextStore:
                 if raw != expected:
                     raise RuntimeError("Independent proof changed during authoritative refresh")
                 self._db.execute("INSERT INTO adjudication_pair_proofs(context_id,ledger) VALUES(?,?) ON CONFLICT(context_id) DO UPDATE SET ledger=excluded.ledger", (ledger.context.context_id, ledger.dumps()))
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+
+    @contextmanager
+    def pair_reservation_fence(self, context_id: str, parent_json: str, proof_json: str):
+        """Pin exact accepted native evidence through the owner's atomic claim.
+
+        Caller already holds owner -> slot state. No owner acquisition or
+        network access occurs in this store transaction.
+        """
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                parent = self._db.execute("SELECT live,ledger FROM adjudication_contexts WHERE context_id=?", (context_id,)).fetchone()
+                proof = self._db.execute("SELECT ledger FROM adjudication_pair_proofs WHERE context_id=?", (context_id,)).fetchone()
+                if parent is None or parent[0] != 1 or str(parent[1]) != parent_json or proof is None or str(proof[0]) != proof_json:
+                    raise ValueError("Independent native pair changed before atomic reservation")
+                yield
                 self._db.commit()
             except BaseException:
                 self._db.rollback()

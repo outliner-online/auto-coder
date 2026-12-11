@@ -440,6 +440,134 @@ async def test_second_processor_source_read_retains_durable_pr_wake(managed_app,
         await asyncio.gather(worker, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,headers,ownership",
+    [
+        (503, {"Retry-After": "90"}, "accepted"),
+        (429, {"Retry-After": "90"}, "accepted"),
+        (403, {"Retry-After": "90"}, "accepted"),
+        (401, {}, "accepted"),
+        (403, {}, "accepted"),
+        (503, {"Retry-After": "90"}, "unaccepted"),
+        (503, {"Retry-After": "90"}, "conflicting"),
+        (503, {"Retry-After": "90"}, "retained-jules"),
+    ],
+)
+async def test_native_worker_revalidation_without_retired_history(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path, status, headers, ownership):
+    client, native, run, runs, metadata, _ = managed_app
+    metadata["user"] = {"login": "fixture-author", "id": 71001}
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "independent.sqlite3"))
+    monkeypatch.setattr(TraceCollector, "_instance", None)
+    assert not (tmp_path / ".auto-coder" / "jules_competition.db").exists()
+    config = AutomationConfig(jules_mode=False, pr_allowlist=[71001])
+    engine = AutomationEngine(client, config)
+    assert engine._is_pr_author_allowed(client.get_pr_details(metadata))
+    wall = time.time
+    monotonic = time.monotonic
+    offset = 0.0
+    governor = engine.github_request_governor
+    monkeypatch.setattr(governor, "_wall_time", lambda: wall() + offset)
+    monkeypatch.setattr(governor, "_monotonic", lambda: monotonic() + offset)
+    monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda: wall() + offset)
+    response_status = 200
+    sends = []
+
+    def respond(request):
+        assert request.method == "GET"
+        assert request.url.path == f"/repos/{REPO}/issues/6106"
+        sends.append(response_status)
+        payload = native.get_issue_dispatch_snapshot_strict(REPO, 6106)
+        return httpx.Response(response_status, request=request, headers=headers if response_status != 200 else {}, json=payload)
+
+    monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda *_, **__: httpx.Client(transport=DiagnosticTransport(httpx.MockTransport(respond), admission_hook=governor.admit, observation_hook=governor.observe)))
+    monkeypatch.setattr(client, "get_issue_dispatch_snapshot_strict", client._get_issue_dispatch_snapshot_strict)
+    bindings = CodexPrAttributionRepository(REPO)
+    baseline = resolve_codex_pr_origin(REPO, metadata, runs, bindings, github_client=client)
+    assert baseline.disposition is AttributionDisposition.VERIFIED
+    sends.clear()
+    if ownership == "unaccepted":
+        assert runs.save(replace(run, submission_outcome="indeterminate"))
+    elif ownership == "conflicting":
+        metadata["body"] += f"\nhttps://chatgpt.com/remote/{TASK} https://chatgpt.com/remote/task_e_competing"
+    elif ownership == "retained-jules":
+        observations = CandidateObservationStore(tmp_path / "runtime" / "state" / "jules_candidate_observations.db")
+        observations.record_legacy_membership(LegacySessionBinding(REPO, "jules", "historical-session", "historical-binding"), VerifiedPullRequest(PullRequestIdentity(REPO, metadata["number"])))
+        assert observations.has_retired_pr_association(REPO, REPO, metadata["number"])
+    effects = []
+    next_checks = []
+    acknowledgements = []
+    complete = engine.invalidations.complete_with_outcome
+
+    def acknowledge(claim):
+        acknowledgements.append(claim.identity)
+        return complete(claim)
+
+    monkeypatch.setattr(engine.invalidations, "complete_with_outcome", acknowledge)
+
+    def effect(*_, **__):
+        effects.append("external effect")
+        pytest.fail("Unexpected external effect")
+
+    def next_check(repository, observed):
+        assert observed["_verified_codex_pr_origin"] == TASK
+        next_checks.append((repository, observed["number"]))
+        # Exercise the real next author check, which now observes revocation.
+        config.PR_ALLOWLIST = []
+
+    monkeypatch.setattr(client, "close_pr", effect)
+    monkeypatch.setattr(pr_processor, "_close_empty_pr", effect)
+    monkeypatch.setattr(pr_processor, "LabelManager", effect)
+    monkeypatch.setattr(engine, "refresh_review_adjudications", next_check)
+    response_status = status
+    identity = EntityIdentity(REPO, "pr", metadata["number"])
+    assert engine.invalidations.invalidate(identity)
+    await engine._enqueue_pending_invalidations(REPO)
+    worker = asyncio.create_task(engine._worker_loop(REPO, 0))
+    consumer = None
+    try:
+        async with asyncio.timeout(5):
+            await engine.queue.join()
+        retryable = ownership == "accepted" and (status in (503, 429) or bool(headers))
+        assert sends == ([] if ownership in {"unaccepted", "conflicting"} else [status])
+        assert next_checks == effects == []
+        events = get_trace_collector().get_snapshot(repository=REPO, item_type="pr", item_number=identity.number).events
+        retries = [event for event in events if event.stage_id == "pr.codex-origin-revalidation" and event.kind == "stage-result"]
+        if retryable:
+            retained = engine.invalidations.get_deferred(identity)
+            assert retained is not None
+            assert acknowledgements == []
+            assert retained.retry_not_before >= wall() + 89
+            assert retained.reason == f"Managed source Issue read failed: HTTP {status}"
+            assert engine.invalidations.pending_count(REPO) == 1
+            assert len(retries) == 1
+            assert retries[0].outcome == "deferred"
+            assert retries[0].facts["http_status"] == status
+            assert retries[0].facts["retry_not_before"] == retained.retry_not_before
+            assert evidence_rows(retries)[0]["outcome"] == "deferred"
+            assert engine.invalidations.claim(REPO) is None
+            response_status = 200
+            offset = retained.retry_not_before - wall() + 1
+            consumer = asyncio.create_task(engine._invalidation_loop(REPO))
+            async with asyncio.timeout(5):
+                while engine.invalidations.pending_count(REPO):
+                    await asyncio.sleep(0.005)
+            assert next_checks == [(REPO, metadata["number"])]
+            assert sends == [status, 200, 200, 200]
+        else:
+            assert retries == []
+        assert acknowledgements == [identity]
+        assert engine.invalidations.pending_count(REPO) == 0
+        assert engine.invalidations.get_deferred(identity) is None
+        assert bindings.get(metadata["number"]) == baseline
+        assert effects == []
+    finally:
+        worker.cancel()
+        if consumer is not None:
+            consumer.cancel()
+        await asyncio.gather(*(task for task in (worker, consumer) if task is not None), return_exceptions=True)
+
+
 @pytest.mark.parametrize("side", ["head", "base"])
 @pytest.mark.parametrize("coordinate", ["missing-repo", "deleted-repo", "missing-name", "empty-name", "mismatched-repo"])
 def test_strict_normalized_pr_ingress_rejects_missing_or_conflicting_repository(managed_app, isolated_retired_lifecycle, side, coordinate):

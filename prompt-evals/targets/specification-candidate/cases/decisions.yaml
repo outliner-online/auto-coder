@@ -25,7 +25,7 @@
           return 1
     objective: Change the maximum attempts returned by retry_limit to three.
     requirements: 'REQ-001: retry_limit() returns the integer 3 on each invocation; protect its return value with an automated regression test.'
-    acceptance: 'REQ-001: Invoke retry_limit() twice. Assert that each result is the integer 3.'
+    acceptance: 'REQ-001: Run the automated regression test and verify that it executes two calls to retry_limit() and passes both assertions that the result is the integer 3.'
     exclusions: 'Changes to scheduling, alerting, billing, and job status handling are out of scope.'
     plan: 'Change the return value of retry_limit() in retry.py and cover the specified values in its test.'
     findings: ['A reviewer suggests sending an email on every retry.']

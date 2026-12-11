@@ -192,6 +192,66 @@ class BlockerSnapshot:
 
 
 @dataclass(frozen=True)
+class NativePublicationRoot:
+    blocker_id: str = ""
+    comment_id: int = 0
+    author_id: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+    body_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class PublicationSourceProvenance:
+    """Future publisher's private, first-write native source confirmation."""
+
+    version: int = 1
+    publisher_app_id: int = 0
+    publisher_login: str = ""
+    head_sha: str = ""
+    base_sha: str = ""
+    review_id: int = 0
+    author_id: int = 0
+    review_revision: str = ""
+    roots: tuple[NativePublicationRoot, ...] = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, "roots", tuple(NativePublicationRoot(**root) if isinstance(root, dict) else root for root in self.roots))
+        if any(not isinstance(root, NativePublicationRoot) for root in self.roots):
+            raise ValueError("Malformed optional native publication roots")
+
+    def native_review_revision(self, review: dict) -> str:
+        author = review.get("user") or {}
+        via_app = review.get("performed_via_github_app")
+        if (
+            type(self.version) is not int
+            or self.version != 1
+            or any(type(value) is not int or value <= 0 for value in (self.publisher_app_id, self.review_id, self.author_id))
+            or not self.base_sha
+            or review.get("id") != self.review_id
+            or review.get("commit_id") != self.head_sha
+            or review.get("state") not in {"CHANGES_REQUESTED", "COMMENTED"}
+            or author.get("id") != self.author_id
+            or author.get("login") != self.publisher_login
+            or author.get("type") != "Bot"
+            or (via_app is not None and via_app.get("id") != self.publisher_app_id)
+            or not isinstance(review.get("submitted_at"), str)
+            or not review["submitted_at"]
+        ):
+            raise ValueError("Native publication owner or revision is incomplete")
+        return hashlib.sha256(json.dumps({"id": self.review_id, "author_id": self.author_id, "head": self.head_sha, "state": review["state"], "body": review.get("body"), "submitted_at": review["submitted_at"]}, sort_keys=True).encode()).hexdigest()
+
+
+def _read_publication_source(value: str) -> Optional[PublicationSourceProvenance]:
+    """Unavailable optional provenance never changes publication authority."""
+    try:
+        payload = json.loads(value)
+        return PublicationSourceProvenance(**payload) if isinstance(payload, dict) and type(payload.get("version")) is int and payload["version"] == 1 else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+@dataclass(frozen=True)
 class PublicationIntentSnapshot:
     """Durably recorded publication intent and authority assignment."""
 
@@ -213,6 +273,7 @@ class PublicationIntentSnapshot:
     failure_reason: Optional[str] = None
     created_at: str = ""
     updated_at: str = ""
+    source_provenance: Optional[PublicationSourceProvenance] = None
 
 
 @dataclass(frozen=True)
@@ -301,6 +362,10 @@ class BlockerPersistenceError(BlockerLedgerError):
 
 class PublicationContentionError(BlockerLedgerError):
     """Another worker or intent currently holds exclusive publication authority for a blocker."""
+
+
+class PublicationIntentExistsError(BlockerLedgerError):
+    """The atomic intent creation was won by an earlier writer."""
 
 
 class PublicationIntentMismatchError(BlockerLedgerError):
@@ -495,9 +560,11 @@ class CanonicalPRBlockerLedger:
                 ("submitted_body", "TEXT NOT NULL DEFAULT ''"),
                 ("submitted_comments_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("accepted_review_id", "INTEGER"),
+                ("source_provenance_json", "TEXT NOT NULL DEFAULT '{}'"),
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE publication_intents ADD COLUMN {name} {declaration}")
+            conn.execute("CREATE INDEX IF NOT EXISTS publication_source_destination ON publication_intents(namespace_key, destination_repo, destination_pr) WHERE status = 'CONFIRMED' AND source_provenance_json != '{}'")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS repair_bundles (
                     bundle_id TEXT PRIMARY KEY,
@@ -1996,11 +2063,15 @@ class CanonicalPRBlockerLedger:
         submitted_event: str = "",
         submitted_body: str = "",
         submitted_comments_json: str = "[]",
+        source_provenance: Optional[PublicationSourceProvenance] = None,
+        require_new: bool = False,
     ) -> PublicationIntentSnapshot:
         """Durably record a publication intent and acquire exclusive publication authority.
 
         Binds intent_id, destination repo/PR, reviewed head/base, and target blocker IDs.
         Enforces CAS ledger revision fence and rejects conflicting/concurrent intents (REQ-007).
+        ``require_new`` positively proves initial creation in this transaction;
+        an existing identical intent raises without changing the retained object.
         """
         self._check_db_integrity()
         norm_origin = normalize_api_origin(api_origin)
@@ -2018,6 +2089,8 @@ class CanonicalPRBlockerLedger:
             "body": submitted_body,
             "comments": submitted_comments_json,
         }
+        if source_provenance is not None:
+            payload_dict["source_provenance"] = asdict(source_provenance)
         computed_hash = intended_payload_hash or self._hash_payload(payload_dict)
         now = _now_iso()
 
@@ -2042,6 +2115,8 @@ class CanonicalPRBlockerLedger:
                     existing_hash = row[7]
                     if existing_hash != computed_hash:
                         raise IdempotencyConflictError(f"Conflicting reuse of intent ID {intent_id!r} with different payload hash")
+                    if require_new:
+                        raise PublicationIntentExistsError("Publication intent already exists; no prospective enrollment")
                     bids = tuple(json.loads(row[8]))
                     confirmed_roots_raw = json.loads(row[10])
                     confirmed_roots = tuple((str(b), int(c)) for b, c in confirmed_roots_raw)
@@ -2090,8 +2165,8 @@ class CanonicalPRBlockerLedger:
                         reviewed_head_sha, reviewed_base_sha, review_attempt_id,
                         payload_hash, blocker_ids_json, status, confirmed_roots_json,
                         failure_reason, created_at, updated_at,
-                        submitted_event, submitted_body, submitted_comments_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', '[]', NULL, ?, ?, ?, ?, ?)
+                        submitted_event, submitted_body, submitted_comments_json, source_provenance_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', '[]', NULL, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         intent_id,
@@ -2108,6 +2183,7 @@ class CanonicalPRBlockerLedger:
                         submitted_event,
                         submitted_body,
                         submitted_comments_json,
+                        json.dumps(asdict(source_provenance), sort_keys=True) if source_provenance else "{}",
                     ),
                 )
 
@@ -2145,6 +2221,7 @@ class CanonicalPRBlockerLedger:
         intent_id: str,
         confirmed_root_aliases: Sequence[tuple[str, int]],
         evidence: str = "",
+        source_provenance: Optional[PublicationSourceProvenance] = None,
     ) -> BlockerLedgerSnapshot:
         """Confirm a publication intent, recording verified root comment aliases (REQ-007, REQ-008)."""
         self._check_db_integrity()
@@ -2216,6 +2293,19 @@ class CanonicalPRBlockerLedger:
                     """,
                     (json.dumps([[b, c] for b, c in confirmed_pairs]), now, intent_id, key),
                 )
+                # Only a future, explicitly enrolled publication can acquire a
+                # source witness. Recovery never backfills historical rows.
+                if source_provenance is not None:
+                    source_row = conn.execute("SELECT source_provenance_json, accepted_review_id FROM publication_intents WHERE intent_id = ? AND namespace_key = ?", (intent_id, key)).fetchone()
+                    seed = _read_publication_source(source_row[0])
+                    if (
+                        seed is not None
+                        and not seed.roots
+                        and source_row[1] == source_provenance.review_id
+                        and all(getattr(seed, name) == getattr(source_provenance, name) for name in ("version", "publisher_app_id", "publisher_login", "head_sha", "base_sha"))
+                        and {(root.blocker_id, root.comment_id) for root in source_provenance.roots} == set(confirmed_pairs)
+                    ):
+                        conn.execute("UPDATE publication_intents SET source_provenance_json = ? WHERE intent_id = ? AND namespace_key = ?", (json.dumps(asdict(source_provenance), sort_keys=True), intent_id, key))
 
                 conn.execute(
                     "UPDATE namespaces SET ledger_revision = ?, updated_at = ? WHERE namespace_key = ?",
@@ -2327,7 +2417,7 @@ class CanonicalPRBlockerLedger:
                     SELECT intent_id, namespace_key, destination_repo, destination_pr,
                            reviewed_head_sha, reviewed_base_sha, review_attempt_id,
                            payload_hash, blocker_ids_json, status, confirmed_roots_json,
-                           failure_reason, created_at, updated_at
+                           failure_reason, created_at, updated_at, accepted_review_id, source_provenance_json
                     FROM publication_intents
                     WHERE intent_id = ? AND namespace_key = ?
                     """,
@@ -2354,6 +2444,42 @@ class CanonicalPRBlockerLedger:
                     failure_reason=row[11],
                     created_at=row[12],
                     updated_at=row[13],
+                    accepted_review_id=row[14],
+                    source_provenance=_read_publication_source(row[15]),
+                )
+            finally:
+                conn.close()
+
+    def get_confirmed_publication_sources(self, api_origin: str, repository: str, pr_number: int, root_ids: Sequence[int]) -> tuple[PublicationIntentSnapshot, ...]:
+        """One destination/root-bounded read, with no per-intent integrity scan."""
+        if not root_ids:
+            return ()
+        key = _make_namespace_key(normalize_api_origin(api_origin), repository, pr_number)
+        with self._lock:
+            conn = self._connect()
+            try:
+                placeholders = ",".join("?" for _ in root_ids)
+                rows = conn.execute(
+                    "SELECT intent_id, reviewed_head_sha, reviewed_base_sha, payload_hash, accepted_review_id, source_provenance_json, confirmed_roots_json "
+                    "FROM publication_intents WHERE namespace_key = ? AND destination_repo = ? AND destination_pr = ? "
+                    "AND status = 'CONFIRMED' AND source_provenance_json != '{}' "
+                    f"AND EXISTS (SELECT 1 FROM json_each(confirmed_roots_json) WHERE json_extract(value, '$[1]') IN ({placeholders})) LIMIT ?",
+                    (key, repository, pr_number, *root_ids, len(root_ids) + 1),
+                ).fetchall()
+                return tuple(
+                    PublicationIntentSnapshot(
+                        intent_id=row[0],
+                        destination_repo=repository,
+                        destination_pr=pr_number,
+                        reviewed_head_sha=row[1],
+                        reviewed_base_sha=row[2],
+                        payload_hash=row[3],
+                        accepted_review_id=row[4],
+                        source_provenance=_read_publication_source(row[5]),
+                        confirmed_roots=tuple((str(bid), int(root)) for bid, root in json.loads(row[6])),
+                        status="CONFIRMED",
+                    )
+                    for row in rows
                 )
             finally:
                 conn.close()

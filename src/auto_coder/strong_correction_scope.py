@@ -671,7 +671,13 @@ def has_registered_task(repository: str, task_id: str) -> bool:
             accounting = record.get(CodexWorkAccounting._FIELD, {})
             if not isinstance(accounting, dict):
                 raise ValueError("Registered task accounting is unreadable")
-            for row in accounting.get(FIELD, {}).values():
-                if row["snapshot"]["task_id"] == task_id:
-                    return True
+            from .ordinary_source_birth import FIELD as ORDINARY_FIELD
+
+            for field in (FIELD, ORDINARY_FIELD):
+                sources = accounting.get(field, {})
+                if not isinstance(sources, dict):
+                    raise ValueError("Registered source inventory is unreadable")
+                for row in sources.values():
+                    if row["snapshot"]["task_id"] == task_id:
+                        return True
     return False

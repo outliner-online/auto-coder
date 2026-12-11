@@ -26,6 +26,21 @@ class ManagedContractUnavailable(ValueError):
 
 
 _execution_adoption: ContextVar[AdoptedRevision | None] = ContextVar("implementation_execution_adoption", default=None)
+_verified_artifacts: ContextVar[dict[tuple[int, AdoptedRevision], tuple[object, SpecificationArtifactSuccess]] | None] = ContextVar("ordinary_verified_implementation_artifacts", default=None)
+
+
+@contextmanager
+def reuse_verified_implementation_artifacts() -> Iterator[None]:
+    """Reuse only verified immutable Git bytes in one ordinary rendering pass.
+
+    Active adoption, family, role and native PR checks still execute on every
+    resolution. This scope accepts no supplied artifact or authority object.
+    """
+    token = _verified_artifacts.set({})
+    try:
+        yield
+    finally:
+        _verified_artifacts.reset(token)
 
 
 @contextmanager
@@ -145,6 +160,7 @@ class ManagedImplementationContracts:
         with _checked():
             self.work = work or WorkStateStore()
         self.artifact_reader = artifact_reader or (lambda adopted: read_native_implementation_artifact(self.github, adopted))
+        self._native_artifact_reader = self.artifact_reader if artifact_reader is None else None
 
     @property
     def github(self) -> Any:
@@ -210,7 +226,10 @@ class ManagedImplementationContracts:
         adopted = state.adopted
         if state.terminal or adopted is None or (expected_adoption_id is not None and expected_adoption_id != adopted.adoption_id):
             raise ManagedContractUnavailable("The work has no matching active adopted specification")
-        artifact = self.artifact_reader(adopted)
+        cache = _verified_artifacts.get() if self.artifact_reader is self._native_artifact_reader else None
+        key = (id(self.github), adopted) if cache is not None else None
+        cached = cache.get(key) if cache is not None and key is not None else None
+        artifact: SpecificationArtifactResult = cached[1] if cached is not None else self.artifact_reader(adopted)
         if not isinstance(artifact, SpecificationArtifactSuccess):
             raise ManagedContractUnavailable(f"The complete adopted specification could not be read: {artifact.detail}")
         if artifact.reference != _reference(adopted) or artifact.manifest.issue_number != issue_number or not artifact.manifest.explicit_contract_valid or not artifact.manifest.requirements:
@@ -218,6 +237,8 @@ class ManagedImplementationContracts:
         fresh = self.work.work(repository, issue_number)
         if fresh.adopted != adopted or fresh.terminal:
             raise ManagedContractUnavailable("The adopted specification changed while reading its contract")
+        if cache is not None and key is not None:
+            cache[key] = (self.github, artifact)
         return ManagedImplementationContract(adopted, artifact)
 
     @_checked()
