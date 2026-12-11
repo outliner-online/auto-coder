@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal
 
 from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore
-from .objective_evidence import ObjectiveAnchorStore
+from .objective_evidence import ObjectiveAnchorStore, SubmittedIssueText, extract_objective
 from .planning_pr_observer import PlanningPrObservation
-from .specification_candidate_assessment import CandidateAssessment, CandidateIntent, evaluate_candidate
+from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, evaluate_candidate
 from .specification_candidate_checks import CandidateFeedback, candidate_feedback
-from .specification_candidate_family import CandidateFamilyEvidence, family_evidence
+from .specification_candidate_family import CandidateFamilyEvidence, family_evidence, selected_original_issues
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher
 from .specification_candidate_state import CandidateIdentity, CandidateStore, CandidateTicket
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
@@ -45,6 +45,7 @@ class _Work:
     pair: ResolvedSpecificationPair
     members: tuple[WorkflowPrMemberIdentity, ...]
     intents: tuple[CandidateIntent, ...]
+    submitted_issues: tuple[SubmittedIssueText, ...]
     changed_objectives: tuple[str, ...]
     family: CandidateFamilyEvidence | None = None
 
@@ -52,6 +53,8 @@ class _Work:
         fields = asdict(self)
         if self.family is None:
             fields.pop("family")
+        else:
+            fields["family"] = self.family.review_scope()
         return fields
 
 
@@ -113,12 +116,13 @@ class SpecificationCandidateService:
             raise ValueError("The implementation Issue has no recorded repository pair")
         family = family_evidence(self.family_authority, self.repository, numbers, attempt, pair, self.publisher, self.specification_checkout, registering=registering)
         if family:
-            family_members = {item.issue: item for item in (*family.children, family.parent)}
             if any(self.pairs.read(self.repository, n, attempt, pair.implementation.repository_id) != pair for n in numbers):
                 raise FamilyBlocked("The recorded specification pair differs among the selected members")
             parent_number = family.parent.issue if family.children else None
-            return _Work(pair, tuple(WorkflowPrMemberIdentity(self.repository, n, parent_number) for n in numbers), tuple(CandidateIntent(n, family_members[n].objective, family_members[n].source_identity) for n in numbers), (), family)
-        members, intents, changes = [], [], []
+            original_issues = selected_original_issues(family)
+            original_intents = tuple(CandidateIntent(source.issue_number, extract_objective(source.body).text or "", source.source_identity) for source in original_issues)
+            return _Work(pair, tuple(WorkflowPrMemberIdentity(self.repository, n, parent_number) for n in numbers), original_intents, original_issues, (), family)
+        members, intents, sources, changes = [], [], [], []
         for number in numbers:
             if self.pairs.read(self.repository, number, attempt) != pair:
                 raise ValueError("All candidate members must share the recorded repository pair")
@@ -128,6 +132,11 @@ class SpecificationCandidateService:
             anchor = self.anchors.require_confirmed_submission(number, payload["body"])
             if not anchor.original_text:
                 raise ValueError(f"Confirm the original Objective for #{number} before drafting")
+            source_text = self.anchors.submitted_text(number, anchor.source_identity)
+            issue_id = payload.get("id")
+            if type(issue_id) is not int or source_text is None or not source_text.matches(self.repository, number, issue_id, anchor.source_identity, anchor.original_text):
+                raise FamilyDeferred(f"Complete original submitted Issue text is unavailable for {self.repository}#{number} at {anchor.source_identity}")
+            sources.append(source_text)
             if anchor.current.status != "PRESENT" or anchor.current.text != anchor.original_text:
                 changes.append(f"#{number}: confirmed Objective {anchor.original_text!r}; current Issue Objective {anchor.current.text!r}")
             parent = self.product.get_parent_issue_number_strict(self.repository, number) if len(numbers) > 1 else None
@@ -135,7 +144,7 @@ class SpecificationCandidateService:
             intents.append(CandidateIntent(number, anchor.original_text, anchor.source_identity))
         if len(numbers) > 1 and (parent is None or any(member.family_issue != parent for member in members)):
             raise ValueError("Grouped specifications require Issues from the same verified tracking family")
-        return _Work(pair, tuple(members), tuple(intents), tuple(changes))
+        return _Work(pair, tuple(members), tuple(intents), tuple(sources), tuple(changes))
 
     @staticmethod
     def _branch_sha(client: GitHubClient, repository: str, branch: str) -> str:
@@ -243,21 +252,29 @@ class SpecificationCandidateService:
             options: tuple[str, ...] = (retain, preflight)
             request = self.state.offer_draft_choice(pair_id, attempt, draft.digest, details, options)
             return CandidateResult("decision_required", details, options=options, request_id=request)
-        assessment = evaluate_candidate(
-            operation="draft",
-            source_checkout=self.product_checkout,
-            product_client=self.product,
-            implementation_repository=self.repository,
-            source_revision=draft.product_sha,
-            specification_repository=target.canonical_name,
-            candidate_head=None,
-            intents=work.intents,
-            family=work.family,
-            documents={},
-            selection=selected.option if selected else None,
-            prompt_runner=self.prompt_runner,
-        )
-        if self._draft_inputs(numbers, attempt) != draft or self.state.draft_choice(pair_id, attempt, draft.digest) != selected:
+        try:
+            assessment = evaluate_candidate(
+                operation="draft",
+                submitted_issues=work.submitted_issues,
+                source_checkout=self.product_checkout,
+                product_client=self.product,
+                implementation_repository=self.repository,
+                source_revision=draft.product_sha,
+                specification_repository=target.canonical_name,
+                candidate_head=None,
+                intents=work.intents,
+                family=work.family,
+                documents={},
+                selection=selected.option if selected else None,
+                prompt_runner=self.prompt_runner,
+            )
+        except CandidateInputTooLarge as exc:
+            return CandidateResult("deferred", str(exc))
+        try:
+            current = self._draft_inputs(numbers, attempt)
+        except (FamilyBlocked, FamilyDeferred) as exc:
+            return CandidateResult("deferred", str(exc))
+        if current != draft or self.state.draft_choice(pair_id, attempt, draft.digest) != selected:
             return CandidateResult("deferred", "Draft inputs changed during technical preflight")
         pending = self.state.pending_draft(pair_id, attempt, draft.digest)
         if selected is None and pending is not None:
@@ -321,14 +338,29 @@ class SpecificationCandidateService:
             tuple((intent.issue_number, intent.objective, intent.source_identity) for intent in work.intents),
             digest,
             work.family.digest() if work.family else "",
+            _digest(tuple(asdict(source) for source in work.submitted_issues)),
         )
         return _Review(work, binding, observation, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity))
 
-    def confirm_family_review(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, ticket: CandidateTicket) -> None:
-        """Validate the independent family inputs after the selected PR's native merge."""
+    def confirm_review_sources(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, ticket: CandidateTicket) -> None:
+        """Verify the reviewed original Issue and family evidence after native merge."""
+        if not ticket.identity.submitted_issues_digest:
+            raise FamilyDeferred("The passing review predates complete original Issue evidence")
         family = family_evidence(self.family_authority, self.repository, binding.members, binding.publication_attempt, pair, self.publisher, self.specification_checkout)
         if (family.digest() if family else "") != ticket.identity.family_digest or family and not self.state.family_pass_survives(ticket):
             raise FamilyBlocked("The reviewed family decomposition or sibling contracts changed before adoption")
+        if family:
+            sources = selected_original_issues(family)
+        else:
+            retained = []
+            for number, objective, identity in ticket.identity.members:
+                source = self.anchors.submitted_text(number, identity)
+                if source is None or not source.matches(self.repository, number, source.native_issue_id, identity, objective):
+                    raise FamilyDeferred(f"Reviewed original submitted Issue text is unavailable for {self.repository}#{number}")
+                retained.append(source)
+            sources = tuple(retained)
+        if _digest(tuple(asdict(source) for source in sources)) != ticket.identity.submitted_issues_digest:
+            raise FamilyDeferred("The complete original Issue evidence differs from the passing review")
 
     async def _refresh(self, engine: AutomationEngine, binding_id: str) -> _Review:
         await engine._reconcile_registered_planning_prs(self.repository)
@@ -373,6 +405,7 @@ class SpecificationCandidateService:
             specification_repository=review.observation.repository,
             candidate_head=review.observation.head_sha,
             intents=review.work.intents,
+            submitted_issues=review.work.submitted_issues,
             family=review.work.family,
             documents=review.documents,
             previous_documents=previous,
@@ -436,6 +469,7 @@ class SpecificationCandidateService:
                 and prior.ticket.identity.members == ticket.identity.members
                 and prior.ticket.identity.product_sha == ticket.identity.product_sha
                 and prior.ticket.identity.family_digest == ticket.identity.family_digest
+                and prior.ticket.identity.submitted_issues_digest == ticket.identity.submitted_issues_digest
             ):
                 if self.state.record(ticket, "choice", prior.findings, options=prior.options, family=self.state.family_receipt(prior.ticket)):
                     return CandidateResult("decision_required", prior.findings, review.binding, ticket, prior.options)
@@ -454,6 +488,8 @@ class SpecificationCandidateService:
         else:
             try:
                 result = await asyncio.to_thread(self._evaluate, "review", review, review.invalid_contracts + feedback.blockers + feedback.comments, selected)
+            except CandidateInputTooLarge as exc:
+                return CandidateResult("deferred", str(exc), review.binding, ticket)
             except ValueError as exc:
                 if not work.family:
                     raise
@@ -464,7 +500,10 @@ class SpecificationCandidateService:
             if status == "ready" and review.invalid_contracts:
                 status, findings = "repair", review.invalid_contracts
             if status == "repair":
-                repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
+                try:
+                    repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
+                except CandidateInputTooLarge as exc:
+                    return CandidateResult("deferred", str(exc), review.binding, ticket)
                 if repair.status == "decision":
                     result = repair
                     status, findings = "decision", result.findings

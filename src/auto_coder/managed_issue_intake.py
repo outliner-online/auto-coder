@@ -11,13 +11,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .github_request_governor import GitHubRequestDeferred
-from .managed_family import FamilyBlocked, FamilyDeferred, _Issue, _link
+from .managed_family import FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope
 from .managed_family_admission import FamilyAdmission, managed_family_gate
 from .managed_specification_workflow import ManagedSpecificationWorkflow
 from .objective_evidence import extract_objective
 from .security_utils import redact_string
 from .specification_work_state import WorkStateStore
 
+LIFECYCLE_EVENTS = frozenset({"closed", "reopened"})
 SUBMISSION_LABELS = frozenset({"implementation-ready", "review-ready"})
 SUBMIT_AGAIN = "Submit the fixed Objective with management submit-work or apply a submission label as the Issue owner"
 NON_HUMAN_DENIAL = "A positively identified non-human Issue author cannot submit native work"
@@ -257,7 +258,7 @@ class ManagedIssueIntake:
         if not all(isinstance(name, str) and name for name in names):
             raise FamilyDeferred("The native Issue contains an unidentified label")
         current_labels = SUBMISSION_LABELS.intersection(names)
-        if not current_labels:
+        if not current_labels and created <= since:
             raise _OwnerSubmissionRequired(SUBMIT_AGAIN)
         events = workflow.github.get_issue_timeline_strict(repo, number)
         if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
@@ -267,20 +268,23 @@ class ManagedIssueIntake:
         # must never stand in for the current submission.
         latest: dict[str, tuple[datetime, int, dict[str, Any]]] = {}
         ambiguous: set[str] = set()
-        topology_change: datetime | None = None
+        submission_barrier: datetime | None = None
+        readiness_transition = False
         for event in events:
             kind = event.get("event")
             if not isinstance(kind, str) or not kind:
                 raise FamilyDeferred("The native submission timeline contains an unidentified event")
-            if kind in {"sub_issue_added", "sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
+            # Closing or reopening ends the authority of earlier submissions.
+            if kind in LIFECYCLE_EVENTS or kind in {"sub_issue_added", "sub_issue_removed", "blocked_by_added", "blocked_by_removed", "parent_issue_added", "parent_issue_removed"}:
                 change = _time(event.get("created_at"))
-                topology_change = max(change, topology_change) if topology_change else change
+                submission_barrier = max(change, submission_barrier) if submission_barrier else change
             if kind not in {"labeled", "unlabeled"}:
                 continue
             label = event.get("label")
             name = label.get("name") if isinstance(label, Mapping) else None
             if not isinstance(name, str) or not name:
                 raise FamilyDeferred("The native label event is missing its label")
+            readiness_transition |= name in SUBMISSION_LABELS
             if name not in current_labels:
                 continue
             event_id = event.get("id")
@@ -292,30 +296,93 @@ class ManagedIssueIntake:
             if name not in latest or timestamp > latest[name][0]:
                 ambiguous.discard(name)
                 latest[name] = timestamp, event_id, event
-        for name, (stamp, event_id, event) in sorted(latest.items(), key=lambda item: item[1][:2], reverse=True):
-            if name in ambiguous or (topology_change is not None and topology_change >= stamp):
+        if ambiguous:
+            raise FamilyDeferred("The current owner submission timeline is ambiguous")
+        for stamp, event_id, event in sorted(latest.values(), key=lambda item: item[:2], reverse=True):
+            if submission_barrier is not None and submission_barrier >= stamp:
                 continue
-            if stamp > since and stamp >= updated and event["event"] == "labeled" and _user(event.get("actor")) == actor:
+            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor:
                 return f"{native_id}:event:{event_id}:{actor}", stamp
+        if since < created and not current_labels and not readiness_transition and submission_barrier is None:
+            return f"{native_id}:opened:{actor}", created
         raise _OwnerSubmissionRequired(SUBMIT_AGAIN)
 
     def _pin(self, request: str, graph: tuple[_Issue, ...], snapshot: dict[str, Any], stamp: datetime) -> None:
         root = graph[0]
-        if root.native_id != snapshot["id"] or root.number != snapshot["number"] or root.body != snapshot.get("body") or _time(root.updated_at) != _time(snapshot["updated_at"]):
+        if root.native_id != snapshot["id"] or root.number != snapshot["number"] or root.title != snapshot.get("title") or root.body != snapshot.get("body") or _time(root.updated_at) != _time(snapshot["updated_at"]):
             raise _OwnerSubmissionRequired("The submitted Issue changed during intake; repeat the owner submission")
         rows = []
         for member in graph:
-            if _time(member.updated_at) > stamp:
+            if member.state != "open" or _time(member.updated_at) > stamp:
                 raise _OwnerSubmissionRequired(f"Member #{member.number} changed after submission; repeat the owner submission")
             objective = extract_objective(member.body)
             if objective.status != "PRESENT":
                 raise FamilyBlocked(f"Issue #{member.number} requires a single fixed Objective")
-            rows.append((member.number, member.native_id, objective.text, member.dependencies))
+            if not member.title or not member.title.strip():
+                raise FamilyDeferred(f"Original submitted Issue title is missing for #{member.number}")
+            rows.append((member.number, member.native_id, member.updated_at, member.title, member.body, member.dependencies))
         snapshot_key = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+        checksum = hashlib.sha256(f"{request}:{stamp.isoformat()}:{snapshot_key}".encode()).hexdigest()
+        retained = json.dumps([checksum, snapshot_key], separators=(",", ":"))
         with self.work._transaction(write=True) as db:
-            db.execute("INSERT OR IGNORE INTO specification_intake_events VALUES(?,?)", (request, snapshot_key))
-            if db.execute("SELECT snapshot FROM specification_intake_events WHERE request=?", (request,)).fetchone()[0] != snapshot_key:
-                raise FamilyBlocked("The owner submission already identifies a different family or Objective")
+            db.execute("INSERT OR IGNORE INTO specification_intake_events VALUES(?,?)", (request, retained))
+            if db.execute("SELECT snapshot FROM specification_intake_events WHERE request=?", (request,)).fetchone()[0] != retained:
+                raise _OwnerSubmissionRequired("The complete original Issue text does not match the retained intake; repeat the owner submission")
+
+    def _retained(self, request: str, stamp: datetime) -> tuple[_Issue, ...] | None:
+        with self.work._transaction() as db:
+            row = db.execute("SELECT snapshot FROM specification_intake_events WHERE request=?", (request,)).fetchone()
+        if row is None:
+            return None
+        try:
+            rows = json.loads(row[0])
+            if isinstance(rows, list) and len(rows) == 2 and all(isinstance(value, str) for value in rows):
+                checksum, payload = rows
+                if checksum != hashlib.sha256(f"{request}:{stamp.isoformat()}:{payload}".encode()).hexdigest():
+                    raise ValueError
+                rows = json.loads(payload)
+            # Complete pre-checksum rows are still keyed by the authenticated
+            # event. Older Objective-only rows cannot reconstruct its text.
+            if not isinstance(rows, list) or not rows:
+                raise ValueError
+            result = []
+            for number, native_id, revision, title, body, dependencies in rows:
+                if (
+                    type(number) is not int
+                    or number <= 0
+                    or type(native_id) is not int
+                    or native_id <= 0
+                    or _time(revision) > stamp
+                    or not isinstance(title, str)
+                    or not title.strip()
+                    or not isinstance(body, str)
+                    or extract_objective(body).status != "PRESENT"
+                    or not isinstance(dependencies, list)
+                    or any(type(dep) is not int or dep <= 0 for dep in dependencies)
+                ):
+                    raise ValueError
+                result.append(_Issue(number, native_id, body, revision, title, "open", tuple(dependencies)))
+            return tuple(result)
+        except (TypeError, ValueError) as exc:
+            raise _OwnerSubmissionRequired("Complete original Issue text is unavailable in the retained intake; repeat the owner submission") from exc
+
+    @staticmethod
+    def _verify_changed_children(workflow: ManagedSpecificationWorkflow, repository: str, retained: tuple[_Issue, ...], current: tuple[_Issue, ...], submitted_at: datetime) -> None:
+        # The caller has matched the ordered member identities and graph.
+        for original, live in zip(retained[1:], current[1:]):
+            if original == live:
+                continue
+            events = workflow.github.get_issue_timeline_strict(repository, live.number)
+            if not isinstance(events, list) or any(not isinstance(event, dict) or not isinstance(event.get("event"), str) or not event["event"] for event in events):
+                raise FamilyDeferred(f"The current submission timeline is unavailable for member #{live.number}")
+            for event in events:
+                if event["event"] not in LIFECYCLE_EVENTS:
+                    continue
+                event_id = event.get("id")
+                if type(event_id) is not int or event_id <= 0:
+                    raise FamilyDeferred(f"A lifecycle event is unidentified for member #{live.number}")
+                if _time(event.get("created_at")) >= submitted_at:
+                    raise _OwnerSubmissionRequired(f"Member #{live.number} closed or reopened after submission; repeat the owner submission")
 
     def observe(self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool], *, observation: Mapping[str, object] | None = None, invalidation_revision: int | None = None, fresh_invalidation: bool = False) -> FamilyAdmission:
         try:
@@ -367,9 +434,20 @@ class ManagedIssueIntake:
             # Preserve the exact accepted intent even if the specification pair
             # is temporarily unavailable and a later observation must retry.
             graph = workflow.authority._stable_issues(repository, issue)
-            self._pin(request, graph, raw, stamp)
+            retained = self._retained(request, stamp)
+            if retained is None:
+                self._pin(request, graph, raw, stamp)
+                retained = graph
+            if _submission_scope(graph) != _submission_scope(retained):
+                raise _OwnerSubmissionRequired("The retained owner submission no longer matches the live family or fixed Objective")
             pair = workflow._pair(repository, issue)
-            plan = workflow.authority.submit(repository, issue, request, pair=pair, capture_submission=True, submission_graph=graph)
+
+            def verify_submission(current: tuple[_Issue, ...]) -> None:
+                self._verify_changed_children(workflow, repository, retained, current, stamp)
+                if self._event(workflow, repository, fetch(repository, issue, fresh=True), since, allowed) != (event, stamp):
+                    raise _OwnerSubmissionRequired("The owner submission changed before admission; retry the current event")
+
+            plan = workflow.authority.submit(repository, issue, request, pair=pair, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
             publication = workflow.advance(plan)
             gate = managed_family_gate(workflow.github, repository, issue, work=self.work)
             if gate is None:

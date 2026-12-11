@@ -7,10 +7,10 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
-from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, extract_objective, submission_source_identity, submitted_native_issue_id
+from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, ObjectiveExtraction, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
 from .sibling_dependencies import BlockedByDeclarationStatus, GraphValidity, IssueEvidence, IssueState, IssueType, evaluate_family_graph, parse_blocked_by_declaration
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
@@ -36,6 +36,7 @@ class FamilyMember:
     objective: str
     source_identity: str
     dependencies: tuple[int, ...]
+    submission: SubmittedIssueText | None = None
 
 
 @dataclass(frozen=True)
@@ -85,12 +86,15 @@ def _partition(members: tuple[int, ...], groups: Sequence[Sequence[int]] | None)
 
 
 def _load(row: sqlite3.Row) -> FamilyPlan:
-    data = json.loads(row["snapshot"])
-
     def member(raw: dict[str, Any]) -> FamilyMember:
-        return FamilyMember(**{**raw, "dependencies": tuple(raw["dependencies"])})
+        submission = raw.get("submission")
+        return FamilyMember(**{**raw, "dependencies": tuple(raw["dependencies"]), "submission": SubmittedIssueText(**submission) if submission is not None else None})
 
-    plan = FamilyPlan(row["id"], _pair(_encoded(data["pair"])), member(data["root"]), tuple(member(raw) for raw in data["children"]), tuple(tuple(g) for g in data["groups"]), data["request_id"])
+    try:
+        data = json.loads(row["snapshot"])
+        plan = FamilyPlan(row["id"], _pair(_encoded(data["pair"])), member(data["root"]), tuple(member(raw) for raw in data["children"]), tuple(tuple(g) for g in data["groups"]), data["request_id"])
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise FamilyDeferred("The durable family snapshot is unreadable; original submission evidence cannot be verified") from exc
     if _digest(plan, row["previous"]) != plan.plan_id or row["repo"] != plan.pair.implementation.canonical_name.casefold() or row["root"] != plan.root.issue:
         raise FamilyDeferred("The durable family snapshot does not match its recorded identity")
     return plan
@@ -99,6 +103,9 @@ def _load(row: sqlite3.Row) -> FamilyPlan:
 def _snapshot(plan: FamilyPlan) -> str:
     data = asdict(plan)
     del data["plan_id"]
+    for member in (data["root"], *data["children"]):
+        if member["submission"] is None:
+            del member["submission"]
     return _encoded(data)
 
 
@@ -110,6 +117,7 @@ class ManagedFamilyStore:
     def __init__(self, work: WorkStateStore | None = None) -> None:
         self.work = work or WorkStateStore()
         with self.work._transaction(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS managed_family_management_requests(request TEXT PRIMARY KEY, scope TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_plans(id TEXT PRIMARY KEY, repo TEXT NOT NULL, root INTEGER NOT NULL, request TEXT NOT NULL UNIQUE, previous TEXT, snapshot TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_roles(repo TEXT NOT NULL, issue INTEGER NOT NULL, root INTEGER NOT NULL, plan TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(repo,issue))")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_groups(repo TEXT NOT NULL, attempt TEXT NOT NULL, plan TEXT NOT NULL, members TEXT NOT NULL, PRIMARY KEY(repo,attempt))")
@@ -193,6 +201,23 @@ class ManagedFamilyStore:
         with self.work._transaction() as db:
             return tuple(self._get(db, row["plan"]) for row in db.execute("SELECT plan FROM managed_family_roles WHERE repo=? AND root=issue AND active=1 ORDER BY root", (repository.casefold(),)))
 
+    def begin_management_request(self, repository: str, root: int, request_id: str, groups: tuple[tuple[int, ...], ...] | None, expected_plan_id: str | None) -> None:
+        """Record a new request before any pre-plan operation can defer."""
+        _number(root)
+        if not request_id.strip():
+            raise FamilyBlocked("A submitted family requires an explicit stable request identity")
+        normalized = sorted(tuple(sorted(group)) for group in groups) if groups is not None else None
+        scope = _encoded((_repo_name(repository), root, normalized, expected_plan_id))
+        with self.work._transaction(write=True) as db:
+            if db.execute("SELECT 1 FROM managed_family_plans WHERE request=?", (request_id,)).fetchone():
+                return
+            row = db.execute("SELECT scope FROM managed_family_management_requests WHERE request=?", (request_id,)).fetchone()
+            if row is not None:
+                if row["scope"] != scope:
+                    raise FamilyBlocked("The management submission request already identifies different work")
+                raise FamilyDeferred("No original Issue snapshot was accepted for this management request. If the original attempt did not complete, submit with a new request ID")
+            db.execute("INSERT INTO managed_family_management_requests VALUES(?,?)", (request_id, scope))
+
     def request(self, request_id: str) -> tuple[FamilyPlan, str | None] | None:
         with self.work._transaction() as db:
             row = db.execute("SELECT * FROM managed_family_plans WHERE request=?", (request_id,)).fetchone()
@@ -211,7 +236,7 @@ class ManagedFamilyStore:
                 state = self.work._work(db, repo, old.issue)
                 if state.hold or state.reservation or (state.adopted and not state.terminal):
                     raise FamilyBlocked(f"Resolve active specification or product work for #{old.issue} before revising its family")
-                if state.terminal and old.issue in plan.member_numbers and plan.member(old.issue) != old:
+                if state.terminal and old.issue in plan.member_numbers and replace(plan.member(old.issue), submission=None) != replace(old, submission=None):
                     raise FamilyBlocked("A family revision cannot reinterpret an already terminal member")
         for group in plan.groups:
             terminals = [self.work._work(db, repo, n).terminal is not None for n in group]
@@ -222,7 +247,7 @@ class ManagedFamilyStore:
             if op and op["root"] != root:
                 raise FamilyBlocked(f"Issue #{member.issue} already belongs to another submitted family")
             state = self.work._work(db, repo, member.issue)
-            if op and not op["active"] and self._get(db, op["plan"]).member(member.issue) != member:
+            if op and not op["active"] and replace(self._get(db, op["plan"]).member(member.issue), submission=None) != replace(member, submission=None):
                 raise FamilyBlocked("A revised family cannot silently repurpose a removed work identity")
             if not op and (state.hold or state.reservation or state.adopted or state.terminal or (plan.tracking and member.issue == root and state.generation)):
                 raise FamilyBlocked(f"Issue #{member.issue} already has independent ordered work")
@@ -301,8 +326,14 @@ class _Issue:
     native_id: int
     body: str
     updated_at: str
+    title: str | None
     state: str
     dependencies: tuple[int, ...]
+
+
+def _submission_scope(issues: tuple[_Issue, ...]) -> tuple[tuple[int, int, str, tuple[int, ...], ObjectiveExtraction], ...]:
+    """Compare the live membership and fixed intent without replacing submitted text."""
+    return tuple((item.number, item.native_id, item.state, item.dependencies, extract_objective(item.body)) for item in issues)
 
 
 def _number(value: object) -> int:
@@ -424,7 +455,8 @@ class ManagedFamilyAuthority:
             deps = tuple(sorted(declared.dependencies if declared.dependencies is not None else native))
             if n != root:
                 evidence[n] = IssueEvidence(n, repo, IssueType.ISSUE, IssueState.CLOSED if raw["state"] == "closed" else IssueState.OPEN, root, body, frozenset(native))
-            issues.append(_Issue(n, issue_id, body, updated, raw["state"], deps))
+            title = raw.get("title")
+            issues.append(_Issue(n, issue_id, body, updated, title if isinstance(title, str) else None, raw["state"], deps))
         graph = evaluate_family_graph(evidence, root, repo)
         for result in graph.results.values():
             if result.is_valid_graph is GraphValidity.INVALID:
@@ -450,14 +482,21 @@ class ManagedFamilyAuthority:
             known = self.store.work.known_issue_id(repo, raw.number)
             if known not in (None, raw.native_id):
                 raise FamilyBlocked(f"The ordered identity for #{raw.number} differs from the native Issue")
+        if capture_request is not None:
+            for raw in issues:
+                if not raw.title or not raw.title.strip():
+                    raise FamilyDeferred(f"Original submitted Issue title is missing for {repo}#{raw.number}")
         for raw in issues:
+            submission = None
             if capture_request is not None:
                 source = submission_source_identity({"id": raw.native_id, "updated_at": raw.updated_at}, f"managed-family-submission:{capture_request}")
                 anchors.capture_submission(raw.number, raw.body, source)
+                assert raw.title is not None
+                submission = SubmittedIssueText(repo, raw.number, raw.native_id, source, raw.title, raw.body)
             anchor = anchors.require_confirmed_submission(raw.number, raw.body)
             if not anchor.original_text or anchor.current.text != anchor.original_text or submitted_native_issue_id(anchor.source_identity) not in (None, raw.native_id):
                 raise FamilyBlocked(f"Current Objective or native Issue identity differs from the submitted one for #{raw.number}")
-            result.append(FamilyMember(raw.number, raw.native_id, anchor.original_text, anchor.source_identity, raw.dependencies))
+            result.append(FamilyMember(raw.number, raw.native_id, anchor.original_text, anchor.source_identity, raw.dependencies, submission))
         return tuple(result)
 
     def _pairs(self, pair: ResolvedSpecificationPair, numbers: tuple[int, ...], request: str, *, required: bool) -> None:
@@ -480,6 +519,7 @@ class ManagedFamilyAuthority:
         expected_plan_id: str | None = None,
         capture_submission: bool = False,
         submission_graph: tuple[_Issue, ...] | None = None,
+        verify_submission: Callable[[tuple[_Issue, ...]], None] | None = None,
     ) -> FamilyPlan:
         """Accept one operator or authenticated intake request; a rescan never replaces the intended set."""
         _number(root)
@@ -501,8 +541,10 @@ class ManagedFamilyAuthority:
             self._pair(repository, pair)
             repo = pair.implementation.canonical_name
             issues = self._stable_issues(repo, root)
-            if submission_graph is not None and issues != submission_graph:
+            if submission_graph is not None and _submission_scope(issues) != _submission_scope(submission_graph):
                 raise FamilyDeferred("The submitted native graph changed before admission")
+            if verify_submission is not None:
+                verify_submission(issues)
             already_intended = {previous_plan.root.issue, *previous_plan.member_numbers} if previous_plan else set()
             for raw in issues:
                 if raw.number not in already_intended and raw.state != "open":
@@ -514,7 +556,9 @@ class ManagedFamilyAuthority:
                 pending = tuple(n for n in selected if n not in done)
                 groups = tuple((n,) for n in done) + ((pending,) if pending else ())
             partition = _partition(selected, groups)
-            members = self._members(repo, issues, capture_request=request_id if capture_submission else None)
+            members = self._members(repo, submission_graph if submission_graph is not None else issues, capture_request=request_id if capture_submission else None)
+            if previous_plan:
+                members = tuple(replace(member, submission=previous_plan.member(member.issue).submission) if member.issue in already_intended and self.store.work.work(repo, member.issue).terminal else member for member in members)
             draft = FamilyPlan("", pair, members[0], members[1:], partition, request_id)
             plan = FamilyPlan(_digest(draft, expected_plan_id), pair, draft.root, draft.children, draft.groups, request_id)
             return self.store.accept(plan, self.pairs, expected_plan_id)
@@ -533,7 +577,7 @@ class ManagedFamilyAuthority:
             self._pair(repo, plan.pair)
             self._pairs(plan.pair, plan.member_numbers, plan.request_id, required=True)
             members = self._members(repo, self._stable_issues(repo, plan.root.issue), capture_request=None)
-            if members != (plan.root, *plan.children):
+            if members != tuple(replace(member, submission=None) for member in (plan.root, *plan.children)):
                 raise FamilyBlocked("Native membership, fixed Objectives or direct prerequisites differ from the submitted family")
             self.store.require_current(plan)
         except (FamilyBlocked, FamilyDeferred):

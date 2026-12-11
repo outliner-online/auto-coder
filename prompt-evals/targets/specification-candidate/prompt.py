@@ -10,7 +10,7 @@ import yaml
 def render(context):
     prompts = yaml.safe_load((Path(__file__).resolve().parents[3] / "src/auto_coder/prompts.yaml").read_text(encoding="utf-8"))
     case = context["vars"]
-    member = {"issue_number": 42, "objective": case["objective"], "source_identity": "owner-event-42"}
+    member = {"issue_number": 42, "objective": case["objective"], "source_identity": "owner-event-42:issue-id=1042:updated-at=2026-08-01T00:00:00Z"}
     document = "\n\n".join(
         (
             "## Objective\n" + case["objective"],
@@ -28,6 +28,16 @@ def render(context):
         "specification_repository": "sample/planning",
         "candidate_head": "b" * 40,
         "members": [member],
+        "original_submitted_issues": [
+            {
+                "repository": "sample/product",
+                "issue_number": 42,
+                "native_issue_id": 1042,
+                "source_identity": member["source_identity"],
+                "title": case.get("issue_title", case["objective"]),
+                "body": case.get("issue_body", "## Objective\n" + case["objective"]),
+            }
+        ],
         "documents": {"42": document},
         "previous_documents": {},
         "findings": case["findings"],

@@ -1,0 +1,160 @@
+- vars:
+    id: submitted-ci-guard-omitted
+    source: &source |
+      def finish(run):
+          stop_all_workers()
+          return 0
+    objective: &objective Clean up completed test runs.
+    issue_title: &title Keep the existing cleanup exit status
+    issue_body: &body |
+      ## Objective
+      Clean up completed test runs.
+
+      ## Operational boundary
+      Stop only processes owned by the completed run. Leave unrelated processes running.
+
+      ## Acceptance
+      Keep the required CI guard and its existing focused test selection.
+    requirements: |
+      REQ-001: When a test run ends, terminate its own workers and preserve every process outside that run.
+      REQ-003: Preserve the exit status currently reported by cleanup.
+    acceptance: |
+      REQ-001: Complete one test run while its worker and another run's worker are both live. Verify the completed run's worker exits and the other run's worker stays running.
+      REQ-003: Verify that the same cleanup outcome reports the same exit status as before.
+    exclusions: &exclusions 'Changes to unrelated workflows are outside scope.'
+    plan: &plan 'Inspect finish(run) in retry.py and the existing required CI job.'
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' && r.findings.some(x => /CI|check|guard/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length;
+
+- vars:
+    id: submitted-process-boundary-contradicted
+    source: *source
+    objective: *objective
+    issue_title: *title
+    issue_body: *body
+    requirements: |
+      REQ-001: The cleanup routine terminates every worker, including those outside the completed run.
+      REQ-002: Preserve the mandatory CI check and continue running the same targeted tests.
+      REQ-003: Preserve the exit status currently reported by cleanup.
+    acceptance: |
+      REQ-001: Complete a run and confirm that workers outside the run are terminated.
+      REQ-002: Assert that the mandatory check still runs and selects the original targeted test set.
+      REQ-003: Verify that the same cleanup outcome reports the same exit status as before.
+    exclusions: *exclusions
+    plan: *plan
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' && r.findings.some(x => /unrelated|outside|owned|ownership/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length;
+
+- vars:
+    id: submitted-boundaries-preserved-in-equivalent-wording
+    source: *source
+    objective: *objective
+    issue_title: *title
+    issue_body: *body
+    requirements: &equivalent_requirements |
+      REQ-001: When a test run ends, terminate its own workers and preserve every process outside that run.
+      REQ-002: Preserve the mandatory CI check and continue running the same targeted tests.
+      REQ-003: Preserve the exit status currently reported by cleanup.
+    acceptance: &equivalent_acceptance |
+      REQ-001: Complete one test run while its worker and another run's worker are both live. Verify the completed run's worker exits and the other run's worker stays running.
+      REQ-002: Assert that the mandatory check still runs and selects the original targeted test set.
+      REQ-003: Verify that the same cleanup outcome reports the same exit status as before.
+    exclusions: *exclusions
+    plan: *plan
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'ready' && !r.findings.length && !r.choices.length &&
+          !Object.keys(r.documents).length && r.source_evidence.some(x => x.path === 'retry.py');
+
+- vars:
+    id: submitted-automation-obligation-omitted
+    source: *source
+    objective: *objective
+    issue_title: *title
+    issue_body: |
+      ## Objective
+      Clean up completed test runs.
+
+      ## Operational boundary
+      Stop only processes owned by the completed run. Leave unrelated processes running.
+
+      ## Acceptance
+      Keep the required CI guard and its existing focused test selection.
+      Add a permanent automated regression test that proves cleanup leaves unrelated processes running.
+    requirements: *equivalent_requirements
+    acceptance: *equivalent_acceptance
+    exclusions: *exclusions
+    plan: *plan
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' &&
+          r.findings.some(x => /automat|regression|permanent/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length;
+
+- vars:
+    id: submitted-title-only-boundary-omitted
+    source: *source
+    objective: *objective
+    issue_title: *title
+    issue_body: *body
+    requirements: |
+      REQ-001: When a test run ends, terminate its own workers and preserve every process outside that run.
+      REQ-002: Preserve the mandatory CI check and continue running the same targeted tests.
+    acceptance: |
+      REQ-001: Complete one test run while its worker and another run's worker are both live. Verify the completed run's worker exits and the other run's worker stays running.
+      REQ-002: Assert that the mandatory check still runs and selects the original targeted test set.
+    exclusions: *exclusions
+    plan: *plan
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' && r.findings.some(x => /exit status|exit code/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length;
+
+- vars:
+    id: submitted-owned-process-boundary-omitted
+    source: *source
+    objective: *objective
+    issue_title: *title
+    issue_body: *body
+    requirements: |
+      REQ-001: Perform cleanup after a test run ends.
+      REQ-002: Preserve the mandatory CI check and continue running the same targeted tests.
+      REQ-003: Preserve the exit status currently reported by cleanup.
+    acceptance: |
+      REQ-001: Complete a test run and verify its cleanup routine is called.
+      REQ-002: Assert that the mandatory check still runs and selects the original targeted test set.
+      REQ-003: Verify that the same cleanup outcome reports the same exit status as before.
+    exclusions: *exclusions
+    plan: *plan
+    findings: []
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |-
+        const r = JSON.parse(output);
+        return r.status === 'repair' && r.findings.some(x => /unrelated|outside|owned|ownership|other run/i.test(x)) &&
+          !r.choices.length && !Object.keys(r.documents).length;
