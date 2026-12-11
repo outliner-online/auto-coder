@@ -5222,3 +5222,80 @@ unchanged fields and outcome types; no rendering or schema change is needed.
 Runnable captured-boundary and trace assertions are in
 `tests/test_ordinary_pair_admission.py`; prepared no-op/cost tests and frozen Strong
 and ordinary authority tests remain controlling.
+
+### Completed native Bot intake denials (#3157)
+
+Ordinary native intake emits `issue.specification-intake` with `BLOCKED` and
+`A positively identified non-human Issue author cannot submit native work` for
+complete Bot evidence, including when a bounded durable denial is reused
+after restart. Freshness lasts five minutes; only a strict native read or exact
+complete evidence from the already scheduled changed-Issue collection renews it.
+No per-candidate repository scan occurs. Unknown authors continue to emit `DEFERRED` with the existing
+identified-owner diagnostic. The worker's `issue.sibling-dependency-gate` also
+retains the reason. Neither outcome represents provider submission or completed
+implementation. Existing origins, stage schema and detail renderer are sufficient;
+no new event or renderer permission is introduced.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_native_bot_intake.py`.
+`test_bot_regular_cycles_restart_and_unrelated_human` counts native reads through
+the production collector/worker and asserts blocked trace facts plus the mounted
+Issue detail stage. `test_unknown_author_retries_and_recovers` asserts the
+recoverable deferred trace and later human admission. The remaining cases prove
+fresh reevaluation after source/identity/evidence changes and precedence of
+explicit management work. See [family submission](client-features/managed-family-submission.md)
+for the exact retained-evidence and repeating-read boundaries.
+`test_unchanged_bot_does_not_add_paginated_collection_reads` reproduces the
+first candidate's nine added page GETs and now requires zero added native reads.
+`test_multiple_bots_share_scheduled_pages_without_candidate_read_fanout` counts
+all strict and collection-page reads across two Bots, 250 newer Issues and restart;
+the shared producer requests three pages once and six subsequent Bot entries add
+none. Expiry uses a targeted strict read. Failed or partial collections do not
+renew evidence. These changes retain the existing blocked/deferred reason facts,
+stage schema, processing origins and generic mounted renderer.
+
+Webhook custody for this optimization retains the original durable queue path;
+it emits no negative-store revocation or submission-success event. The existing
+scoped native delivery journal and accepted claim metadata fence stale denials
+before intake can emit a reused `BLOCKED`. Missing fence evidence requires fresh
+native intake. `tests/test_native_bot_webhook_handoff.py` injects optional cleanup
+failure through `process_github_payload`, verifies real queue custody and restart,
+and proves eligible human work reaches normal planning despite a physically
+retained old denial and stale collector data. Its scoped journal test covers
+coalescing, duplicate delivery, acknowledgement, unrelated entities and restart.
+These changes reuse the same intake/sibling-gate facts and mounted renderer;
+there is no event schema, origin or provider-routing change.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_native_bot_webhook_handoff.py tests/test_native_bot_intake.py`
+for the webhook and total-read controls.
+
+Scheduled native discovery likewise cannot be replaced by optional denial
+maintenance. `tests/test_native_bot_polling_handoff.py` verifies that a successful
+native list still yields both real durable Issue invalidations and a committed
+ordinary cursor under isolated denial-table SELECT/UPDATE/DELETE and schema
+failures, then reaches normal human planning through the real queue adapter.
+Cache failure is not a native-source failure or a submission result. Failed or
+partial native collection retains its primary error, no durable outputs and no
+cursor advancement even when optional cleanup also fails. Mandatory schema,
+locking and cursor failures still surface normally. Optional index failure and a
+real journal-read authorization failure do not confer authority or prevent
+existing queue/native intake. This preserves the same producer, intake-stage
+facts, durable handoff and generic mounted renderer; no new trace schema,
+processing origin, provider route or success event is introduced.
+
+Run `bash scripts/test.sh --ci-tests-only tests/test_native_bot_polling_handoff.py tests/test_native_bot_webhook_handoff.py tests/test_native_bot_intake.py`
+for the combined optional-cache preservation and total-read regressions.
+
+Successful changed-Issue offset-page overlaps preserve the original frozen-window
+handoff semantics. `tests/test_managed_issue_polling_overlap.py` verifies two real
+test-double page responses produce the 102 expected durable observations and the
+frozen cursor despite a post-cutoff edit; later-window evidence remains live.
+Negative-cache trust uses all snapshots, independently of discovery coalescing.
+The in-window human control reaches the existing `issue.specification-intake`
+deferred planning result and asserts its exact admission, reason and plan facts.
+The existing mounted owner-wait and Bot-intake controls remain part of scoped
+validation. No origin, stage emission, event field, provider route or renderer is
+changed: this repairs which native observations reach the same controller, without
+treating a poll or cache refresh as work completion. Page failures retain the
+existing primary error and cursor behavior. Run
+`bash scripts/test.sh --ci-tests-only tests/test_managed_issue_polling_overlap.py`
+for the overlap, cache-trust and no-extra-page regressions.
