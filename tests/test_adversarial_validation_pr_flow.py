@@ -3702,6 +3702,7 @@ class TestAdversarialValidationPRFlow:
             execution_cwd=mock_worktree.return_value.__enter__.return_value,
             defer_session_persistence=True,
             ci_status=ANY,
+            read_initial_ci_status=ANY,
             refresh_ci_status=ANY,
             closure_input=None,
         )

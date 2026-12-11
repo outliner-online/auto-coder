@@ -2201,6 +2201,17 @@ provider holds. The renderer and event schema remain unchanged.
 
 ## Adversarial CI evidence reuse
 
+Ordinary initial CI log collection uses the existing `pr.ci-observation`
+producer for its one optional fresh exact-head read and the existing validation
+collection metadata for run/attempt/job dispositions. The public-entry regression
+`tests/test_effective_decision_pr_flow.py::test_public_pr_collects_current_native_ci_before_ordinary_review`
+checks emitted cycle, availability and head facts against the actual producer
+observations, including unavailable reads and scoped reuse. Run that node through
+`bash scripts/test.sh --ci-tests-only`. This integration is observability-neutral:
+no processing origin, outcome mapping, trace schema or dashboard decision changes;
+the existing CI rows still describe diagnostics independently of review and final
+merge authority. No dashboard renderer change is required.
+
 Canonical-suite evidence reuse consumes the existing `pr.ci-observation`
 decision without changing its trace schema or the production CI gate. Rejected
 dynamic targets are validator protocol diagnostics, not implementation defects.
