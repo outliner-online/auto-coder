@@ -32,12 +32,13 @@ from .backend_manager import CLOUD_BACKEND_TYPES, BackendManager, run_llm_prompt
 from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObservation
 from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
-from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged
+from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, require_review_workspace_binding
 from .github_ci_observer import ci_read_phase, end_ci_read_phase, has_ci_read_phase
 from .github_request_governor import GitHubRequestDeferred
 from .invocation_admission import pr_review_designated
 from .issue_context import IssueOracleResolution, get_linked_issues_context, resolve_issue_oracles
 from .logger_config import get_logger
+from .native_test_preparation import NativeTestPreparationSession, prepare_native_test
 from .ordinary_correction_references import CANONICAL_CORRECTION_PREFIX, CanonicalCorrectionContext, build_correction_reference_context, validate_correction_reference
 from .pr_review_execution import ReviewExecutionInput, ReviewExecutionResult, build_review_prompt, parse_review_result
 from .progress_footer import ProgressStage
@@ -340,6 +341,8 @@ def run_exact_head_dynamic_check(
     check_target: str,
     expected_head_sha: str,
     execution_cwd: Optional[str] = None,
+    *,
+    preparation_session: NativeTestPreparationSession | None = None,
 ) -> DynamicCheckExecution:
     """Run one configured command in the admitted checkout, without routing away."""
     root = Path(execution_cwd).resolve() if execution_cwd else Path.cwd().resolve()
@@ -358,11 +361,19 @@ def run_exact_head_dynamic_check(
         return execution
     execution.profile_name = target.profile.name
     execution.command = target.command
-    missing = missing_runner_commands(target.profile, root)
-    if missing:
-        execution.capability_error = f"runner '{target.profile.name}' requires unavailable runtime commands: {', '.join(missing)}"
-        execution.error_stage = "prerequisites"
-        return execution
+    opted_in = target.profile.prepare_argv is not None or target.profile.readiness_argv is not None
+    if opted_in:
+        try:
+            if not prepare_native_test(config, target, profiles, root, expected_head_sha, execution, preparation_session):
+                return execution
+        except WorkspaceHandoffError as exc:
+            raise DynamicCheckWorkspaceError(str(exc), execution) from exc
+    else:
+        missing = missing_runner_commands(target.profile, root)
+        if missing:
+            execution.capability_error = f"runner '{target.profile.name}' requires unavailable runtime commands: {', '.join(missing)}"
+            execution.error_stage = "prerequisites"
+            return execution
     executor = CommandExecutor()
 
     def current_head() -> Any:
@@ -370,6 +381,8 @@ def run_exact_head_dynamic_check(
 
     def verify_source(stage: str) -> None:
         try:
+            if opted_in:
+                require_review_workspace_binding(root, expected_head_sha)
             assert_review_workspace_unchanged()
         except ReviewChangesProduced as exc:
             execution.error_stage = stage
@@ -393,23 +406,53 @@ def run_exact_head_dynamic_check(
         execution.error_stage = "head_before"
         return execution
     verify_source("source_before")
+    if opted_in and execution.preparation is not None:
+        # Re-resolve at the actual launch boundary after the last source check.
+        try:
+            current_profiles = effective_validation_runner_profiles(config)
+            if current_profiles != profiles:
+                raise ValueError("effective runner configuration changed before native test launch")
+            if resolve_validation_target(check_target, root, current_profiles) != target:
+                raise ValidationTargetError("selected native target changed before test launch")
+        except (ValidationTargetError, OSError, RuntimeError) as exc:
+            execution.preparation = replace(execution.preparation, status="target_rejected", stage="target", diagnostic=str(exc))
+            return execution
+        except ValueError as exc:
+            execution.preparation = replace(execution.preparation, status="configuration_error", stage="configuration", diagnostic=str(exc))
+            return execution
     # The default script's existing routing guard binds it to this checkout.
     # Configured native commands also run here, with only the translated target
     # appended as one argument; no command text comes from the reviewer.
-    test_result = executor.run_command(
-        list(target.command),
-        timeout=target.profile.timeout_seconds,
-        env_overrides={"INSIDE_TARGET_EXECUTION": "true"},
-        cwd=str(root),
-    )
-    execution.success = test_result.success
-    execution.output = test_result.stdout
-    execution.errors = test_result.stderr
-    observed = getattr(test_result, "process_observation", None)
-    execution.started = observed.started if isinstance(observed, CommandProcessObservation) else None
-    execution.completed = observed.completed if isinstance(observed, CommandProcessObservation) else None
-    execution.returncode = observed.returncode if isinstance(observed, CommandProcessObservation) else None
-    execution.execution_outcome = observed.outcome if isinstance(observed, CommandProcessObservation) else "unknown"
+    try:
+        test_result = executor.run_command(
+            list(target.command),
+            timeout=target.profile.timeout_seconds,
+            env_overrides={"INSIDE_TARGET_EXECUTION": "true"},
+            cwd=str(root),
+        )
+        execution.success = test_result.success
+        execution.output = test_result.stdout
+        execution.errors = test_result.stderr
+        observed = getattr(test_result, "process_observation", None)
+        execution.started = observed.started if isinstance(observed, CommandProcessObservation) else None
+        execution.completed = observed.completed if isinstance(observed, CommandProcessObservation) else None
+        execution.returncode = observed.returncode if isinstance(observed, CommandProcessObservation) else None
+        execution.execution_outcome = observed.outcome if isinstance(observed, CommandProcessObservation) else "unknown"
+    except BaseException as exc:
+        execution.started = None
+        execution.completed = None
+        execution.execution_outcome = "unknown"
+        execution.error_stage = "execution"
+        setattr(exc, "dynamic_check_execution", execution)
+        raise
+    finally:
+        if opted_in:
+            # Preparation does not exempt the selected test from post-fences,
+            # including interruptions and unavailable process observations.
+            after = current_head()
+            if after.success and after.stdout.strip():
+                execution.final_sha = after.stdout.strip().lower()
+            verify_source("source_after")
     if execution.execution_outcome in {"timed_out", "interrupted", "startup_failed"}:
         execution.error_stage = "execution"
     if pr_review_designated() and (test_result.returncode < 0 or test_result.returncode in {126, 127} or 128 <= test_result.returncode <= 255):
@@ -4727,6 +4770,7 @@ def run_adversarial_validation(
     verification_terminal = False
     verification_phase = ""
     adjudication_status = "not_requested"
+    native_preparation_session = NativeTestPreparationSession()
 
     def retain_evidence(candidate: AdversarialValidationResult) -> AdversarialValidationResult:
         candidate.ci_review_evidence_history = tuple(ci_review_history)
@@ -4739,6 +4783,10 @@ def run_adversarial_validation(
         # A later refused correction cannot erase the previous actual process.
         if latest_execution is None or execution.started is not False or latest_execution.started is False:
             latest_execution = execution
+        elif execution.preparation is not None:
+            # Keep an earlier real test receipt and the corrected request's
+            # separate preparation identity/failure in the same saved evidence.
+            latest_execution = replace(latest_execution, preparation=execution.preparation)
         verification_phase, adjudication_status = phase, status
         latest_verification = verification_execution_metadata(latest_execution, phase=phase, adjudication_status=status)
         validation_evidence.observe_verification_execution(latest_verification)
@@ -4752,12 +4800,20 @@ def run_adversarial_validation(
     def execute_native_check(target: str) -> DynamicCheckExecution:
         verification_state("execution")
         try:
-            execution = run_exact_head_dynamic_check(config, target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, target, head_sha)
-        except Exception as exc:
+            opted_in = any(profile.prepare_argv is not None or profile.readiness_argv is not None for profile in config.VALIDATION_RUNNER_PROFILES or ())
+            if opted_in:
+                execution = run_exact_head_dynamic_check(config, target, head_sha, execution_cwd, preparation_session=native_preparation_session)
+            else:
+                execution = run_exact_head_dynamic_check(config, target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, target, head_sha)
+        except BaseException as exc:
             # Only an exception from the invocation itself makes this new
             # process observation unknown. Later preparation cannot erase it.
             if not isinstance(getattr(exc, "dynamic_check_execution", None), DynamicCheckExecution):
                 observe_execution(DynamicCheckExecution(requested_target=target), "execution")
+            if not isinstance(exc, Exception):
+                observed = getattr(exc, "dynamic_check_execution", None)
+                phase = "preparation" if isinstance(observed, DynamicCheckExecution) and observed.preparation is not None and observed.preparation.status != "ready" else "execution"
+                retain_exception(exc, phase)
             raise
         observe_execution(execution, "execution")
         return execution
@@ -5503,6 +5559,16 @@ def run_adversarial_validation(
                             )
                     if not result.dynamic_check_requested:
                         pass
+                    elif test_res.preparation is not None and test_res.preparation.status != "ready":
+                        preparation = test_res.preparation
+                        outcome = preparation.status if preparation.status in {"unavailable", "timed_out", "interrupted", "source_rejected", "configuration_error", "target_rejected"} else "incomplete"
+                        result = verification_failure(
+                            f"dynamic_check_preparation_{outcome}",
+                            preparation.diagnostic,
+                            verdict="BLOCKED" if outcome in {"timed_out", "interrupted"} else "INCONCLUSIVE",
+                            summary=f"Native test preparation stopped at {preparation.stage}; selected test was not started",
+                            phase="preparation",
+                        )
                     elif test_res.capability_error:
                         category = "dynamic_check_configuration_error" if test_res.error_stage == "configuration" else "dynamic_check_startup_failed" if test_res.execution_outcome == "startup_failed" else "dynamic_check_capability_unavailable"
                         result = verification_failure(

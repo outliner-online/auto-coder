@@ -156,6 +156,17 @@ adjudication status. Unknown observations render as `unknown`; false renders
 as false. A completed process followed by failed adjudication remains a
 nonpassing validation event with completed process facts.
 
+Opt-in native environment preparation retains nested typed `preparation`
+metadata in that receipt and adds `preparation_*` facts to the same stage
+events. Status, failed stage, profile/configuration/request digests, original and
+translated target, revision and reuse are separate from test execution. Each
+observed preparation/readiness operation reports its own started/completed,
+actual exit, outcome and fence facts. A readiness exit of 7 therefore renders
+`preparation_readiness_exit_code: 7` together with `verification_started: false`
+when the test never launched. A ready environment followed by a failing test
+and malformed adjudication preserves the actual test exit. Missing observation
+facts remain `unknown`; no diagnostic supplies execution or merge authority.
+
 CI retrieval facts separately show observation availability, collection/run/job
 dispositions, known omitted-job counts and an explicit unknown-count flag.
 Unavailable job catalogs and unavailable logs are distinct from budget omissions
@@ -175,6 +186,18 @@ these facts; no new processing origin, event kind, public API schema or dashboar
 workflow is introduced. See
 [verification outcome mapping](client-features/adversarial-verification-outcomes.md)
 for limits and regression commands.
+
+`test_native_preparation_evidence_reaches_audit_report_and_dashboard_separately`
+in `tests/test_pr_adversarial_validation_evidence.py` exercises both preparation
+outcomes above from the real `_handle_pr_merge` entry, with committed temporary
+repository tests and real preparation/readiness/test subprocesses. It follows
+the actual attempt capture, native audit/report, `_record_pr_stage`,
+`TraceCollector` and `dashboard_detail.evidence_rows` boundaries, checking that
+operational preparation failure is visible without a fabricated test process or
+defect. Run this bounded case with
+`INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_pr_adversarial_validation_evidence.py::test_native_preparation_evidence_reaches_audit_report_and_dashboard_separately`.
+`tests/test_verification_metadata_roundtrip.py` separately proves typed saved
+preparation stages and full identities survive ordinary and deferred reloads.
 
 Ordinary native-review publication failures preserve the existing
 `pr.adversarial-validation` / `FAILED`, `phase=publication`, exact `attempt_id`,

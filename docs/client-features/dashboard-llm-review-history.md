@@ -1,5 +1,17 @@
 # Dashboard LLM review history
 
+Opt-in native test environment preparation appears in the existing adversarial
+validation detail and native review report. Its `preparation_*` facts show the
+selected profile and request identities, preparation/readiness stage, observed
+process exits and source fences separately from `verification_*` test facts.
+A completed setup or failed readiness check can coexist with a definitely
+unstarted test. Successful preparation followed by a failing test retains that
+test's actual exit even if adjudication fails. Unknown observations stay unknown,
+and a historical ready record supplies no live readiness or merge authority.
+The existing generic detail rows render these facts without a new workflow or
+schema; the bounded production-to-view regression is listed in
+`docs/dashboard-observability.md`.
+
 Ordinary Codex review repair stopped during current fence construction remains
 an unsuccessful `pr.repair-delegation` attempt (`FAILED`). After its authenticated
 coordinator releases that invocation's fresh claim, a later admitted same-task
