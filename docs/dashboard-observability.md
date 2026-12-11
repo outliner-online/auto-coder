@@ -167,6 +167,27 @@ when the test never launched. A ready environment followed by a failing test
 and malformed adjudication preserves the actual test exit. Missing observation
 facts remain `unknown`; no diagnostic supplies execution or merge authority.
 
+The same production stage now reports single-use native environment recovery.
+`_record_native_recovery_wait` emits `DEFERRED` events with effects
+`native-environment-recheck-scheduled`, `native-environment-recovery-wait`,
+`native-environment-recovery-admitted` and `native-environment-recheck-failed`.
+Facts include `origin_attempt_id`, `origin_attempt_sequence`,
+`environment_recovery_phase`, `environment_recheck_deadline`,
+`environment_recheck_outcome`, `successor_attempt_id`,
+`successor_attempt_sequence`, `reason` and the current `retry_not_before`.
+The origin deadline stays fixed even if unavailable metadata delays observation.
+Reserved/spent holds have no new environment wake. Admission records allocation
+only; actual test and adjudication outcomes follow through the existing receipt.
+These facts flow through `TraceCollector` and the generic
+`dashboard_detail.evidence_rows` projection. No new event kind or renderer is
+introduced. Production regressions are
+`tests/test_native_recovery_pr_flow.py::test_environment_recovery_runs_exact_native_check_before_fresh_adjudication`
+and
+`tests/test_native_recovery_pr_flow.py::test_environment_recovery_failed_recheck_is_spent_without_another_timer`.
+The actual worker/queue scheduling and failed-write responsibility are covered
+by `tests/test_native_recovery_worker.py`. Run those two files with
+`INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only`.
+
 CI retrieval facts separately show observation availability, collection/run/job
 dispositions, known omitted-job counts and an explicit unknown-count flag.
 Unavailable job catalogs and unavailable logs are distinct from budget omissions
