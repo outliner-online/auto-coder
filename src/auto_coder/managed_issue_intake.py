@@ -298,10 +298,12 @@ class ManagedIssueIntake:
                 latest[name] = timestamp, event_id, event
         if ambiguous:
             raise FamilyDeferred("The current owner submission timeline is ambiguous")
+        from .managed_readiness_projection import is_controller_readiness_event
+
         for stamp, event_id, event in sorted(latest.values(), key=lambda item: item[:2], reverse=True):
             if submission_barrier is not None and submission_barrier >= stamp:
                 continue
-            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor:
+            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor and not is_controller_readiness_event(self.work, repo, number, native_id, event, timeline=events):
                 return f"{native_id}:event:{event_id}:{actor}", stamp
         if since < created and not current_labels and not readiness_transition and submission_barrier is None:
             return f"{native_id}:opened:{actor}", created
@@ -437,6 +439,16 @@ class ManagedIssueIntake:
             retained = self._retained(request, stamp)
             if retained is None:
                 self._pin(request, graph, raw, stamp)
+                # Presentation evidence is optional and cannot grant admission.
+                # Capture only alongside the first authenticated native intent.
+                from .managed_readiness_projection import ManagedReadinessProjection
+
+                try:
+                    ManagedReadinessProjection(workflow.github, workflow.plans).retain_admission(repository, request, event, raw, stamp)
+                except Exception as exc:
+                    from .logger_config import get_logger
+
+                    get_logger(__name__).debug("Optional readiness admission capture failed: {}", redact_string(str(exc)))
                 retained = graph
             if _submission_scope(graph) != _submission_scope(retained):
                 raise _OwnerSubmissionRequired("The retained owner submission no longer matches the live family or fixed Objective")

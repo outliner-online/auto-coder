@@ -108,7 +108,9 @@ class ManagedSpecificationWorkflow:
 def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str) -> bool:
     """Reconcile child execution rows and identify tracking parents ready for a settlement check."""
     from .issue_stage_routing import IMPLEMENTATION_STAGE, REVIEW_STAGE, implementation_classification
+    from .logger_config import get_logger
     from .managed_family_admission import family_gates
+    from .managed_readiness_projection import ManagedReadinessProjection
 
     repository = plan.pair.implementation.canonical_name
     if routing_repository.casefold() != repository.casefold():
@@ -129,4 +131,9 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
         routing.reconcile(implementation_classification(routing_repository, number, gate.generation, engine._issue_refill_priority(snapshot), True, (), family_parent_number=plan.root.issue if plan.tracking else None))
+        try:
+            ManagedReadinessProjection(engine.github).schedule(plan, number, gate)
+            engine._wake_pending_work()
+        except Exception as exc:
+            get_logger(__name__).warning("Optional readiness intent persistence failed for {}#{}: {}", repository, number, redact_string(str(exc)))
     return plan.tracking and all(gates[n].status == "terminal" for n in plan.member_numbers)

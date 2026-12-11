@@ -182,3 +182,132 @@ liveness, cache revocation/renewal, unavailable authors, expiry, restart and nat
 invalidation, plus real page errors and malformed identity. The ordinary 103-row
 movement example returns 102 distinct observations; discovery does not reconstruct
 an item omitted by the server's offset movement or claim an atomic snapshot.
+
+## Native implementation readiness presentation
+
+For the specification-repository workflow, `review-ready` is an owner submission
+for specification review. The existing `implementation-ready` label presents the
+controller's current adopted generation after all implementation prerequisites
+are satisfied. It does not authorize a submission, reserve a slot, record a start,
+publish a PR or establish delivery. Eligible standalone Issues and executable
+children receive it even when every implementation slot is occupied. Tracking
+parents, unadopted groups and children awaiting prerequisite delivery do not.
+Owner-applied submission labels still enter ordinary native intake and require
+specification adoption. Legacy readiness gates and independently admitted PRs
+retain their own rules.
+
+Ordinary managed family routing commits the implementation lane and durable
+presentation intent only. It performs no optional label reads or writes. The
+existing pending-work scheduler independently adds `implementation-ready`, reads
+it back, then removes only `review-ready`. All unrelated labels survive. A label
+request held pending or failing cannot delay entry into the admitted implementation
+lane, including while the handler holds its projection lock. A durable projection
+binds the repository's native identity, Issue identity, plan and adopted generation.
+The handler revalidates the scheduled generation before binding its native writer
+identity. Each write rechecks that authority, native label history, and the tracking
+root's submission history for a child. Expected controller effects are recorded
+before sending and matched to the writer's native account, including App bot
+account resolution. Confirmed native event IDs are retained so even a personal
+controller sharing the owner's account cannot mint an owner submission. A later
+intentional owner label action remains distinct; an unresolved send cannot
+authorize new native work. An unsent removal is never a controller receipt.
+Inconsistent snapshot/timeline evidence defers presentation. Owner readiness or
+lifecycle changes stop the transition; completed projections do not restore
+labels an owner subsequently removes. Native controller label events are presentation,
+not new owner submissions; registered work continues under its existing plan.
+
+Failed transitions use the existing repository-scoped pending-work scheduler under
+`managed-readiness-projection`. Rediscovery preserves retry deadlines, throttle
+budgets and operational blocks. Authentication, forbidden, indeterminate and local
+observation failures remain available for ordinary pending-work diagnosis and
+explicit retry. Restart/retry reads current labels and timeline before completing
+a partial transition; there is no independent polling loop or bulk migration.
+Fresh, Issue-scoped snapshots and the complete uncached timeline support readback; projection does
+not additionally invalidate the repository-wide Issue read cache. Existing
+mutation cache fencing and ordinary family read contracts are unchanged.
+`tests/test_managed_readiness_projection.py` covers native effects and withdrawal;
+the producer regression in `tests/test_managed_specification_workflow.py` proves
+ordinary implementation dispatch continues even when label writes fail.
+
+The blocked-transport producer regression holds the real label client inside its
+synthetic POST while the real pending scheduler runs independently. It verifies
+ordinary implementation ownership of the same adoption before releasing the
+POST, then confirms labels and self-event deduplication. The full-slot cases also
+run the normal pending scheduler from a producer-created intent, without directly
+calling the projection or manually promoting its first obligation.
+
+Startup registers the exact repository-bound presentation handler alongside the
+existing lifecycle handlers. Recovering a retained presentation obligation does
+not release startup implementation admission: a stale generation produces no
+label effect, foreign repository obligations remain untouched, and workers and
+local implementation polling still wait for successful startup reconciliation.
+The composed-startup scenarios in `tests/test_codex_retry_promotion.py` and its
+`tests/test_issue_lifecycle_contract.py` alias retain their concrete failure and
+release barriers. Both repository variants in
+`tests/test_pending_work_resumption.py::test_production_binding_isolates_equal_issue_due_and_overlapping_recovery`
+check the exact handler set and its repository/client binding.
+
+The first scheduler observation is checked against the captured submission on the
+admitted plan, including its native Issue ID and original revision. For a native
+owner-label submission, the retained request identity identifies the exact
+authenticated timeline event. Later readiness or lifecycle actions, including an
+owner removing and reapplying `review-ready` before the first read, end or defer
+only the old presentation intent. Competing actions at the admitted event's exact
+timestamp remain pending when their ancestry cannot be proved. The original fixed Objective
+anchor is not substituted for the current submission's ancestry.
+
+Native intake additionally retains the held root snapshot's readiness labels,
+revision and authenticated submission boundary beside its original text. This is
+local durable evidence, not a new work identity, adoption, or GitHub request. A
+native parent label submission covers a captured child revision strictly before
+that event, including an original label whose timestamp equals the child revision.
+A native opened tracking parent can supply the same boundary from its held,
+authenticated opening evidence, including when the parent has no readiness label
+or timeline label event. The retained opening time must equal the retained root
+revision and strictly follow the captured child revision. The handler first proves
+the exact current root, owner, opening request and unchanged root history; current
+state alone, explicit submissions and missing or malformed opening evidence do
+not establish this boundary. Later child history still supersedes presentation.
+For an opened standalone, a readiness label already on the held opening snapshot
+may have its initial native timeline entry timestamp after creation. Projection
+requires exactly the held labels' single owner additions, with no removal,
+re-addition or lifecycle change; it does not infer ancestry from a time allowance.
+Missing initial timeline entries stay pending and can recover after reload when
+the complete matching history becomes available.
+
+Historical records without held admission evidence are not backfilled from
+current labels. An opened record with readiness history or current readiness
+labels cannot prove that they belonged to its opening and remains pending.
+A historical child can recover when the exact admitted parent label event is
+readable and strictly later than its retained child revision; the validated
+parent timeline supplies that boundary without a new admission record. Explicit
+submissions and children without that proof can establish only history strictly
+preceding their retained revision; equal or later history remains pending.
+Missing held opening evidence cannot be reconstructed from later observations.
+There are no automatic submissions, spec changes or label writes to repair these
+gaps. Dispatch continues independently. These checks use existing fresh scoped
+Issue/timeline observations, add no GitHub reads to intake or producer routing,
+and preserve sent/uncertain effects' durable readback and attribution rules.
+
+The presentation handler uses the same validated repository ownership key as the
+pending-work scheduler. Case variants of an accepted repository configuration
+therefore consume the canonical plan's obligation; actual repository identities,
+native Issue identities, adopted generations and writer checks remain mandatory.
+
+Retiring a presentation does not settle a possible outbound add. Its persisted
+`add_sent` ambiguity remains attributable after owner withdrawal, scheduler
+reconstruction and presentation completion. Native intake uses the complete
+already-read timeline to exclude the first compatible add's label epoch when the
+controller shares the owner's account, even when that add never received a
+confirmed readback. No registered implementation gate is needed for this source
+event exclusion. A subsequent native removal of `implementation-ready` followed
+by a strictly later owner add proves a new label epoch and remains eligible as
+fresh owner input. Missing or inconsistent ancestry cannot prove that distinction
+and leaves the same-actor event excluded; it does not publish or resend labels.
+
+Direct personal-account authorship cannot distinguish an unconfirmed controller
+add from an owner add in that first compatible epoch. This is conservative
+ambiguity, not a claim of positive attribution. A definitely refused send does
+not create ambiguity; refusal of a later retry cannot erase an earlier possible
+send. Receipt classification performs only local reads over the existing scoped
+journal and supplied native timeline, adding no GitHub requests or worker route.

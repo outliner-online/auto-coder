@@ -5462,3 +5462,107 @@ compares actual advisory observations, SQLite watch/job contents, ownership stat
 and reclamation calls across scoped and ordinary native responses.
 `tests/test_review_without_merge.py::test_native_identified_pr_keeps_normal_scoped_review_admission`
 checks the ordering and preserved admission/CI/review gates after identification.
+
+## Managed readiness label presentation (#3165)
+
+Ordinary managed family routing commits the admitted lane and durable presentation
+intent without outbound label I/O. The independently scheduled
+`managed-readiness-projection` handler projects the eligible adopted generation
+into native `implementation-ready` labels, including with full slots. A pending
+label transport cannot delay ordinary implementation dispatch. For partial writes,
+existing retry deadlines, throttle budgets and operational blocks are preserved.
+Label failures log a repository/Issue diagnostic and leave ordinary dispatch and
+its `implementation-lane-pump` trace unchanged. The label itself is not an
+execution, admission, start or delivery event, so no new execution trace schema
+or dashboard progress state is emitted. Pending-work diagnostics expose retained
+presentation failures. Owner withdrawal ends projection without minting admission.
+
+Runnable local regression selection:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_managed_readiness_projection.py tests/test_managed_specification_workflow.py::test_producer_dispatches_the_adopted_specification_once
+```
+
+These synthetic native transports prove full-slot projection through the real
+pending scheduler, waiting/tracking exclusion, partial-effect restart, self-event
+reuse of the same generation, and ordinary dispatch while the real label client
+is blocked inside a synthetic POST. Fresh scoped readback adds no repository-wide
+cache invalidations; existing mutation fencing remains unchanged. See the matching
+dashboard feature note in `docs/client-features/implementation-slot-occupancy-on-the-dashboard.md`.
+
+The startup registry includes `managed-readiness-projection` as a presentation
+consumer, without a new admission or implementation event. During failed startup
+enumeration, the composed-startup regression drives the actual handler against a
+stale generation, asserts zero label writes and untouched foreign pending work,
+and retains the existing zero producer/worker/local-poll assertions. The lifecycle
+contract alias runs that same scenario independently. Exact handler-set and
+repository/client-binding checks also cover both equal-Issue repository variants.
+These checks preserve the production-to-view boundary; they do not infer
+implementation start from handler registration. Runnable selection:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_codex_retry_promotion.py::test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_retained_state tests/test_issue_lifecycle_contract.py::test_composed_startup_recovers_without_early_admission_or_foreign_mutation tests/test_pending_work_resumption.py::test_production_binding_isolates_equal_issue_due_and_overlapping_recovery
+```
+
+First-read presentation ancestry uses the admitted member's captured submission,
+not a fold of the latest labels or the oldest Objective anchor. Exact native
+submission events anchor the admitted action; competing equal-time actions stay
+pending when their ancestry is ambiguous. Unproven ancestry stays pending without writes; proven later native actions
+supersede only presentation. Case-equivalent repository configuration names share
+the existing validated ownership key and canonical transport destination. Native
+repository/Issue/generation/writer checks remain unchanged. These local checks add
+no GitHub requests to the producer and no trace origin, stage schema or dispatch
+route: `implementation-lane-pump` continues independently of presentation.
+
+`tests/test_managed_readiness_projection.py` now holds the first timeline read
+while the owner removes/reapplies `review-ready`, checks same-second and
+owner/writer-overlap cases, root/child histories, missing evidence, own uncertain
+effects and a case-variant bound scheduler. It asserts unchanged admitted work
+and one specification request, preserves the fresh label, and verifies that
+reentry does not repeat the held history read. Run the existing #3165 selection
+above for these cases together with full-slot and blocked-label dispatch controls.
+
+Unresolved readiness-add attribution survives retirement of mutating
+presentation. Native source classification consults that durable ambiguity and
+its already-read complete timeline independently of the current managed gate.
+The first compatible same-account label epoch cannot mint a new owner submission
+from an unconfirmed controller add; a proven later owner remove/re-add remains
+valid input. Missing chronology stays conservative, and a later definite refusal
+cannot settle an earlier possible add. This adds no wire request, trace origin,
+provider send or implementation admission. The existing pending-work and
+`implementation-lane-pump` meanings are unchanged.
+
+The `retired_uncertain_same_actor_add`, `definitely_unsent_add` and
+`definite_refusal_of_later_retry` cases in
+`tests/test_managed_readiness_projection.py` drive real routing, the normal
+durable scheduler's reload/retry and the authoritative native event classifier.
+They assert exact label effects, no reissue after withdrawal, retained ambiguity,
+later owner input and unchanged adopted work/specification counts. The ordinary
+selection above also retains first-read, family, alias and blocked-POST controls.
+
+
+Native admission now retains held opening labels and the authenticated parent
+boundary locally. Equal-revision child labels covered by a later admitted parent
+and delayed initial opening-label timeline entries can project at full slots.
+This changes only optional presentation ancestry: work identities, slot ownership,
+trace emissions, `implementation-lane-pump` and dashboard execution states are
+unchanged. There are no added outbound reads during intake or routing. Historical
+records without sufficient retained evidence remain pending, and missing timeline
+entries can recover only where held admission evidence supports them. The
+`native_parent_admits_preexisting_child_readiness`,
+`native_opened_submission_projects_initial_readiness_at_full_slots`,
+`native_admission_boundary_preserves_post_admission_owner_action` and
+`opening_label_timeline_recovers_only_with_retained_admission_evidence` tests in
+the existing #3165 selection cover full-slot production entry, later owner input
+and durable reload. Their presentation results do not imply an execution start.
+
+
+The held native opening evidence also covers an eligible child's equal-revision
+initial label when a tracking parent was submitted by opening, without a parent
+label event. Current root/owner/request and unchanged-history checks precede
+child effects; missing or malformed opening evidence remains pending. The
+`native_opened_parent_admits_preexisting_child_readiness` and
+`opened_parent_boundary_holds_after_owner_change_or_without_exact_evidence`
+regressions in the same #3165 file drive native intake, grouped adoption,
+full-slot routing, scheduler reload and owner-change holds. This adds no provider
+reads, work identity, trace origin or dashboard occupancy/execution state.

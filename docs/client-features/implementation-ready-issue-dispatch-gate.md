@@ -1,5 +1,13 @@
 # Implementation-ready Issue dispatch gate
 
+The label-based authorization rules below describe the legacy Issue workflow.
+In the specification-repository workflow, the current admitted adopted contract
+and verified prerequisites govern dispatch. There, `review-ready` submits work
+for specification review and the controller projects `implementation-ready` only
+as a view of admitted readiness, including while slots are full. Routing persists
+only projection intent; the existing independent pending-work handler performs
+label I/O. A pending or failed label write does not block admitted dispatch. See [managed family submission](managed-family-submission.md#native-implementation-readiness-presentation).
+
 This gate is the implementation-ready specification quality contract from
 Issue #1730.  It is one shared production boundary rather than an optional
 planning phase: standalone submissions require a current individual `READY`,

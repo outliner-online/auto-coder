@@ -11,7 +11,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from auto_coder.automation_config import AutomationConfig, CandidateProcessingResult
+from auto_coder.automation_config import AutomationConfig, Candidate, CandidateProcessingResult
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cli_commands_management import management_group
 from auto_coder.execution_trace import EventKind, current_scope, get_trace_collector
@@ -351,8 +351,20 @@ def adopt_standalone(env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initially_full", [False, True], ids=["already-free", "full-then-released"])
-async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monkeypatch, initially_full):
+@pytest.mark.parametrize("label_failure", [False, True, "remove"], ids=["labels-succeed", "add-fails", "remove-fails"])
+async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monkeypatch, initially_full, label_failure):
     env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    from tests.test_managed_readiness_projection import NativeLabels, dispatch_pending, inline_offload, retry
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_offload)
+    native = NativeLabels(env, monkeypatch)
+    native.fail_add = label_failure is True
+    native.fail_remove = label_failure == "remove"
+    if native.fail_remove:
+        from auto_coder.util.github_request_outcome import GitHubApiOutcome
+        from tests.test_github_pending_work import _error
+
+        native.remove_error = _error(GitHubApiOutcome.SECONDARY_THROTTLED, retry_after=1)
     env.config.ISSUE_ALLOWLIST = [7001]
     engine = env.engine
     slots = ImplementationSlotRepository(PRODUCT, 1 if initially_full else 2, tmp_path / "slots.json")
@@ -408,6 +420,7 @@ async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monk
     cycles = []
 
     async def end_maintenance_cycle(_delay):
+        await dispatch_pending(env)
         pending = engine.issue_stage_routing.pending(PRODUCT, "implementation")
         cycles.append((len(attempts), tuple(row.target_number for row in pending), work.work(PRODUCT, 17).adopted))
         if initially_full and len(cycles) == 1:
@@ -437,6 +450,24 @@ async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monk
     assert work.implementation_attempt_adoption(PRODUCT, 17, attempt.implementation_attempt_id, execution) == adoption.adoption_id
     generation = managed_family_gate(env.github, PRODUCT, 17).generation
     assert engine.issue_stage_routing.is_implementation_owned(PRODUCT, 17, generation)
+    if label_failure == "remove":
+        assert native.names(17) == {"review-ready", "implementation-ready", "keep-me"}
+        native.fail_remove = False
+        await retry(env)
+        assert native.writes == [("add", 17), ("remove", 17), ("remove", 17)]
+    else:
+        assert native.writes == ([("add", 17)] if label_failure else [("add", 17), ("remove", 17)])
+    assert native.names(17) == ({"review-ready", "keep-me"} if label_failure is True else {"implementation-ready", "keep-me"})
+    if label_failure is not True:
+        from copy import deepcopy
+
+        from auto_coder.webhook_server import process_github_payload
+
+        snapshot = deepcopy(env.github.issues[17])
+        await process_github_payload("issues", {"action": "labeled", "issue": snapshot, "label": {"name": "implementation-ready"}, "sender": native.events[17][1]["actor"]}, engine, PRODUCT, delivery_id="returned-controller-label", authenticated_delivery=True)
+        engine._process_single_candidate_unified(PRODUCT, Candidate("issue", snapshot, 0), env.config, origin="worker")
+        assert len(attempts) == 1 and env.planning.creations == 1
+        assert managed_family_gate(env.github, PRODUCT, 17).generation == generation
 
 
 @pytest.mark.asyncio
