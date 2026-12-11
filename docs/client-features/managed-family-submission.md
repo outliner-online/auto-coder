@@ -235,3 +235,14 @@ ordinary implementation ownership of the same adoption before releasing the
 POST, then confirms labels and self-event deduplication. The full-slot cases also
 run the normal pending scheduler from a producer-created intent, without directly
 calling the projection or manually promoting its first obligation.
+
+Startup registers the exact repository-bound presentation handler alongside the
+existing lifecycle handlers. Recovering a retained presentation obligation does
+not release startup implementation admission: a stale generation produces no
+label effect, foreign repository obligations remain untouched, and workers and
+local implementation polling still wait for successful startup reconciliation.
+The composed-startup scenarios in `tests/test_codex_retry_promotion.py` and its
+`tests/test_issue_lifecycle_contract.py` alias retain their concrete failure and
+release barriers. Both repository variants in
+`tests/test_pending_work_resumption.py::test_production_binding_isolates_equal_issue_due_and_overlapping_recovery`
+check the exact handler set and its repository/client binding.

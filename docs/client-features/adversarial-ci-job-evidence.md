@@ -13,6 +13,17 @@ read-phase invalidation discards all collected logs and labels the aggregate
 evidence superseded before prompt delivery. Later
 correction boundaries collect again from their refreshed observation.
 
+The normal public PR entry needs no caller-created CI phase. After successful
+ordinary admission, a complete matching native workflow observation permits at
+most one fresh governed exact-head observation in a short phase shared with
+initial evidence collection. This phase closes before reviewer invocation. An
+already active caller phase reuses its current observation without another
+observation read; fenced evidence in that phase stays superseded and cannot
+trigger the unscoped-entry read. The caller phase is fenced after collection,
+before reviewer dispatch. A deferred or unavailable fresh read delivers explicit
+unavailable evidence and never falls back to the earlier logs. This packet does
+not replace the carried status used by correction or final native CI gates.
+
 Evidence identifies observation cycle/epoch, workflow path, run/attempt,
 associated head, and job ID/name/status/conclusion. The actual checkout is
 explicitly unknown: a run's head association does not establish what its checkout
@@ -74,7 +85,12 @@ gates retain their existing authority.
 
 Run the focused production-prompt regressions with:
 
-    INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_ci_review_evidence.py tests/test_adversarial_ci_evidence.py
+    INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_ci_review_evidence.py tests/test_adversarial_ci_evidence.py tests/test_effective_decision_pr_flow.py
+
+The public-entry regression also checks exact initial prompt delivery, bounded
+reads, scoped reuse, real fencing, changed attempts, and unavailable or deferred
+reads without external requests. It retains INCONCLUSIVE review and no merge
+despite successful native output.
 
 These tests execute the native collector through ordinary prompt assembly with
 controlled provider data, including invalidation, attempt mismatch, a relevant

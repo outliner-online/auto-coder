@@ -368,7 +368,11 @@ def test_production_binding_isolates_equal_issue_due_and_overlapping_recovery(tm
             "pr-processing",
             ISSUE_PROCESSING_STAGE,
             "codex-retry-handoff",
+            "managed-readiness-projection",
         }
+
+        readiness = engine.pending_work_scheduler._handlers["managed-readiness-projection"]
+        assert readiness.repository == repo and readiness.github is github_by_repo[repo]
 
     def retain_through_production(repo):
         result = CandidateProcessingResult(type="issue", number=5411, title="Same")

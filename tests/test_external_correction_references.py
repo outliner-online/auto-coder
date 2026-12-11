@@ -59,7 +59,7 @@ def test_raw_external_root_is_preserved_as_source_context_without_a_canonical_re
 
     assert context.references == ()
     rendered = asdict(context)
-    assert rendered["external_review_context"] == ({"blocker_id": owner, "authoritative_boundary": "GitHub review thread PRRT_kwDOOtx83s660YTf", "review_text": SOURCE_TEXT},)
+    assert rendered["external_review_context"] == ({"blocker_id": owner, "authoritative_boundary": "GitHub review thread PRRT_kwDOOtx83s660YTf", "review_text": SOURCE_TEXT, "original_native_finding_id": 4665182463},)
     result = AdversarialValidationResult(result="NEEDS_FIX", findings=[_finding()], correction_reference_context=context)
     restored = deserialize_ordinary_result(serialize_ordinary_result(result))
     assert restored.correction_reference_context == context

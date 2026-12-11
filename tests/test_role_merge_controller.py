@@ -143,6 +143,7 @@ def test_lost_product_response_finishes_on_closed_pr_scheduler_without_a_second_
     assert retained.effect(EffectName.MERGE).state is EffectState.DELIVERY_UNKNOWN
     engine = object.__new__(AutomationEngine)
     engine.github = c.client
+    engine.config = AutomationConfig()
     monkeypatch.setattr(engine, "invalidations", SimpleNamespace(retire_ci_watches=lambda *_: None), raising=False)
     monkeypatch.setattr(engine, "_schedule_pr_owner_reclamation", lambda *_: None)
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda *_: SimpleNamespace(reconcile=lambda *_: None))

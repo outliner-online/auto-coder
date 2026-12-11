@@ -659,6 +659,26 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
     monkeypatch.setattr(engine, "_schedule_codex_retry_handoff", record_schedule)
     monkeypatch.setattr(engine, "_rediscover_codex_retry_handoff", record_rediscovery)
     pending = PendingWorkStore(tmp_path / "pending.db")
+    # Presentation recovery is permitted before enumeration completes, but an
+    # obsolete adoption cannot produce effects or enter implementation admission.
+    from auto_coder.managed_readiness_projection import ManagedReadinessHandler
+
+    readiness_identity = WorkIdentity("owner/repo", "issue:2223", "managed-readiness-projection", "obsolete-readiness-generation")
+    foreign_readiness = WorkIdentity("other/repo", "issue:2223", "managed-readiness-projection", "obsolete-readiness-generation")
+    pending.ensure_reevaluation(readiness_identity, ("project-implementation-ready",))
+    foreign_readiness_before = pending.ensure_reevaluation(foreign_readiness, ("project-implementation-ready",))
+    readiness_checked = Event()
+    readiness_entries = []
+    original_readiness_dispatch = ManagedReadinessHandler.dispatch
+
+    def record_readiness_dispatch(handler, obligation):
+        readiness_entries.append(obligation.identity)
+        result = original_readiness_dispatch(handler, obligation)
+        if obligation.identity == readiness_identity:
+            readiness_checked.set()
+        return result
+
+    monkeypatch.setattr(ManagedReadinessHandler, "dispatch", record_readiness_dispatch)
     dead = reopened.get(dead_pr_job)
     assert dead is not None
     finalization = finalization_identity("owner/repo", dead_pr_job, dead.execution_incarnation)
@@ -725,6 +745,11 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
         assert await asyncio.to_thread(checkpoint_entered.wait, 5)
         assert strict_scans >= 2
         assert enumeration_calls == 2
+        assert await asyncio.to_thread(readiness_checked.wait, 2)
+        assert readiness_entries == [readiness_identity]
+        assert pending.get(foreign_readiness) == foreign_readiness_before
+        github.add_labels.assert_not_called()
+        github.remove_labels.assert_not_called()
         assert not producer_entered.is_set()
         assert worker_entries == 0
         assert issue_poll_count == 0
@@ -749,6 +774,7 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
             "pr-processing",
             "specification-intake",
             "codex-retry-handoff",
+            "managed-readiness-projection",
             "local-pr-repair-finalization",
         }
         assert scheduled_identities == [(authority.request_id, 2223)]
@@ -763,7 +789,7 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
         assert len(set(scheduled_identities)) == 1
         if matching:
             assert matching[0].unfinished_effects == (CODEX_RETRY_HANDOFF_EFFECT,)
-        assert len(engine.pending_work_scheduler._handlers) == 5
+        assert len(engine.pending_work_scheduler._handlers) == 6
 
         release_checkpoint.set()
         await asyncio.wait_for(producer_entered.wait(), 5)
@@ -772,6 +798,9 @@ def test_composed_startup_holds_admission_across_failed_enumeration_and_reopens_
                 break
             await asyncio.sleep(0.01)
         assert worker_entries == 2
+        assert pending.get(foreign_readiness) == foreign_readiness_before
+        github.add_labels.assert_not_called()
+        github.remove_labels.assert_not_called()
         assert issue_poll_count > 0
         settled_after = reopened.get(own_job)
         assert settled_after is not None and settled_after.state is LocalJobState.SETTLED
