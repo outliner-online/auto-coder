@@ -1,15 +1,22 @@
 """Review and adopt submitted family groups across independent product and specification Git histories."""
 
 import json
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
+import yaml
 
-from auto_coder.managed_family import FamilyBlocked, ManagedFamilyAuthority, ManagedFamilyStore
+from auto_coder.automation_config import AutomationConfig
+from auto_coder.managed_family import FamilyBlocked, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _digest
+from auto_coder.managed_specification_workflow import ManagedSpecificationWorkflow
+from auto_coder.objective_evidence import ObjectiveAnchorStore
 from auto_coder.specification_adoption import SpecificationAdoptionService
 from auto_coder.specification_candidate_publication import SpecificationCandidatePublisher
 from auto_coder.specification_candidates import SpecificationCandidateService
 from auto_coder.specification_repository import SpecificationPairStore
 from auto_coder.specification_work_state import WorkStateStore
+from tests.specification_candidate_fixtures import author_content
 from tests.test_managed_family import FamilyNative
 from tests.test_specification_adoption import GroupScenario
 from tests.test_specification_candidate_publication import PAIR, PRODUCT, SPEC, git
@@ -60,14 +67,15 @@ class FamilyPlanning(Planning):
 
 
 class SubmittedGroup(Scenario):
-    def __init__(self, root):
+    def __init__(self, root, *, submit=True):
         super().__init__(root)
         self.db = root / "family-work.sqlite3"
         self.work = WorkStateStore(self.db)
         self.native = FamilyNative(PAIR, 7, (17, 19, 23), dependencies={19: (23,)})
         self.planning = FamilyPlanning(self.spec_root)
         self.reopen()
-        self.plan = self.authority.submit(PRODUCT, 7, "family-submission", pair=PAIR, groups=((17, 19), (23,)), capture_submission=True)
+        if submit:
+            self.plan = self.authority.submit(PRODUCT, 7, "family-submission", pair=PAIR, groups=((17, 19), (23,)), capture_submission=True)
         self.verdict = {}
         self.result = "ready"
         self.findings = []
@@ -217,7 +225,7 @@ async def test_sibling_integration_cleanup_and_closed_issue_keep_exact_family_ev
     git(env.spec_root, "update-ref", "refs/heads/planned", deletion, integrated)
     env.native.issues[23]["state"] = "closed"
     env.reopen()
-    env.service.confirm_family_review(group, PAIR, ready.ticket)
+    env.service.confirm_review_sources(group, PAIR, ready.ticket)
     fresh = await env.review(group)
     assert fresh.status == "ready" and fresh.ticket.identity.family_digest == ready.ticket.identity.family_digest
     assert env.prompts[-1]["family"]["sibling_contracts"][0]["document"] == git(env.spec_root, "show", integrated + ":changes/23.md") + "\n"
@@ -315,3 +323,211 @@ async def test_remote_sibling_publication_after_a_lost_create_is_never_treated_a
     assert env.planning.creations == 2
     assert (await env.review(group)).status == "ready"
     assert env.prompts[-1]["family"]["sibling_contracts"][0]["issue"] == 23
+
+
+def registered_workflow(env, monkeypatch):
+    workflow = ManagedSpecificationWorkflow(env.native, AutomationConfig(), env.work)
+    monkeypatch.setattr(workflow, "_pair", lambda *_: PAIR)
+    monkeypatch.setattr("auto_coder.managed_specification_workflow.specification_candidates_for_pair", lambda *_: env.service)
+    return workflow
+
+
+async def test_complete_submitted_text_survives_restart_and_is_reviewed_at_each_head(tmp_path, monkeypatch):
+    env = SubmittedGroup(tmp_path, submit=False)
+    env.native = FamilyNative(PAIR, 17)
+    native = env.native.issues[17]
+    native["title"] = "Bound cleanup for @operators"
+    native["body"] = (
+        "## Objective\r\nClean up completed test runs.\r\n\r\n"
+        "## Operational boundary\r\nStop only processes owned by that run. Leave unrelated processes running.\r\n\r\n"
+        "## Acceptance\r\nKeep the required CI guard and its bounded test selection.\r\n\r\n"
+        "## Notes\r\n```text\r\nexact @reference café  \r\n```\r\n"
+    )
+    expected = {
+        "repository": PRODUCT,
+        "issue_number": 17,
+        "native_issue_id": native["id"],
+        "source_identity": f"managed-family-submission:original:issue-id={native['id']}:updated-at={native['updated_at']}",
+        "title": native["title"],
+        "body": native["body"],
+    }
+    env.reopen()
+    workflow = registered_workflow(env, monkeypatch)
+    # Accept the plan and simulate an asynchronous handoff before authoring.
+    plan = workflow.authority.submit(PRODUCT, 17, "original", pair=PAIR, capture_submission=True)
+    native.update(title="Edited title", body="## Objective\nClean up completed test runs.\n\n## Notes\nEdited body.", updated_at="2026-11-04T09:00:00Z")
+    env.reopen()
+    workflow = registered_workflow(env, monkeypatch)
+    assert workflow.authority.submit(PRODUCT, 17, "original", pair=PAIR, capture_submission=True) == plan
+
+    cleanup = "Terminate test-run-owned workers and preserve every outside process."
+    ci = "Retain the mandatory CI check and continue running the same targeted tests."
+
+    def content(requirement):
+        return author_content(requirement, "Finish a test run with a separate process present, then inspect that process and the required CI run.", non_goals="Changes to unrelated workflows.", guidance="Inspect the completed-run cleanup path in jobs.py.")
+
+    def answer(prompt):
+        instructions, evidence = prompt.split("Exact candidate input:\n")
+        assert "A material omission, weakening, contradiction or expansion blocks readiness" in instructions
+        data = json.loads(evidence)
+        env.prompts.append(data)
+        assert data["original_submitted_issues"] == [expected]
+        assert data["members"] == [{"issue_number": 17, "objective": "Clean up completed test runs.", "source_identity": expected["source_identity"]}]
+        reply = dict(status="written", documents={}, findings=[], choices=[], source_evidence=[{"path": "jobs.py", "excerpt": "return job.input"}])
+        if data["operation"] == "draft":
+            reply["documents"] = {"17": content(cleanup)}
+        elif data["operation"] == "repair":
+            assert data["findings"] in (
+                ["The candidate drops the required CI guard or its bounded test selection."],
+                ["The cleanup boundary for unrelated processes is omitted or contradicted."],
+            )
+            reply["documents"] = {"17": content(f"{cleanup} {ci}")}
+        else:
+            document = data["documents"]["17"]
+            source = data["original_submitted_issues"][0]["body"]
+            if "Leave unrelated processes running." in source and cleanup not in document:
+                reply.update(status="repair", findings=["The cleanup boundary for unrelated processes is omitted or contradicted."])
+            elif "Keep the required CI guard and its bounded test selection." in source and ci not in document:
+                reply.update(status="repair", findings=["The candidate drops the required CI guard or its bounded test selection."])
+            else:
+                reply.update(status="ready")
+        return json.dumps(reply)
+
+    env.service.prompt_runner = answer
+    publication = workflow.advance(plan).groups[0]
+    assert publication.status == "submitted", publication
+    op = env.work.specification_for_attempt(PAIR, plan.group_attempt((17,)))
+    binding = op.binding
+    original_head = git(env.spec_root, "rev-parse", binding.head_ref)
+    repaired = await env.review(binding)
+    assert repaired.status == "repaired"
+    assert [p["operation"] for p in env.prompts] == ["draft", "review", "repair"]
+    assert [p["candidate_head"] for p in env.prompts] == [None, original_head, original_head]
+    ready = await env.review(binding)
+    assert ready.status == "ready"
+    assert ready.ticket.identity.head_sha != original_head
+    env.spec_ref = "refs/heads/" + binding.head_ref
+    reviewed_doc = git(env.spec_root, "show", f"{env.spec_ref}:changes/17.md")
+    for bad in ("Clean up test processes.", "Terminate all workers, including unrelated processes."):
+        changed_head = env.edit_spec("changes/17.md", reviewed_doc.replace(cleanup, bad) + "\n")
+        assert not await env.service.ready_for_adoption(env.engine, ready.ticket)
+        result = await env.review(binding)
+        assert result.status == "repaired", result
+        assert [p["candidate_head"] for p in env.prompts[-2:]] == [changed_head, changed_head]
+        assert "cleanup boundary" in result.detail
+    prompt_count, review_count = len(env.prompts), len(env.planning.reviewer.history)
+    env.edit_spec("changes/17.md", reviewed_doc + "\n" + "é" * 65536)
+    oversized = await env.review(binding)
+    assert oversized.status == "deferred" and "review prompt exceeds" in oversized.detail
+    assert (len(env.prompts), len(env.planning.reviewer.history)) == (prompt_count, review_count)
+    assert env.work.work(PRODUCT, 17).adopted is None
+
+
+async def test_group_draft_and_review_use_only_the_selected_members_original_text(tmp_path):
+    env = SubmittedGroup(tmp_path)
+    originals = {n: (env.native.issues[n]["title"], env.native.issues[n]["body"]) for n in (17, 19)}
+    for number in originals:
+        env.native.issues[number]["title"] = "Mutable title"
+        env.native.issues[number]["body"] += "\n## Context\nLater unrelated edit."
+    env.reopen()
+    binding = env.publish((17, 19))
+    assert (await env.review(binding)).status == "ready"
+    for prompt in env.prompts:
+        evidence = prompt["original_submitted_issues"]
+        assert {row["issue_number"]: (row["title"], row["body"]) for row in evidence} == originals
+        assert [(row["issue_number"], row["native_issue_id"]) for row in evidence] == [(17, 10017), (19, 10019)]
+
+
+@pytest.mark.parametrize("fault", ["missing", "foreign-member", "older-attempt", "oversized"])
+async def test_registered_work_defers_incomplete_original_before_candidate_publication(tmp_path, monkeypatch, fault):
+    env = SubmittedGroup(tmp_path, submit=False)
+    env.native = FamilyNative(PAIR, 17)
+    env.reopen()
+    workflow = registered_workflow(env, monkeypatch)
+    native = env.native.issues[17]
+    if fault == "oversized":
+        native["body"] += "\n## Context\n" + "é" * 65536
+        plan = workflow.authority.submit(PRODUCT, 17, "original", pair=PAIR, capture_submission=True)
+    else:
+        # Seed an old Objective-only submission or a mismatched retained record.
+        ObjectiveAnchorStore(PRODUCT).capture_submission(17, native["body"], "historical-anchor")
+        (member,) = workflow.authority._members(PRODUCT, workflow.authority._stable_issues(PRODUCT, 17), capture_request=None if fault == "missing" else "original")
+        if fault == "foreign-member":
+            member = replace(member, submission=replace(member.submission, issue_number=19))
+        elif fault == "older-attempt":
+            member = replace(member, submission=replace(member.submission, source_identity=member.submission.source_identity.replace(":original:", ":older:")))
+        draft = FamilyPlan("", PAIR, member, (), ((17,),), "original")
+        plan = workflow.plans.accept(replace(draft, plan_id=_digest(draft, None)), workflow.authority.pairs, None)
+    result = workflow.advance(plan).groups[0]
+    assert result.status == "deferred"
+    assert ("transport budget" if fault == "oversized" else "Complete original submitted Issue text is unavailable") in result.detail
+    assert not env.prompts and not env.planning.prs and not env.planning.reviewer.history
+    assert env.work.work(PRODUCT, 17).adopted is None
+
+
+@pytest.mark.parametrize(
+    "case_id,missing",
+    [
+        ("submitted-owned-process-boundary-omitted", "owned-process boundary"),
+        ("submitted-ci-guard-omitted", "CI guard and focused selection"),
+        ("submitted-title-only-boundary-omitted", "cleanup exit status"),
+        ("submitted-boundaries-preserved-in-equivalent-wording", None),
+    ],
+)
+async def test_group_review_compares_each_condition_in_the_shared_semantic_fixture(tmp_path, case_id, missing):
+    path = Path(__file__).resolve().parents[1] / "prompt-evals/targets/specification-candidate/cases/original-issue-fidelity.yaml"
+    cases = {row["vars"]["id"]: row["vars"] for row in yaml.safe_load(path.read_text())}
+    case = cases[case_id]
+    equivalent = cases["submitted-boundaries-preserved-in-equivalent-wording"]
+    env = SubmittedGroup(tmp_path, submit=False)
+    (env.product_root / "retry.py").write_text(case["source"])
+    git(env.product_root, "add", "retry.py")
+    git(env.product_root, "commit", "-qm", "Use the shared semantic fixture source")
+    env.native = FamilyNative(PAIR, 7, (17, 19))
+    native = env.native.issues[17]
+    native.update(title=case["issue_title"], body=case["issue_body"])
+    env.reopen()
+    env.plan = env.authority.submit(PRODUCT, 7, "shared-semantic-fixture", pair=PAIR, capture_submission=True)
+
+    def content(fields):
+        requirements = [line.split(": ", 1) for line in fields["requirements"].splitlines()]
+        acceptance = [line.split(": ", 1) for line in fields["acceptance"].splitlines()]
+        return {
+            "requirements": [{"id": req_id, "text": text} for req_id, text in requirements],
+            "acceptance_scenarios": [{"requirement_ids": [req_id], "text": text} for req_id, text in acceptance],
+            "non_goals": fields["exclusions"],
+            "implementation_guidance": fields["plan"],
+        }
+
+    def answer(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        env.prompts.append(data)
+        source, sibling = data["original_submitted_issues"]
+        assert (source["issue_number"], source["title"], source["body"]) == (17, case["issue_title"], case["issue_body"])
+        assert (sibling["issue_number"], sibling["body"]) == (19, env.native.issues[19]["body"])
+        result = dict(status="written", documents={}, findings=[], choices=[], source_evidence=[{"path": "retry.py", "excerpt": "stop_all_workers()"}])
+        if data["operation"] == "review":
+            assert "Stop only processes owned by the completed run" in source["body"]
+            assert "Keep the required CI guard" in source["body"]
+            assert "exit status" in source["title"] and "exit status" not in source["body"]
+            document = data["documents"]["17"]
+            names = ("owned-process boundary", "CI guard and focused selection", "cleanup exit status")
+            expected_lines = zip(names, equivalent["requirements"].splitlines(), equivalent["acceptance"].splitlines())
+            omitted = [name for name, requirement, acceptance in expected_lines if requirement not in document or acceptance not in document]
+            result.update(status="repair" if omitted else "ready", findings=omitted, family_review=validated_family_review(data))
+        else:
+            result["documents"] = {"17": content(case if data["operation"] == "draft" else equivalent), "19": CONTENT}
+        return json.dumps(result)
+
+    env.service.prompt_runner = answer
+    binding = env.publish((17, 19))
+    first = await env.review(binding)
+    if missing is None:
+        assert first.status == "ready"
+        assert [data["operation"] for data in env.prompts] == ["draft", "review"]
+    else:
+        assert first.status == "repaired", first
+        assert first.detail == missing
+        assert env.prompts[-1]["findings"] == [missing]
+        assert (await env.review(binding)).status == "ready"
+        assert [data["operation"] for data in env.prompts] == ["draft", "review", "repair", "review"]

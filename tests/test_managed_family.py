@@ -301,7 +301,9 @@ def test_stale_publications_cannot_register_after_revision_and_tracking_parent_n
         with pytest.raises(FamilyBlocked):
             env.formal(original, group, attempt)
     split = env.submit("split", groups=((17,), (19,), (23,)), expected_plan_id=original.plan_id)
-    assert split != original and split.root == original.root
+    assert split != original and replace(split.root, submission=None) == replace(original.root, submission=None)
+    assert split.root.submission.body == original.root.submission.body
+    assert split.root.submission.source_identity != original.root.submission.source_identity
     with pytest.raises(FamilyBlocked):
         env.service().verify(original)
     with pytest.raises(FamilyBlocked):
