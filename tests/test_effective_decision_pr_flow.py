@@ -220,6 +220,7 @@ class Flow:
     attempts_started: int = 0
     activity: dict[str, str] = field(default_factory=dict)
     model_calls: int = 0
+    review_prompts: list[str] = field(default_factory=list)
     validation_sections: list[str] = field(default_factory=list)
     origin_available: bool = True
     exhausted: bool = False
@@ -458,8 +459,12 @@ class Flow:
             context.requirement_manifest_identity = _requirement_manifest_identity(context.issue_requirements, resolution.adopted_identity)
             return context
 
+        def capture_prompt(prompt: str, **kwargs: object) -> str:
+            self.review_prompts.append(prompt)
+            return next_response(prompt, **kwargs)
+
         def real_validation(*args: Any, **kwargs: Any):
-            with patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=next_response):
+            with patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=capture_prompt):
                 section = kwargs.pop("claimed_review_threads_section", "")
                 self.validation_sections.append(section)
                 kwargs.pop("execution_cwd", None)  # the controlled worktree is not a git checkout
@@ -2328,3 +2333,141 @@ def test_unverified_coverage_does_not_strand_saved_independent_test_correction(f
     assert flow.merge.call_count == 0 and all(review["event"] != "APPROVE" for review in flow.reviews)
     assert flow.env.cycle.snapshot(flow.pr).accepted_closure is None
     flow.client.resolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "condition,disposition,downloads,run_reads",
+    [
+        ("stable", "complete", [100], 2),
+        ("scoped", "complete", [100], 2),
+        ("pre-fenced", "superseded", [], 0),
+        ("observer-unavailable", "partial", [], 0),
+        ("deferred", "unavailable", [], 0),
+        ("new-attempt", "superseded", [100], 2),
+        ("fenced", "superseded", [100], 1),
+        ("wrong-head", "partial", [], 2),
+        ("unavailable", "partial", [100], 2),
+    ],
+)
+def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: Env, monkeypatch: pytest.MonkeyPatch, condition: str, disposition: str, downloads: list[int], run_reads: int) -> None:
+    from auto_coder.execution_trace import get_trace_collector
+    from auto_coder.github_ci_observer import ci_read_phase, fence_active_ci_observations, has_ci_read_phase, is_current_ci_observation
+    from auto_coder.github_request_governor import GitHubRequestDeferred
+    from auto_coder.util.github_action import _check_github_actions_status
+    from auto_coder.util.github_request_outcome import GitHubRequestContext
+    from tests.test_ci_review_evidence import NativeCI, _payload
+
+    flow = make_flow(flow_env, monkeypatch, 7, "cloud", saved_status=None, auto_status=True)
+    flow.model_responses = [
+        json.dumps(
+            {
+                "result": "INCONCLUSIVE",
+                "summary": "CI output does not establish requirement coverage",
+                "decision_critical_evidence_gaps": [{"requirement_id": "#2401/REQ-001", "evidence_needed": "Independent proof of behavior", "recovery_attempts": ["Inspected the available CI execution evidence."]}],
+                "requirement_coverage": [{"requirement_id": "#2401/REQ-001", "status": "UNVERIFIED", "evidence": "No semantic proof in native logs"}],
+            }
+        )
+    ]
+    native = NativeCI()
+    native.run.update(head_sha=flow.head, pull_requests=[{"number": flow.pr, "head": {"sha": flow.head}}])
+    native.jobs[0]["head_sha"] = flow.head
+    if condition == "new-attempt":
+        native.on_download = lambda: native.run_override.update(run_attempt=2)
+    elif condition == "fenced":
+        native.on_download = lambda: fence_active_ci_observations("controlled native delivery")
+    elif condition == "wrong-head":
+        native.jobs[0]["head_sha"] = "c" * 40
+    elif condition == "unavailable":
+        native.log_error = True
+
+    flow.client.api_for.side_effect = native.api_for
+    observations = []
+    observation_calls = []
+    native_reads = []
+    original_list = native.list_workflow_runs_for_repo
+
+    def list_runs(*args, **kwargs):
+        native_reads.append(kwargs)
+        if condition == "observer-unavailable" and len(observation_calls) == 3:
+            raise RuntimeError("Controlled native observation unavailable")
+        return original_list(*args, **kwargs)
+
+    native.list_workflow_runs_for_repo = list_runs
+
+    def observe(repository, pr_data, config, *_args, **_kwargs):
+        observation_calls.append((repository, pr_data["number"], pr_data["head"]["sha"]))
+        if condition == "deferred" and len(observation_calls) == 3:
+            raise GitHubRequestDeferred(GitHubRequestContext("ci-evidence", "1", "github-ci-observer", "https://api.github.com", "GET", "read", "/repos/{owner}/{repo}/actions/runs"), "controlled cooldown", 9999999999.0)
+        status = _check_github_actions_status(repository, pr_data, config, native)
+        observations.append(status.observation)
+        if condition == "pre-fenced" and len(observations) == 2:
+            fence_active_ci_observations("delivery accepted before initial collection")
+        return status
+
+    monkeypatch.setattr(flow, "_ci_results", lambda: observe)
+
+    reviewer_boundaries = []
+
+    def at_reviewer():
+        reviewer_boundaries.append((has_ci_read_phase(), native.downloads.copy(), native.run_reads, len(observations), any(is_current_ci_observation(item) for item in observations)))
+
+    caller_scoped = condition in {"scoped", "pre-fenced"}
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", flow.pr, "ordinary-initial-ci-evidence") as execution:
+        with ci_read_phase("established caller phase") if caller_scoped else contextlib.nullcontext():
+            flow.run(public_origin=True, thread_gate_enabled=False, on_review=at_reviewer)
+
+    assert flow.model_calls == 1
+    prompt = flow.review_prompts[0]
+    payload = _payload(prompt)
+    evidence = payload["job_execution_evidence"]
+    assert (evidence["repository"], evidence["pr_number"], evidence["admitted_head_sha"]) == (REPO, flow.pr, flow.head)
+    assert evidence["disposition"] == disposition
+    assert evidence["observation_cycle"] == ("" if condition == "deferred" else observations[-1].cycle_id)
+    if disposition == "superseded":
+        assert evidence["runs"] == []
+        expected_reason = {"new-attempt": "identity mismatch", "fenced": "invalidated during collection", "pre-fenced": "no longer current"}[condition]
+        assert expected_reason in evidence["diagnostic"]
+        assert payload["provider_facts"] == []
+        assert payload["gate_pass_eligible"] is False
+    elif condition == "deferred":
+        assert evidence["runs"] == []
+        assert payload["availability"] == "unavailable"
+        assert "provider_facts" not in payload
+        assert "gate_pass_eligible" not in payload
+    elif condition == "observer-unavailable":
+        assert evidence["runs"] == []
+        assert payload["provider_facts"] == []
+        assert payload["gate_pass_eligible"] is False
+    else:
+        (run,) = evidence["runs"]
+        assert (run["workflow_path"], run["run_id"], run["run_attempt"], run["associated_head_sha"]) == (native.run["path"], "10", 1, flow.head)
+        (job,) = run["jobs"]
+        assert (job["job_id"], job["name"], job["status"], job["conclusion"]) == (100, native.jobs[0]["name"], "completed", "success")
+        assert job["log"] == (native.log if condition in {"stable", "scoped"} else "")
+        assert job["disposition"] == {"stable": "complete", "scoped": "complete", "wrong-head": "mismatched", "unavailable": "unavailable"}[condition]
+        assert payload["provider_facts"][0]["successful_test_targets"] == []
+    if condition not in {"stable", "scoped"}:
+        assert "HTTP 403 reproduced" not in prompt
+    expected_observations = 2 if caller_scoped or condition == "deferred" else 3
+    assert reviewer_boundaries == [(caller_scoped, downloads, run_reads, expected_observations, False)]
+    assert len(observations) == expected_observations
+    assert observation_calls == [(REPO, flow.pr, flow.head)] * (2 if caller_scoped else 3)
+    assert len(native_reads) == (1 if caller_scoped else 2 if condition == "deferred" else 3)
+    if caller_scoped:
+        assert observations[0] is observations[1]
+    assert all(read["head_sha"] == flow.head for read in native_reads)
+    assert all(observation is not None and not is_current_ci_observation(observation) for observation in observations)
+    ci_events = [event for event in collector.get_snapshot().events if event.execution_id == execution.scope.execution_id and event.stage_id == "pr.ci-observation"]
+    assert [event.facts["cycle_id"] for event in ci_events] == [item.cycle_id for item in observations]
+    assert [event.facts["availability"] for event in ci_events] == [item.availability.value for item in observations]
+    assert all(event.facts["examined_head"] == flow.head for event in ci_events)
+    assert native.downloads == downloads
+    if condition in {"pre-fenced", "observer-unavailable", "deferred"}:
+        flow.client.api_for.assert_not_called()
+    else:
+        flow.client.api_for.assert_called_once_with(REPO, required_permissions={"actions": "read"}, extra_headers={"Cache-Control": "no-cache"}, subsystem="adversarial-ci-evidence")
+    retained = flow.retained()
+    assert retained is not None and retained.status == "INCONCLUSIVE"
+    assert not any(review["event"] == "APPROVE" for review in flow.reviews)
+    flow.merge.assert_not_called()
