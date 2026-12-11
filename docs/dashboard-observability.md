@@ -5334,3 +5334,55 @@ treating a poll or cache refresh as work completion. Page failures retain the
 existing primary error and cursor behavior. Run
 `bash scripts/test.sh --ci-tests-only tests/test_managed_issue_polling_overlap.py`
 for the overlap, cache-trust and no-extra-page regressions.
+
+### Explicit development review without merge
+
+`process-issues --review-without-merge --no-auto-merge --only <canonical PR URL>`
+uses the existing explicit-single-target origin and ordinary review and repair
+stages. It bypasses only the selected PR's early `AUTO_MERGE=False` review exit.
+At the final non-merging boundary, production emits `pr.merge-gate` / `Blocked`
+with `review_without_merge=true`, `head_sha`, and a reason explaining that merge
+is prohibited. The explicit target remains Deferred; a repair's own outcome and
+receipt facts retain their existing meanings. No `pr.merge-completion` event is
+emitted by this route, and a review evaluation is never presented as a successful
+merge or accepted provider handoff. No dashboard schema or origin is added.
+
+`tests/test_review_without_merge.py::test_merge_prohibition_reaches_dashboard`
+drives the actual CLI/candidate/coordinator path and mounts the production detail
+view to assert that the merge gate and mode fact are visible. The same file
+covers ordinary no-auto-merge behavior, passing review without merge, guarded
+correction/unknown delivery, exact-target confinement, invalid input, locks,
+pending worker controls and pending CI. Run offline with:
+
+```sh
+CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_review_without_merge.py
+```
+
+See [Single-PR development review without merge](client-features/review-without-merge.md).
+
+Scoped synchronous conflict failure also retains the existing failed repair
+outcome and base-update/remediation trace stages. The invocation scope now reaches
+conflict fallback, where local merge abort remains allowed and linked-Issue
+rescheduling is suppressed before any Issue read/reopen/attempt mutation. This
+adds no event schema, processing origin, provider route or success claim: the
+existing failed repair evidence still describes the selected PR. The concrete
+observability-neutral boundary is the fallback helper's return after merge abort,
+before linked-Issue lookup. Coverage:
+`tests/test_base_update_execution_git.py::test_remediation_failure_aborts_merge_without_rescheduling_issues_when_scoped`
+drives both scoped and ordinary production paths with actual local Git conflicts.
+
+Scoped missing-target rejection (#3142/#3143) occurs before pending-work admission
+or any target observation. An authenticated PR-reader 404 is reported in the
+existing explicit-target Failed result as absent or unavailable; it is not a
+terminal lifecycle observation and cannot remove the previously recorded target,
+retire a CI watch or trigger ownership/checkpoint reclamation. Forbidden,
+transport, credential and mismatched-identity failures likewise preserve retained
+state. No review, repair, absence, merge or cleanup stage is emitted for an
+unidentified scoped target. Once identified, the existing admission and ordinary
+review/repair trace stages remain authoritative; the schema and renderer are
+unchanged. Ordinary authenticated 404 observations and cleanup are unchanged.
+`tests/test_review_without_merge.py::test_native_unavailable_target_preserves_scoped_bookkeeping`
+compares actual advisory observations, SQLite watch/job contents, ownership state
+and reclamation calls across scoped and ordinary native responses.
+`tests/test_review_without_merge.py::test_native_identified_pr_keeps_normal_scoped_review_admission`
+checks the ordering and preserved admission/CI/review gates after identification.

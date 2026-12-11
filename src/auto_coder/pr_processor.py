@@ -4583,6 +4583,10 @@ def _reject_unsafe_codex_cloud_pr(
         return result
 
     pr_number = int(pr_data["number"])
+    if config.review_without_merge_pr_url:
+        result.metadata_error = "Unsafe branch recovery requires PR closure, prohibited by --review-without-merge"
+        result.actions.append(result.metadata_error)
+        return result
     exhaustion_info = check_pr_repair_exhaustion(repo_name, pr_number)
     if exhaustion_info and exhaustion_info.is_exhausted:
         result.actions.append(f"Skipping unsafe branch recovery for PR #{pr_number}: repair allowance exhausted for open blocker(s): {', '.join(exhaustion_info.exhausted_blocker_ids)}")
@@ -4683,6 +4687,11 @@ def _close_empty_pr(
 
         if not _is_empty_pr(pr_data, repo_name=repo_name, github_client=github_client):
             return result
+
+        if config.review_without_merge_pr_url:
+            from .pr_automation_guard import PRGuardDecision
+
+            raise PRAutomationRefused(PRGuardDecision("deferred", "Empty PR closure prohibited by --review-without-merge"))
 
         logger.info(f"PR #{pr_number} has zero effective diff against base branch. Closing it.")
 
@@ -4862,6 +4871,8 @@ def _start_mergeability_remediation(
     merge_state_status: Optional[str],
     repo_name: str = "",
     github_client: Optional[GitHubClient] = None,
+    *,
+    review_without_merge: bool = False,
 ) -> PRActionList:
     """Implement mergeability remediation flow for non-mergeable PRs.
 
@@ -4982,9 +4993,13 @@ def _start_mergeability_remediation(
         # Create minimal PR data for checkout function
         pr_branch_name = head_branch
         pr_data_for_checkout = {"number": pr_number, "head": {"ref": pr_branch_name}}
+        remediation_config = AutomationConfig()
+        if review_without_merge:
+            remediation_config.review_without_merge_pr_url = f"https://github.com/{repo_name}/pull/{pr_number}"
+            remediation_config.AUTO_MERGE = False
 
         # Ensure branch exists and is fetched, but don't switch yet
-        prepare_success = _checkout_pr_branch("", pr_data_for_checkout, AutomationConfig(), perform_checkout=False)
+        prepare_success = _checkout_pr_branch("", pr_data_for_checkout, remediation_config, perform_checkout=False)
 
         if not prepare_success:
             error_msg = f"Failed to prepare PR #{pr_number} branch ({pr_branch_name})"
@@ -5008,14 +5023,14 @@ def _start_mergeability_remediation(
             remediation_pr_data = dict(pr_details)
             remediation_pr_data["number"] = pr_number
             remediation_pr_data["base_branch"] = base_branch
-            update_actions = _update_with_base_branch(repo_name, remediation_pr_data, AutomationConfig(), github_client=client)
+            update_actions = _update_with_base_branch(repo_name, remediation_pr_data, remediation_config, github_client=client)
             actions.extend(update_actions)
             actions.repair_result = update_actions.repair_result
             actions.quota_deferred = update_actions.quota_deferred
             actions.retry_not_before = update_actions.retry_not_before
 
             # Step 4: Check for degrading merge detection
-        if update_actions.repair_result is not None and update_actions.repair_result.disposition is RepairDisposition.QUALITY_REFUSED:
+        if update_actions.repair_result is not None and update_actions.repair_result.disposition is RepairDisposition.QUALITY_REFUSED and not review_without_merge:
             # LLM determined merge would degrade code quality
             # The _trigger_fallback_for_conflict_failure has already been called in conflict_resolver
             # The linked issues have been reopened and attempt incremented
@@ -7114,7 +7129,8 @@ def _coordinate_pr_review(
     actions.append(f"All GitHub Actions checks passed for PR #{pr_number}")
 
     # Check if AUTO_MERGE is enabled before attempting merge
-    if not config.AUTO_MERGE:
+    review_without_merge = config.review_without_merge_pr_url == f"https://github.com/{repo_name}/pull/{pr_number}"
+    if not config.AUTO_MERGE and not review_without_merge:
         actions.append(f"Skipping merge for PR #{pr_number} due to configuration (AUTO_MERGE=False)")
         return actions
 
@@ -9294,6 +9310,14 @@ def _coordinate_pr_review(
                     processing_status.retry_not_before = actions.retry_not_before
                 return actions
 
+    if config.review_without_merge_pr_url:
+        reason = "Review/repair evaluation reached the merge boundary; merge prohibited by --review-without-merge"
+        actions.append(f"PR #{pr_number}: {reason}")
+        if processing_status is not None:
+            processing_status.outcome = PRProcessingOutcome.DEFERRED
+        _record_pr_stage(pr_number, "pr.merge-gate", f"pr#{pr_number} merge gate", Outcome.BLOCKED, {"reason": reason, "review_without_merge": True, "head_sha": scope.head_sha})
+        return actions
+
     # Own the final read phase even when invoked outside candidate selection.
     with ci_read_phase("pr-final-merge-eligibility"):
         # Reviewer work can accept a newer complete CI observation than the
@@ -9766,7 +9790,7 @@ def _handle_pr_merge(
             return actions
 
         if progress.route is ProgressRoute.REMEDIATE_CONFLICT:
-            remediation = _start_mergeability_remediation(pr_number, merge_state_status, repo_name, github_client)
+            remediation = _start_mergeability_remediation(pr_number, merge_state_status, repo_name, github_client, **({"review_without_merge": True} if config.review_without_merge_pr_url else {}))
             actions.extend(remediation)
             actions.repair_result = remediation.repair_result
             actions.quota_deferred = remediation.quota_deferred
@@ -10075,7 +10099,7 @@ def _handle_pr_merge(
         actions.quota_deferred = repair_result.disposition is RepairDisposition.DEFERRED
         actions.retry_not_before = repair_result.retry_not_before
 
-        if repair_result.disposition is RepairDisposition.QUALITY_REFUSED:
+        if repair_result.disposition is RepairDisposition.QUALITY_REFUSED and not config.review_without_merge_pr_url:
             _require_pr_automation(github_client, repo_name, pr_number)
             actions.append(f"LLM determined merge would degrade code quality for PR #{pr_number}, closing PR without merge")
             try:
@@ -14084,6 +14108,11 @@ def _merge_pr(
     the PR body using GitHub's linking keywords (closes, fixes, resolves,
     etc.). Historical provider sessions remain unchanged.
     """
+    if config.review_without_merge_pr_url:
+        # Also fence alternate entry points and retained merge reconciliation,
+        # including its post-merge Issue closure, before any effect is attempted.
+        return False
+
     from .merge_operation_adapter import AdapterOutcomeKind, AdapterResult, attempt_approval, attempt_merge, observe_required_approval, reconcile_approval, reconcile_merge
     from .merge_operation_state import EffectName, EffectSenderBinding, EffectState, MergeOperationIdentity, get_merge_operation_store
     from .specification_product_merge import product_merge_policy
