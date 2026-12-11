@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import zipfile
 from dataclasses import dataclass, field, replace
@@ -10,12 +11,14 @@ from typing import Any, Callable
 
 from .ci_observation import CIObservationSnapshot, ObservationAvailability, WorkflowObservation
 from .github_ci_observer import is_current_ci_observation
+from .local_ci_evidence import LOCAL_EVIDENCE_ENV, LocalCIFileReference, discard_collection, private_collection_directory, write_reference
 from .logger_config import get_logger
 from .security_utils import redact_string
 from .validation_runners import redact_verification_text
 
 logger = get_logger(__name__)
 _OMISSION = "\n... [OUTPUT OMITTED BY EVIDENCE BUDGET] ...\n"
+_LOCAL_LOG_BYTES = 4 * 1024 * 1024
 _GENERIC_HINTS = frozenset({"this", "that", "with", "from", "when", "then", "must", "should", "test", "tests", "verify", "verified", "requirement", "requirements"})
 
 
@@ -42,6 +45,7 @@ class CIJobReviewEvidence:
     log: str = ""
     log_excerpt_scope: str = ""
     diagnostic: str = ""
+    local_file: LocalCIFileReference | None = None
 
 
 @dataclass(frozen=True)
@@ -294,11 +298,17 @@ def collect_ci_review_evidence(
     head_sha: str,
     *,
     retrieval_hints: str = "",
-    limits: CIReviewEvidenceLimits = CIReviewEvidenceLimits(),
+    limits: CIReviewEvidenceLimits | None = None,
     current: Callable[[CIObservationSnapshot], bool] = is_current_ci_observation,
 ) -> CIReviewEvidence:
     """Collect identified logs without manufacturing test or Requirement proof."""
+    local_root = os.environ.get(LOCAL_EVIDENCE_ENV, "")
+    if limits is None:
+        # The explicit local directory selects a fixed retention profile:
+        # at most eight 4-MiB logs (32 MiB), without widening inline excerpts.
+        limits = CIReviewEvidenceLimits(max_log_bytes=_LOCAL_LOG_BYTES) if local_root else CIReviewEvidenceLimits()
     evidence = CIReviewEvidence(repository, pr_number, head_sha, limits=limits)
+    accepted_logs: dict[tuple[int, int], tuple[str, bool, str]] = {}
     if observation is None:
         return replace(evidence, diagnostic="No CI observation supplied")
     evidence = replace(evidence, observation_cycle=observation.cycle_id, invalidation_epoch=observation.invalidation_epoch)
@@ -376,14 +386,24 @@ def collect_ci_review_evidence(
     remaining_characters = limits.max_total_log_characters
     owner, repo = repository.split("/", 1)
     for run_index, job_index in candidates[: limits.max_logs]:
-        if remaining_characters <= 0 or not current(observation):
+        if (not local_root and remaining_characters <= 0) or not current(observation):
             break
         item = runs[run_index].jobs[job_index]
         downloaded += 1
         try:
             raw = api.actions.download_job_logs_for_workflow_run(owner=owner, repo=repo, job_id=item.job_id)
             log, truncated, scope = _decode_log(raw, limits)
-            size = min(limits.max_log_characters, remaining_characters)
+            if local_root:
+                # Full accepted byte/member regions, redacted before persistence.
+                # Character excerpt budgets continue to apply in default mode.
+                log = redact_verification_text(log, max(len(log) * 10, limits.max_log_bytes * 10))[0]
+                safe_bytes = log.encode("utf-8")
+                if len(safe_bytes) > limits.max_log_bytes:
+                    log = _byte_excerpt(safe_bytes, limits.max_log_bytes).decode("utf-8", errors="replace")
+                    truncated = True
+                    scope += "; redacted text exceeds byte budget"
+                accepted_logs[(run_index, job_index)] = (log, not truncated, scope)
+            size = len(log) if local_root else min(limits.max_log_characters, remaining_characters)
             if len(log) > size:
                 truncated = True
                 if scope == "complete":
@@ -398,8 +418,9 @@ def collect_ci_review_evidence(
                     scope = "archive_head_tail_and_hint_context_in_provider_member_order"
                 else:
                     scope = "source_head_tail_and_hint_context"
-            remaining_characters -= len(excerpt)
-            item = replace(item, disposition="truncated" if truncated else "complete", log=excerpt, log_excerpt_scope=scope, diagnostic="Log excerpt omits output beyond the byte/character budget" if truncated else "")
+            if not local_root:
+                remaining_characters -= len(excerpt)
+            item = replace(item, disposition="truncated" if truncated else "complete", log="" if local_root else excerpt, log_excerpt_scope=scope, diagnostic="Log excerpt omits output beyond the byte/character budget" if truncated else "")
         except Exception as exc:
             item = replace(item, disposition="unavailable", diagnostic=_text(f"Log retrieval failed: {type(exc).__name__}: {exc}"))
         changed_jobs = list(runs[run_index].jobs)
@@ -424,5 +445,68 @@ def collect_ci_review_evidence(
         return replace(evidence, disposition="superseded", diagnostic="CI observation was invalidated during collection; collected logs discarded")
     partial = bool(omitted_count) or any(run.disposition != "complete" for run in runs)
     collected = replace(evidence, disposition="partial" if partial else "complete", runs=tuple(runs), omitted_run_ids=omitted, omitted_run_count=omitted_count)
+    if local_root:
+        collected = _localize_logs(collected, accepted_logs, local_root, observation, current)
     logger.debug("CI review evidence for {}#{} cycle={} disposition={} runs={} log_requests={}", repository, pr_number, observation.cycle_id, collected.disposition, len(runs), downloaded)
     return collected
+
+
+def _localize_logs(evidence: CIReviewEvidence, accepted: dict[tuple[int, int], tuple[str, bool, str]], root: str, observation: CIObservationSnapshot, current: Callable[[CIObservationSnapshot], bool]) -> CIReviewEvidence:
+    """Publish only after final native identity checks; roll back on invalidation."""
+    directory = None
+    runs = list(evidence.runs)
+    try:
+        if any(run.disposition != "unavailable" and (index, job_index) in accepted for index, run in enumerate(runs) for job_index, job in enumerate(run.jobs)):
+            directory = private_collection_directory(root)
+        for run_index, run in enumerate(runs):
+            jobs = []
+            for job_index, job in enumerate(run.jobs):
+                source = accepted.get((run_index, job_index))
+                if source is not None and run.disposition != "unavailable" and directory is not None:
+                    text, complete, scope = source
+                    reference = write_reference(
+                        directory,
+                        run_id=run.run_id,
+                        attempt=run.run_attempt,
+                        job_id=job.job_id,
+                        text=text,
+                        complete=complete,
+                        scope=scope,
+                        identity={
+                            "repository": evidence.repository,
+                            "pr_number": evidence.pr_number,
+                            "admitted_head_sha": evidence.admitted_head_sha,
+                            "associated_head_sha": run.associated_head_sha,
+                            "workflow_path": run.workflow_path,
+                            "run_id": run.run_id,
+                            "attempt": run.run_attempt,
+                            "job_id": job.job_id,
+                            "observation_cycle": evidence.observation_cycle,
+                            "invalidation_epoch": evidence.invalidation_epoch,
+                        },
+                    )
+                    job = replace(job, log="", disposition="complete" if complete else "truncated", log_excerpt_scope=scope, local_file=reference, diagnostic="Local redacted execution evidence; incomplete source" if not complete else "Local redacted execution evidence")
+                jobs.append(job)
+            runs[run_index] = replace(run, jobs=tuple(jobs))
+        if not current(observation):
+            if directory is not None:
+                discard_collection(directory)
+            return replace(evidence, disposition="superseded", runs=(), diagnostic="CI observation invalidated before local evidence delivery")
+    except Exception:
+        if directory is not None:
+            discard_collection(directory)
+        # Opted-in file delivery must not silently dump inline logs on failure.
+        runs = []
+        for index, run in enumerate(evidence.runs):
+            jobs = []
+            failed = False
+            for job_index, job in enumerate(run.jobs):
+                if (index, job_index) in accepted:
+                    failed = True
+                    job = replace(job, log="", local_file=None, disposition="unavailable", diagnostic="Local evidence files unavailable")
+                jobs.append(job)
+            runs.append(replace(run, disposition="partial" if failed and run.disposition == "complete" else run.disposition, jobs=tuple(jobs)))
+        if not current(observation):
+            return replace(evidence, disposition="superseded", runs=(), diagnostic="CI observation invalidated before local evidence delivery")
+    # File availability affects evidence completeness, never the carried CI status.
+    return replace(evidence, disposition="partial" if any(run.disposition != "complete" for run in runs) else evidence.disposition, runs=tuple(runs))

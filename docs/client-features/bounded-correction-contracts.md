@@ -127,3 +127,24 @@ The bounded bundle contract governs all repair and rereview pathways:
 When bundle data is absent or stale, actionable delivery is deferred rather than falling
 back to raw comment strings. Unrelated initial provider-instruction slots remain unchanged.
 
+
+## Current diagnostic evidence at the implementation handoff
+
+The bundle's existing `current_evidence` field is included in the rendered repair
+payload only when its availability is KNOWN and it belongs to the reviewed head.
+Snapshot assembly selects it from a transition at that exact head; older transition
+evidence is not relabeled as current. The renderer caps the diagnostic summary,
+applies the ordinary configured-credential/token redaction policy, and drops rows
+containing local artifact paths, private/non-native URLs or raw timestamped CI
+output. Native GitHub Actions run/attempt/job links for the bound repository and
+compact functional observations can be forwarded without filesystem locators.
+The field is explicitly diagnostic context, not additional correction scope. It
+cannot create a blocker, change qualified Requirements, establish verification,
+renew delivery or authorize a send. Original correction scope, owned concerns,
+observed-progress subsets, target binding and existing sender fences remain in
+force. An unavailable or omitted diagnostic is never a new repair instruction.
+
+This fixes the ordinary cloud bounded-bundle route discarding retained execution
+observations before provider transport. Local validated finding bodies already
+carry their substantive evidence; the same renderer is used for their canonical
+bundle context without changing their admission or delivery rules.
