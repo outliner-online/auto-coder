@@ -182,3 +182,56 @@ liveness, cache revocation/renewal, unavailable authors, expiry, restart and nat
 invalidation, plus real page errors and malformed identity. The ordinary 103-row
 movement example returns 102 distinct observations; discovery does not reconstruct
 an item omitted by the server's offset movement or claim an atomic snapshot.
+
+## Native implementation readiness presentation
+
+For the specification-repository workflow, `review-ready` is an owner submission
+for specification review. The existing `implementation-ready` label presents the
+controller's current adopted generation after all implementation prerequisites
+are satisfied. It does not authorize a submission, reserve a slot, record a start,
+publish a PR or establish delivery. Eligible standalone Issues and executable
+children receive it even when every implementation slot is occupied. Tracking
+parents, unadopted groups and children awaiting prerequisite delivery do not.
+Owner-applied submission labels still enter ordinary native intake and require
+specification adoption. Legacy readiness gates and independently admitted PRs
+retain their own rules.
+
+Ordinary managed family routing commits the implementation lane and durable
+presentation intent only. It performs no optional label reads or writes. The
+existing pending-work scheduler independently adds `implementation-ready`, reads
+it back, then removes only `review-ready`. All unrelated labels survive. A label
+request held pending or failing cannot delay entry into the admitted implementation
+lane, including while the handler holds its projection lock. A durable projection
+binds the repository's native identity, Issue identity, plan and adopted generation.
+The handler revalidates the scheduled generation before binding its native writer
+identity. Each write rechecks that authority, native label history, and the tracking
+root's submission history for a child. Expected controller effects are recorded
+before sending and matched to the writer's native account, including App bot
+account resolution. Confirmed native event IDs are retained so even a personal
+controller sharing the owner's account cannot mint an owner submission. A later
+intentional owner label action remains distinct; an unresolved send cannot
+authorize new native work. An unsent removal is never a controller receipt.
+Inconsistent snapshot/timeline evidence defers presentation. Owner readiness or
+lifecycle changes stop the transition; completed projections do not restore
+labels an owner subsequently removes. Native controller label events are presentation,
+not new owner submissions; registered work continues under its existing plan.
+
+Failed transitions use the existing repository-scoped pending-work scheduler under
+`managed-readiness-projection`. Rediscovery preserves retry deadlines, throttle
+budgets and operational blocks. Authentication, forbidden, indeterminate and local
+observation failures remain available for ordinary pending-work diagnosis and
+explicit retry. Restart/retry reads current labels and timeline before completing
+a partial transition; there is no independent polling loop or bulk migration.
+Fresh, Issue-scoped snapshots and the complete uncached timeline support readback; projection does
+not additionally invalidate the repository-wide Issue read cache. Existing
+mutation cache fencing and ordinary family read contracts are unchanged.
+`tests/test_managed_readiness_projection.py` covers native effects and withdrawal;
+the producer regression in `tests/test_managed_specification_workflow.py` proves
+ordinary implementation dispatch continues even when label writes fail.
+
+The blocked-transport producer regression holds the real label client inside its
+synthetic POST while the real pending scheduler runs independently. It verifies
+ordinary implementation ownership of the same adoption before releasing the
+POST, then confirms labels and self-event deduplication. The full-slot cases also
+run the normal pending scheduler from a producer-created intent, without directly
+calling the projection or manually promoting its first obligation.

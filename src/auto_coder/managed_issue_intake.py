@@ -298,10 +298,12 @@ class ManagedIssueIntake:
                 latest[name] = timestamp, event_id, event
         if ambiguous:
             raise FamilyDeferred("The current owner submission timeline is ambiguous")
+        from .managed_readiness_projection import is_controller_readiness_event
+
         for stamp, event_id, event in sorted(latest.values(), key=lambda item: item[:2], reverse=True):
             if submission_barrier is not None and submission_barrier >= stamp:
                 continue
-            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor:
+            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor and not is_controller_readiness_event(self.work, repo, number, native_id, event):
                 return f"{native_id}:event:{event_id}:{actor}", stamp
         if since < created and not current_labels and not readiness_transition and submission_barrier is None:
             return f"{native_id}:opened:{actor}", created

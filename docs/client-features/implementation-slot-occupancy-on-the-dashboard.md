@@ -52,3 +52,11 @@ uncertain route reports deferred implementation admission with its reason and
 creates no slot row. Existing retained ownership stays visible and is not
 reclaimed from current PR prose; see
 [PR lifecycle directives and fresh draft admission](pr-lifecycle-directive-admission.md).
+
+In the specification-repository workflow, a native `implementation-ready` label
+presents adopted contract readiness even while slots are full. It does not add
+occupancy or indicate an execution start. Label effects run in the existing independent pending-work handler, so a pending
+label transport or API failure leaves ordinary
+admitted dispatch and existing slot/trace views unchanged; unfinished presentation
+is diagnosed through `managed-readiness-projection` pending work. No new dashboard
+execution state is inferred from either `review-ready` or `implementation-ready`.

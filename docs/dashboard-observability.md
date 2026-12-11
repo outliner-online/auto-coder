@@ -5334,3 +5334,30 @@ treating a poll or cache refresh as work completion. Page failures retain the
 existing primary error and cursor behavior. Run
 `bash scripts/test.sh --ci-tests-only tests/test_managed_issue_polling_overlap.py`
 for the overlap, cache-trust and no-extra-page regressions.
+
+## Managed readiness label presentation (#3165)
+
+Ordinary managed family routing commits the admitted lane and durable presentation
+intent without outbound label I/O. The independently scheduled
+`managed-readiness-projection` handler projects the eligible adopted generation
+into native `implementation-ready` labels, including with full slots. A pending
+label transport cannot delay ordinary implementation dispatch. For partial writes,
+existing retry deadlines, throttle budgets and operational blocks are preserved.
+Label failures log a repository/Issue diagnostic and leave ordinary dispatch and
+its `implementation-lane-pump` trace unchanged. The label itself is not an
+execution, admission, start or delivery event, so no new execution trace schema
+or dashboard progress state is emitted. Pending-work diagnostics expose retained
+presentation failures. Owner withdrawal ends projection without minting admission.
+
+Runnable local regression selection:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_managed_readiness_projection.py tests/test_managed_specification_workflow.py::test_producer_dispatches_the_adopted_specification_once
+```
+
+These synthetic native transports prove full-slot projection through the real
+pending scheduler, waiting/tracking exclusion, partial-effect restart, self-event
+reuse of the same generation, and ordinary dispatch while the real label client
+is blocked inside a synthetic POST. Fresh scoped readback adds no repository-wide
+cache invalidations; existing mutation fencing remains unchanged. See the matching
+dashboard feature note in `docs/client-features/implementation-slot-occupancy-on-the-dashboard.md`.

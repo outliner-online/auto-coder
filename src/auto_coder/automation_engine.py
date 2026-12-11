@@ -2503,6 +2503,9 @@ class AutomationEngine:
                 CODEX_RETRY_HANDOFF_STAGE: _CodexRetryHandoffStageHandler(composition.retry_reconciler, repo_name),
             }
         )
+        from .managed_readiness_projection import STAGE, ManagedReadinessHandler
+
+        self.pending_work_scheduler.register_handler(STAGE, ManagedReadinessHandler(self.github, repo_name))
         self._issue_runtime_composition = composition
 
     async def start_automation(self, repo_name: str, concurrency: Optional[int] = None) -> None:
