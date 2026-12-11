@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from string import Template
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypedDict, cast
 
 from auto_coder.backend_manager import BackendManager, get_llm_backend_manager, run_llm_prompt
 from auto_coder.cli_helpers import create_high_score_backend_manager
@@ -132,6 +132,7 @@ from .local_review_repair import LocalReviewRepairOutcome
 from .logger_config import get_gh_logger, get_logger
 from .ordinary_closure_evidence import ApplicationStatus, ClosureEvidenceRecord, EvidenceState, ObservedTarget, restore_ordinary_result
 from .ordinary_correction_references import build_correction_reference_context
+from .ordinary_repair_provenance import OrdinaryRepairRequest, capture_ordinary_request
 from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
 from .pr_blocker_closure import _BLOCKER_ID_RE, _GAP_ID_RE
 from .pr_processing_evidence import FinalGateEvidence
@@ -221,6 +222,9 @@ from .validation_runners import verification_metadata_from_exception
 from .verification_reporting import verification_trace_facts
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository
 from .worktree_utils import WorkspaceHandoffError
+
+if TYPE_CHECKING:
+    from .ordinary_pair_admission import OrdinaryPreparedClaim
 
 logger = get_logger(__name__)
 cmd = CommandExecutor()
@@ -2864,6 +2868,8 @@ class _NativeFollowupAuthority(TypedDict, total=False):
     strong_source: Optional[str]
     strong_revision: Optional[str]
     ordinary_review_no_send_proof: bool
+    ordinary_request: OrdinaryRepairRequest
+    ordinary_prepared: "OrdinaryPreparedClaim"
 
 
 def _send_followup_with_quota_admission(
@@ -2880,11 +2886,17 @@ def _send_followup_with_quota_admission(
     strong_source: Optional[str] = None,
     strong_revision: Optional[str] = None,
     ordinary_review_no_send_proof: bool = False,
+    ordinary_request: Optional[OrdinaryRepairRequest] = None,
+    ordinary_prepared: Optional["OrdinaryPreparedClaim"] = None,
 ) -> bool:
     """Keep accepted PR correction checkpoints on the normal authenticated sender."""
     from .pr_no_commit_recovery import SUPPORTED_PROVIDERS
 
     authority: _NativeFollowupAuthority = {}
+    if ordinary_prepared is not None:
+        authority["ordinary_prepared"] = ordinary_prepared
+    if ordinary_request is not None:
+        authority["ordinary_request"] = ordinary_request
     if ordinary_review_no_send_proof:
         authority["ordinary_review_no_send_proof"] = True
     if final_authority_check is not None:
@@ -2945,9 +2957,16 @@ def _send_followup_with_quota_admission_impl(
     strong_source: Optional[str] = None,
     strong_revision: Optional[str] = None,
     ordinary_review_no_send_proof: bool = False,
+    ordinary_request: Optional[OrdinaryRepairRequest] = None,
+    ordinary_prepared: Optional["OrdinaryPreparedClaim"] = None,
 ) -> bool:
     """Serialize Claude usage rechecks and fence final provider assignment."""
     github = (_controller_feedback_client.get() or GitHubClient.get_instance()) if repair_target is not None else None
+    if ordinary_prepared is not None:
+        from .codex_cloud_client import CodexCloudClient
+
+        if not isinstance(client, CodexCloudClient) or repair_target is None or final_authority_check is None or ordinary_request is None:
+            raise ValueError("Prepared ordinary admission requires the existing bounded Codex sender")
 
     def guard_current() -> bool:
         if repair_target is None:
@@ -2971,6 +2990,8 @@ def _send_followup_with_quota_admission_impl(
                 new_effect_authorizer=guard_current,
                 **({"github": github} if isinstance(client, CodexCloudClient) else {}),
                 **({"ordinary_review_no_send_proof": True} if ordinary_review_no_send_proof and isinstance(client, CodexCloudClient) else {}),
+                **({"ordinary_request": ordinary_request} if ordinary_request is not None and isinstance(client, CodexCloudClient) else {}),
+                **({"ordinary_prepared": ordinary_prepared} if ordinary_prepared is not None else {}),
                 **({"final_authority_check": final_authority_check} if final_authority_check is not None else {}),
                 **({"strong_source": strong_source, "strong_revision": strong_revision} if strong_source is not None else {}),
             )
@@ -11910,6 +11931,21 @@ def _deliver_cloud_review_thread_feedback(
         return strong_delivery
 
     if provider == "codex-cloud" and any(identity.startswith(prefix) for identity in indeterminate):
+        from .ordinary_repair_proposal import stage_ordinary_proposal
+
+        try:
+            # Preparation is observational: it neither claims feedback nor
+            # supplies independent authority to bypass this existing hold.
+            stage_ordinary_proposal(repo_name, pr_data, github_client, selected_origin, pending, indeterminate)
+        except Exception as exc:
+            # Preparation is optional evidence; any unavailable source retains
+            # the pre-existing no-wire outcome without claiming feedback.
+            logger.debug("Ordinary prepared proposal unavailable: {}", type(exc).__name__)
+        from .ordinary_pair_admission import deliver_prepared_ordinary
+
+        ordinary_delivery = deliver_prepared_ordinary(repo_name, pr_data, github_client, selected_origin, pending, state_path, delivered)
+        if ordinary_delivery is not None:
+            return ordinary_delivery
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: local duplicate guard held mixed feedback for independent scope resolution; no provider request was made"], wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
 
     pending_identities = {identity for _thread, _comment, identity in pending}
@@ -11988,36 +12024,42 @@ def _deliver_cloud_review_thread_feedback(
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: canonical blocker bundle data is absent"])
     matched_bids.update(managed_bids)
 
-    if matched_bids and snapshot is not None:
-        bundle_to_bind = build_repair_handoff_bundle(
-            snapshot=snapshot,
-            repo_name=repo_name,
-            pr_number=pr_number,
-            head_branch=target.head_branch,
-            base_branch=target.base_branch,
-            reviewed_head_sha=target.head_sha,
-            requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
-            target_blocker_ids=sorted(matched_bids),
-        )
-        val_res = validate_repair_handoff_bundle(bundle_to_bind, target.head_sha, pr_data.get("requirement_manifest_revision", ""), snapshot)
-        if not val_res.is_valid:
-            return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: bundle {bundle_to_bind.bundle_id} is stale ({val_res.reason})"])
+    from contextlib import nullcontext
 
-        rendered_bundle = render_bounded_repair_payload(bundle_to_bind)
-        external_feedback = "\n\n".join(f"Thread `{thread.id}`:\n{comment.body}" for thread, comment, _identity in pending if not comment.body.startswith(("### Auto-Coder adversarial finding", "### Auto-Coder material test-oracle gap")))
-        if external_feedback:
-            rendered_bundle += "\n\n" + external_feedback
-        ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered_bundle)
-        details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=rendered_bundle)
-        prompt = build_existing_pr_repair_prompt(target, details, bundle=bundle_to_bind, github_client=github_client)
-    else:
-        feedback = "\n\n".join(f"Thread `{thread.id}`:\n{comment.body}" for thread, comment, _identity in pending)
-        details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=feedback)
-        prompt = build_existing_pr_repair_prompt(target, details, github_client=github_client)
+    from .managed_implementation_contract import reuse_verified_implementation_artifacts
+
+    # Reuse verified immutable source bytes only within this canonical render;
+    # the existing native target and provider admission rechecks remain fresh.
+    with reuse_verified_implementation_artifacts() if provider == "codex-cloud" and canonical_pending and matched_bids and snapshot is not None else nullcontext():
+        if matched_bids and snapshot is not None:
+            from .ordinary_repair_proposal import ordinary_requirement_texts
+
+            bundle_to_bind = build_repair_handoff_bundle(
+                snapshot=snapshot,
+                repo_name=repo_name,
+                pr_number=pr_number,
+                head_branch=target.head_branch,
+                base_branch=target.base_branch,
+                reviewed_head_sha=target.head_sha,
+                requirement_manifest_revision=pr_data.get("requirement_manifest_revision", ""),
+                target_blocker_ids=sorted(matched_bids),
+                requirement_texts=ordinary_requirement_texts(repo_name, pr_number, github_client, target) if provider == "codex-cloud" and canonical_pending else None,
+            )
+            val_res = validate_repair_handoff_bundle(bundle_to_bind, target.head_sha, pr_data.get("requirement_manifest_revision", ""), snapshot)
+            if not val_res.is_valid:
+                return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: bundle {bundle_to_bind.bundle_id} is stale ({val_res.reason})"])
+
+        from .ordinary_repair_proposal import render_ordinary_repair
+
+        rendered = render_ordinary_repair(target, pending, bundle_to_bind, github_client)
+    if bundle_to_bind is not None:
+        ledger.record_repair_bundle(bundle_to_bind, rendered_payload=rendered.rendered_scope)
+    prompt = rendered.message
     if provider == "codex-cloud":
         # An admission failure before entering the native sender must not consume
         # a one-use receipt left by an earlier invocation of the same request.
         client.consume_followup_rejection(task_id, tuple(sorted(pending_identities)))
+    ordinary_request = capture_ordinary_request(repo_name, target, pending, prompt, bundle_to_bind, ledger, pr_data, task_id, snapshot) if provider == "codex-cloud" else None
     from .codex_cloud_client import CodexFollowupFenceNotSent
 
     try:
@@ -12027,7 +12069,7 @@ def _deliver_cloud_review_thread_feedback(
                 _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
         with _pr_automation_client_scope(github_client):
-            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, ordinary_review_no_send_proof=provider == "codex-cloud")
+            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, ordinary_review_no_send_proof=provider == "codex-cloud", ordinary_request=ordinary_request)
     except CodexFollowupFenceNotSent as exc:
         if provider != "codex-cloud" or exc.task_id != task_id or exc.identities != tuple(sorted(pending_identities)):
             raise

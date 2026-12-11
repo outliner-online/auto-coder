@@ -382,6 +382,10 @@ class DurableInvalidationQueue:
                 INSERT INTO github_deliveries SELECT * FROM github_deliveries_v2;
                 DROP TABLE github_deliveries_v2;
                 """)
+        try:
+            self._connection.execute("CREATE INDEX IF NOT EXISTS github_delivery_entity_events ON github_deliveries(repository,entity_type,entity_number,event_type)")
+        except sqlite3.Error:
+            pass  # Optional negative-reuse indexing cannot gate queue initialization.
         self._reconcile_ci_correlations()
 
     def _reconcile_ci_correlations(self) -> None:
@@ -1082,6 +1086,25 @@ class DurableInvalidationQueue:
             else:
                 disposition = InvalidationDisposition.COALESCED
             return InvalidationTransition(True, disposition)
+
+    def issue_change_revision(self, identity: EntityIdentity) -> int:
+        """Read the scoped native-delivery fence from the existing append-only journal.
+
+        Queue generations coalesce while dirty and disappear on completion;
+        accepted native deliveries persist across both transitions and restart.
+        Scheduled unchanged specification observations are not native changes.
+        This revision can only revoke negative reuse, never authorize work.
+        """
+        if identity.entity_type != "issue":
+            raise ValueError("A native Issue change fence requires an Issue identity")
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT COUNT(*) FROM github_deliveries
+                   WHERE repository=? AND entity_type='issue' AND entity_number=?
+                     AND event_type IN ('issues','issue_comment')""",
+                (identity.repository, identity.number),
+            ).fetchone()
+        return int(row[0])
 
     def claim(self, repository: str) -> Optional[ClaimedInvalidation]:
         """Atomically reserve one dirty identity for the in-memory queue."""

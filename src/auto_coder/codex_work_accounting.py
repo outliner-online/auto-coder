@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import copy
 import re
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
-from typing import Callable, Iterator, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Optional
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotUnavailable
+
+if TYPE_CHECKING:
+    from .ordinary_pair_admission import ValidatedOrdinaryClaim
 
 
 class WorkAccountingStatus(str, Enum):
@@ -303,6 +306,7 @@ class CodexWorkAccounting:
         causal_baseline: Optional[str] = None,
         task_id: Optional[str] = None,
         send_provenance: Optional[CodexSendProvenance] = None,
+        ordinary_claim: Optional[ValidatedOrdinaryClaim] = None,
     ) -> CodexWorkRegistration:
         """Record already-authorized work; registration grants no send authority."""
         required = (logical_operation_id, kind, source_request_id)
@@ -333,8 +337,12 @@ class CodexWorkAccounting:
             if send_provenance is not None:
                 proposed["send_provenance"] = asdict(send_provenance)
                 proposed["request_fingerprint"] = send_provenance.fingerprint
+            from .ordinary_source_birth import claim_sources as claim_ordinary_sources
+
             existing = operations.get(logical_operation_id)
             if existing is not None:
+                if ordinary_claim is not None:
+                    raise ValueError("Ordinary prepared reservations cannot be replayed")
                 immutable_fields = ("kind", "source_request_id", "causal_baseline", "task_id")
                 if not isinstance(existing, dict) or any(existing.get(field) != proposed[field] for field in immutable_fields):
                     raise ValueError("Logical operation identity was replayed with different attributes")
@@ -342,15 +350,27 @@ class CodexWorkAccounting:
                     previous = existing.get("send_provenance")
                     if previous is None or replace(CodexSendProvenance.from_record(previous), outcome="reserved") != send_provenance:
                         raise ValueError("Codex send provenance collision; legacy work cannot be backfilled")
+                # A legacy forced execution can reuse an old operation. It
+                # must still consume sources born since that reservation.
+                if claim_ordinary_sources(accounting, self.slots, owner, incarnation, logical_operation_id, send_provenance, task_id, kind=kind, source_request_id=source_request_id, causal_baseline=causal_baseline):
+                    self._advance_revision(record)
+                    self.slots._write(owners)
                 return CodexWorkRegistration(self._snapshot_from_record(owner, incarnation, record), False, False)
-            if not self.slots._reacquire_parked_capacity(owners, record):
-                raise ImplementationSlotUnavailable("Codex work is waiting for implementation capacity")
             from .strong_correction_scope import claim_sources
 
-            claim_sources(accounting, self.slots, owner, incarnation, logical_operation_id, send_provenance, task_id)
-            operations[logical_operation_id] = proposed
-            self._advance_revision(record)
-            self.slots._write(owners)
+            guard: AbstractContextManager = nullcontext()
+            if ordinary_claim is not None:
+                from .ordinary_pair_admission import reservation_claim
+
+                guard = reservation_claim(accounting, self.slots, record, owner, incarnation, logical_operation_id, send_provenance, ordinary_claim)
+            with guard:
+                if not self.slots._reacquire_parked_capacity(owners, record):
+                    raise ImplementationSlotUnavailable("Codex work is waiting for implementation capacity")
+                claim_sources(accounting, self.slots, owner, incarnation, logical_operation_id, send_provenance, task_id)
+                claim_ordinary_sources(accounting, self.slots, owner, incarnation, logical_operation_id, send_provenance, task_id, kind=kind, source_request_id=source_request_id, causal_baseline=causal_baseline)
+                operations[logical_operation_id] = proposed
+                self._advance_revision(record)
+                self.slots._write(owners)
             return CodexWorkRegistration(self._snapshot_from_record(owner, incarnation, record), True, False)
 
     def record_send_outcome(self, owner: ImplementationOwner, incarnation: str, operation_id: str, *, source_request_id: str, causal_baseline: Optional[str], task_id: Optional[str], outcome: str) -> None:

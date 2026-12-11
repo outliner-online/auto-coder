@@ -57,9 +57,10 @@ def _profile(**overrides: object) -> ValidationRunnerProfile:
 
 
 def _entry(**overrides: object) -> dict[str, object]:
-    values = asdict(_profile())
-    for name in ("argv", "suffixes", "required_commands"):
-        values[name] = list(values[name])
+    values = {name: value for name, value in asdict(_profile()).items() if value is not None}
+    for name in ("argv", "suffixes", "required_commands", "prepare_argv", "readiness_argv"):
+        if name in values:
+            values[name] = list(values[name])
     values.update(overrides)
     return values
 

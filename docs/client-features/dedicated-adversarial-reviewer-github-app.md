@@ -27,6 +27,17 @@ deterministically to `COMMENT`.
 Publication is pinned to the validated head SHA and fails closed without falling
 back to the normal user credential.
 
+Future canonical publication records retain an exact reviewed base only when the
+existing typed correction context's repository, PR, head and nonempty base match
+the native publisher boundary. Observing a current base alone does not establish
+that it was validated. These enrolled records can retain optional, first-write
+source provenance from authenticated App/native review acceptance and exact root
+confirmation. Missing actor IDs, Bot identity, root versions or base context leave
+that optional evidence incomplete while preserving existing publication behavior.
+Legacy records are not enrolled during recovery. The evidence supports the private
+[ordinary repair producer](ordinary-review-repair-provenance.md), grants no send
+or separation authority, and never changes public review output.
+
 Two-tier strong audits use the same App and diff-anchor helper to attach one
 native root review thread per accepted finding in the review submission. Their
 summary remains a distinct COMMENT review, not an ordinary validation verdict.

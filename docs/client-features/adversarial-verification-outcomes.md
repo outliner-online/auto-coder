@@ -32,6 +32,7 @@ completed process failed to execute.
 | --- | --- | --- |
 | Rejected request/target | Request or target-correction refusal; known no-launch facts remain false. | No inferred defect, new test gap or approval. |
 | Invalid/unsupported runner, missing prerequisite | Configuration/capability diagnostic; no process is invented. | Correctness remains undecided unless independent accepted evidence decides it. |
+| Native environment preparation/refusal | Separate preparation/readiness observations identify the selected profile, full configuration/request identity, stage and fences; outer process fields still describe the test. | Preparation never supplies a test verdict, defect, gap, disposition, correction or merge authority. |
 | Process startup failure | Startup facts distinguish confirmed no launch from unknown observations. | No test result is invented. |
 | Timeout or interruption | Actual started/completed/exit facts are retained; outcome remains timed out or interrupted. | A stopped process is not a successful check. |
 | Normal exit, including nonzero | Completed process with its actual exit code, runner/target or program identity. | The reviewer interprets the evidence; a nonzero exit does not automatically establish NEEDS_FIX. |
@@ -51,6 +52,18 @@ execution uses `dynamic_check_execution_incomplete`. Source/head rejection uses
 `dynamic_check_recursive_request`. Probe diagnostics retain their
 `verification_probe_*` families; the receipt distinguishes timeout/interruption
 from normal completion even when the diagnostic is `execution_incomplete`.
+
+Opt-in preparation uses `dynamic_check_preparation_unavailable` only for a
+confirmed unavailable environment with intact fences and no test launch.
+`dynamic_check_preparation_configuration_error`,
+`dynamic_check_preparation_incomplete`, `dynamic_check_preparation_timed_out`,
+`dynamic_check_preparation_interrupted`,
+`dynamic_check_preparation_source_rejected` and
+`dynamic_check_preparation_target_rejected` retain their distinct causes.
+Existing workspace exceptions keep their own controller handling and carry the
+preparation observations. Terminal preparation failures use the `preparation`
+verification phase. The earlier completed test receipt survives a later refused
+correction; the preparation record identifies that later request independently.
 
 The existing PASS, NEEDS_FIX, NEEDS_TESTS, BLOCKED, INCONCLUSIVE, ERROR and
 EXHAUSTED verdicts retain their meanings. Independent demonstrated findings and
@@ -89,6 +102,14 @@ also retain the invocation and source/request digests. The bounded CI history
 is stored as `ci_review_evidence_history`. Configured credentials and token
 formats are redacted before text bounds are applied. Omitted command arguments
 and clipped metadata are explicit.
+
+For a native runner with environment preparation, the nested `preparation`
+record contains typed stage observations and canonical profile, effective
+configuration and request digests. Display clipping does not truncate those
+identity digests. Source and revision checks belong to that record, while test
+launch/completion and exit remain on the outer receipt. Persisting this metadata
+does not persist a usable ready handle: readiness is local to the live bound
+worktree and requires a fresh check before reuse.
 
 The same typed metadata reaches:
 

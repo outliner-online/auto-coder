@@ -3830,7 +3830,7 @@ class AutomationEngine:
 
         return ManagedIssueIntake().activate(repository)
 
-    def observe_managed_issue(self, repository: str, number: int) -> FamilyAdmission:
+    def observe_managed_issue(self, repository: str, number: int, observation: Optional[dict[str, Any]] = None, *, fresh_invalidation: bool = False) -> FamilyAdmission:
         """Route normal Issue-origin work using attributed native intent and adopted specification evidence."""
         from .managed_issue_intake import ManagedIssueIntake
         from .managed_specification_workflow import ManagedSpecificationWorkflow
@@ -3840,8 +3840,14 @@ class AutomationEngine:
         if self.config.ISSUE_ALLOWLIST == [] and workflow.plans.for_issue(repository, number) is None:
             admission = FamilyAdmission("blocked", "No Issue owner is currently allowed to submit new work")
         else:
+            try:
+                invalidation_revision = self.invalidations.issue_change_revision(EntityIdentity(repository, "issue", number))
+            except sqlite3.Error:
+                # Optional negative reuse may lose acceleration, but cannot
+                # replace native admission when its fence cannot be read.
+                invalidation_revision = None
             with repository_dispatch_authority(repository):
-                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed)
+                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed, observation=observation, invalidation_revision=invalidation_revision, fresh_invalidation=fresh_invalidation)
         if admission.failure is not None:
             native_deferral = _reconciliation_admission_deferral(admission.failure)
             if native_deferral:
@@ -6484,7 +6490,7 @@ class AutomationEngine:
                 return result
         from .managed_family_admission import complete_managed_family, managed_family_gate
 
-        family_admission = self.observe_managed_issue(repo_name, item_number) if candidate.type == "issue" else None
+        family_admission = self.observe_managed_issue(repo_name, item_number, candidate.data, fresh_invalidation=candidate.invalidation_generation is not None) if candidate.type == "issue" else None
         if family_admission is not None:
             facts = {"admission": family_admission.status, "plan_id": family_admission.plan_id}
             if candidate.implementation_generation is not None and candidate.implementation_generation != family_admission.generation and not family_admission.retryable:
