@@ -447,3 +447,12 @@ and remain the same held outcome. A stale or corrupt record is not refreshed
 into current authority. Scoped artifact-byte reuse and the unlocked live-read
 phase change no public receipt or review-history fact; production counting and
 no-wire controls are in `tests/test_ordinary_repair_proposal_cost.py`.
+
+[Typed ordinary pair admission](independently-adjudicated-ordinary-pair-admission.md)
+can now project a new ordinary handoff only after exact native independent proof,
+fresh revalidation, atomic owner reservation and a confirmed new provider receipt.
+The existing repair-delegation fields/outcomes display the result; unknown new
+delivery and every older unknown remain pending. A verdict creates no completion
+event.
+No private comparison content is projected. Production captured transport and
+trace regressions are in `tests/test_ordinary_pair_admission.py`.

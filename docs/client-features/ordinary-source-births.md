@@ -103,6 +103,7 @@ before the mixed-feedback hold. This separate private record is still not send
 authority. The dependent admission step must bind that exact prepared request
 to the established independent pair digest and atomically revalidate/claim it
 at the existing native reservation fence. The physical #3146 capture remains
-separate, and the current pair/fence authority still accepts Strong v2 sources
-only. No birth or prepared record can substitute for the missing ordinary
-admission binding. All legacy holds and normal sender behavior remain controlling.
+separate. The [typed ordinary admission](independently-adjudicated-ordinary-pair-admission.md)
+now supplies that binding through the same native adjudicator and owner fence.
+Births and prepared records alone never grant it. All legacy holds and normal
+sender behavior remain controlling.

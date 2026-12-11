@@ -10,7 +10,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from string import Template
 
-from .bounded_repair_bundle import build_repair_handoff_bundle, render_bounded_repair_payload, validate_repair_handoff_bundle
+from .bounded_repair_bundle import RepairHandoffBundle, build_repair_handoff_bundle, render_bounded_repair_payload, validate_repair_handoff_bundle
 from .canonical_pr_blocker_ledger import BlockerDisposition, CanonicalPRBlockerLedger
 from .cloud_provider_instructions import CloudTaskOperation, prepare_cloud_task
 from .codex_work_accounting import CodexWorkAccounting, CodexWorkPhase, WorkAccountingStatus
@@ -234,6 +234,22 @@ def _older_scope(operation, native, proposal_request, ledger, github, identity, 
 
 
 def stage_ordinary_proposal(repository, metadata, github, origin, pending, indeterminate):
+    return _prepare_ordinary_proposal(repository, metadata, github, origin, pending, indeterminate)
+
+
+@dataclass(frozen=True)
+class OrdinaryPreparationCheck:
+    proposal: PreparedOrdinaryProposal
+    owner_json: str
+    native_json: str
+    source_tokens: tuple[tuple[str, str], ...]
+    canonical_json: str
+    cycle_json: str
+    adoption_json: str
+    bundle: RepairHandoffBundle
+
+
+def _prepare_ordinary_proposal(repository, metadata, github, origin, pending, indeterminate, *, expected=None):
     """Freeze one complete prospective pair without granting admission.
 
     Caller owns authenticated controller intake. All old/native reads are strict
@@ -267,8 +283,11 @@ def stage_ordinary_proposal(repository, metadata, github, origin, pending, indet
             birth_id, birth = selected[0]
             _validate_row(birth, slots, owner, incarnation)
             snapshot = birth["snapshot"]
-            if _already_prepared(accounting, birth_id, birth, repository, pr_number, owner, incarnation, run, members):
+            existing = _already_prepared(accounting, birth_id, birth, repository, pr_number, owner, incarnation, run, members)
+            if expected is None and existing:
                 return None
+            if expected is not None and (not existing or accounting[FIELD][birth_id]["revision"] != expected.revision or accounting.get("ordinary_prepared_attempts", {}).get(birth_id) is not None):
+                raise ValueError("Ordinary prepared proposal is missing, changed or already attempted")
             pinned_owner = _json(record)
             native = strict_native_evidence(repository)
             pinned_native = {key: asdict(row) for key, row in native.items()}
@@ -386,6 +405,8 @@ def stage_ordinary_proposal(repository, metadata, github, origin, pending, indet
                 older=(older,),
             )
             proposal.validate()
+            if expected is not None and proposal != expected:
+                raise ValueError("Fresh ordinary proposal differs from immutable prepared scope")
         # No live GitHub or contract reads below this point. The shared lock
         # protects a compare-and-set against the exact owner/native pin.
         with slots._state_lock():
@@ -406,6 +427,8 @@ def stage_ordinary_proposal(repository, metadata, github, origin, pending, indet
                 if key not in json.loads(older.native_group_json) and not _separate_native_owner(slots, current, owner, incarnation, run, pr_number, target.head_sha, row, native):
                     raise ValueError("Foreign subject ownership changed during preparation")
             accounting = manager._complete_accounting(record)
+            if expected is not None:
+                return OrdinaryPreparationCheck(proposal, pinned_owner, _json(pinned_native), receipt.source_consistency_ids, _json(asdict(canonical)), _json(asdict(cycle)), _json(asdict(managed.adoption)), bundle)
             proposals = accounting.setdefault(FIELD, {})
             revisions = accounting.setdefault(INDEX_FIELD, {})
             if birth_id in proposals or birth_id in revisions:

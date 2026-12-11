@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from string import Template
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypedDict, cast
 
 from auto_coder.backend_manager import BackendManager, get_llm_backend_manager, run_llm_prompt
 from auto_coder.cli_helpers import create_high_score_backend_manager
@@ -222,6 +222,9 @@ from .validation_runners import verification_metadata_from_exception
 from .verification_reporting import verification_trace_facts
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository
 from .worktree_utils import WorkspaceHandoffError
+
+if TYPE_CHECKING:
+    from .ordinary_pair_admission import OrdinaryPreparedClaim
 
 logger = get_logger(__name__)
 cmd = CommandExecutor()
@@ -2866,6 +2869,7 @@ class _NativeFollowupAuthority(TypedDict, total=False):
     strong_revision: Optional[str]
     ordinary_review_no_send_proof: bool
     ordinary_request: OrdinaryRepairRequest
+    ordinary_prepared: "OrdinaryPreparedClaim"
 
 
 def _send_followup_with_quota_admission(
@@ -2883,11 +2887,14 @@ def _send_followup_with_quota_admission(
     strong_revision: Optional[str] = None,
     ordinary_review_no_send_proof: bool = False,
     ordinary_request: Optional[OrdinaryRepairRequest] = None,
+    ordinary_prepared: Optional["OrdinaryPreparedClaim"] = None,
 ) -> bool:
     """Keep accepted PR correction checkpoints on the normal authenticated sender."""
     from .pr_no_commit_recovery import SUPPORTED_PROVIDERS
 
     authority: _NativeFollowupAuthority = {}
+    if ordinary_prepared is not None:
+        authority["ordinary_prepared"] = ordinary_prepared
     if ordinary_request is not None:
         authority["ordinary_request"] = ordinary_request
     if ordinary_review_no_send_proof:
@@ -2951,9 +2958,15 @@ def _send_followup_with_quota_admission_impl(
     strong_revision: Optional[str] = None,
     ordinary_review_no_send_proof: bool = False,
     ordinary_request: Optional[OrdinaryRepairRequest] = None,
+    ordinary_prepared: Optional["OrdinaryPreparedClaim"] = None,
 ) -> bool:
     """Serialize Claude usage rechecks and fence final provider assignment."""
     github = (_controller_feedback_client.get() or GitHubClient.get_instance()) if repair_target is not None else None
+    if ordinary_prepared is not None:
+        from .codex_cloud_client import CodexCloudClient
+
+        if not isinstance(client, CodexCloudClient) or repair_target is None or final_authority_check is None or ordinary_request is None:
+            raise ValueError("Prepared ordinary admission requires the existing bounded Codex sender")
 
     def guard_current() -> bool:
         if repair_target is None:
@@ -2978,6 +2991,7 @@ def _send_followup_with_quota_admission_impl(
                 **({"github": github} if isinstance(client, CodexCloudClient) else {}),
                 **({"ordinary_review_no_send_proof": True} if ordinary_review_no_send_proof and isinstance(client, CodexCloudClient) else {}),
                 **({"ordinary_request": ordinary_request} if ordinary_request is not None and isinstance(client, CodexCloudClient) else {}),
+                **({"ordinary_prepared": ordinary_prepared} if ordinary_prepared is not None else {}),
                 **({"final_authority_check": final_authority_check} if final_authority_check is not None else {}),
                 **({"strong_source": strong_source, "strong_revision": strong_revision} if strong_source is not None else {}),
             )
@@ -11903,6 +11917,11 @@ def _deliver_cloud_review_thread_feedback(
             # Preparation is optional evidence; any unavailable source retains
             # the pre-existing no-wire outcome without claiming feedback.
             logger.debug("Ordinary prepared proposal unavailable: {}", type(exc).__name__)
+        from .ordinary_pair_admission import deliver_prepared_ordinary
+
+        ordinary_delivery = deliver_prepared_ordinary(repo_name, pr_data, github_client, selected_origin, pending, state_path, delivered)
+        if ordinary_delivery is not None:
+            return ordinary_delivery
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: local duplicate guard held mixed feedback for independent scope resolution; no provider request was made"], wait_reason=WAIT_INDETERMINATE, diagnostic_reason="unconfirmed_delivery_receipt")
 
     pending_identities = {identity for _thread, _comment, identity in pending}

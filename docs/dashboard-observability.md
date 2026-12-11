@@ -5171,3 +5171,20 @@ artifact-byte reuse preserves live authority checks. The production counting,
 no-wire/old-byte and contention/CAS cases in
 `tests/test_ordinary_repair_proposal_cost.py` verify this unchanged public
 production-to-view contract; no trace schema or dashboard renderer changes apply.
+
+Typed ordinary pair admission (#3147) uses the existing `pr.repair-delegation`
+stage with `effect=ordinary-pair-correction`, `examined_head`, `handoff`,
+`wait_reason` and `reason`. Only confirmed new delivery emits `ACCEPTED_HANDOFF`
+with `ordinary_pair_native_confirmed`. Unknown delivery remains `DEFERRED` /
+`ordinary_pair_native_unconfirmed`; positive refusal uses
+`ordinary_pair_native_rejected`, and final authority refusal uses
+`ordinary_pair_authority_refused_no_wire`. The older indeterminate receipt stays
+indeterminate. A native DISJOINT alone emits no success or completion. Missing
+proof retains the existing mixed-feedback wait without new optional polling.
+The public native projection still contains only a digest and public comment IDs.
+No private proposal, task, owner, old operation, receipt or verdict prose enters
+trace facts. The existing dashboard handoff/receipt projection consumes these
+unchanged fields and outcome types; no rendering or schema change is needed.
+Runnable captured-boundary and trace assertions are in
+`tests/test_ordinary_pair_admission.py`; prepared no-op/cost tests and frozen Strong
+and ordinary authority tests remain controlling.

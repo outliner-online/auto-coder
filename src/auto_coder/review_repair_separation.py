@@ -22,6 +22,11 @@ def pair_context(repository: str, pr_number: int, root_id: int) -> dict | None:
     from .canonical_pr_blocker_ledger import BlockerLedgerUnavailableError, CanonicalPRBlockerLedger
 
     try:
+        from .ordinary_pair_admission import ordinary_pair_context
+
+        ordinary = ordinary_pair_context(repository, pr_number, root_id)
+        if ordinary is not None:
+            return ordinary
         slots, owner, incarnation, _run = owner_binding(repository, pr_number)
         with slots.serialize(owner), slots._state_lock():
             _records, _record, _accounting, sources = _rows(slots, owner, incarnation)
@@ -79,7 +84,10 @@ def public_pair_reference(repository, pr_number, root_id, threads, reviewer_ids)
     roots = private["public_root_hashes"]
     if any(not key.isdigit() or int(key) <= 0 for key in roots):
         return None
-    if not roots or any(key not in observed or observed[key].author_id not in reviewer_ids or observed[key].author_type != "Bot" or digest(observed[key].body) != body_hash for key, body_hash in roots.items()):
+    from .ordinary_repair_provenance import digest as ordinary_digest
+
+    body_digest = ordinary_digest if private.get("kind") == "prepared-ordinary" else digest
+    if not roots or any(key not in observed or observed[key].author_id not in reviewer_ids or observed[key].author_type != "Bot" or body_digest(observed[key].body) != body_hash for key, body_hash in roots.items()):
         return None
     return PublicPairReference(digest(private), tuple(sorted(int(key) for key in roots)))
 
@@ -90,9 +98,6 @@ def require_independent_pair(repository: str, source: str, row: dict, github) ->
     Called both at ordinary intake and under the native owner reservation lock.
     This performs no assessment, provider call, or GitHub mutation.
     """
-    from . import pr_processor as processor
-    from .review_adjudication import AdjudicationStatus
-
     if github is None:
         raise ValueError("Independent native pair authority reader is unavailable")
     snapshot = row["snapshot"]
@@ -100,27 +105,66 @@ def require_independent_pair(repository: str, source: str, row: dict, github) ->
     if len(roots) != 1:
         raise ValueError("Complete pair authority requires one canonical native root")
     context = pair_context(repository, snapshot["pr_number"], int(roots[0]))
-    if context is None or context["source"] != source or context["current"] != row:
+    if context is None or context.get("kind") == "prepared-ordinary" or context["source"] != source or context["current"] != row:
         raise ValueError("Comparable complete canonical repair scopes are unavailable")
     if not context["in_doubt_operations"]:
         return  # No uncertainty partition assessment for an ordinarily eligible send.
-    expected = digest(context)
-    snapshots = processor._current_adjudication_ledger_snapshots(repository, snapshot["pr_number"], github)
-    for native in snapshots:
-        accepted = native.proof_context
-        if accepted is None:
-            continue
-        from .review_adjudication import AdjudicationLedger
+    finding = snapshot["finding"]
+    required = dict(zip(finding["requirement_ids"], finding["requirement_texts"]))
+    for _native, _ledger in _matching_native_pairs(repository, snapshot["pr_number"], int(roots[0]), digest(context), required, github):
+        return
+    raise ValueError("No current independently accepted exhaustive DISJOINT pair verdict")
 
-        result = AdjudicationLedger(accepted, proof_only=True).current(None, None, "independent proof admission")
-        if accepted is None or accepted.root_comment_id != int(roots[0]) or result.status is not AdjudicationStatus.APPLICABLE or not result.decision_id:
+
+def _matching_native_pairs(repository, pr_number, root_id, expected, required, github):
+    """Shared native proof gate for the typed Strong and ordinary comparisons."""
+    from . import pr_processor as processor
+    from .review_adjudication import AdjudicationLedger, AdjudicationStatus
+
+    for native in processor._current_adjudication_ledger_snapshots(repository, pr_number, github):
+        accepted = native.proof_context
+        if accepted is None or accepted.root_comment_id != root_id:
+            continue
+        ledger = AdjudicationLedger(accepted, proof_only=True)
+        result = ledger.current(None, None, "independent proof admission")
+        if result.status is not AdjudicationStatus.APPLICABLE or not result.decision_id:
             continue
         record = accepted.decisions[result.decision_id]
         proof = record.decision.repair_separation
         if proof is None or proof.relation != "DISJOINT" or proof.scope_sha256 != expected or record.source.author_id in (processor.get_pr_review_allowlist_from_config(repo_name=repository) or ()):
             continue
         requirements = {f"#{contract.issue_number}/{req.id}": req.text for contract in accepted.contracts for req in contract.requirements}
-        finding = snapshot["finding"]
-        if all(requirements.get(key) == text for key, text in zip(finding["requirement_ids"], finding["requirement_texts"])):
-            return
-    raise ValueError("No current independently accepted exhaustive DISJOINT pair verdict")
+        if all(requirements.get(key) == text for key, text in required.items()):
+            yield native, ledger
+
+
+@dataclass(frozen=True)
+class AcceptedOrdinaryPair:
+    context_id: str
+    parent_json: str
+    proof_json: str
+    scope_sha256: str
+
+
+def require_ordinary_pair(proposal, github) -> AcceptedOrdinaryPair:
+    """Use the same native parser, applicability and distinct-principal policy."""
+    from . import pr_processor as processor
+    from .review_adjudication import AdjudicationLedger
+    from .review_adjudication_github import AdjudicationContextStore
+
+    request = proposal.validate()
+    root_id = request.members[0].root_id
+    context = pair_context(proposal.repository, proposal.pr_number, root_id)
+    if github is None or context is None or context.get("kind") != "prepared-ordinary" or context["proposal_revision"] != proposal.revision:
+        raise ValueError("Complete ordinary comparison is unavailable")
+    expected = digest(context)
+    contracts = json.loads(proposal.adopted_contract_json)["requirements"]
+    required = {f"#{proposal.owner_issue}/{item['requirement_id']}": item["text"] for item in contracts}
+    for native, ledger in _matching_native_pairs(proposal.repository, proposal.pr_number, root_id, expected, required, github):
+        accepted = ledger.context
+        store = AdjudicationContextStore(processor._adjudication_context_store_path())
+        persisted, raw = store.load_pair(accepted)
+        if raw is None or persisted.dumps() != ledger.dumps():
+            raise ValueError("Independent ordinary proof changed during observation")
+        return AcceptedOrdinaryPair(accepted.context_id, AdjudicationLedger(native.context).dumps(), raw, expected)
+    raise ValueError("No current independently accepted exhaustive ordinary DISJOINT verdict")
