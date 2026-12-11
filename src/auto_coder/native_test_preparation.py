@@ -6,10 +6,13 @@ import hashlib
 import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Lock
 from typing import TypedDict, Unpack
+from weakref import WeakSet
 
 from .automation_config import AutomationConfig
 from .editable_review import ReviewChangesProduced, ReviewWorkspaceSnapshot, assert_review_workspace_unchanged, require_review_workspace_binding
+from .native_test_recovery import NativeRecoveryRequest
 from .utils import CommandExecutor, CommandProcessObservation
 from .validation_runners import (
     DynamicCheckExecution,
@@ -55,6 +58,32 @@ class NativeTestPreparationSession:
 
     prepared: dict[str, ReviewWorkspaceSnapshot] = field(default_factory=dict)
     attempted: set[str] = field(default_factory=set)
+
+
+@dataclass(eq=False, frozen=True)
+class NativeTestReadiness:
+    """Single-launch readiness owned by one live controller review binding."""
+
+    request: NativeRecoveryRequest
+    config: AutomationConfig
+    snapshot: ReviewWorkspaceSnapshot
+    target: ResolvedValidationTarget
+    preparation: RunnerPreparationMetadata
+    session: NativeTestPreparationSession
+
+
+@dataclass
+class NativeRecoveryPreparation:
+    """Observed recheck facts, separate from permission to execute the test."""
+
+    execution: DynamicCheckExecution = field(default_factory=DynamicCheckExecution)
+    readiness: NativeTestReadiness | None = None
+
+
+# A saved dataclass or copied receipt is never a minted live preparation. This
+# registry provides process-local ownership; the attempt store owns scheduling.
+_LIVE_READINESS: WeakSet[NativeTestReadiness] = WeakSet()
+_READINESS_LOCK = Lock()
 
 
 def _digest(value: object) -> str:
@@ -285,3 +314,87 @@ def prepare_native_test(
     retain(status="ready", stage="ready", diagnostic="")
     session.prepared[reuse_key] = snapshot
     return True
+
+
+def _recovery_target_matches(request: NativeRecoveryRequest, target: ResolvedValidationTarget, profiles: tuple[ValidationRunnerProfile, ...]) -> bool:
+    return (
+        target.profile.prepare_argv is not None
+        and target.profile.readiness_argv is not None
+        and validation_runner_profile_digest(target.profile) == request.profile_digest
+        and validation_runner_configuration_digest(profiles) == request.configuration_digest
+        and target.requested_target == request.requested_target
+        and target.translated_target == request.translated_target
+        and target.command == request.command
+    )
+
+
+def prepare_native_recovery(request: NativeRecoveryRequest, config: AutomationConfig, execution_cwd: str) -> NativeRecoveryPreparation:
+    """Recheck only the exact reserved request without starting its test."""
+    execution = DynamicCheckExecution(requested_target=request.requested_target, started=False, completed=False, execution_outcome="not_started")
+    outcome = NativeRecoveryPreparation(execution=execution)
+    root = Path(execution_cwd).resolve()
+    try:
+        profiles = effective_validation_runner_profiles(config)
+        target = resolve_validation_target(request.requested_target, root, profiles)
+        if not request.is_complete or not _recovery_target_matches(request, target, profiles):
+            execution.verification_error = "The saved native request does not match the current runner configuration or target"
+            execution.error_stage = "recovery_admission"
+            return outcome
+        snapshot = require_review_workspace_binding(root, request.head_sha)
+        execution.profile_name = target.profile.name
+        execution.command = target.command
+        session = NativeTestPreparationSession()
+        if not prepare_native_test(config, target, profiles, root, request.head_sha, execution, session):
+            return outcome
+        assert execution.preparation is not None
+        readiness = NativeTestReadiness(request, config, snapshot, target, execution.preparation, session)
+        _LIVE_READINESS.add(readiness)
+        outcome.readiness = readiness
+        return outcome
+    except (ReviewChangesProduced, WorkspaceHandoffError) as exc:
+        setattr(exc, "dynamic_check_execution", execution)
+        raise
+    except (ValueError, OSError, RuntimeError) as exc:
+        execution.verification_error = str(exc)
+        execution.error_stage = "recovery_admission"
+        return outcome
+
+
+def validate_native_recovery_readiness(request: NativeRecoveryRequest, readiness: NativeTestReadiness) -> bool:
+    """Reconfirm a real preparation in its original still-live binding."""
+    if not isinstance(readiness, NativeTestReadiness) or readiness not in _LIVE_READINESS or request != readiness.request:
+        return False
+
+    def refuse() -> bool:
+        # Restoring the old configuration/source does not revive a handle whose
+        # live binding was already rejected during this single-use operation.
+        _LIVE_READINESS.discard(readiness)
+        return False
+
+    try:
+        snapshot = require_review_workspace_binding(readiness.snapshot.root, request.head_sha)
+        if snapshot is not readiness.snapshot:
+            return refuse()
+        assert_review_workspace_unchanged()
+        profiles = effective_validation_runner_profiles(readiness.config)
+        target = resolve_validation_target(request.requested_target, snapshot.root, profiles)
+        if target != readiness.target or not _recovery_target_matches(request, target, profiles):
+            return refuse()
+        if missing_preparation_commands(target.profile, snapshot.root) or missing_runner_commands(target.profile, snapshot.root):
+            return refuse()
+        if readiness.preparation.status != "ready" or readiness.preparation.expected_sha != request.head_sha.lower():
+            return refuse()
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return refuse()
+
+
+def consume_native_recovery_readiness(request: NativeRecoveryRequest, readiness: NativeTestReadiness) -> bool:
+    """Spend the ephemeral launch handle immediately before native execution."""
+    if not validate_native_recovery_readiness(request, readiness):
+        return False
+    with _READINESS_LOCK:
+        if readiness not in _LIVE_READINESS:
+            return False
+        _LIVE_READINESS.remove(readiness)
+        return True

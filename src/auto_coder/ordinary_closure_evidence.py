@@ -396,7 +396,8 @@ def _decode(annotation: object, value: object) -> object:
 
 def serialize_ordinary_result(result: "AdversarialValidationResult", *, include_closure: bool = False) -> str:
     """Serialize normalized ordinary evidence without process-local authority objects."""
-    return json.dumps(_plain({item.name: getattr(result, item.name) for item in fields(result) if (item.repr or item.name == "correction_reference_context") and (include_closure or item.name != "closure_assessment")}), sort_keys=True)
+    retained_controller_fields = {"correction_reference_context", "native_recovery_request", "native_recovery_opening_token"}
+    return json.dumps(_plain({item.name: getattr(result, item.name) for item in fields(result) if (item.repr or item.name in retained_controller_fields) and (include_closure or item.name != "closure_assessment")}), sort_keys=True)
 
 
 def deserialize_ordinary_result(payload: str) -> "AdversarialValidationResult":

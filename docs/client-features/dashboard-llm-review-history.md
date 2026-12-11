@@ -1,5 +1,15 @@
 # Dashboard LLM review history
 
+Native environment recovery appears in the existing adversarial-validation
+Decision Log. A scheduled recheck shows its original deadline and attempt; a
+reserved or spent hold shows why automatic work cannot continue. A successful
+readiness observation shows the newly allocated successor separately from the
+eventual native-test and semantic review results. The detail evidence rows keep
+the original attempt ID/sequence, durable phase, recheck outcome and successor
+ID/sequence without exposing full saved command arguments. No event grants
+approval or merge authority. The finite lifecycle and operator actions are
+documented in [native environment recovery](native-test-environment-recovery.md).
+
 Opt-in native test environment preparation appears in the existing adversarial
 validation detail and native review report. Its `preparation_*` facts show the
 selected profile and request identities, preparation/readiness stage, observed

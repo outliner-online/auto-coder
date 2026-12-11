@@ -13,7 +13,7 @@ import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from .accepted_finding_bridge import (
     FINDING_ROOT_MARKER,
@@ -36,7 +36,8 @@ from .editable_review import ReviewChangesProduced, assert_review_workspace_unch
 from .invocation_admission import pr_review_designated
 from .issue_context import IssueOracleResolution, get_linked_issues_context, resolve_issue_oracles
 from .logger_config import get_logger
-from .native_test_preparation import NativeTestPreparationSession, prepare_native_test
+from .native_test_preparation import NativeTestPreparationSession, NativeTestReadiness, consume_native_recovery_readiness, prepare_native_test, validate_native_recovery_readiness
+from .native_test_recovery import NativeRecoveryRequest
 from .ordinary_correction_references import CANONICAL_CORRECTION_PREFIX, CanonicalCorrectionContext, build_correction_reference_context, validate_correction_reference
 from .pr_review_execution import ReviewExecutionInput, ReviewExecutionResult, build_review_prompt, parse_review_result
 from .progress_footer import ProgressStage
@@ -62,6 +63,7 @@ from .validation_runners import (
     native_target_selection_error,
     redact_verification_text,
     resolve_validation_target,
+    validation_runner_configuration_digest,
     verification_execution_metadata,
 )
 from .verification_probes import (
@@ -341,6 +343,7 @@ def run_exact_head_dynamic_check(
     execution_cwd: Optional[str] = None,
     *,
     preparation_session: NativeTestPreparationSession | None = None,
+    prepared_readiness: NativeTestReadiness | None = None,
 ) -> DynamicCheckExecution:
     """Run one configured command in the admitted checkout, without routing away."""
     root = Path(execution_cwd).resolve() if execution_cwd else Path.cwd().resolve()
@@ -360,7 +363,13 @@ def run_exact_head_dynamic_check(
     execution.profile_name = target.profile.name
     execution.command = target.command
     opted_in = target.profile.prepare_argv is not None or target.profile.readiness_argv is not None
-    if opted_in:
+    if prepared_readiness is not None:
+        if not opted_in or prepared_readiness.config is not config or prepared_readiness.snapshot.root != root or prepared_readiness.target != target or not validate_native_recovery_readiness(prepared_readiness.request, prepared_readiness):
+            execution.verification_error = "Native recovery readiness is absent, spent, transferred or no longer current"
+            execution.error_stage = "recovery_admission"
+            return execution
+        execution.preparation = prepared_readiness.preparation
+    elif opted_in:
         try:
             if not prepare_native_test(config, target, profiles, root, expected_head_sha, execution, preparation_session):
                 return execution
@@ -418,6 +427,10 @@ def run_exact_head_dynamic_check(
         except ValueError as exc:
             execution.preparation = replace(execution.preparation, status="configuration_error", stage="configuration", diagnostic=str(exc))
             return execution
+    if prepared_readiness is not None and not consume_native_recovery_readiness(prepared_readiness.request, prepared_readiness):
+        execution.verification_error = "Native recovery readiness changed or was already consumed before launch"
+        execution.error_stage = "recovery_admission"
+        return execution
     # The default script's existing routing guard binds it to this checkout.
     # Configured native commands also run here, with only the translated target
     # appended as one argument; no command text comes from the reviewer.
@@ -1085,6 +1098,8 @@ class AdversarialValidationResult:
     findings: List[AdversarialValidationFinding] = field(default_factory=list)
     raw_response: str = ""
     dynamic_check_requested: Optional[str] = None
+    native_recovery_request: NativeRecoveryRequest | None = field(default=None, repr=False)
+    native_recovery_opening_token: str = field(default="", repr=False)
     verification_probe: Optional[VerificationProbeRequest] = field(default=None, repr=False)
     verification_execution: Optional[VerificationExecutionMetadata] = None
     ci_review_evidence_history: tuple[CIReviewEvidenceMetadata, ...] = ()
@@ -3585,12 +3600,13 @@ def _run_dynamic_reviewer_followup(
     manifest: validation_evidence.ManifestInput,
     followup_includes_manifest: bool = False,
     response_check: Optional[Callable[[str], None]] = None,
+    force_fresh: bool = False,
 ) -> str:
     """Choose review transport before entry without weakening explicit resume."""
     identity = backend_manager.get_current_backend_identity()
     backend_type = str(identity[1]).lower() if isinstance(identity, tuple) and len(identity) == 3 else ""
-    retained_local = backend_type not in CLOUD_BACKEND_TYPES and bool(backend_manager.has_retained_local_session(session_id))
-    if backend_type in CLOUD_BACKEND_TYPES or retained_local:
+    retained_local = bool(session_id) and not force_fresh and backend_type not in CLOUD_BACKEND_TYPES and bool(backend_manager.has_retained_local_session(session_id))
+    if session_id and not force_fresh and (backend_type in CLOUD_BACKEND_TYPES or retained_local):
         validation_evidence.observe_prompt(phase, prompt, manifest if followup_includes_manifest else None)
         return _continue_reviewer_session(
             backend_manager,
@@ -4720,6 +4736,35 @@ def accepted_finding_dispositions(
     return selected
 
 
+@dataclass(frozen=True)
+class NativeRecoveryContinuation:
+    """An admitted interrupted request and readiness in the caller's live checkout."""
+
+    request: NativeRecoveryRequest
+    readiness: NativeTestReadiness
+
+
+def native_recovery_context_matches(request: NativeRecoveryRequest, context: AdversarialValidationContext, pr_data: Mapping[str, object]) -> bool:
+    """Match complete current controller input, without interpreting diagnostics."""
+    head = pr_data.get("head")
+    base = pr_data.get("base")
+    current_head = str(head.get("sha") or "") if isinstance(head, dict) else str(pr_data.get("head_sha") or "")
+    current_base = str(base.get("sha") or "") if isinstance(base, dict) else ""
+    return bool(
+        request.is_complete
+        and request.repo_name == context.repo_name
+        and request.pr_number == context.pr_number == pr_data.get("number")
+        and request.head_sha == current_head
+        and request.base_sha == current_base
+        and request.validation_snapshot == context.validation_snapshot
+        and request.requirement_manifest_identity == context.requirement_manifest_identity
+        and request.adopted_specification_id == context.adopted_specification_id
+        and request.review_input_context_identity == validation_input_identity(context)
+        and not context.requirement_manifest_error
+        and not context.evidence_retrieval_error
+    )
+
+
 def run_adversarial_validation(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -4735,6 +4780,7 @@ def run_adversarial_validation(
     refresh_ci_status: Optional[Callable[[], "GitHubActionsStatusResult"]] = None,
     closure_input: Optional[ReviewExecutionInput] = None,
     accepted_finding_bridge: Optional[AcceptedFindingBridge] = None,
+    native_recovery_continuation: NativeRecoveryContinuation | None = None,
 ) -> AdversarialValidationResult:
     """Run strong-model adversarial validation on a green PR.
 
@@ -4760,6 +4806,9 @@ def run_adversarial_validation(
     pr_number = pr_data.get("number", 0)
     head_sha = str((pr_data.get("head") or {}).get("sha") or pr_data.get("head_sha") or "")
 
+    if native_recovery_continuation is not None and (not isinstance(native_recovery_continuation, NativeRecoveryContinuation) or not isinstance(native_recovery_continuation.request, NativeRecoveryRequest) or not isinstance(native_recovery_continuation.readiness, NativeTestReadiness)):
+        return AdversarialValidationResult(result="INCONCLUSIVE", summary="Native recovery requires its exact controller request and live readiness", diagnostic_category="native_recovery_admission_rejected")
+
     ci_review_history: list[CIReviewEvidenceMetadata] = []
 
     latest_execution: Optional[DynamicCheckExecution] = None
@@ -4767,12 +4816,16 @@ def run_adversarial_validation(
     verification_terminal = False
     verification_phase = ""
     adjudication_status = "not_requested"
-    native_preparation_session = NativeTestPreparationSession()
+    native_preparation_session = native_recovery_continuation.readiness.session if native_recovery_continuation is not None else NativeTestPreparationSession()
+    pending_readiness = native_recovery_continuation.readiness if native_recovery_continuation is not None else None
+    captured_recovery_request: NativeRecoveryRequest | None = None
 
     def retain_evidence(candidate: AdversarialValidationResult) -> AdversarialValidationResult:
         candidate.ci_review_evidence_history = tuple(ci_review_history)
         if latest_verification is not None:
             candidate.verification_execution = latest_verification
+        if captured_recovery_request is not None:
+            candidate.native_recovery_request = captured_recovery_request
         return candidate
 
     def observe_execution(execution: DynamicCheckExecution, phase: str, status: str = "not_requested") -> None:
@@ -4795,10 +4848,17 @@ def run_adversarial_validation(
             observe_execution(latest_execution, phase, status)
 
     def execute_native_check(target: str) -> DynamicCheckExecution:
+        nonlocal pending_readiness
         verification_state("execution")
         try:
+            if native_recovery_continuation is not None and not recovery_inputs_current():
+                refused = DynamicCheckExecution(requested_target=target, started=False, completed=False, execution_outcome="not_started", error_stage="recovery_admission")
+                raise DynamicCheckWorkspaceError("Native recovery validation inputs changed before test execution", refused)
             opted_in = any(profile.prepare_argv is not None or profile.readiness_argv is not None for profile in config.VALIDATION_RUNNER_PROFILES or ())
-            if opted_in:
+            if pending_readiness is not None:
+                readiness, pending_readiness = pending_readiness, None
+                execution = run_exact_head_dynamic_check(config, target, head_sha, execution_cwd, preparation_session=native_preparation_session, prepared_readiness=readiness)
+            elif opted_in:
                 execution = run_exact_head_dynamic_check(config, target, head_sha, execution_cwd, preparation_session=native_preparation_session)
             else:
                 execution = run_exact_head_dynamic_check(config, target, head_sha, execution_cwd) if execution_cwd else run_exact_head_dynamic_check(config, target, head_sha)
@@ -4813,6 +4873,8 @@ def run_adversarial_validation(
                 retain_exception(exc, phase)
             raise
         observe_execution(execution, "execution")
+        if native_recovery_continuation is not None and not recovery_inputs_current():
+            raise DynamicCheckWorkspaceError("Native recovery validation inputs changed after test execution", execution)
         return execution
 
     def retain_exception(exc: BaseException, phase: str = "") -> None:
@@ -4921,6 +4983,28 @@ def run_adversarial_validation(
 
     # 1. Build validation context
     context = build_adversarial_validation_context(repo_name, pr_data, config, github_client)
+
+    def recovery_inputs_current() -> bool:
+        if native_recovery_continuation is None:
+            return True
+        request = native_recovery_continuation.request
+        try:
+            if validation_runner_configuration_digest(effective_validation_runner_profiles(config)) != request.configuration_digest:
+                return False
+            getter = getattr(type(github_client), "get_pull_request_metadata_strict", None)
+            current_pr = github_client.get_pull_request_metadata_strict(repo_name, pr_number) if github_client is not None and callable(getter) else pr_data
+            if not isinstance(current_pr, dict):
+                return False
+            refreshed = build_adversarial_validation_context(repo_name, current_pr, config, github_client, bypass_cache=True)
+            return native_recovery_context_matches(request, refreshed, current_pr)
+        except Exception:
+            return False
+
+    if native_recovery_continuation is not None:
+        request = native_recovery_continuation.request
+        if not native_recovery_context_matches(request, context, pr_data) or not recovery_inputs_current() or not validate_native_recovery_readiness(request, native_recovery_continuation.readiness):
+            observe_execution(DynamicCheckExecution(requested_target=request.requested_target, started=False, completed=False, execution_outcome="not_started", error_stage="recovery_admission"), "evidence_verification")
+            return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Native recovery request or live readiness is no longer current", diagnostic_category="native_recovery_admission_rejected"))
 
     # Oracle acquisition check: If no specification context exists, fail closed
     if not context.issue_context or not context.issue_context.strip():
@@ -5139,7 +5223,16 @@ def run_adversarial_validation(
         evidence_recovery_budget=ADVERSARIAL_EVIDENCE_RECOVERY_BUDGET,
         closure_extension=closure_extension,
     )
-    validation_evidence.observe_prompt("initial", prompt, _manifest_input(context), context.pr_body[: config.MAX_PROMPT_SIZE * 2])
+    if native_recovery_continuation is not None:
+        prompt = render_prompt(
+            "pr.adversarial_validation_native_recovery",
+            original_prompt=prompt,
+            interrupted_request=json.dumps(native_recovery_continuation.request.to_dict(), indent=2, sort_keys=True),
+            accepted_observations=retained_observation_projection,
+            unfinished_observations=json.dumps([asdict(item) for item in _unfinished_observation_targets(retained_observations, retained_observations)], indent=2, sort_keys=True),
+        )
+    else:
+        validation_evidence.observe_prompt("initial", prompt, _manifest_input(context), context.pr_body[: config.MAX_PROMPT_SIZE * 2])
 
     def check_reviewer_response(response: str, recorded_gaps: Optional[Sequence[TestOracleGap]] = None) -> None:
         gaps = recorded_gaps if recorded_gaps is not None else lifecycle_session.test_oracle_gaps if lifecycle_session else ()
@@ -5148,23 +5241,26 @@ def run_adversarial_validation(
             lambda: _ordinary_input_head_blockers(response, context, head_sha, gaps, claimed_review_threads, accepted_projection, lifecycle_session),
         )
 
-    # 4. Invoke the strong model
-    with ProgressStage("Adversarial validation"):
-        verify_execution_target("LLM invocation")
-        if stored_session and stored_session.session_id and can_continue_stored_session:
-            response = _continue_reviewer_session(
-                backend_manager,
-                stored_session.session_id,
-                prompt,
-                retained_local=stored_session_retained_local,
-                response_check=check_reviewer_response,
-            )
-            was_resumed = getattr(backend_manager, "_last_continue_session_resumed", False)
-        else:
-            response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
-            was_resumed = False
-    check_reviewer_response(response)
-    verify_execution_target("LLM completion")
+    # A recovery begins with the controller's interrupted request. No provider
+    # turn can replace that request before its actual native result exists.
+    response = ""
+    was_resumed = False
+    if native_recovery_continuation is None:
+        with ProgressStage("Adversarial validation"):
+            verify_execution_target("LLM invocation")
+            if stored_session and stored_session.session_id and can_continue_stored_session:
+                response = _continue_reviewer_session(
+                    backend_manager,
+                    stored_session.session_id,
+                    prompt,
+                    retained_local=stored_session_retained_local,
+                    response_check=check_reviewer_response,
+                )
+                was_resumed = getattr(backend_manager, "_last_continue_session_resumed", False)
+            else:
+                response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
+        check_reviewer_response(response)
+        verify_execution_target("LLM completion")
 
     used_backend, used_type, used_model = manager_identity()
     # Conversational continuity and the accepted review lifecycle are separate
@@ -5177,7 +5273,15 @@ def run_adversarial_validation(
     # 5. Parse response
     canonical_recorded_gaps = effective_lifecycle_session.test_oracle_gaps if effective_lifecycle_session else ()
     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
-    result = _parse_reviewer_response("initial", response, canonical_recorded_gaps, closure_input, reviewer_provenance)
+    result = (
+        _parse_reviewer_response("initial", response, canonical_recorded_gaps, closure_input, reviewer_provenance)
+        if native_recovery_continuation is None
+        else AdversarialValidationResult(
+            result="INCONCLUSIVE",
+            summary="Resume the exact native check interrupted before launch; no initial semantic verdict is carried forward",
+            dynamic_check_requested=native_recovery_continuation.request.requested_target,
+        )
+    )
     current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
     _log_contextual_parse_diagnostics(result, response, backend_manager, pr_number, "initial")
     result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
@@ -5193,18 +5297,19 @@ def run_adversarial_validation(
         ),
         accepted_gap_ids,
     )
-    result = _complete_changed_file_evidence(
-        result,
-        context,
-        backend_manager,
-        requirement_manifest,
-        head_sha,
-        result.test_oracle_gaps,
-        closure_input,
-        reviewer_provenance,
-        response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
-    )
-    result = _apply_coverage_and_verdict_precedence(result, context)
+    if native_recovery_continuation is None:
+        result = _complete_changed_file_evidence(
+            result,
+            context,
+            backend_manager,
+            requirement_manifest,
+            head_sha,
+            result.test_oracle_gaps,
+            closure_input,
+            reviewer_provenance,
+            response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+        )
+        result = _apply_coverage_and_verdict_precedence(result, context)
     current_run_recovered_evidence = [replace(entry, requirement_ids=list(entry.requirement_ids)) for entry in result.evidence_recovery if entry.status in {"RECOVERED", "IRRELEVANT"} and (entry.path in context.unverified_files or entry.provenance == "REUSED_EQUIVALENT")]
 
     initial_thread_dispositions = result.thread_dispositions
@@ -5377,8 +5482,10 @@ def run_adversarial_validation(
             if refresh_ci_status is not None:
                 ci_status = refresh_ci_status()
             target_error = validate_dynamic_check_target(check_target, Path(execution_cwd).resolve(), configured_runners) if execution_cwd and not config.VALIDATION_RUNNER_CONFIGURATION_ERROR else None
-            correction_used = False
+            correction_used = native_recovery_continuation is not None and native_recovery_continuation.request.remaining_corrections == 0
             if target_error:
+                if native_recovery_continuation is not None:
+                    return retain_evidence(verification_failure("native_recovery_admission_rejected", target_error, verdict="INCONCLUSIVE", summary="The interrupted native target changed before launch", phase="evidence_verification"))
                 observe_execution(
                     DynamicCheckExecution(
                         requested_target=check_target,
@@ -5456,6 +5563,8 @@ def run_adversarial_validation(
                 try:
                     test_res = execute_native_check(check_target)
                     if test_res.target_selection_error:
+                        if native_recovery_continuation is not None and (test_res.started is not True or test_res.completed is not True or test_res.execution_outcome != "completed"):
+                            return retain_evidence(verification_failure("native_recovery_admission_rejected", test_res.target_selection_error, verdict="INCONCLUSIVE", summary="The interrupted native target was rejected before observed execution", phase="evidence_verification"))
                         if correction_used:
                             return retain_evidence(
                                 verification_failure("dynamic_check_target_protocol_error", test_res.target_selection_error, verdict="ERROR", summary="Reviewer repeated an unselectable dynamic-check target after the bounded correction step", phase="target_correction", status="failed")
@@ -5478,7 +5587,9 @@ def run_adversarial_validation(
                         )
                         verification_state("target_correction")
                         correction_session_id = getattr(backend_manager, "_last_session_id", None)
-                        if not isinstance(correction_session_id, str) or not correction_session_id:
+                        if native_recovery_continuation is not None:
+                            correction_session_id = ""
+                        elif not isinstance(correction_session_id, str) or not correction_session_id:
                             return retain_evidence(verification_failure("dynamic_check_target_protocol_error", test_res.target_selection_error, verdict="ERROR", summary="Reviewer target correction could not continue without an explicit session", phase="target_correction", status="failed"))
                         verification_state("target_correction", "pending")
                         verify_execution_target("target_selection_correction invocation")
@@ -5491,6 +5602,7 @@ def run_adversarial_validation(
                             phase="target_selection_correction",
                             manifest=_manifest_input(context),
                             response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+                            force_fresh=native_recovery_continuation is not None,
                         )
                         verify_execution_target("target_selection_correction completion")
                         used_backend, used_type, used_model = manager_identity()
@@ -5536,6 +5648,33 @@ def run_adversarial_validation(
                         pass
                     elif test_res.preparation is not None and test_res.preparation.status != "ready":
                         preparation = test_res.preparation
+                        if (
+                            native_recovery_continuation is None
+                            and preparation.status == "unavailable"
+                            and test_res.started is False
+                            and test_res.execution_outcome == "not_started"
+                            and preparation.observations
+                            and all(item.fences_intact is True and item.head_before == head_sha.lower() and item.head_after == head_sha.lower() for item in preparation.observations)
+                        ):
+                            request = NativeRecoveryRequest(
+                                repo_name=repo_name,
+                                pr_number=pr_number,
+                                head_sha=head_sha,
+                                base_sha=str((pr_data.get("base") or {}).get("sha") or ""),
+                                validation_snapshot=context.validation_snapshot,
+                                requirement_manifest_identity=context.requirement_manifest_identity,
+                                adopted_specification_id=context.adopted_specification_id,
+                                review_input_context_identity=validation_input_identity(context),
+                                profile_digest=preparation.profile_digest,
+                                configuration_digest=preparation.configuration_digest,
+                                requested_target=preparation.requested_target,
+                                translated_target=preparation.translated_target,
+                                command=preparation.command,
+                                remaining_corrections=0 if correction_used else 1,
+                                failure_stage=preparation.stage,
+                            )
+                            if request.is_complete:
+                                captured_recovery_request = request
                         outcome = preparation.status if preparation.status in {"unavailable", "timed_out", "interrupted", "source_rejected", "configuration_error", "target_rejected"} else "incomplete"
                         result = verification_failure(
                             f"dynamic_check_preparation_{outcome}",
@@ -5612,10 +5751,10 @@ def run_adversarial_validation(
                             verification_state("adjudication", "pending")
                             verify_execution_target("dynamic-check follow-up invocation")
                             followup_session_id = getattr(backend_manager, "_last_session_id", None)
-                            if isinstance(followup_session_id, str) and followup_session_id:
+                            if native_recovery_continuation is not None or isinstance(followup_session_id, str) and followup_session_id:
                                 followup_response = _run_dynamic_reviewer_followup(
                                     backend_manager,
-                                    followup_session_id,
+                                    str(followup_session_id) if native_recovery_continuation is None else "",
                                     followup_prompt,
                                     original_prompt=prompt,
                                     prior_response=result.raw_response,
@@ -5623,6 +5762,7 @@ def run_adversarial_validation(
                                     manifest=_manifest_input(context),
                                     followup_includes_manifest=True,
                                     response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+                                    force_fresh=native_recovery_continuation is not None,
                                 )
                             else:
                                 # Never guess an implicit last session. A provider that did not
@@ -5732,7 +5872,7 @@ def run_adversarial_validation(
             accepted_gap_ids,
             head_sha,
         )
-        if not probe_terminal and not verification_terminal and result.result not in {"ERROR", "EXHAUSTED"}
+        if native_recovery_continuation is None and not probe_terminal and not verification_terminal and result.result not in {"ERROR", "EXHAUSTED"}
         else ()
     )
     if completion_gap_ids:
@@ -5823,6 +5963,15 @@ def run_adversarial_validation(
     # paths: it consumes their accepted semantic record and never starts those
     # operations a second time.
     observations_prebound = False
+    if native_recovery_continuation is not None:
+        # A focused recovered check cannot silently erase an unmentioned sibling
+        # or replace its original evidence provenance with this provider's turn.
+        submitted_observations = {(item.requirement_id, item.observation_id) for item in result.requirement_observations}
+        current_retained: dict[tuple[str, str], RequirementObservation] = {}
+        for item in retained_observations:
+            if (item.assessment_head_sha, item.assessment_base_sha, item.assessment_validation_snapshot, item.assessment_requirement_manifest_identity) == (head_sha, projection_target.base_sha, context.validation_snapshot, context.requirement_manifest_identity):
+                current_retained[(item.requirement_id, item.observation_id)] = item
+        result.requirement_observations.extend(replace(item, reuses_prior_evidence=True) for key, item in current_retained.items() if key not in submitted_observations)
     _add_absent_requirement_observations(result, context.issue_requirements)
     observation_admission_error = _bind_requirement_observations(
         result.requirement_observations,
@@ -5839,6 +5988,10 @@ def run_adversarial_validation(
         observations_prebound = True
         selected_observations = _unfinished_observation_targets(result.requirement_observations, retained_observations)
         _record_bounded_observation_deferrals(result.requirement_observations, retained_observations, selected_observations)
+        if native_recovery_continuation is not None:
+            # The original focused execution and one final adjudication spend
+            # this continuation. Independent observation budgets do not reset.
+            selected_observations = []
         observation_session_id = getattr(backend_manager, "_last_session_id", None)
         observation_retained_local = False
         deferred_continuations = {(entry.requirement_id, entry.observation_id) for entry in retained_observations if entry.targeted_verification_status == "DEFERRED" and not entry.targeted_verification_dispatched and entry.provenance == reviewer_provenance}
@@ -5936,6 +6089,8 @@ def run_adversarial_validation(
     # every external reviewer/dynamic-check boundary and immediately before the
     # checkpoint is assembled.
     recovery_ledger_active = any(entry.status in {"RECOVERED", "IRRELEVANT"} and entry.path in context.unverified_files for entry in result.evidence_recovery) or bool(effective_stored_session and effective_stored_session.recovered_file_evidence)
+    if native_recovery_continuation is not None and not recovery_inputs_current():
+        result = verification_failure("validation_snapshot_stale", "Native recovery validation inputs changed before acceptance", verdict="INCONCLUSIVE", summary="Recovered native execution cannot establish a current review conclusion", phase="evidence_verification", status="failed")
     if recovery_ledger_active:
         if github_client is None:
             try:
