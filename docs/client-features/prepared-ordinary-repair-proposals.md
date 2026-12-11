@@ -44,14 +44,14 @@ comparison inventory cannot overwrite or renew it. Later covering registrations
 continue to update the existing birth fence and make the old prepared comparison
 stale. No feedback, attempt or receipt is claimed by preparation.
 
-The ordinary pair consumer remains unimplemented. A final admission must bind
-this exact proposal and exhaustive old scopes to the established independent
-native pair context, then revalidate and uniquely claim it in the existing owner
-reservation transaction. The current native fence has no typed ordinary proposal
-claim or ordinary uncertainty exception. Even an applicable literal DISJOINT
-reply by a different trusted principal is not a substitute for those bindings.
-Prepared records are not exposed as Strong attestations or sent as prompts to
-an analysis model. There is no fallback from a held proposal to transport.
+The [ordinary pair consumer](independently-adjudicated-ordinary-pair-admission.md)
+binds this exact proposal and exhaustive old scopes to the established independent
+native pair context, then freshly revalidates and uniquely claims it in the
+existing owner reservation transaction. The record alone remains no authority.
+Even a literal DISJOINT reply needs exact digest, native applicability, independent
+principal and final atomic bindings. Prepared records are not exposed as Strong
+attestations or sent as prompts to an analysis model. A held comparison has no
+fallback to transport.
 
 `tests/test_ordinary_repair_proposal.py` uses the actual App publisher, separate
 single-root births/seals, the ordinary production coordinator, real storage and

@@ -30,6 +30,7 @@ from .prompt_loader import render_prompt
 from .utils import CommandExecutor
 
 if TYPE_CHECKING:
+    from .ordinary_pair_admission import OrdinaryPreparedClaim
     from .util.gh_cache import GitHubClient
 
 logger = get_logger(__name__)
@@ -1474,13 +1475,14 @@ class CodexCloudClient(CloudTaskClientBase):
         github: Optional["GitHubClient"] = None,
         ordinary_review_no_send_proof: bool = False,
         ordinary_request: Optional[OrdinaryRepairRequest] = None,
+        ordinary_prepared: Optional["OrdinaryPreparedClaim"] = None,
     ) -> bool:
         """Carry the existing-PR producer contract into the durable sender journal.
 
         The ordinary coordinator opts in to current-call no-send proof. This
         changes refusal reporting only and grants no admission or send authority.
         """
-        if ordinary_review_no_send_proof or ordinary_request is not None:
+        if ordinary_review_no_send_proof or ordinary_request is not None or ordinary_prepared is not None:
             return self.send_followup(
                 task_id,
                 message,
@@ -1493,6 +1495,7 @@ class CodexCloudClient(CloudTaskClientBase):
                 github=github,
                 ordinary_review_no_send_proof=ordinary_review_no_send_proof,
                 ordinary_request=ordinary_request,
+                ordinary_prepared=ordinary_prepared,
             )
         if final_authority_check is not None or new_effect_authorizer is not None:
             return self.send_followup(task_id, message, logical_identities, repair_target=target, final_authority_check=final_authority_check, strong_source=strong_source, strong_revision=strong_revision, new_effect_authorizer=new_effect_authorizer, github=github)
@@ -1530,6 +1533,7 @@ class CodexCloudClient(CloudTaskClientBase):
         github: Optional["GitHubClient"] = None,
         ordinary_review_no_send_proof: bool = False,
         ordinary_request: Optional[OrdinaryRepairRequest] = None,
+        ordinary_prepared: Optional["OrdinaryPreparedClaim"] = None,
     ) -> bool:
         """Send work once, reconciling any prior ambiguous POST before retrying."""
         self._last_followup_new_delivery = False
@@ -1638,7 +1642,7 @@ class CodexCloudClient(CloudTaskClientBase):
                 raise CodexFollowupFenceNotSent(task_id, identities, str(exc)) from exc
             return False
 
-        if fence is not None and work_identity is not None:
+        if fence is not None and work_identity is not None and ordinary_prepared is None:
             try:
                 reconcile_proven_non_delivered_followups(self.repo_name or "", task_id, wham, apply=True)
             except Exception as exc:
@@ -1676,6 +1680,8 @@ class CodexCloudClient(CloudTaskClientBase):
                     source_request_id=source_request_id,
                     causal_baseline=turn_id,
                 )
+            if ordinary_prepared is not None and (ordinary_provenance is None or ordinary_provenance.request != ordinary_request):
+                raise ValueError("Ordinary prepared source changed at physical native reservation")
             repair_binding = {}
             if repair_target is not None and fence is not None and work_identity is not None:
                 from .implementation_slots import ImplementationOwner, ImplementationSlotSnapshot
@@ -1727,10 +1733,17 @@ class CodexCloudClient(CloudTaskClientBase):
             )
             if fence is not None and work_identity is not None:
                 if final_authority_check is not None:
-                    result = fence.execute(work_identity, send_registered_followup, force=force, send_provenance=provenance, final_authority_check=final_authority_check)
+                    if ordinary_prepared is not None:
+                        result = fence.execute(work_identity, send_registered_followup, force=force, send_provenance=provenance, final_authority_check=final_authority_check, ordinary_prepared=ordinary_prepared)
+                    else:
+                        result = fence.execute(work_identity, send_registered_followup, force=force, send_provenance=provenance, final_authority_check=final_authority_check)
                 else:
+                    if ordinary_prepared is not None:
+                        raise CodexWorkAuthorityRefused("Ordinary prepared requests require final controller authority")
                     result = fence.execute(work_identity, send_registered_followup, force=force, send_provenance=provenance)
             else:
+                if ordinary_prepared is not None:
+                    raise CodexWorkAuthorityRefused("Ordinary prepared requests require the existing native owner fence")
                 result = send_registered_followup()
         except CodexWorkOverlap as exc:
             self._followup_duplicate_guard = (task_id, tuple(sorted(identities)))
