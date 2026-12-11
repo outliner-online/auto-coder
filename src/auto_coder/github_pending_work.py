@@ -20,7 +20,7 @@ from typing import Callable, Protocol
 from urllib.parse import quote
 
 from .logger_config import get_logger
-from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError
+from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, RequestProvenance, is_issue_resource_read
 
 logger = get_logger(__name__)
 _LOCK = threading.Lock()
@@ -46,6 +46,8 @@ class ObligationStatus(str, Enum):
 class PendingReason(str, Enum):
     THROTTLED = "throttled"
     ADMISSION_DEFERRED = "admission_deferred"
+    READ_UNAVAILABLE = "read_unavailable"
+    READ_RETRIES_EXHAUSTED = "read_unavailable_retries_exhausted"
     AUTHENTICATION = "authentication_failure"
     FORBIDDEN = "forbidden"
     INDETERMINATE = "indeterminate_delivery"
@@ -76,7 +78,7 @@ class PendingObligation:
 
     @property
     def automatically_retryable(self) -> bool:
-        return self.reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED}
+        return self.reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED, PendingReason.READ_UNAVAILABLE}
 
 
 def default_pending_work_path() -> Path:
@@ -429,13 +431,32 @@ class PendingWorkStore:
         unfinished_effects: tuple[str, ...],
         *,
         governor_deadline: float | None = None,
+        read_reevaluation: bool = False,
         now: float | None = None,
     ) -> PendingObligation:
-        """Atomically retain work; only actual throttle responses spend retries."""
+        """Retain work; throttles and explicitly scoped read failures spend the retry budget.
+
+        ``read_reevaluation`` is caller evidence that this exact Issue GET was
+        the initial pre-effect snapshot. It never changes delivery certainty
+        or grants effect replay authority to another stage.
+        """
         self._require_owned(identity)
         current_time = time.time() if now is None else now
         classification = error.outcome.classification
-        if classification is GitHubApiOutcome.REFUSED:
+        if read_reevaluation and not (
+            classification is GitHubApiOutcome.TRANSPORT_FAILURE
+            and error.outcome.status is None
+            and error.outcome.provenance is RequestProvenance.NETWORK
+            and error.outcome.context.kind == "read"
+            and identity.stage == "issue-processing"
+            and identity.entity.startswith("issue:")
+            and identity.entity[6:].isdigit()
+            and is_issue_resource_read(error.outcome.context, identity.repository, int(identity.entity[6:]))
+        ):
+            raise ValueError("Read reevaluation requires exact pre-effect Issue GET evidence")
+        if read_reevaluation:
+            reason = PendingReason.READ_UNAVAILABLE
+        elif classification is GitHubApiOutcome.REFUSED:
             reason = PendingReason.ADMISSION_DEFERRED
         elif classification is GitHubApiOutcome.AUTHENTICATION_FAILURE:
             reason = PendingReason.AUTHENTICATION
@@ -448,6 +469,8 @@ class PendingWorkStore:
         else:
             reason = PendingReason.EVALUATION_FAILED
         last_error = str(error)
+        if read_reevaluation:
+            last_error += f"; delivery={error.outcome.delivery.value}"
         if reason is PendingReason.EVALUATION_FAILED:
             # Only typed classification/status are safe diagnostic evidence;
             # request context and provider messages may contain raw data.
@@ -460,7 +483,7 @@ class PendingWorkStore:
         # when the caller has a more specific deadline to enforce.
         known_deadline = governor_deadline if governor_deadline is not None else getattr(error, "retry_at", None)
         due = max(current_time + retry_after, known_deadline if known_deadline is not None else current_time)
-        if classification is GitHubApiOutcome.REFUSED:
+        if classification is GitHubApiOutcome.REFUSED or read_reevaluation:
             # REQ-001: self-notifications, unrelated completions, and generic
             # wake calls must never let this same obligation re-run sooner
             # than one second after this deferral was handled, regardless of
@@ -471,22 +494,29 @@ class PendingWorkStore:
             with _LOCK, self._connect() as connection:
                 self._require_stored_row_owned(connection, identity)
                 row = connection.execute(
-                    "SELECT throttle_attempts, not_before, unfinished_effects FROM github_pending_work WHERE work_key=?",
+                    "SELECT throttle_attempts, not_before, unfinished_effects, reason, last_error, status FROM github_pending_work WHERE work_key=?",
                     (identity.key(),),
                 ).fetchone()
+                if read_reevaluation and row:
+                    prior_reason = PendingReason(row[3])
+                    selected_read_retry = prior_reason is PendingReason.READ_RETRIES_EXHAUSTED and float(row[1]) > 0
+                    if prior_reason not in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED, PendingReason.READ_UNAVAILABLE} and not selected_read_retry:
+                        # Only the existing selected retry may rearm read exhaustion.
+                        # An unavailable read cannot erase another operational block.
+                        return PendingObligation(identity, prior_reason, float(row[1]), tuple(json.loads(row[2])), int(row[0]), row[4], row[5])
                 attempts = int(row[0]) if row else 0
-                if reason is PendingReason.THROTTLED:
+                if reason in {PendingReason.THROTTLED, PendingReason.READ_UNAVAILABLE}:
                     attempts += 1
                     if attempts > MAX_THROTTLED_RETRIES:
-                        reason = PendingReason.RETRIES_EXHAUSTED
+                        reason = PendingReason.READ_RETRIES_EXHAUSTED if read_reevaluation else PendingReason.RETRIES_EXHAUSTED
                 prior_due = float(row[1]) if row else 0.0
                 prior_effects = tuple(json.loads(row[2])) if row else ()
                 effects = tuple(dict.fromkeys((*prior_effects, *unfinished_effects)))
                 # Evaluation failures, auth, forbidden, ambiguity and exhausted retries are
                 # operational blocks: they are never timer-driven.
-                if reason not in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED}:
+                if reason not in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED, PendingReason.READ_UNAVAILABLE}:
                     due = 0.0
-                scheduled_for = max(due, prior_due) if reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED} else 0.0
+                scheduled_for = max(due, prior_due) if reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED, PendingReason.READ_UNAVAILABLE} else 0.0
                 # A defer() call always follows work that is no longer actively
                 # dispatched (either newly retained or re-armed after a stage
                 # handler reported an error), so it releases any running claim.
@@ -518,7 +548,7 @@ class PendingWorkStore:
     def block(self, identity: WorkIdentity, reason: PendingReason, error: str) -> PendingObligation:
         """Preserve unfinished effects as a non-automatic operational block."""
         self._require_owned(identity)
-        if reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED}:
+        if reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED, PendingReason.READ_UNAVAILABLE}:
             raise ValueError("An automatically retryable reason cannot be stored as an operational block")
         try:
             with _LOCK, self._connect() as connection:
@@ -1024,6 +1054,7 @@ class StageOutcome:
     governor_deadline: float | None = None
     blocked_reason: PendingReason | None = None
     blocked_error: str = ""
+    read_reevaluation: bool = False
 
 
 class StageHandler(Protocol):
@@ -1332,6 +1363,6 @@ class PendingWorkScheduler:
         elif outcome.error is not None:
             current = self._store.get(identity)
             remaining = current.unfinished_effects if current is not None else ()
-            self._store.defer(identity, outcome.error, remaining, governor_deadline=outcome.governor_deadline)
+            self._store.defer(identity, outcome.error, remaining, governor_deadline=outcome.governor_deadline, read_reevaluation=outcome.read_reevaluation)
         elif self._store.get(identity) is not None:
             self._store.mark_waiting(identity)

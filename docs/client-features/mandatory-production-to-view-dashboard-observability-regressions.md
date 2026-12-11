@@ -265,3 +265,21 @@ structured deferred PR result, so completion does not imply successful registrat
 No origin, event schema, provider route or dashboard projection changes. Real-SQLite
 producer assertions and the bounded command are recorded in
 `docs/dashboard-observability.md`.
+
+Release initial Issue read interruption (#3159) emits `issue.strict-refresh` as
+Deferred, with `reason=read_unavailable` and the original delivery certainty.
+The existing generic stage projection renders that event; the pending-work
+snapshot exposes the retained reason, deadline, unfinished effects and exhausted
+operational block. No event schema or renderer changes are needed.
+`tests/test_initial_issue_read_recovery.py::test_refill_read_failure_retains_fresh_evaluation`
+checks real refill production events and the scheduler status view, including
+absence of a dispatch event before recovery. The resumption uses the existing
+`issue-pending-work-resumption` origin. See `docs/dashboard-observability.md` for
+the bounded regression command.
+
+Revision-bound second-read retention keeps that same Deferred event and existing
+pending identity/count/effect projection. Read-specific budget exhaustion uses
+`read_unavailable_retries_exhausted`; unrelated empty-revision blocks keep their
+prior dispositions. The maintained initial-read tests exercise both bindings,
+stale supersession, sustained failure and post-effect controls; the corresponding
+runnable entries are documented in `docs/dashboard-observability.md`.

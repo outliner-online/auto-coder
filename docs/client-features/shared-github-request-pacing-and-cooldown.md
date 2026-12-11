@@ -17,7 +17,11 @@ Durable GitHub-dependent obligations preserve repository/entity, processing stag
 semantic revision, independent unfinished effects, and the next eligible time across
 restart. Actual throttle retries are bounded to three retries after the first response;
 local admission refusals do not spend this budget, while authentication, forbidden,
-indeterminate-delivery, and exhausted work remain visible operational blocks. Manual
+indeterminate-delivery, and exhausted work remain visible operational blocks.
+Release initial Issue resource GET interruptions have a narrow caller-owned
+`read_unavailable` reevaluation path using the same bounded pending-work budget
+and ordinary governor admission. This preserves indeterminate delivery and never
+replays a mutation; see `capacity-refill-fault-isolation.md`. Manual
 workflow dispatch claims use holder tokens so only the current holder can publish a
 definite non-send/rejection outcome; stale holders cannot unlock or overwrite a newer
 claim. The supported manual retry route is to change the semantic input revision or

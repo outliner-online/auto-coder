@@ -5088,3 +5088,42 @@ new handoff from retained delivery and preserve the unconditional blocked gate.
 Existing `test_app_provider_no_blockers_crosses_real_pr_recovery_gate` verifies
 unaffected normal entry. These are controlled local regressions, not live-target
 or deployment evidence.
+
+### Release initial Issue read interruption (#3159)
+
+The common dispatch initial strict Issue GET has a narrow typed transport-failure
+handoff. Production emits `issue.strict-refresh` with outcome `Deferred`, reason
+`read_unavailable`, and unchanged delivery certainty. It does not emit an
+implementation dispatch or report a successful snapshot. The existing generic
+stage renderer and pending-work snapshot represent this disposition without a
+schema change. Retained work has a deadline and unfinished effects; exhaustion is
+an operational block. Recovery retains the existing
+`issue-pending-work-resumption` origin and re-enters normal current-state gates.
+
+`tests/test_initial_issue_read_recovery.py::test_refill_read_failure_retains_fresh_evaluation`
+drives real refill, the strict HTTP adapter, durable SQLite handoff and scheduler,
+asserting the production trace facts and pending status. Its offline provider
+fixture is below ordinary admission; it never substitutes a final evaluation
+result. Closure, lost readiness, edits, another active owner and new children are
+fresh-state controls. Adjacent tests cover exact operation/identity mismatches,
+unknown post-effect failures, persistence failure, existing intervention and
+retry exhaustion. Run:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_initial_issue_read_recovery.py
+```
+
+Revision-scoped resumption retains the existing pending-work identity when the
+handler refresh succeeds but the common initial read fails. The same Deferred
+trace carries the original delivery certainty; pending status retains one row,
+its retry count and its unfinished effects. The reason
+`read_unavailable_retries_exhausted` identifies read-specific exhaustion without
+changing the generic projection of other operational blocks. No new event field
+or renderer is required. Runnable cases are
+`test_owned_second_snapshot_retains_one_identity_and_budget`,
+`test_second_read_sustained_failures_share_bound_and_preserve_block`,
+`test_owned_stale_revision_is_discarded_without_second_read`, and
+`test_owned_post_effect_failure_does_not_inherit_read_retry` in
+`tests/test_initial_issue_read_recovery.py`. They distinguish bound empty/revision
+keys, stale supersession, shared retry limits, retained receipts, normal recovery
+and same-GET/mutation/unknown post-effect dispositions.

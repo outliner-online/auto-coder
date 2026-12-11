@@ -976,6 +976,8 @@ class CandidateProcessingResult:
     dispatch_result: Optional[DispatchResult] = None
     repair_result: Optional[PRRepairResult] = None
     final_gate: Optional[FinalGateEvidence] = None
+    # True only after persisting the initial pre-effect Issue read handoff.
+    initial_read_reevaluation_retained: bool = False
 
 
 class PRProcessingOutcome(str, Enum):
