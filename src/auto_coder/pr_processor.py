@@ -38,6 +38,7 @@ from .adversarial_validation_scheduler import AdversarialValidationScheduler
 from .adversarial_validator import (
     AdversarialValidationContext,
     AdversarialValidationResult,
+    NativeRecoveryContinuation,
     accepted_finding_dispositions,
     adversarial_validation_codex_feedback_marker,
     adversarial_validation_comment_marker,
@@ -48,6 +49,7 @@ from .adversarial_validator import (
     format_adversarial_review_summary,
     format_adversarial_validation_comment,
     format_test_oracle_gap_comment,
+    native_recovery_context_matches,
     observed_roots_from_claimed_threads,
     project_accepted_findings,
     run_adversarial_validation,
@@ -76,7 +78,7 @@ from .conflict_resolver import ConflictPublicationDisposition, _get_merge_confli
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
 from .deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStateError, DeferredPRValidationStore, deferred_validation_policy_identity
 from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
-from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, published_review_correction_for_head, resume_pending_review_publication
+from .editable_review import ReviewChangesProduced, ReviewWorkspaceSnapshot, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, published_review_correction_for_head, resume_pending_review_publication
 from .effective_decision_application import (
     HANDOFF_DISPATCHED,
     HANDOFF_PENDING,
@@ -130,6 +132,8 @@ from .local_ci_repair_execution import CorrectionPorts, LocalCIRepairPorts, Loca
 from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore
 from .local_review_repair import LocalReviewRepairOutcome
 from .logger_config import get_gh_logger, get_logger
+from .native_test_preparation import prepare_native_recovery
+from .native_test_recovery import NativeRecoveryIdentity, NativeRecoveryPublication, NativeRecoveryRecord
 from .ordinary_closure_evidence import ApplicationStatus, ClosureEvidenceRecord, EvidenceState, ObservedTarget, restore_ordinary_result
 from .ordinary_correction_references import build_correction_reference_context
 from .ordinary_repair_provenance import OrdinaryRepairRequest, capture_ordinary_request
@@ -218,7 +222,7 @@ from .util.github_action import _create_github_action_log_summary
 from .util.github_request_outcome import DeliveryCertainty as GitHubDeliveryCertainty
 from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, RequestProvenance
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, CommandResult, bind_command_execution_cwd, get_pr_author_login, is_same_github_login, log_action, reset_command_execution_cwd
-from .validation_runners import verification_metadata_from_exception
+from .validation_runners import effective_validation_runner_profiles, validation_runner_configuration_digest, verification_metadata_from_exception
 from .verification_reporting import verification_trace_facts
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository
 from .worktree_utils import WorkspaceHandoffError
@@ -6753,6 +6757,142 @@ class PRReviewCoordinationResult(PRActionList):
         self.disposition = disposition if isinstance(disposition, ReviewDisposition) else ReviewDisposition(disposition)
 
 
+class _NativeRecoverySuperseded(RuntimeError):
+    """Positive current evidence replaced the interrupted native request."""
+
+
+class _NativeRecoveryArguments(TypedDict, total=False):
+    native_recovery_continuation: NativeRecoveryContinuation
+
+
+def _native_recovery_inputs_current(github_client: Any, identity: NativeRecoveryIdentity, config: AutomationConfig) -> bool:
+    """Read the original opening and full inputs without treating outages as drift."""
+    request = identity.request
+    live = github_client.get_pull_request_metadata_strict(request.repo_name, request.pr_number)
+    if not isinstance(live, dict):
+        raise RuntimeError("Native recovery PR metadata is unavailable")
+    if live.get("state") == "closed":
+        return False
+    head, base = live.get("head"), live.get("base")
+    if live.get("state") != "open" or not isinstance(head, dict) or not isinstance(base, dict) or not head.get("sha") or not base.get("sha"):
+        raise RuntimeError("Native recovery head, base or open state is unavailable")
+    if (head["sha"], base["sha"]) != (request.head_sha, request.base_sha):
+        return False
+    if _pr_open_incarnation_token(github_client, request.repo_name, request.pr_number, live) != identity.opening_token:
+        return False
+    try:
+        profiles = effective_validation_runner_profiles(config)
+    except ValueError:
+        return False
+    if validation_runner_configuration_digest(profiles) != request.configuration_digest:
+        return False
+    current = build_adversarial_validation_context(request.repo_name, live, config, github_client, bypass_cache=True, strict_issue_context=True)
+    if current.evidence_retrieval_error or current.requirement_manifest_error or not current.pr_diff or not current.issue_context:
+        raise RuntimeError("Native recovery contract or validation evidence is unavailable")
+    return native_recovery_context_matches(request, current, live)
+
+
+def _native_recovery_publication(github_client: Any, identity: NativeRecoveryIdentity) -> NativeRecoveryPublication:
+    """Observe the exact native review; saved headlines and legacy comments cannot qualify."""
+    request = identity.request
+    publisher = resolve_reviewer_app_identity(request.repo_name)
+    retained = EffectiveDecisionStore(request.repo_name).load(request.pr_number)
+    if retained is None or (retained.attempt_id, retained.attempt_sequence, retained.head_sha, retained.base_sha) != (identity.attempt_id, identity.attempt_sequence, request.head_sha, request.base_sha):
+        raise _NativeRecoverySuperseded("The native recovery origin no longer owns the effective decision")
+    if retained.status != "INCONCLUSIVE":
+        raise _NativeRecoverySuperseded("An independent effective decision superseded native recovery")
+    if retained.publication_identity_version != 1 or not retained.publication_publisher_app_id:
+        raise RuntimeError("The original native recovery publisher is not confirmed")
+    if retained.publication_publisher_app_id != publisher.app_id:
+        raise _NativeRecoverySuperseded("The native recovery publisher changed")
+    head_marker = adversarial_validation_comment_marker(request.head_sha)
+    attempt_marker = f"<!-- auto-coder-adversarial-validation-attempt:v1:{identity.attempt_sequence}:{identity.attempt_id} -->"
+    observed: Optional[NativeRecoveryPublication] = None
+    for review in github_client.get_pr_reviews_strict(request.repo_name, request.pr_number):
+        body = _comment_value(review, "body", "")
+        login = _comment_value(_comment_value(review, "user") or {}, "login", "")
+        if not publisher.matches_login(login) or not isinstance(body, str) or not body.startswith(head_marker) or attempt_marker not in body.splitlines():
+            continue
+        if _comment_value(review, "commit_id", "") != request.head_sha or _comment_value(review, "state", "") != "COMMENTED" or _parse_adversarial_validation_status(body) != "INCONCLUSIVE":
+            raise _NativeRecoverySuperseded("The native recovery publication conflicts with its original verdict")
+        review_id = _comment_value(review, "id", 0)
+        if type(review_id) is not int or review_id <= 0:
+            raise RuntimeError("The native recovery review has no stable native identity")
+        publication = NativeRecoveryPublication(review_id, publisher.app_id, request.head_sha, identity.attempt_id, identity.attempt_sequence, "INCONCLUSIVE")
+        if observed is not None and observed != publication:
+            raise _NativeRecoverySuperseded("The native recovery origin has conflicting publication identities")
+        observed = publication
+    if observed is None:
+        raise RuntimeError("The exact native INCONCLUSIVE publication is not observable")
+    return observed
+
+
+def _confirm_native_recovery(
+    github_client: Any,
+    attempts: AdversarialValidationAttemptRepository,
+    record: NativeRecoveryRecord,
+    config: AutomationConfig,
+    *,
+    transition_locked: bool = False,
+) -> Optional[NativeRecoveryRecord]:
+    """Reconcile publication and current identity without refreshing the original timer."""
+    try:
+        if not _native_recovery_inputs_current(github_client, record.identity, config):
+            raise _NativeRecoverySuperseded("Native recovery inputs or PR opening changed")
+        publication = _native_recovery_publication(github_client, record.identity)
+        if record.publication is not None and record.publication != publication:
+            raise _NativeRecoverySuperseded("The original native recovery review was replaced")
+        confirmed = attempts.activate_native_recovery(record.identity, publication, publication.reviewer_app_id, transition_locked=transition_locked)
+        return confirmed if confirmed is not None and confirmed.phase != "invalidated" else None
+    except _NativeRecoverySuperseded as exc:
+        attempts.invalidate_native_recovery(record.identity.attempt_id, str(exc), transition_locked=transition_locked)
+        return None
+
+
+def _record_native_recovery_wait(
+    record: NativeRecoveryRecord,
+    actions: PRReviewCoordinationResult,
+    processing_status: Optional[ProcessedPRResult],
+    reason: str,
+    *,
+    retry_at: Optional[float] = None,
+    effect: str = "native-environment-recovery-wait",
+    verification_result: Optional[AdversarialValidationResult] = None,
+) -> None:
+    """Expose a bounded nonpassing hold, assigning a wake only when one is owed."""
+    identity = record.identity
+    pr_number = identity.request.pr_number
+    reason = redact_string(reason)[:1500]
+    actions.append(f"Native environment recovery for PR #{pr_number} from attempt {identity.attempt_sequence}: {reason}")
+    actions.retry_not_before = retry_at
+    actions.record_disposition(ReviewDisposition.RECONCILIATION_WAIT)
+    if processing_status is not None:
+        processing_status.error = None
+        processing_status.outcome = PRProcessingOutcome.DEFERRED
+        processing_status.retry_not_before = retry_at
+        processing_status.target_reason = reason
+    _record_pr_stage(
+        pr_number,
+        "pr.adversarial-validation",
+        f"pr#{pr_number} adversarial validation",
+        Outcome.DEFERRED,
+        {
+            "effect": effect,
+            "reason": reason,
+            "examined_head": identity.request.head_sha,
+            "origin_attempt_id": identity.attempt_id,
+            "origin_attempt_sequence": identity.attempt_sequence,
+            "environment_recovery_phase": record.phase,
+            "environment_recheck_deadline": record.retry_not_before,
+            "environment_recheck_outcome": record.recheck_outcome,
+            "successor_attempt_id": record.successor_attempt_id,
+            "successor_attempt_sequence": record.successor_sequence,
+            "retry_not_before": retry_at,
+            **(verification_trace_facts(verification_result) if verification_result is not None else {}),
+        },
+    )
+
+
 def _deferred_validation_context_identity(
     repo_name: str,
     pr_data: dict,
@@ -6822,7 +6962,7 @@ def _defer_validation_result(
         "pr.adversarial-validation",
         f"pr#{pending.pr_number} adversarial validation",
         Outcome.DEFERRED,
-        {"effect": "validation-result-retained", "phase": phase, "attempt_id": pending.attempt_id, "attempt_sequence": pending.attempt_sequence, "examined_head": pending.head_sha, "reason": reason, "retry_not_before": retry_at},
+        {"effect": "validation-result-retained", "phase": phase, "attempt_id": pending.attempt_id, "attempt_sequence": pending.attempt_sequence, "examined_head": pending.head_sha, "reason": reason, "retry_not_before": retry_at, **verification_trace_facts(pending.restore_result())},
     )
 
 
@@ -6843,6 +6983,14 @@ def _deferred_validation_inputs_current(pending: DeferredPRValidation, pr_data: 
         return False
     live = _strict_pull_request_target(github_client, pending.repository, pending.pr_number)
     if (str(live["head"]["sha"]), str(live["base"]["sha"])) != (pending.head_sha, pending.base_sha):
+        return False
+    original = pending.restore_result()
+    if original.native_recovery_request is not None and original.native_recovery_opening_token:
+        identity = NativeRecoveryIdentity(original.native_recovery_request, original.native_recovery_opening_token, pending.attempt_id, pending.attempt_sequence)
+        if not _native_recovery_inputs_current(github_client, identity, config):
+            return False
+    recovery = AdversarialValidationAttemptRepository(pending.repository).get_native_recovery(pending.pr_number)
+    if recovery is not None and recovery.phase == "consumed" and recovery.successor_attempt_id == pending.attempt_id and not _native_recovery_inputs_current(github_client, recovery.identity, config):
         return False
     current = build_adversarial_validation_context(pending.repository, live, config, github_client, bypass_cache=True, strict_issue_context=True)
     if current.evidence_retrieval_error or current.requirement_manifest_error or not current.pr_diff or not current.issue_context:
@@ -6872,6 +7020,7 @@ def _reconcile_deferred_validation_publication(
     github_client: Any,
     pending: DeferredPRValidation,
     attempts: AdversarialValidationAttemptRepository,
+    config: Optional[AutomationConfig] = None,
 ) -> bool:
     """Recognize an exact completed publication before attempting to send it again."""
     effective_store = EffectiveDecisionStore(pending.repository)
@@ -6916,6 +7065,11 @@ def _reconcile_deferred_validation_publication(
                 if current != retained:
                     raise DecisionRetentionError("The retained review decision changed during publication reconciliation")
                 effective_store.update(pending.pr_number, publication=PUBLICATION_CONFIRMED)
+            recovery_record = attempts.get_native_recovery(pending.pr_number, pending.head_sha)
+            if recovery_record is not None and recovery_record.identity.attempt_id == pending.attempt_id and recovery_record.phase == "staged":
+                if config is None:
+                    raise RuntimeError("Native recovery reconciliation requires current runner configuration")
+                _confirm_native_recovery(github_client, attempts, recovery_record, config, transition_locked=True)
             attempts.mark_published(pending.attempt_id)
         record_effect(PrAdversarialReviewTarget(repository=pending.repository, pr_number=pending.pr_number, head_sha=pending.head_sha), pending.review_id, "confirmed", {"phase": "publication-reconciliation", "attempt_id": pending.attempt_id, "attempt_sequence": pending.attempt_sequence})
         return True
@@ -7076,7 +7230,7 @@ def _coordinate_pr_review(
                     return actions
                 else:
                     try:
-                        if _reconcile_deferred_validation_publication(github_client, deferred_result, pending_attempts):
+                        if _reconcile_deferred_validation_publication(github_client, deferred_result, pending_attempts, config):
                             actions.append(f"Reconciled the already-published adversarial review for PR #{pr_number} from attempt {deferred_result.attempt_sequence}; no review was resubmitted")
                             deferred_store.remove(deferred_result.attempt_id)
                             deferred_result = None
@@ -7404,6 +7558,11 @@ def _coordinate_pr_review(
 
     ordinary_opening_token = ""
     ordinary_opening_error = ""
+    native_recovery: Optional[NativeRecoveryRecord] = None
+    native_recovery_requested = False
+    native_continuation: Optional[NativeRecoveryContinuation] = None
+    native_recovery_worktree: Optional[str] = None
+    native_recovery_snapshot: Optional[ReviewWorkspaceSnapshot] = None
     fresh_ordinary_result = False
     if adversarial_validation_enabled and adversarial_validation_applicable:
         # Bind any ordinary result to the opening in which its authority is
@@ -7412,10 +7571,51 @@ def _coordinate_pr_review(
         try:
             pre_ordinary_target = _strict_pull_request_target(github_client, repo_name, pr_number)
             pre_ordinary_strong_inputs = _two_tier_gate_inputs(github_client, repo_name, pre_ordinary_target)
-            if pre_ordinary_strong_inputs is not None:
+            if pre_ordinary_strong_inputs is not None or any(profile.prepare_argv is not None for profile in effective_validation_runner_profiles(config)):
                 ordinary_opening_token = _pr_open_incarnation_token(github_client, repo_name, pr_number, pre_ordinary_target)
         except Exception as exc:
             ordinary_opening_error = str(exc)
+
+        # A staged publication survives independently of the deferred proposal.
+        # This closes the crash window after GitHub accepted the native review.
+        recovery_attempts = AdversarialValidationAttemptRepository(repo_name)
+        try:
+            native_recovery = recovery_attempts.get_native_recovery(pr_number)
+            if native_recovery is not None:
+                if native_recovery.phase == "invalidated":
+                    native_recovery = None
+                elif (native_recovery.identity.request.head_sha, native_recovery.identity.request.base_sha) != (scope.head_sha, scope.base_sha):
+                    recovery_attempts.invalidate_native_recovery(native_recovery.identity.attempt_id, "PR head or base changed")
+                    native_recovery = None
+                elif force_adversarial_validation or adjudication_forces_revalidation:
+                    native_recovery = None
+                elif deferred_result is None:
+                    if native_recovery.phase == "consumed":
+                        registered_successor = recovery_attempts.get(native_recovery.successor_attempt_id)
+                        successor_published = recovery_attempts.latest_published_sequence(pr_number, scope.head_sha) == native_recovery.successor_sequence
+                        successor_decision = EffectiveDecisionStore(repo_name).load(pr_number)
+                        accepted_successor_pass = (
+                            registered_successor is not None
+                            and successor_published
+                            and successor_decision is not None
+                            and (successor_decision.attempt_id, successor_decision.attempt_sequence, successor_decision.head_sha, successor_decision.base_sha) == (native_recovery.successor_attempt_id, native_recovery.successor_sequence, scope.head_sha, scope.base_sha)
+                            and successor_decision.status == "PASS"
+                            and successor_decision.publication == PUBLICATION_CONFIRMED
+                        )
+                        if recovery_attempts.latest_sequence(pr_number, scope.head_sha) > native_recovery.successor_sequence or accepted_successor_pass:
+                            native_recovery = None
+                    else:
+                        native_recovery = _confirm_native_recovery(github_client, recovery_attempts, native_recovery, config)
+        except Exception as exc:
+            if native_recovery is not None:
+                retry_at = (exc.retry_at if isinstance(exc, GitHubRequestDeferred) else time.time() + 60.0) if native_recovery.phase in {"staged", "pending"} else None
+                _record_native_recovery_wait(native_recovery, actions, processing_status, f"Current recovery evidence is unavailable: {exc}", retry_at=retry_at)
+            else:
+                _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, f"Native recovery ownership could not be read: {exc}")
+                actions.retry_not_before = exc.retry_at if isinstance(exc, GitHubRequestDeferred) else time.time() + 60.0
+                if processing_status is not None:
+                    processing_status.retry_not_before = actions.retry_not_before
+            return actions
 
         max_adv_reviews = config.MAX_ADVERSARIAL_VALIDATIONS if config.MAX_ADVERSARIAL_VALIDATIONS is not None else config.MAX_ADVERSARIAL_REVIEWS
         if max_adv_reviews is not None and max_adv_reviews >= 0:
@@ -7460,6 +7660,9 @@ def _coordinate_pr_review(
             # An applicable saved ERROR must reach the normal same-head
             # trigger/reuse decision below. A review-count limit cannot turn
             # that non-result into merge clearance (#2770/REQ-001).
+            if native_recovery is not None and adv_review_count >= max_adv_reviews and deferred_result is None and not provenance_fingerprint and not force_adversarial_validation and not revalidating_older_head_threads and not saved_review_revalidation and not exhaustion_retry_due:
+                _record_native_recovery_wait(native_recovery, actions, processing_status, "The review limit blocks environment recovery; the interrupted review remains non-passing")
+                return actions
             if (
                 (managed is None or managed_verdict == "PASS")
                 and adv_review_count >= max_adv_reviews
@@ -7720,7 +7923,18 @@ def _coordinate_pr_review(
             if saved_review_revalidation and published_status:
                 actions.append(f"Re-deriving the effective decision for PR #{pr_number} at unchanged commit {head_sha[:8]}: the saved {published_status} review is not current clearance")
 
-            reuse_published_review = bool(published_status and not has_new_provenance_evidence and not exhaustion_retry_due and not saved_review_revalidation and (not force_adversarial_validation or published_status in ADVERSARIAL_REVIEW_BLOCKING_STATUSES))
+            independent_review_trigger = force_adversarial_validation or adjudication_forces_revalidation or has_new_provenance_evidence or exhaustion_retry_due or saved_review_revalidation or retained_reuse is not None or deferred_result is not None
+            if native_recovery is not None and not independent_review_trigger:
+                if native_recovery.phase == "pending" and native_recovery.retry_not_before is not None:
+                    if time.time() < native_recovery.retry_not_before:
+                        _record_native_recovery_wait(native_recovery, actions, processing_status, "Waiting for the original environment recheck deadline", retry_at=native_recovery.retry_not_before)
+                        return actions
+                    native_recovery_requested = True
+                else:
+                    _record_native_recovery_wait(native_recovery, actions, processing_status, native_recovery.reason or "The environment recovery opportunity is already spent or owned")
+                    return actions
+
+            reuse_published_review = bool(published_status and not native_recovery_requested and not has_new_provenance_evidence and not exhaustion_retry_due and not saved_review_revalidation and (not force_adversarial_validation or published_status in ADVERSARIAL_REVIEW_BLOCKING_STATUSES))
             if reuse_published_review:
                 assert published_status is not None
                 if published_status == "ERROR":
@@ -7886,6 +8100,69 @@ def _coordinate_pr_review(
                         )
                 if deferred_result is not None and retained_reuse is None:
                     attempt = AdversarialValidationAttempt(deferred_result.attempt_id, deferred_result.attempt_sequence)
+                elif native_recovery_requested:
+                    assert native_recovery is not None
+                    reservation = None
+                    try:
+                        confirmed_recovery = _confirm_native_recovery(github_client, attempt_repository, native_recovery, config)
+                        if confirmed_recovery is None:
+                            _record_native_recovery_wait(native_recovery, actions, processing_status, "The interrupted request was superseded before reservation")
+                            return actions
+                        native_recovery = confirmed_recovery
+                        reservation = attempt_repository.reserve_native_recovery(native_recovery.identity)
+                        if reservation is None:
+                            held = attempt_repository.get_native_recovery(pr_number, head_sha) or native_recovery
+                            _record_native_recovery_wait(held, actions, processing_status, "Another operation owns or has spent the environment recovery opportunity")
+                            return actions
+                        native_recovery_worktree = validation_admission.enter_context(isolated_pr_head_worktree(repo_name, pr_number, head_sha))
+                        native_recovery_snapshot = capture_review_workspace(native_recovery_worktree, head_sha)
+                        validation_admission.enter_context(bind_editable_review(native_recovery_snapshot))
+                        with bind_pr_review_designation():
+                            preparation = prepare_native_recovery(native_recovery.identity.request, config, native_recovery_worktree)
+                        if preparation.readiness is None:
+                            preparation_receipt = preparation.execution.preparation
+                            outcome = preparation_receipt.status if preparation_receipt is not None else "unknown"
+                            reason = preparation_receipt.diagnostic if preparation_receipt is not None else "No confirmed preparation result was produced"
+                            held = attempt_repository.spend_native_recovery(reservation, reason, outcome=outcome) or native_recovery
+                            _record_native_recovery_wait(held, actions, processing_status, f"The single environment recheck did not establish readiness: {reason}", effect="native-environment-recheck-failed")
+                            return actions
+                        _require_pr_automation(github_client, repo_name, pr_number)
+                        if _confirm_native_recovery(github_client, attempt_repository, native_recovery, config) is None:
+                            _record_native_recovery_wait(native_recovery, actions, processing_status, "The original review changed during environment preparation")
+                            return actions
+                        successor = attempt_repository.consume_native_recovery(reservation, native_recovery.identity, preparation.readiness)
+                        if successor is None:
+                            held = attempt_repository.spend_native_recovery(reservation, "Readiness no longer owns the current origin", outcome="superseded") or native_recovery
+                            _record_native_recovery_wait(held, actions, processing_status, "No current successor was durably allocated")
+                            return actions
+                        attempt = successor
+                        native_continuation = NativeRecoveryContinuation(native_recovery.identity.request, preparation.readiness)
+                        native_recovery = attempt_repository.get_native_recovery(pr_number, head_sha) or native_recovery
+                        _record_native_recovery_wait(native_recovery, actions, processing_status, "Confirmed live readiness allocated one successor for the interrupted native test", effect="native-environment-recovery-admitted")
+                    except PRAutomationRefused:
+                        if reservation is not None:
+                            attempt_repository.spend_native_recovery(reservation, "Current automation admission refused recovery", outcome="admission_refused")
+                        raise
+                    except Exception as exc:
+                        held = native_recovery
+                        observation_retry: Optional[float] = None
+                        if reservation is not None:
+                            try:
+                                held = attempt_repository.spend_native_recovery(reservation, str(exc), outcome="unknown") or held
+                            except Exception:
+                                pass  # A persisted reservation remains non-reclaimable if its final write fails.
+                        else:
+                            # A failed read before reservation has performed no
+                            # setup. Preserve its wake, unless readback proves
+                            # an uncertain reservation write already committed.
+                            try:
+                                held = attempt_repository.get_native_recovery(pr_number, head_sha) or held
+                                if held.phase in {"staged", "pending"}:
+                                    observation_retry = exc.retry_at if isinstance(exc, GitHubRequestDeferred) else time.time() + 60.0
+                            except Exception:
+                                observation_retry = time.time() + 60.0
+                        _record_native_recovery_wait(held, actions, processing_status, f"Environment recovery admission could not be confirmed: {exc}", retry_at=observation_retry, effect="native-environment-recovery-wait" if reservation is None else "native-environment-recheck-failed")
+                        return actions
                 else:
                     attempt = AdversarialValidationAttempt(retained_reuse.attempt_id, retained_reuse.attempt_sequence) if retained_reuse is not None else attempt_repository.start(pr_number, head_sha)
                 runtime.active_attempt_id = attempt.attempt_id
@@ -7978,7 +8255,7 @@ def _coordinate_pr_review(
                             attempt_id=attempt.attempt_id,
                             attempt_sequence=attempt.sequence,
                         ) as active_review_id:
-                            with isolated_pr_head_worktree(repo_name, pr_number, head_sha) as validation_worktree:
+                            with contextlib.nullcontext(native_recovery_worktree) if native_recovery_worktree is not None else isolated_pr_head_worktree(repo_name, pr_number, head_sha) as validation_worktree:
                                 actions.append(f"Validated PR #{pr_number} in isolated worktree pinned to SHA {head_sha[:8]}")
                                 # The authoritative closure context is captured before the
                                 # ordinary invocation and rides with that same invocation, so
@@ -7997,8 +8274,9 @@ def _coordinate_pr_review(
                                     actions.append(f"Closure context for PR #{pr_number} could not be captured: {closure_exc}; outstanding strong findings remain blocking")
                                 proposal_policy_identity = deferred_validation_policy_identity(config, thread_gate_enabled, repo_name=repo_name)
                                 proposal_context_identity = _deferred_validation_context_identity(repo_name, pr_data, ordinary_opening_token, closure_inputs)
-                                source_snapshot = capture_review_workspace(validation_worktree, head_sha)
+                                source_snapshot = native_recovery_snapshot or capture_review_workspace(validation_worktree, head_sha)
                                 _require_pr_automation(github_client, repo_name, pr_number)
+                                native_arguments: _NativeRecoveryArguments = {"native_recovery_continuation": native_continuation} if native_continuation is not None else {}
                                 try:
                                     with bind_editable_review(source_snapshot), bind_pr_review_designation():
                                         val_result = run_adversarial_validation(
@@ -8013,6 +8291,7 @@ def _coordinate_pr_review(
                                             ci_status=github_checks,
                                             refresh_ci_status=lambda: _refresh_adversarial_ci_status(repo_name, pr_data, config, github_client),
                                             closure_input=closure_input,
+                                            **native_arguments,
                                         )
                                         observed_validation_result = val_result
                                         assert_review_workspace_unchanged()
@@ -8064,6 +8343,8 @@ def _coordinate_pr_review(
 
                 val_result.attempt_id = attempt.attempt_id
                 val_result.attempt_sequence = attempt.sequence
+                if val_result.native_recovery_request is not None and not val_result.native_recovery_opening_token:
+                    val_result.native_recovery_opening_token = ordinary_opening_token
                 if active_review_id and retained_reuse is None and not resuming_deferred:
                     finish_executed_review(active_review_id, review_target, val_result)
                 runtime.active_attempt_status = val_result.result.strip().upper() or "ERROR"
@@ -8088,6 +8369,8 @@ def _coordinate_pr_review(
                             )
                         )
                     except DeferredPRValidationStateError as exc:
+                        if native_continuation is not None:
+                            runtime.active_attempt_status = "AWAITING_ACCEPTANCE"
                         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, str(exc))
                         return actions
 
@@ -8165,6 +8448,21 @@ def _coordinate_pr_review(
                         # evidence for its head; it is superseded, not erased.
                         record_effect(review_target, active_review_id, "superseded", {"phase": "pre-publication", "attempt_id": attempt.attempt_id})
                         return actions
+                    if native_continuation is not None and native_recovery is not None:
+                        try:
+                            recovery_inputs_current = _native_recovery_inputs_current(github_client, native_recovery.identity, config)
+                        except Exception as exc:
+                            if deferred_result is not None:
+                                _defer_validation_result(deferred_store, deferred_result, actions, processing_status, runtime, exc)
+                            else:
+                                _record_native_recovery_wait(native_recovery, actions, processing_status, f"Recovered review inputs could not be reconfirmed: {exc}")
+                            return actions
+                        if not recovery_inputs_current:
+                            runtime.active_attempt_status = "SUPERSEDED"
+                            if deferred_result is not None:
+                                _discard_deferred_validation(deferred_store, deferred_result, "recovered native request inputs changed before acceptance")
+                            _record_native_recovery_wait(native_recovery, actions, processing_status, "Recovered review inputs changed before acceptance")
+                            return actions
                     if val_result.reviewer_session_checkpoint is not None:
                         try:
                             observed_head = github_client.get_pull_request_head_sha_strict(repo_name, pr_number)
@@ -8434,6 +8732,22 @@ def _coordinate_pr_review(
                         actions.append(f"Withholding final PASS publication for PR #{pr_number}: {reason}")
                         return actions
 
+                    recovery_for_publication: Optional[NativeRecoveryRecord] = None
+                    if val_result.native_recovery_request is not None and val_result.native_recovery_opening_token and val_result.result.strip().upper() == "INCONCLUSIVE" and val_result.reviewer_session_checkpoint is not None:
+                        recovery_identity = NativeRecoveryIdentity(val_result.native_recovery_request, val_result.native_recovery_opening_token, attempt.attempt_id, attempt.sequence)
+                        try:
+                            if not _native_recovery_inputs_current(github_client, recovery_identity, config):
+                                if deferred_result is not None:
+                                    _discard_deferred_validation(deferred_store, deferred_result, "native setup refusal inputs changed before publication")
+                                return actions
+                            recovery_for_publication = attempt_repository.stage_native_recovery(recovery_identity, transition_locked=True)
+                        except Exception as exc:
+                            if deferred_result is not None:
+                                _defer_validation_result(deferred_store, deferred_result, actions, processing_status, runtime, exc, phase="native-environment-recovery-retention", unavailable_reason="native_environment_recovery_retention_pending")
+                            else:
+                                _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, f"Native recovery could not be retained: {exc}")
+                            return actions
+
                     if not record_managed_review(val_result):
                         return actions
                     publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
@@ -8539,6 +8853,17 @@ def _coordinate_pr_review(
                             actions.append(f"Published {publication.event} adversarial review for PR #{pr_number} at SHA {head_sha[:8]}")
                         record_effect(review_target, active_review_id, "confirmed", {"phase": "publication", "event": publication.event})
 
+                    if recovery_for_publication is not None and recovery_for_publication.phase != "invalidated":
+                        try:
+                            native_recovery = _confirm_native_recovery(github_client, attempt_repository, recovery_for_publication, config, transition_locked=True)
+                        except Exception as exc:
+                            if deferred_result is not None:
+                                _defer_validation_result(deferred_store, deferred_result, actions, processing_status, runtime, exc, phase="publication-reconciliation", unavailable_reason="publisher_publication_pending")
+                            else:
+                                _record_native_recovery_wait(recovery_for_publication, actions, processing_status, f"Native publication confirmation is unavailable: {exc}", retry_at=time.time() + 60.0)
+                            return actions
+                    if native_recovery is not None and native_recovery.successor_attempt_id == attempt.attempt_id:
+                        runtime.active_attempt_status = val_result.result.strip().upper() or "ERROR"
                     attempt_repository.mark_published(attempt.attempt_id)
                     if deferred_result is not None:
                         deferred_store.remove(deferred_result.attempt_id)
@@ -8635,6 +8960,9 @@ def _coordinate_pr_review(
                 return actions
 
             elif not val_result.is_pass:
+                if native_recovery is not None and native_recovery.phase == "pending" and native_recovery.identity.attempt_id == val_result.attempt_id:
+                    _record_native_recovery_wait(native_recovery, actions, processing_status, "A confirmed native interruption retains one delayed environment recheck", retry_at=native_recovery.retry_not_before, effect="native-environment-recheck-scheduled", verification_result=val_result)
+                    return actions
                 # Non-pass result (BLOCKED, INCONCLUSIVE, ERROR, EXHAUSTED) - fail-closed: do not merge!
                 # EXHAUSTED is never an actionable corrective verdict (REQ-010);
                 # its retry-not-before marker (already durably published above)

@@ -7,3 +7,27 @@ Terminal observations and equivalent attempts actually dispatched against the sa
 The focused response is accepted only while the repository, PR head, base, validation snapshot, Requirement manifest, and review workspace remain current. Unselected or boundary-changing results, recursive execution requests, findings, gaps, and thread effects are rejected. Duplicate evidence is merged idempotently, conflicting current evidence remains visible for adjudication, and the native whole-PR verdict and correction eligibility remain owned by the ordinary coordinator.
 
 Every authoritative requirement omitted from an admitted observation array is represented as outstanding work using its exact requirement text and available coverage evidence. If focused verification fails, omits a selected item, or cannot finish, the original partial evidence and its limiting condition are retained unchanged. Separate targeted-verification fields distinguish deferred work with an available next step from work whose eligible methods or resources are exhausted. Any accepted current-target partial, uninspected, or undecided observation downgrades contradictory verified coverage and prevents a whole-PR pass. A timeout, refusal, unavailable capability, or exhausted verification opportunity does not establish a product violation or authorize an implementation correction.
+
+## Native environment recovery
+
+A controller-admitted native recovery runs the exact previously unstarted target
+before requesting a fresh adjudication. The prompt includes the current contract,
+the actual native output, accepted observation evidence with its original
+`evidence_origin_id`, and the existing unfinished-question projection. It does
+not infer which Requirement a target proves and does not copy a provisional
+response from the interrupted conversation.
+
+For the unchanged admitted inputs, omitted accepted observation siblings remain
+in the current assessment. Established evidence retains its original origin;
+an unaddressed open sibling still downgrades contradictory `VERIFIED` coverage.
+New or conflicting observations pass the ordinary binding and conflict rules.
+This continuation does not launch another generic observation-completion batch
+or renew its budget after final adjudication. It returns the normal caller-owned
+checkpoint, and incomplete adjudication preserves earlier accepted progress
+without accepting new provisional observations.
+
+The real-process regressions in `tests/test_native_recovery_continuation.py`
+reload accepted compound-requirement observations through a new provider and
+assert both the rendered prompt and the resulting evidence identities. The
+checks prove controller routing, admission and deterministic evidence handling;
+scripted reviewer responses do not establish general model semantic accuracy.
