@@ -80,6 +80,14 @@ reconciliation still decides ownership; source context grants no closure or
 repair allowance authority. Registered ordinary correction references retain
 strict scope and invocation authentication.
 
+A retained external root with one native comment ID exposes that ID in
+`external_review_context`. An independent reviewer may include it on a current
+demonstrated finding or complete current test-oracle gap when the same complete
+repair is confirmed. The accepted observation binds that optional ID to the
+review attempt. The underlying external and App blockers keep their own roots,
+scopes and closure authority. See [cross-route Codex review repair
+delivery](cross-route-codex-review-repair-delivery.md).
+
 An unknown canonical reference, a duplicated reference in the controller context,
 or a contradictory binding invalidates the ordinary review response before any
 thread closure or finding reconciliation. The result
