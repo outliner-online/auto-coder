@@ -919,6 +919,60 @@ def test_nonzero_verification_keeps_semantic_decision_separate_in_production_vie
     assert scenario.reviewer.calls == ["fresh", "continue"]
 
 
+@pytest.mark.parametrize("readiness_exit", [0, 7])
+def test_native_preparation_evidence_reaches_audit_report_and_dashboard_separately(tmp_path, monkeypatch, audit_store, readiness_exit):
+    import sys
+    from dataclasses import replace
+
+    scenario = _verification_scenario(tmp_path, monkeypatch, audit_store, kind="test", exit_code=1, final="not valid JSON")
+    prepare = "from pathlib import Path; Path('.agent-tmp').mkdir(exist_ok=True); Path('.agent-tmp/prepared').write_text('prepared')"
+    readiness = "from pathlib import Path; import sys; assert Path('.agent-tmp/prepared').read_text() == 'prepared'; print('private-' + 'readiness-output'); sys.exit(" + str(readiness_exit) + ")"
+    scenario.config.VALIDATION_RUNNER_PROFILES = (replace(scenario.config.VALIDATION_RUNNER_PROFILES[0], prepare_argv=(sys.executable, "-B", "-c", prepare), readiness_argv=(sys.executable, "-B", "-c", readiness)),)
+
+    _actions, events, rows = _verification_trace(scenario, "preparation_status")
+
+    record, payload = scenario.evidence()
+    receipt = record.native_report["verification_execution"]
+    preparation = receipt["preparation"]
+    assert record.native_verdict != "PASS"
+    assert preparation["profile_name"] == "python-contract" and preparation["expected_sha"] == scenario.head_sha
+    assert preparation["requested_target"] == preparation["translated_target"] == "tests/test_verification.py"
+    assert len(preparation["profile_digest"]) == len(preparation["configuration_digest"]) == len(preparation["request_digest"]) == 64
+    assert [(stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["outcome"], stage["fences_intact"]) for stage in preparation["observations"] if stage["command"]] == [
+        ("prepare", True, True, 0, "completed", True),
+        ("readiness", True, True, readiness_exit, "completed", True),
+    ]
+    expected_checks = ["prerequisites"] if readiness_exit else ["prerequisites", "runner"]
+    assert [(stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["fences_intact"]) for stage in preparation["observations"] if not stage["command"]] == [(stage, False, False, None, True) for stage in expected_checks]
+    saved = payload["verification_execution"]["preparation"]
+    for field in ("profile_digest", "configuration_digest", "request_digest", "source_digest", "status", "stage", "expected_sha", "requested_target", "translated_target"):
+        assert saved[field] == preparation[field]
+    assert [(stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["outcome"], stage["fences_intact"]) for stage in saved["observations"]] == [
+        (stage["stage"], stage["started"], stage["completed"], stage["returncode"], stage["outcome"], stage["fences_intact"]) for stage in preparation["observations"]
+    ]
+    assert record.native_report["findings"] == [] and record.native_report["test_oracle_gaps"] == []
+    assert scenario.publication_reports and "Native test environment preparation" in scenario.publication_reports[-1]
+    assert "readiness process: started=true; completed=true; exit=" + str(readiness_exit) in scenario.publication_reports[-1]
+    assert events and any("preparation_readiness_exit_code: " + str(readiness_exit) in row["facts"] for row in rows)
+    assert "private-readiness-output" not in json.dumps(record.native_report) + json.dumps(payload)
+
+    if readiness_exit:
+        assert preparation["status"] == "unavailable" and preparation["stage"] == "readiness"
+        assert receipt["started"] is False and receipt["completed"] is False and receipt["returncode"] is None
+        assert receipt["execution_outcome"] == "not_started" and receipt["verification_phase"] == "preparation"
+        assert record.native_report["diagnostic_category"] == "dynamic_check_preparation_unavailable"
+        assert not (scenario.repo / ".agent-tmp/native-invocations").exists()
+        assert scenario.reviewer.calls == ["fresh"]
+        assert any("verification_started: false" in row["facts"] and "preparation_status: unavailable" in row["facts"] for row in rows)
+    else:
+        assert preparation["status"] == "ready"
+        assert receipt["started"] is True and receipt["completed"] is True and receipt["returncode"] == 1
+        assert receipt["execution_outcome"] == "completed" and receipt["adjudication_status"] == "failed"
+        assert (scenario.repo / ".agent-tmp/native-invocations").read_text().splitlines() == ["run"]
+        assert scenario.reviewer.calls == ["fresh", "continue"]
+        assert any("verification_exit_code: 1" in row["facts"] and "preparation_status: ready" in row["facts"] for row in rows)
+
+
 def test_refused_native_target_is_visible_without_invented_execution_or_defect(tmp_path, monkeypatch, audit_store):
     invalid = json.loads(_verified_payload(["#99/REQ-001"]))
     invalid["dynamic_check_requested"] = "scripts/unconfigured.spec.ts"
