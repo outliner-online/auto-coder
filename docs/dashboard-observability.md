@@ -5148,3 +5148,26 @@ receipt certainty and the existing repair-delegation trace schema are unchanged.
 transport, current birth/restart, exhaustive negative holds, unchanged foreign
 records and no pair authority or replay. No dashboard rendering change is needed
 because neither a birth nor foreign-row exclusion is a public handoff outcome.
+
+Prospective ordinary preparation (#3147) records private immutable request/scope
+bytes before the existing mixed-feedback hold. It does not admit, reserve or
+confirm an effect and therefore emits no new handoff outcome. The coordinator
+retains its existing `unconfirmed_delivery_receipt` / indeterminate wait; optional
+preparation failure logs only the exception class. Full proposals, task/owner
+bindings and old inventories never enter trace facts or dashboard projection.
+Normal ordinary messages prospectively include actual adopted Requirement text
+through the same renderer; receipt certainty and delegation outcomes are unchanged.
+`tests/test_ordinary_repair_proposal.py` exercises the real producer/controller,
+captured old HTTP request, unchanged old records, native independent proof and
+no new wire, plus concurrency/source revocation. This slice changes no trace
+schema or dashboard renderer and provides no admission/merge authority.
+
+The prepared-only ordinary cost correction makes persisted proposals checked
+historical no-ops before optional reads. Neither a cache hit nor stale evidence
+creates a public authority, acceptance or handoff fact. First preparation releases
+the shared slot lock for live reads and compare-and-sets relevant evidence before
+persistence; refusal retains the existing indeterminate wait. Scoped immutable
+artifact-byte reuse preserves live authority checks. The production counting,
+no-wire/old-byte and contention/CAS cases in
+`tests/test_ordinary_repair_proposal_cost.py` verify this unchanged public
+production-to-view contract; no trace schema or dashboard renderer changes apply.
