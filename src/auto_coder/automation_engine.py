@@ -2669,6 +2669,7 @@ class AutomationEngine:
 
         # Maintenance and GitHub work have independent scheduling paths.
         producer_task = asyncio.create_task(self._producer_loop(repo_name), name="producer")
+        specification_task = asyncio.create_task(self._specification_progression_loop(repo_name), name="specification-progression")
         invalidation_task = asyncio.create_task(self._invalidation_loop(repo_name), name="github-invalidations")
         # Accepted Codex runs are durable and therefore need no webhook to
         # resume initial-PR recovery after registration or process restart.
@@ -2713,7 +2714,7 @@ class AutomationEngine:
         # Reserve worker capacity for each type so either lane can make progress.
         workers = [asyncio.create_task(self._worker_loop(repo_name, offset * concurrency + i, item_type), name=f"{item_type}-worker-{i}") for offset, item_type in enumerate(("issue", "pr")) for i in range(concurrency)]
 
-        all_loop_tasks = [producer_task, invalidation_task, pending_work_task, merge_operation_task, claude_followup_recovery_task, local_job_task, *workers]
+        all_loop_tasks = [producer_task, specification_task, invalidation_task, pending_work_task, merge_operation_task, claude_followup_recovery_task, local_job_task, *workers]
         if codex_recovery_task is not None:
             all_loop_tasks.append(codex_recovery_task)
         if capacity_task is not None:
@@ -3036,13 +3037,9 @@ class AutomationEngine:
         # observation before retiring anything.
         await asyncio.to_thread(recover_obligations_at_startup, slots)
         await self._reconcile_open_github_entities(repo_name)
-        await self._reconcile_registered_planning_prs(repo_name)
-        await self._advance_registered_specification_merges(repo_name)
-        await self._reconcile_terminal_specification_cleanup(repo_name)
+        # Specification review and drafting resume in their own supervised
+        # loop. Slow model work must not hold the implementation startup barrier.
         await self._reconcile_managed_families(repo_name)
-        # Explicit rerun acceptance precedes its wake.  If the prior process
-        # stopped in that gap, the authority journal remains the durable
-        # source from which Review-only routing is reconstructed here.
 
     def _resume_local_issue_publications(self, repo_name: str, slots: ImplementationSlotRepository, *, job_id: Optional[str] = None, origin: str = "startup-recovery") -> tuple[IssuePublicationResult, ...]:
         """Resume exact job-owned publication effects without model re-entry."""
@@ -3417,24 +3414,39 @@ class AutomationEngine:
             await self.invalidate_entity(repository, "issue", number, delivery_id=f"specification-intake:{native_id}:{stamp}", event_type="specification-intake", action="observed")
         await asyncio.to_thread(intake.polled, repository, through)
 
+    async def _advance_managed_specifications(self, repo_name: str) -> None:
+        """Resume durable accepted specification submissions, never product dispatch."""
+        from .managed_specification_workflow import ManagedSpecificationWorkflow
+
+        workflow = await asyncio.to_thread(ManagedSpecificationWorkflow, self.github, self.config)
+        plans = await asyncio.to_thread(workflow.plans.active, repo_name)
+        for plan in plans:
+            if self.is_draining:
+                return
+            try:
+                progress = await self._run_local_critical("accepted specification drafting", workflow.advance, plan, skip_unentered_on_drain=True)
+                if self.is_draining:
+                    return
+                for group in progress.groups:
+                    if group.status in {"blocked", "deferred", "decision_required"}:
+                        logger.info("Specification for {} members {} is {}: {}", repo_name, group.members, group.status, group.detail)
+            except Exception as exc:
+                logger.warning("Managed specification {}#{} awaits reconciliation: {}", repo_name, plan.root.issue, exc)
+
     async def _reconcile_managed_families(self, repo_name: str) -> set[int]:
-        """Resume accepted specification submissions and reevaluate all affected child lanes."""
+        """Reevaluate product lanes from durable family/adoption evidence without drafting."""
+        from .managed_family import ManagedFamilyStore
         from .managed_family_admission import complete_managed_family
-        from .managed_specification_workflow import ManagedSpecificationWorkflow, route_managed_family
+        from .managed_specification_workflow import route_managed_family
 
         routed_members: set[int] = set()
         try:
-            workflow = await asyncio.to_thread(ManagedSpecificationWorkflow, self.github, self.config)
-            plans = await asyncio.to_thread(workflow.plans.active, repo_name)
+            plans = await asyncio.to_thread(lambda: ManagedFamilyStore().active(repo_name))
         except Exception as exc:
             logger.warning("Managed family enumeration for {} remains pending: {}", repo_name, exc)
             return routed_members
         for plan in plans:
             try:
-                progress = await asyncio.to_thread(workflow.advance, plan)
-                for group in progress.groups:
-                    if group.status in {"blocked", "deferred", "decision_required"}:
-                        logger.info("Specification for {} members {} is {}: {}", repo_name, group.members, group.status, group.detail)
                 terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name)
                 routed_members.update(plan.member_numbers)
                 if terminal_family:
@@ -3475,6 +3487,8 @@ class AutomationEngine:
                 result = await service.advance(self, observation)
                 if result.status in {"adopted", "withdrawn", "rejected"}:
                     self.acknowledge_planning_pr_observation(observation)
+                    if result.status == "adopted" and registered.state != "adopted":
+                        self.notify_pr_merged_or_closed()
                 elif result.reason:
                     logger.info("Specification merge for {}#{} remains {}: {}", observation.repository, observation.pr_number, result.status, result.reason)
             except Exception as exc:
@@ -3516,8 +3530,34 @@ class AutomationEngine:
             except Exception as exc:
                 logger.warning("Specification cleanup for {}#{} remains pending: {}", repo_name, item.issue_number, exc)
 
+    async def _specification_progression_loop(self, repo_name: str) -> None:
+        """Drive registered specification work independently of product dispatch.
+
+        A dedicated periodic wait avoids consuming the product producer's wake.
+        The existing observation, ticket, and adoption stores remain the handoff;
+        a restart does not need an in-memory notification to recover either lane.
+        """
+        while not self.is_draining:
+            for operation in (
+                self._discover_changed_submissions,
+                self._reconcile_registered_planning_prs,
+                self._advance_registered_specification_merges,
+                self._advance_managed_specifications,
+            ):
+                if self.is_draining:
+                    return
+                try:
+                    await operation(repo_name)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.opt(exception=True).warning("Specification progression {} for {} awaits retry: {}", operation.__name__, repo_name, exc)
+            if self.is_draining:
+                return
+            await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
+
     async def _producer_loop(self, repo_name: str) -> None:
-        """Run time-based maintenance without polling GitHub for candidate work."""
+        """Run product dispatch and maintenance without awaiting specification review."""
         logger.info("Producer started")
         get_trace_logger().log("System", "Producer started", details={"repo_name": repo_name})
 
@@ -3550,8 +3590,8 @@ class AutomationEngine:
                         return
 
                 heartbeat("producer:check-updates", f"iteration {iteration}")
-                await self._reconcile_registered_planning_prs(repo_name)
-                await self._advance_registered_specification_merges(repo_name)
+                # Terminal settlement may recover product no-change verification.
+                # Keep that product work out of specification progression.
                 await self._reconcile_terminal_specification_cleanup(repo_name)
                 routed_members = await self._reconcile_managed_families(repo_name)
                 if routed_members:
@@ -3561,10 +3601,6 @@ class AutomationEngine:
                         repo_name,
                         skip_unentered_on_drain=True,
                     )
-                try:
-                    await self._discover_changed_submissions(repo_name)
-                except Exception as exc:
-                    logger.warning("Changed specification submissions in {} await a complete native read: {}", repo_name, exc)
                 # Check updates
                 await self._run_local_critical("update check", check_for_updates_and_restart)
                 if self.is_draining:
