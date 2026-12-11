@@ -246,3 +246,44 @@ def test_clipped_preparation_metadata_keeps_request_identity_in_saved_result(mon
     assert receipt.profile_digest == "1" * 64 and receipt.configuration_digest == "2" * 64 and receipt.request_digest == "3" * 64
     assert secret not in payload and secret[:10] not in payload
     assert not restored.allows_auto_merge
+
+
+def test_native_recovery_request_retains_full_identity_through_deferred_reload(tmp_path):
+    from auto_coder.native_test_recovery import NativeRecoveryRequest
+
+    target = "tests/" + "nested/" * 400 + "native.spec.ts"
+    request = NativeRecoveryRequest(
+        repo_name="owner/repo",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        validation_snapshot="requirements-snapshot",
+        requirement_manifest_identity="manifest-one",
+        review_input_context_identity="input-one",
+        profile_digest="1" * 64,
+        configuration_digest="2" * 64,
+        requested_target=target,
+        translated_target=target.removeprefix("tests/"),
+        command=("local-runner", target.removeprefix("tests/")),
+        remaining_corrections=0,
+        failure_stage="readiness",
+    )
+    original = _result("test", "INCONCLUSIVE")
+    original.native_recovery_request = request
+    original.native_recovery_opening_token = "reopened:original-opening"
+    payload = serialize_ordinary_result(original)
+    restored = deserialize_ordinary_result(payload)
+    assert restored.native_recovery_request == request
+    assert restored.native_recovery_opening_token == original.native_recovery_opening_token
+    assert request.requested_target not in repr(original)
+    assert not restored.is_pass and not restored.allows_auto_merge
+    path = tmp_path / "pending-native.json"
+    DeferredPRValidationStore("owner/repo", path).retain(_proposal(original))
+    pending = DeferredPRValidationStore("owner/repo", path).load(7)
+    assert pending is not None
+    resumed = pending.restore_result()
+    assert resumed.native_recovery_request == request
+    assert resumed.native_recovery_request.remaining_corrections == 0
+    assert resumed.native_recovery_opening_token == "reopened:original-opening"
+    assert resumed.reviewer_session_registry is None
+    assert not resumed.allows_auto_merge

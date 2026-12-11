@@ -65,13 +65,25 @@ preparation observations. Terminal preparation failures use the `preparation`
 verification phase. The earlier completed test receipt survives a later refused
 correction; the preparation record identifies that later request independently.
 
+An eligible definite setup interruption also retains a complete controller-owned
+`native_recovery_request`, separate from the redacted display receipt. A
+controller-admitted recovery consumes a live preparation handle and runs that
+exact test before fresh adjudication. Rejected readiness uses
+`native_recovery_admission_rejected`; current validation-input drift remains
+`validation_snapshot_stale`. A nonzero native exit followed by an unavailable or
+malformed adjudicator still reports the native exit and failed adjudication,
+without a new recovery request. See
+[native test continuation](adversarial-native-test-runners.md#continuation-after-a-confirmed-preparation-interruption).
+
 The existing PASS, NEEDS_FIX, NEEDS_TESTS, BLOCKED, INCONCLUSIVE, ERROR and
 EXHAUSTED verdicts retain their meanings. Independent demonstrated findings and
 available coverage remain available, while infrastructure failure alone cannot
 manufacture correction authority. EXHAUSTED still carries its existing
 `retry_not_before_epoch` publication marker, including through the compact review
-summary. This feature does not change retry triggers, saved-result applicability,
-CI admission, Strong review, publication policy or merge policy.
+summary. Execution diagnostics alone do not change retry triggers or supply
+authority. The separate [native environment recovery](native-test-environment-recovery.md)
+path requires exact durable controller and publication bindings; CI admission,
+Strong review, ordinary adjudication and final merge authority remain independent.
 
 ## CI retrieval has its own availability
 

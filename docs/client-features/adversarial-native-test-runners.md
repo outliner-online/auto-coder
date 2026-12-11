@@ -173,6 +173,50 @@ authority. Independent findings and accepted progress remain available. If the
 test actually starts, its own receipt and normal adjudication remain in force,
 including a nonzero exit or the ordinary single zero-selection correction.
 
+## Continuation after a confirmed preparation interruption
+
+The ordinary validator also accepts a controller-admitted
+`NativeRecoveryContinuation`. It contains the complete original request and an
+ephemeral `NativeTestReadiness` issued by `prepare_native_recovery` after actual
+fixed setup and readiness commands complete in the admitted live worktree.
+Neither saved preparation metadata nor a copied readiness object can recreate
+that handle. The validator checks the repository, PR, head, base, full validation
+input, manifest, adoption, effective profile/configuration, target translation
+and the original live source binding before execution.
+
+The interrupted target executes before the first reviewer call. It uses the
+same worktree and consumes the live handle at launch without repeating setup or
+readiness. Its actual result is then delivered in a self-contained fresh
+adjudication turn, even when the old provider session is gone. A real
+zero-selection result can use only the unspent portion of the original single
+selection correction. That corrected target uses ordinary preparation controls;
+reuse of the same successful setup still requires a fresh readiness check.
+Final adjudication cannot request another execution.
+
+The fresh turn receives the current contract and source, accepted observations
+with their original evidence identities, unfinished questions and independently
+accepted findings. No test-target-to-requirement correspondence is inferred.
+An omitted established sibling is retained, and an omitted unfinished sibling
+still prevents whole-review PASS. This focused continuation does not replenish
+broad exploration, gap-completion or observation-verification budgets. Native
+nonzero exits survive missing, malformed or recursive adjudication; they do not
+automatically create a finding. Changed current inputs suppress acceptance while
+preserving an already observed execution receipt.
+
+Only a typed, definite preparation unavailability with intact fences and a
+definitely unstarted selected test produces `native_recovery_request`. That
+descriptor is complete and separate from bounded display metadata, including
+the original correction allowance. Capturing it supplies no scheduling or
+publication authority. The caller owns durable admission, publication
+confirmation and the finite recovery opportunity described in
+[native environment recovery](native-test-environment-recovery.md).
+
+`tests/test_native_recovery_continuation.py` drives real setup/readiness/test
+processes in committed temporary repositories. It verifies that a unique native
+output reaches the first fresh reviewer prompt, no setup repeats, accepted
+compound-requirement origins survive session reload, and unavailable reviewers,
+stale inputs, transferred handles and spent selection budgets remain nonpassing.
+
 ## Reviewer protocol and observed evidence
 
 Initial and target-correction prompts include effective profiles, roots, suffixes,

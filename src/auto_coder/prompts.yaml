@@ -1410,6 +1410,35 @@ pr:
     completed evidence. Do not infer success from an earlier verdict or from the
     fresh transport. Return the complete requested structured response.
 
+  adversarial_validation_native_recovery: |-
+    Continue only the previously interrupted native check and unfinished review
+    obligations in this controller-admitted recovery. The exact saved target
+    runs before this adjudication turn; you may not replace it, request another
+    execution, restart broad exploration, or replenish any verification budget.
+    No previous conversation is assumed. Preparation and a zero process exit
+    alone prove neither requirement coverage nor a whole-review PASS.
+
+    Current contract, accepted findings, source and review response schema:
+    $original_prompt
+
+    Controller-owned interrupted request (identity, not test evidence):
+    $interrupted_request
+
+    Accepted observations with their original evidence identities:
+    $accepted_observations
+
+    Eligible unfinished questions under the existing observation policy:
+    $unfinished_observations
+
+    Use the actual native execution result supplied in the focused step below
+    to reassess only obligations it supports. No target-to-requirement mapping
+    is implied. A green unrelated check does not answer an outstanding question.
+    Preserve applicable established siblings and original evidence_origin_id
+    using reuses_prior_evidence; preserve unaddressed questions and conflicts.
+    Do not transfer provisional findings, approvals or thread closures from the
+    interrupted conversational response. Return complete ordinary coverage and
+    a final adjudication; any relevant unanswered obligation prevents PASS.
+
   adversarial_verification_probe_followup: |-
     Adjudicate the completed temporary verification for $repo_name PR #$pr_number.
     This is the single final follow-up; do not request another test or program.
