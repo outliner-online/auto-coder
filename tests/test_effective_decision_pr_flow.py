@@ -2388,7 +2388,7 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
 
     def list_runs(*args, **kwargs):
         native_reads.append(kwargs)
-        if condition == "observer-unavailable" and len(observation_calls) == 3:
+        if condition == "observer-unavailable" and len(observation_calls) == 2:
             raise RuntimeError("Controlled native observation unavailable")
         return original_list(*args, **kwargs)
 
@@ -2396,11 +2396,11 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
 
     def observe(repository, pr_data, config, *_args, **_kwargs):
         observation_calls.append((repository, pr_data["number"], pr_data["head"]["sha"]))
-        if condition == "deferred" and len(observation_calls) == 3:
+        if condition == "deferred" and len(observation_calls) == 2:
             raise GitHubRequestDeferred(GitHubRequestContext("ci-evidence", "1", "github-ci-observer", "https://api.github.com", "GET", "read", "/repos/{owner}/{repo}/actions/runs"), "controlled cooldown", 9999999999.0)
         status = _check_github_actions_status(repository, pr_data, config, native)
         observations.append(status.observation)
-        if condition == "pre-fenced" and len(observations) == 2:
+        if condition == "pre-fenced" and len(observations) == 1:
             fence_active_ci_observations("delivery accepted before initial collection")
         return status
 
@@ -2449,13 +2449,13 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
         assert payload["provider_facts"][0]["successful_test_targets"] == []
     if condition not in {"stable", "scoped"}:
         assert "HTTP 403 reproduced" not in prompt
-    expected_observations = 2 if caller_scoped or condition == "deferred" else 3
+    # The initial decision is the first observation. Only unscoped review
+    # requests one fresh evidence read, which may be deferred before the wire.
+    expected_observations = 1 if caller_scoped or condition == "deferred" else 2
     assert reviewer_boundaries == [(caller_scoped, downloads, run_reads, expected_observations, False)]
     assert len(observations) == expected_observations
-    assert observation_calls == [(REPO, flow.pr, flow.head)] * (2 if caller_scoped else 3)
-    assert len(native_reads) == (1 if caller_scoped else 2 if condition == "deferred" else 3)
-    if caller_scoped:
-        assert observations[0] is observations[1]
+    assert observation_calls == [(REPO, flow.pr, flow.head)] * (1 if caller_scoped else 2)
+    assert len(native_reads) == expected_observations
     assert all(read["head_sha"] == flow.head for read in native_reads)
     assert all(observation is not None and not is_current_ci_observation(observation) for observation in observations)
     ci_events = [event for event in collector.get_snapshot().events if event.execution_id == execution.scope.execution_id and event.stage_id == "pr.ci-observation"]
