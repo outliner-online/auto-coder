@@ -5462,3 +5462,31 @@ compares actual advisory observations, SQLite watch/job contents, ownership stat
 and reclamation calls across scoped and ordinary native responses.
 `tests/test_review_without_merge.py::test_native_identified_pr_keeps_normal_scoped_review_admission`
 checks the ordering and preserved admission/CI/review gates after identification.
+
+### Stalled Codex Cloud initial publication (issue #3172)
+
+Initial-publication recovery has no execution-trace scope. Candidate relevance
+filtering, durable-origin relevance, all-state exact-head discovery and exact
+continuation/native-current-assistant `not_created` confirmation update its private
+recovery record and emit an actionable warning with task/turn/head coordinates;
+they do not create a synthetic processing origin, dashboard event, retry or
+retirement decision. Unknown continuation/provider metadata remains distinct from
+confirmed absence. Reconciliation of removed mutable closing text revalidates
+only an already confirmed exact native publication role and current receipt;
+it cannot authorize replay on a second PR. The terminal decision refreshes native no-match and current
+binding after bounded turn-history collection. Synthetic provider displays never
+supply absence evidence; a native PR takes precedence over `not_created`. A late verified native PR uses the unchanged ordinary durable
+PR queue and its production dashboard traces. No event schema or renderer changes
+are required: this boundary has no independent dashboard projection. See
+[the operator outcome](client-features/codex-cloud-initial-pr-recovery.md).
+
+Run `bash scripts/test.sh --ci-tests-only
+ tests/test_codex_initial_publication_reconciliation.py
+ tests/test_codex_observation.py tests/test_codex_pr_recovery.py
+ tests/test_codex_publication_head_reads.py
+ tests/test_managed_codex_app_pr_attribution.py` for strict
+candidate relevance, authority holds, exact versus unrelated/stale continuation,
+provider metadata absence/conflict, manual recovery and repeated late handoff.
+The tests drive the real read-only observer, WHAM parser and monitor tick with
+offline transport and GitHub boundaries; the existing recovery fence tests retain
+retired-task and under-lock receipt refusal coverage.

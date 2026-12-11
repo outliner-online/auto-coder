@@ -3,6 +3,7 @@
 import asyncio
 import time
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
 
 import httpx
@@ -47,7 +48,12 @@ class PublishedTask:
 
 
 @pytest.fixture
-def managed_app(tmp_path, monkeypatch):
+def native_pr_records():
+    return {}
+
+
+@pytest.fixture
+def managed_app(tmp_path, monkeypatch, native_pr_records):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(tmp_path / "runtime"))
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
@@ -89,6 +95,7 @@ def managed_app(tmp_path, monkeypatch):
         "base": {"ref": "main", "repo": {"full_name": REPO, "id": 1}},
     }
     reads = []
+    native_pr_records[metadata["number"]] = metadata
 
     def request(method, url, **kwargs):
         assert method == "GET"
@@ -98,10 +105,14 @@ def managed_app(tmp_path, monkeypatch):
         if path == f"/repos/{REPO}/issues/6106/timeline":
             payload = []
         elif path == f"/repos/{REPO}/pulls":
-            payload = [metadata]
+            payload = list(native_pr_records.values())
         else:
-            assert path == f"/repos/{REPO}/pulls/{metadata['number']}"
-            payload = metadata
+            prefix = f"/repos/{REPO}/pulls/"
+            assert path.startswith(prefix)
+            number = int(path[len(prefix) :])
+            assert number in native_pr_records
+            payload = native_pr_records[number]
+            assert payload["number"] == number
         return httpx.Response(200, json=payload, request=httpx.Request(method, url))
 
     monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", request)
@@ -143,7 +154,7 @@ def test_strict_normalized_pr_ingress_preserves_managed_attribution(managed_app,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("current_evidence", ["503", "429", "429-default", "403-primary", "403-secondary", "403-message", "403", "401", "unknown", "conflict", "missing-proof", "missing-receipt", "retained-jules", "untyped"])
-async def test_durable_worker_revalidates_managed_codex_source(managed_app, isolated_retired_lifecycle, monkeypatch, tmp_path, current_evidence):
+async def test_durable_worker_revalidates_managed_codex_source(managed_app, native_pr_records, isolated_retired_lifecycle, monkeypatch, tmp_path, current_evidence):
     client, native, run, runs, metadata, _ = managed_app
     monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "invalidations.sqlite3"))
     monkeypatch.setattr(TraceCollector, "_instance", None)
@@ -155,6 +166,7 @@ async def test_durable_worker_revalidates_managed_codex_source(managed_app, isol
     if current_evidence == "unknown":
         number = 6117
         metadata.update(number=number, body="", html_url=f"https://github.com/{REPO}/pull/{number}")
+        native_pr_records[number] = native_pr_records.pop(6107)
         metadata["head"]["ref"] = "unattributed-topic"
     else:
         control = client.get_pr_details(client.get_pull_request_metadata_strict(REPO, number))
@@ -599,7 +611,7 @@ def test_strict_normalized_pr_ingress_rejects_missing_or_conflicting_repository(
 
 
 @pytest.mark.asyncio
-async def test_app_observer_hands_off_exact_native_role_once_across_restart(managed_app, tmp_path):
+async def test_app_observer_hands_off_exact_native_role_once_across_restart(managed_app, native_pr_records, tmp_path):
     client, _, run, runs, metadata, reads = managed_app
     ledger = WorkflowPrBindingRepository(REPO)
     pending = ledger.get_active(6106, WorkflowPrPurpose.IMPLEMENTATION)
@@ -643,11 +655,20 @@ async def test_app_observer_hands_off_exact_native_role_once_across_restart(mana
     assert handed_off == [6107]
 
     # Replaying the same publication proof on another native PR cannot bind it.
-    metadata["number"] = 6108
+    replay_metadata = deepcopy(metadata)
+    replay_metadata.update(number=6108, html_url=f"https://github.com/{REPO}/pull/6108")
+    native_pr_records[6108] = replay_metadata
     replay = CodexObservationService(client, runs, PublishedTask())._observe_pr(ObservationBinding.from_run(run))
     assert replay.presence is PullRequestPresence.AMBIGUOUS
     assert ledger.get_by_pr(6108).disposition is WorkflowBindingDisposition.NOT_FOUND
     assert CodexPrAttributionRepository(REPO).get(6108).disposition is AttributionDisposition.UNRESOLVED
+    assert CodexPrAttributionRepository(REPO).get(6107) == attributed
+    assert ledger.get_by_pr(6107) == confirmed
+    assert native_pr_records[6107] == metadata
+    assert metadata["number"] == 6107
+    assert {f"https://api.github.com/repos/{REPO}/pulls/{number}" for number in (6107, 6108)} <= set(reads)
+    await asyncio.wait_for(monitor().tick(asyncio.Event()), timeout=5)
+    assert handed_off == [6107]
 
 
 @pytest.mark.parametrize("denial", ["wrong-authority", "unavailable-authority", "head", "base", "attempt", "launch", "incarnation", "adoption", "missing-role"])

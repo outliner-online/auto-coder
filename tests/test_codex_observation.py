@@ -37,13 +37,12 @@ class GitHubReads:
         return self.details[number]
 
 
-def wham_response(status="completed", latest="completed", user_status=""):
+def wham_response(status="completed", user_status=""):
     user = {"id": f"{TASK}~user_1", "turn_status": user_status} if user_status else {"id": f"{TASK}~user_1"}
     return {
         "task": {"id": TASK, "environment_id": "env-prod"},
         "current_user_turn": user,
-        "current_assistant_turn": {"id": f"{TASK}~asst_1", "turn_status": status},
-        "task_status_display": {"latest_turn_status_display": {"turn_status": latest}},
+        "current_assistant_turn": {"id": f"{TASK}~asst_1", "turn_status": status, "pull_request_status": "not_created", "pull_request_data": None},
     }
 
 
@@ -71,14 +70,14 @@ def test_structured_completed_fixture_crosses_transport_and_empty_github(tmp_pat
 
 
 def test_keywords_old_turn_and_contradiction_do_not_complete(tmp_path):
-    payload = wham_response("in_progress", "in_progress")
+    payload = wham_response("in_progress")
     payload["task"]["title"] = "Ready to create the completed-status test"
     payload["task"]["turns"] = [{"id": f"{TASK}~old", "turn_status": "completed"}]
     result, _ = make_service(tmp_path, GitHubReads(), payload)
     assert result.execution.state is CloudTaskState.RUNNING
     assert result.execution.recovery_eligible is False
 
-    result, _ = make_service(tmp_path, GitHubReads(), wham_response("completed", "running"))
+    result, _ = make_service(tmp_path, GitHubReads(), wham_response("completed", user_status="queued"))
     assert result.execution.state is CloudTaskState.UNKNOWN
     assert result.execution.recovery_eligible is False
 
@@ -137,12 +136,12 @@ def test_missing_pr_lifecycle_never_proves_closed_publication(tmp_path, state, r
 def test_task_url_without_closing_reference_never_establishes_publication(tmp_path, state, route):
     pr = {"number": 45, "state": state, "body": f"https://chatgpt.com/{route}/{TASK}", "html_url": "https://github.com/owner/repo/pull/45"}
     result, _ = make_service(tmp_path, GitHubReads([pr]), wham_response())
-    assert result.pull_request.presence is PullRequestPresence.NO_MATCHING_PR
+    assert result.pull_request.presence is PullRequestPresence.AMBIGUOUS
     assert result.pull_request.number is None
 
 
 def test_pending_new_user_turn_blocks_old_completed_assistant(tmp_path):
-    result, _ = make_service(tmp_path, GitHubReads(), wham_response("completed", "completed", "queued"))
+    result, _ = make_service(tmp_path, GitHubReads(), wham_response("completed", "queued"))
     assert result.execution.state is CloudTaskState.UNKNOWN
     assert not result.execution.recovery_eligible
 
