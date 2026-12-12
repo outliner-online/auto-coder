@@ -179,6 +179,7 @@ async def _run_process_issues_daemon(
 )
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
+@click.option("--outliner-admitted-head", hidden=True, help="Internal exact-head development supervisor admission.")
 @click.option(
     "--log-level",
     default="INFO",
@@ -215,11 +216,35 @@ def process_issues(
     retry: bool = False,
     resume: bool = False,
     review_without_merge: bool = False,
+    outliner_admitted_head: Optional[str] = None,
 ) -> None:
     """Process GitHub issues and PRs using AI CLI (codex or gemini)."""
 
     parent_context = click.get_current_context().parent
     operator_force = bool(parent_context and parent_context.params.get("force"))
+
+    development_admission = None
+    if outliner_admitted_head is not None:
+        from .development_pr_admission import REPOSITORY, DevelopmentPRAdmission
+
+        match = re.fullmatch(r"https://github\.com/outliner-online/outliner/pull/([1-9][0-9]*)", only_target or "")
+        if (
+            not match
+            or repo != REPOSITORY
+            or not auto_merge
+            or review_without_merge
+            or operator_force
+            or retry
+            or resume
+            or force_clean_before_checkout
+            or enable_webhook
+            or not ignore_dependabot_prs
+            or auto_merge_dependabot_prs
+            or click.get_current_context().meta.get("process_issues_only_count", int(only_target is not None)) != 1
+            or re.fullmatch(r"[0-9a-f]{40}", outliner_admitted_head) is None
+        ):
+            raise click.UsageError("--outliner-admitted-head requires one canonical Outliner PR, auto-merge, disabled webhook and no force/retry/resume")
+        development_admission = DevelopmentPRAdmission(int(match[1]), outliner_admitted_head)
 
     if review_without_merge:
         if operator_force or retry or resume or auto_merge or force_clean_before_checkout:
@@ -397,6 +422,7 @@ def process_issues(
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
     engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
+    engine_config.development_pr_admission = development_admission
     engine_config.AUTO_MERGE_DEPENDABOT_PRS = bool(auto_merge_dependabot_prs)
     engine_config.DISABLE_LABELS = bool(disable_labels)
     engine_config.FORCE_CLEAN_BEFORE_CHECKOUT = bool(force_clean_before_checkout)

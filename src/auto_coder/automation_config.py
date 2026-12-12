@@ -7,6 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from .development_pr_admission import DevelopmentPRAdmission
 from .issue_dispatch import DispatchResult
 from .logger_config import get_logger
 from .pr_processing_evidence import FinalGateEvidence
@@ -785,6 +786,7 @@ class AutomationConfig:
 
     # Invocation-only capability, never loaded from operator configuration.
     review_without_merge_pr_url: Optional[str] = None
+    development_pr_admission: Optional[DevelopmentPRAdmission] = None
 
     # Pipeline feature switches (defaults to True)
     issue_specification_validation: bool = True

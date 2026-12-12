@@ -71,9 +71,55 @@ Each child uses exactly native `process-issues --repo outliner-online/outliner
 private result/log paths. The existing native review gate, auth, lock layers,
 adoption, repair ownership and unknown-delivery rules remain authoritative.
 Native local CI evidence is placed beside the PR receipts; no CI implementation
-is copied into the scheduler. Optional subsequent ordinary closure is deliberately
-not enabled: there is at most one scheduled attempt per PR/head, including after
+is copied into the scheduler. In default mode, subsequent ordinary closure is
+not enabled. In either mode there is at most one scheduled attempt per PR/head, including after
 Strong FINDINGS or uncertain repair delivery.
+
+## Explicit native auto-merge opt-in
+
+The default command above remains review without merge. At an authorized startup,
+append `--auto-merge` to opt this development supervisor into ordinary native
+auto-merge. For the all-eligible-PR supervisor, retain the existing command's
+source, interpreter, workspace, state, HOME and migration arguments, and leave
+`--only` absent. Each eligible child then uses the same canonical exact-PR command
+above with `--auto-merge` in place of **both** `--review-without-merge` and
+`--no-auto-merge`. Auto-merge mode also adds the existing native
+`--ignore-dependabot-prs` exclusion: `--no-auto-merge-dependabot-prs` alone allows
+ordinary dependency-bot processing and is not a merge prohibition. It retains
+`--no-auto-merge-dependabot-prs`, no-force checkout,
+skip-main-update and disabled webhook. This is startup permission, not a merge
+result, a general Issue worker, a new backend route or a new reviewer role.
+Existing ordinary backend restrictions and probe-off preflight still apply.
+
+Native CI, adopted specification, exact-head ordinary review, Strong Audit,
+adjudication, policy, protection and durable merge-delivery gates remain the
+only merge authority. No approval is inferred from a scheduler receipt, COMMENT,
+exit zero or enabled configuration. Existing receipt directories and legacy
+fences still suppress every same-head attempt. There is no merge-only continuation
+for previously handled heads, no automatic retry of failures/unknown writes,
+and no reset or resend of prior repair. In particular, the operator-reported
+old #6129 supervisor receipt is uncertain; the independent dot COMMENT does not
+establish a latest native reviewer pass. Retain that receipt unchanged.
+
+`attempt.json` and local cycle status record `auto_merge`. After a child returns,
+`merge_observed` requires a fresh repository-bound GitHub PR readback showing the
+admitted PR number and exact head, `main` base, closed state, `merged=true` and
+a full merge commit SHA. An open PR, stale/foreign head, unknown merge state,
+missing SHA or unreadable response cannot report a merge. Readback may prove
+integration even after a nonzero exit or missing native result; it does not prove
+which actor merged, nor replace native product verification. Other outcomes retain
+their existing review/repair/uncertain meanings. `outcome.json` retains the observed
+`merge_commit_sha`. Nothing retries the child.
+
+Rollback is an operator restart using the previous default command without
+`--auto-merge`, retaining the same locks and receipt history and allowing any
+in-flight child to finish through the existing handoff procedure. Removing the
+flag cannot revoke an already-running child's permission or undo a merge.
+This candidate is confined to this supervisor, its offline tests and documentation
+and can be staged independently on #3179's source without draft #3182/#3181.
+Staging/installing it alone neither changes a running supervisor nor completes
+any PR merge. Installation, restart and live verification are separate operator
+steps; no daemon or GitHub write is part of source verification.
 
 ## Migration from a previous single-PR supervisor
 

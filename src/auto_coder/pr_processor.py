@@ -77,6 +77,7 @@ from .codex_pr_attribution import AttributionDisposition, AttributionResult, Cod
 from .conflict_resolver import ConflictPublicationDisposition, _get_merge_conflict_info, resolve_merge_conflicts_with_llm, resolve_pr_merge_conflicts
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
 from .deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStateError, DeferredPRValidationStore, deferred_validation_policy_identity
+from .development_pr_admission import DevelopmentAdmissionRefused, admitted_pr_read, development_merge_observation, require_admitted_pr_read
 from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
 from .editable_review import ReviewChangesProduced, ReviewWorkspaceSnapshot, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, published_review_correction_for_head, resume_pending_review_publication
 from .effective_decision_application import (
@@ -4105,6 +4106,8 @@ def _process_pull_request_impl(
             error=str(e),
             outcome=PRProcessingOutcome.DEFERRED,
         )
+    except DevelopmentAdmissionRefused as e:
+        return ProcessedPRResult(pr_data=pr_data, actions_taken=[str(e)], priority="defer", outcome=PRProcessingOutcome.DEFERRED)
     except Exception as e:
         pr_number = pr_data.get("number", "unknown")
         logger.error(f"Failed to process PR #{pr_number}: {e}")
@@ -4593,7 +4596,20 @@ def _reject_unsafe_codex_cloud_pr(
     existing retry path.
     """
     result = UnsafeCodexCloudPRResult()
+    if config.development_pr_admission is not None:
+        try:
+            config.development_pr_admission.require(repo_name, pr_data.get("number"), pr_data)
+            config.development_pr_admission.require(repo_name, pr_data.get("number"), github_client.get_pull_request_metadata_strict(repo_name, pr_data["number"]))
+        except Exception:
+            result.metadata_error = "Development PR admission changed or scope is unavailable"
+            result.actions = [result.metadata_error]
+            return result
     authoritative_pr_data, metadata_error = _resolve_pr_safety_metadata(github_client, repo_name, pr_data, refresh=refresh_metadata)
+    if config.development_pr_admission is not None and not metadata_error:
+        try:
+            config.development_pr_admission.require(repo_name, pr_data.get("number"), authoritative_pr_data)
+        except DevelopmentAdmissionRefused as exc:
+            metadata_error = str(exc)
     result.authoritative_pr_data = authoritative_pr_data
     if metadata_error:
         result.metadata_error = metadata_error
@@ -9435,7 +9451,9 @@ def _coordinate_pr_review(
                 actions.append("Skipping merge because a newer adversarial-validation attempt is applicable")
                 return actions
             try:
-                current_pr = github_client.get_pull_request(repo_name, pr_number)
+                current_pr = github_client.get_pull_request_metadata_strict(repo_name, pr_number) if config.development_pr_admission is not None else github_client.get_pull_request(repo_name, pr_number)
+                if config.development_pr_admission is not None:
+                    config.development_pr_admission.require(repo_name, pr_number, current_pr)
                 current_head_sha = current_pr.get("head", {}).get("sha") if isinstance(current_pr, dict) else getattr(getattr(current_pr, "head", None), "sha", None)
                 if not current_head_sha:
                     actions.append(f"Could not determine current remote head SHA for PR #{pr_number}; merge aborted.")
@@ -9447,6 +9465,11 @@ def _coordinate_pr_review(
                     logger.warning(f"PR #{pr_number} head SHA changed during validation; skipping merge.")
                     _record_pr_stage(pr_number, "pr.head-refresh", f"pr#{pr_number} head refresh", Outcome.SUPERSEDED, {"examined_head": head_sha, "current_head": current_head_sha})
                     return actions
+            except DevelopmentAdmissionRefused as e:
+                actions.append(str(e))
+                if processing_status is not None:
+                    processing_status.outcome = PRProcessingOutcome.DEFERRED
+                return actions
             except Exception as e:
                 actions.append(f"Failed to verify remote head SHA for PR #{pr_number}: {e}; merge aborted.")
                 logger.warning(f"Failed to verify remote head SHA for PR #{pr_number}: {e}; skipping merge.")
@@ -10680,6 +10703,7 @@ def _resolve_pr_safety_metadata(
     if refresh and callable(getter):
         try:
             refreshed = client.get_pull_request_metadata_strict(repo_name, int(pr_data["number"]))
+            require_admitted_pr_read(repo_name, int(pr_data["number"]), refreshed)
         except Exception as exc:
             return pr_data, str(exc)
         if not isinstance(refreshed, dict):
@@ -10834,6 +10858,7 @@ def _link_codex_cloud_pr_to_issue(
         if not callable(strict_getter):
             return CodexTaskProjectionResult("unavailable", "Codex task projection unavailable: authoritative PR body reader is not supported")
         authoritative = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+        require_admitted_pr_read(repo_name, pr_number, authoritative)
         if not isinstance(authoritative, dict) or authoritative.get("number") != pr_number or not isinstance(authoritative.get("body"), (str, type(None))):
             return CodexTaskProjectionResult("unavailable", "Codex task projection unavailable: authoritative PR body is malformed")
 
@@ -10900,6 +10925,10 @@ def _link_codex_cloud_pr_to_issue(
             logger.error(f"Failed to update PR #{pr_number} body with Codex Cloud URL: {e}")
             return CodexTaskProjectionResult("failed", f"Codex task projection failed: {type(e).__name__}: {e}")
 
+    except DevelopmentAdmissionRefused:
+        # Projection is optional in ordinary mode, but a changed scheduler
+        # target must stop its caller before labels, repair or review effects.
+        raise
     except Exception as e:
         logger.error(f"Error linking Codex Cloud PR #{pr_data.get('number')}: {e}")
         return CodexTaskProjectionResult("unavailable", f"Codex task projection unavailable: {type(e).__name__}: {e}")
@@ -14240,20 +14269,23 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     """
     from .specification_product_merge import product_merge_policy
 
-    result = product_merge_policy(github_client).reconcile(repo_name, pr_number)
-    if not result.permitted_to_finalize:
-        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"method": method, "reason": result.reason})
-        return False
-    get_trace_logger().log("Merging", f"Successfully merged PR #{pr_number}", item_type="pr", item_number=pr_number, details={"method": method})
-    log_action(f"Successfully merged PR #{pr_number} (method: {method})")
-    _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
-    if result.status == "unmanaged":
-        _close_linked_issues(repo_name, pr_number, github_client)
-    elif result.decision is not None:
-        from .managed_work_settlement import reconcile_managed_delivery
+    with development_merge_observation(repo_name, pr_number):
+        if admitted_pr_read(repo_name, pr_number):
+            require_admitted_pr_read(repo_name, pr_number, github_client.get_pull_request_metadata_strict(repo_name, pr_number))
+        result = product_merge_policy(github_client).reconcile(repo_name, pr_number)
+        if not result.permitted_to_finalize:
+            _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"method": method, "reason": result.reason})
+            return False
+        get_trace_logger().log("Merging", f"Successfully merged PR #{pr_number}", item_type="pr", item_number=pr_number, details={"method": method})
+        log_action(f"Successfully merged PR #{pr_number} (method: {method})")
+        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
+        if result.status == "unmanaged":
+            _close_linked_issues(repo_name, pr_number, github_client)
+        elif result.decision is not None:
+            from .managed_work_settlement import reconcile_managed_delivery
 
-        reconcile_managed_delivery(github_client, result.decision)
-    return True
+            reconcile_managed_delivery(github_client, result.decision)
+        return True
 
 
 def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> None:
@@ -14332,6 +14364,10 @@ def _merge_pr(
         from auto_coder.util.gh_cache import get_ghapi_client
 
         client = github_client or GitHubClient.get_instance()
+        if config.development_pr_admission is not None:
+            if expected_head_sha != config.development_pr_admission.head:
+                raise DevelopmentAdmissionRefused("Merge expected SHA differs from development admission")
+            config.development_pr_admission.require(repo_name, pr_number, client.get_pull_request_metadata_strict(repo_name, pr_number))
         store = get_merge_operation_store()
         policy = product_merge_policy(client, config=config, operations=store)
         retained = policy.reconcile(repo_name, pr_number)
@@ -14380,6 +14416,9 @@ def _merge_pr(
         except Exception as e:
             logger.error(f"Could not read PR #{pr_number} before merge: {e}")
             return False
+
+        if config.development_pr_admission is not None:
+            config.development_pr_admission.require(repo_name, pr_number, pr_info)
 
         # The strict, freshly-read PR must independently reestablish non-Jules
         # ownership before unavailable or recreated Jules history can be
@@ -14448,6 +14487,8 @@ def _merge_pr(
         attempt_scope = policy.capture_approval(repo_name, pr_number, head_sha)
 
         def _authorize_new_merge_effect() -> None:
+            if config.development_pr_admission is not None:
+                config.development_pr_admission.require(repo_name, pr_number, client.get_pull_request_metadata_strict(repo_name, pr_number))
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
@@ -14631,7 +14672,7 @@ def _merge_pr(
             route_disposition,
         )
 
-    except WorkConflict as exc:
+    except (WorkConflict, DevelopmentAdmissionRefused) as exc:
         _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"reason": str(exc)})
         if route_disposition is not None:
             route_disposition.outcome = PRProcessingOutcome.DEFERRED
