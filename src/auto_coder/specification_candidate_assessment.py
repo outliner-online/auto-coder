@@ -28,6 +28,11 @@ from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 _CANDIDATE_PROMPT_MAX_BYTES = 96 * 1024
 
 
+def submitted_text_exceeds_prompt_budget(texts: tuple[tuple[str, str], ...]) -> bool:
+    """A lower bound for the inline evidence, independent of the checkout and future drafts."""
+    return sum(len(title.encode("utf-8")) + len(body.encode("utf-8")) for title, body in texts) > _CANDIDATE_PROMPT_MAX_BYTES
+
+
 class CandidateInputTooLarge(ValueError):
     """The complete evidence cannot fit the candidate prompt transport budget."""
 

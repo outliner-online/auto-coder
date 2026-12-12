@@ -16,6 +16,7 @@ from .managed_family_admission import FamilyAdmission, managed_family_gate
 from .managed_specification_workflow import ManagedSpecificationWorkflow
 from .objective_evidence import extract_objective
 from .security_utils import redact_string
+from .specification_candidate_assessment import submitted_text_exceeds_prompt_budget
 from .specification_work_state import WorkStateStore
 
 LIFECYCLE_EVENTS = frozenset({"closed", "reopened"})
@@ -464,7 +465,13 @@ class ManagedIssueIntake:
 
             if family.changes:
                 workflow.authority.reconcile_submission(repository, retained, pair, request, verify_submission)
-            plan = workflow.authority.submit(repository, issue, request, pair=pair, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
+            # Choose the partition before registration. Once a grouped publication is
+            # reserved it cannot be split on retry without replacing the owner's plan.
+            children = retained[1:]
+            groups = None
+            if len(children) > 1 and submitted_text_exceeds_prompt_budget(tuple((item.title or "", item.body) for item in children)):
+                groups = tuple((item.number,) for item in children)
+            plan = workflow.authority.submit(repository, issue, request, pair=pair, groups=groups, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
             publication = workflow.advance(plan)
             gate = managed_family_gate(workflow.github, repository, issue, work=self.work)
             if gate is None:

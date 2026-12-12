@@ -559,3 +559,28 @@ def test_review_revalidates_remaining_writes_after_partial_sync(tmp_path, monkey
     assert result.status == "deferred", result
     assert env.writes == [(PRODUCT, 23, github.issues[17]["id"], True)]
     assert not env.workflow.plans.active(PRODUCT) and not env.prompts and not env.planning.pulls
+
+
+def test_review_splits_oversized_originals_before_registration_without_losing_sibling_context(tmp_path, monkeypatch):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    github.issues[23]["body"] = "Blocked-By: #17, #19\n" + github.issues[23]["body"]
+    originals = {}
+    for number in (17, 19, 23):
+        github.issues[number]["body"] += f"\n## Context\n{'é' * 17000}\nEnd of {number}."
+        originals[number] = github.issues[number]["body"]
+    assert sum(map(len, originals.values())) < 96 * 1024 < sum(len(body.encode()) for body in originals.values())
+    gate = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert gate.status == "tracking", gate
+    plan = env.workflow.plans.by_root(PRODUCT, 7)
+    assert plan.groups == ((17,), (19,), (23,)) and plan.member(23).dependencies == (17, 19)
+    assert len(env.prompts) == len(env.planning.pulls) == 3
+    for number, prompt in zip(originals, env.prompts, strict=True):
+        (source,) = prompt["original_submitted_issues"]
+        assert source["issue_number"] == number and source["body"] == originals[number]
+        assert prompt["family"]["selected"] == [number]
+        assert [child["issue"] for child in prompt["family"]["children"]] == list(originals)
+    assert len(env.prompts[-1]["family"]["sibling_contracts"]) == 2
+    env.engine = AutomationEngine(github, env.config)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).plan_id == plan.plan_id
+    assert len(env.prompts) == len(env.planning.pulls) == 3 and len(env.writes) == 2

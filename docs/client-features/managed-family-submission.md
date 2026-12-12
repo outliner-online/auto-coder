@@ -17,6 +17,13 @@ and reads the family back from GitHub. Only a confirmed match allows plan
 acceptance and specification drafting. An open prerequisite can be part of
 the same draft.
 
+Native intake normally groups the children together. If their original titles
+and bodies alone exceed the 96 KiB prompt budget, it records a separate
+specification group for each child in the same plan. This preserves the full
+submitted text, the family graph and the same groups across restarts. Each
+rendered prompt still has to fit the transport budget. Explicit management
+group selections remain unchanged.
+
 For the explicit management command below, establish the matching native
 dependencies first. This command checks the graph without changing it.
 
