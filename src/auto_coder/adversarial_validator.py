@@ -30,7 +30,7 @@ from .accepted_finding_bridge import (
 from .automation_config import AutomationConfig
 from .backend_manager import CLOUD_BACKEND_TYPES, BackendManager, run_llm_prompt
 from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObservation
-from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
+from .ci_review_evidence import CIReviewEvidence, CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, require_review_workspace_binding
 from .github_ci_observer import ci_read_phase, end_ci_read_phase, has_ci_read_phase
@@ -260,6 +260,19 @@ def _ci_decision_evidence_equivalent(presented: Optional["GitHubActionsStatusRes
         and presented.in_progress == current.in_progress
         and presented.error == current.error
     )
+
+
+def format_ci_review_evidence(status: Optional["GitHubActionsStatusResult"], evidence: CIReviewEvidence) -> str:
+    """Render collected job locators separately from carried native CI status."""
+    payload = json.loads(format_ci_execution_evidence(status))
+    if evidence.disposition == "superseded":
+        payload["availability"] = "superseded"
+        payload["gate_pass_eligible"] = False
+        payload["provider_facts"] = []
+        if isinstance(payload.get("observation"), dict):
+            payload["observation"]["availability"] = "superseded"
+    payload["job_execution_evidence"] = asdict(evidence)
+    return json.dumps(payload, sort_keys=True)
 
 
 def format_ci_execution_evidence(status: Optional["GitHubActionsStatusResult"]) -> str:
@@ -4960,17 +4973,7 @@ def run_adversarial_validation(
         if len(ci_review_history) < 4:
             ci_review_history.append(summary)
             validation_evidence.observe_ci_review_evidence(summary)
-        payload = json.loads(format_ci_execution_evidence(status))
-        if evidence.disposition == "superseded":
-            # A read invalidated during log collection cannot retain authority
-            # merely because the earlier aggregate observation looked current.
-            payload["availability"] = "superseded"
-            payload["gate_pass_eligible"] = False
-            payload["provider_facts"] = []
-            if isinstance(payload.get("observation"), dict):
-                payload["observation"]["availability"] = "superseded"
-        payload["job_execution_evidence"] = asdict(evidence)
-        return json.dumps(payload, sort_keys=True)
+        return format_ci_review_evidence(status, evidence)
 
     def initial_ci_review_evidence() -> str:
         observation = ci_status.observation if ci_status else None

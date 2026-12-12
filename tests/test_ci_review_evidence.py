@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import zipfile
@@ -16,6 +17,7 @@ from auto_coder.adversarial_validator import AdversarialValidationContext, Issue
 from auto_coder.automation_config import AutomationConfig
 from auto_coder.ci_review_evidence import CIReviewEvidenceLimits, collect_ci_review_evidence
 from auto_coder.github_ci_observer import ci_read_phase, end_ci_read_phase
+from auto_coder.local_ci_evidence import LOCAL_EVIDENCE_ENV
 from auto_coder.reviewer_session_registry import ReviewerSessionRegistry
 from auto_coder.util.github_action import _check_github_actions_status
 from auto_coder.utils import CommandResult
@@ -161,6 +163,248 @@ def test_successful_native_logs_reach_production_review_without_success_claims(t
     assert result.result == "INCONCLUSIVE"
     assert result.findings == []
     assert not result.is_pass
+
+
+def test_local_complete_file_reaches_actual_prompt_without_inline_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(root))
+    monkeypatch.setenv("LOCAL_EVIDENCE_TEST_TOKEN", "configured-private-credential")
+    api = NativeCI()
+    api.jobs[0]["name"] = "../../untrusted-filename"
+    api.log = "unique-searchable-output\n" * 500 + "ghp_verySecretToken123\nconfigured-private-credential\n"
+    result, prompt, _ = _review(api, tmp_path)
+    job = _payload(prompt)["job_execution_evidence"]["runs"][0]["jobs"][0]
+    reference = job["local_file"]
+    text = Path(reference["log"]).read_text()
+    assert text == "unique-searchable-output\n" * 500 + "[REDACTED]\n[REDACTED]\n"
+    assert reference["complete"] is True
+    assert Path(reference["log"]).name == "run-10-attempt-1-job-100.log"
+    assert reference["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert reference["bytes"] == len(text.encode())
+    assert job["log"] == ""
+    assert "unique-searchable-output" not in prompt
+    assert "verySecretToken123" not in prompt
+    assert "configured-private-credential" not in prompt
+    assert "configured-private-credential" not in text
+    assert "ghp_verySecretToken123" not in text
+    manifest = json.loads(Path(reference["manifest"]).read_text())
+    assert manifest["identity"]["run_id"] == "10"
+    assert manifest["identity"]["attempt"] == 1
+    assert manifest["identity"]["job_id"] == 100
+    assert manifest["reference"] == reference
+    assert manifest["checkout_provenance"].startswith("unknown")
+    assert reference["source_url"] == "https://github.com/owner/repo/actions/runs/10/job/100"
+    assert "checkout_observation" not in prompt
+    assert Path(reference["log"]).stat().st_mode & 0o777 == 0o600
+    assert Path(reference["manifest"]).stat().st_mode & 0o777 == 0o600
+    assert Path(reference["log"]).parent.stat().st_mode & 0o777 == 0o700
+    assert result.result == "INCONCLUSIVE"
+    assert not result.is_pass
+
+
+def test_local_oversized_source_is_explicitly_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(tmp_path))
+    api = NativeCI()
+    api.log = "begin\n" + "middle\n" * 100 + "end\n"
+    with ci_read_phase("local-oversize"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_log_bytes=100))
+    job = evidence.runs[0].jobs[0]
+    assert job.disposition == "truncated"
+    assert job.local_file is not None
+    assert not job.local_file.complete
+    assert job.local_file.scope == "source_head_and_tail"
+    text = Path(job.local_file.log).read_text()
+    assert text.startswith("begin\n") and text.endswith("end\n")
+    assert "OUTPUT OMITTED" in text
+    assert json.loads(Path(job.local_file.manifest).read_text())["checkout_provenance"].startswith("unknown")
+    assert job.log == ""
+
+
+@pytest.mark.parametrize("mode", ["unset", "empty", "local"])
+def test_ordinary_opt_in_selects_bounded_file_profile_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    root = tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    monkeypatch.delenv(LOCAL_EVIDENCE_ENV, raising=False)
+    if mode != "unset":
+        monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(root) if mode == "local" else "")
+    api = NativeCI()
+    api.log = "source beginning\n" + "safe synthetic output\n" * 30000 + "source end\n"
+    result, prompt, _ = _review(api, tmp_path)
+    evidence = _payload(prompt)["job_execution_evidence"]
+    job = evidence["runs"][0]["jobs"][0]
+    if mode == "local":
+        assert evidence["limits"]["max_log_bytes"] == 4 * 1024 * 1024
+        assert evidence["limits"]["max_logs"] == 8
+        assert job["disposition"] == "complete"
+        assert job["local_file"]["complete"] is True
+        assert Path(job["local_file"]["log"]).read_text() == api.log
+        assert job["local_file"]["bytes"] == len(api.log.encode())
+        assert job["log"] == ""
+        assert "safe synthetic output" not in prompt
+    else:
+        assert evidence["limits"]["max_log_bytes"] == 262144
+        assert job["disposition"] == "truncated"
+        assert job["local_file"] is None
+        assert len(job["log"]) <= 4000
+        assert job["log"].startswith("source beginning\n")
+        assert job["log"].endswith("source end\n")
+        assert not list(root.iterdir())
+    assert result.result == "INCONCLUSIVE" and not result.is_pass
+
+
+def test_ordinary_local_profile_marks_over_four_mib_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(tmp_path))
+    api = NativeCI()
+    api.log = "begin\n" + "safe output\n" * 400000 + "end\n"
+    with ci_read_phase("local-fixed-profile-oversized"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD)
+    job = evidence.runs[0].jobs[0]
+    assert evidence.disposition == "partial" and job.disposition == "truncated"
+    assert job.local_file is not None and not job.local_file.complete
+    assert job.local_file.bytes <= 4 * 1024 * 1024
+    text = Path(job.local_file.log).read_text()
+    assert text.startswith("begin\n") and text.endswith("end\n")
+    assert "OUTPUT OMITTED" in text and job.log == ""
+
+
+def test_ordinary_local_profile_has_eight_log_aggregate_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(tmp_path))
+    api = NativeCI()
+    api.jobs = [{**api.jobs[0], "id": 100 + index} for index in range(9)]
+    with ci_read_phase("local-fixed-profile-aggregate"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD)
+    jobs = evidence.runs[0].jobs
+    references = [job.local_file for job in jobs if job.local_file is not None]
+    assert evidence.limits.max_logs * evidence.limits.max_log_bytes == 32 * 1024 * 1024
+    assert api.downloads == list(range(100, 108))
+    assert len(references) == 8 and jobs[-1].disposition == "omitted"
+    assert sum(reference.bytes for reference in references) <= 32 * 1024 * 1024
+    assert all(reference.complete for reference in references)
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "superseded", "job_mismatch", "run_mismatch", "second_read_unavailable", "private_root_unavailable"])
+def test_local_rejected_evidence_exposes_no_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    root = tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(root))
+    api = NativeCI()
+    if failure == "unavailable":
+        api.log_error = True
+    elif failure == "superseded":
+        api.on_download = lambda: end_ci_read_phase("invalidated")
+    elif failure == "job_mismatch":
+        api.jobs[0]["head_sha"] = "c" * 40
+    elif failure == "run_mismatch":
+        api.on_download = lambda: api.run.update(run_attempt=2)
+    elif failure == "second_read_unavailable":
+
+        def fail_second_read():
+            if api.run_reads == 2:
+                raise RuntimeError("read unavailable")
+
+        api.on_run_read = fail_second_read
+    else:
+        root.chmod(0o755)
+    _, prompt, _ = _review(api, tmp_path)
+    evidence = _payload(prompt)["job_execution_evidence"]
+    assert not list(root.iterdir())
+    assert api.log not in prompt
+    for run in evidence["runs"]:
+        for job in run["jobs"]:
+            assert job["local_file"] is None
+            assert job["log"] == ""
+
+
+def test_local_invalidation_during_write_removes_packet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from auto_coder import ci_review_evidence as collector
+
+    root = tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(root))
+    original = collector.write_reference
+
+    def invalidate(*args, **kwargs):
+        reference = original(*args, **kwargs)
+        end_ci_read_phase("invalidated during local write")
+        return reference
+
+    monkeypatch.setattr(collector, "write_reference", invalidate)
+    _, prompt, _ = _review(NativeCI(), tmp_path)
+    assert _payload(prompt)["job_execution_evidence"]["disposition"] == "superseded"
+    assert not list(root.iterdir())
+
+
+def test_local_manifest_never_infers_checkout_from_log_claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(tmp_path))
+    api = NativeCI()
+    api.log = f"HEAD is now at ccccccc Merge {HEAD} into {'b' * 40}\n[command]/usr/bin/git log -1 --format=%H\n{'c' * 40}\n"
+    with ci_read_phase("no-inferred-checkout"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD)
+    reference = evidence.runs[0].jobs[0].local_file
+    assert reference is not None
+    manifest = json.loads(Path(reference.manifest).read_text())
+    assert manifest["checkout_provenance"].startswith("unknown")
+    assert "checkout_observation" not in manifest
+    assert evidence.runs[0].checkout_provenance.startswith("UNKNOWN")
+    assert Path(reference.log).read_text() == api.log
+
+
+def test_local_archive_member_limit_remains_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(tmp_path))
+    api = NativeCI()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("../../provider-name.log", "accepted-first-member\n")
+        archive.writestr("tail.log", "omitted-last-member\n")
+    api.log = buffer.getvalue()
+    with ci_read_phase("local-archive"):
+        status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api)
+        evidence = collect_ci_review_evidence(api, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_archive_members=1))
+    job = evidence.runs[0].jobs[0]
+    assert job.disposition == "truncated"
+    assert job.local_file is not None
+    assert job.local_file.complete is False
+    assert job.local_file.scope == "archive_prefix; source tail unavailable"
+    assert Path(job.local_file.log).read_text() == "accepted-first-member\n"
+    assert Path(job.local_file.log).name == "run-10-attempt-1-job-100.log"
+
+
+@pytest.mark.parametrize("mode", ["retention", "symlink", "write_failure"])
+def test_local_storage_failure_is_explicit_and_leaves_no_partial_packet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    from auto_coder import ci_review_evidence as collector
+
+    root = tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    selected = root
+    if mode == "retention":
+        for index in range(16):
+            (root / f"existing-{index}").mkdir(mode=0o700)
+    elif mode == "symlink":
+        selected = tmp_path / "link"
+        selected.symlink_to(root, target_is_directory=True)
+    else:
+        original = collector.write_reference
+
+        def failed_write(*args, **kwargs):
+            original(*args, **kwargs)
+            raise OSError("simulated write failure after file creation")
+
+        monkeypatch.setattr(collector, "write_reference", failed_write)
+    before = set(root.iterdir())
+    monkeypatch.setenv(LOCAL_EVIDENCE_ENV, str(selected))
+    _, prompt, _ = _review(NativeCI(), tmp_path)
+    evidence = _payload(prompt)["job_execution_evidence"]
+    assert evidence["disposition"] == "partial"
+    job = evidence["runs"][0]["jobs"][0]
+    assert job["disposition"] == "unavailable"
+    assert job["local_file"] is None
+    assert job["log"] == ""
+    assert set(root.iterdir()) == before
 
 
 @pytest.mark.parametrize("field,value", [("run_id", 999), ("run_attempt", 3), ("head_sha", "c" * 40)])
