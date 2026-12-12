@@ -25,6 +25,10 @@ SHA = re.compile(r"[0-9a-f]{40}")
 WORKFLOWS = {".github/workflows/ci.yml": "CI", ".github/workflows/ci-onprem.yml": "On-premises Compose"}
 
 
+class CIObservationUnavailable(ValueError):
+    """This target lacks consistent CI evidence; unrelated PRs may proceed."""
+
+
 @dataclass(frozen=True)
 class Settings:
     source: Path
@@ -140,7 +144,7 @@ class GitHub:
 
         def snapshot(run: dict) -> PrimaryCI:
             if run["head_sha"] != head or run["name"] != "CI" or run["event"] != "pull_request" or type(run["id"]) is not int or run["id"] <= 0 or type(run["run_attempt"]) is not int or run["run_attempt"] <= 0:
-                raise ValueError("invalid_primary_ci_identity")
+                raise CIObservationUnavailable("invalid_primary_ci_identity")
             return PrimaryCI(run["id"], run["run_attempt"], head, run["status"], run["conclusion"])
 
         latest = selected()
@@ -181,7 +185,7 @@ class GitHub:
                 or type(run.get("run_attempt")) is not int
                 or run["run_attempt"] <= 0
             ):
-                raise ValueError("invalid_recovery_workflow_identity")
+                raise CIObservationUnavailable("invalid_recovery_workflow_identity")
             return PrimaryCI(run["id"], run["run_attempt"], head, run["status"], run["conclusion"], workflow, path)
 
         if failed_run:
@@ -202,6 +206,7 @@ class GitHub:
         return exact if exact == latest == selected() else None
 
     def failed_ci(self, head: str, number: int) -> PrimaryCI | None:
+        """Return a configured failure or unsettled observation, never infer success."""
         runs = self.pages("actions/runs", "workflow_runs", head_sha=head, event="pull_request")
         for path in WORKFLOWS:
             matching = [r for r in runs if r.get("path") == path and r.get("head_sha") == head and r.get("event") == "pull_request"]
@@ -209,10 +214,8 @@ class GitHub:
             if latest is not None:
                 observed = self.workflow_ci(head, number, latest["workflow_id"], path)
                 if observed is None:
-                    raise ValueError("inconsistent_failed_workflow_selection")
-                if not (observed.successful or observed.actionable):
-                    raise ValueError("configured_workflow_not_settled")
-                if observed.actionable:
+                    raise CIObservationUnavailable("inconsistent_failed_workflow_selection")
+                if not observed.successful:
                     return observed
         return None
 
@@ -483,7 +486,10 @@ class Supervisor:
                 if baseline is None or (receipt / "recovered-review").exists() or not independent_review_absent(number, head):
                     reason = "historical_scope_or_review_absence_unproved" if baseline is None and settings.recovery_baseline else "existing_receipt"
                 else:
-                    ci = fresh_recovery(github, number, baseline)
+                    try:
+                        ci = fresh_recovery(github, number, baseline)
+                    except CIObservationUnavailable:
+                        ci = None
                     if ci is None:
                         reason = "required_ci"
                     else:
@@ -495,16 +501,25 @@ class Supervisor:
             elif target(github.current(number)) != admitted:
                 reason = "changed_head_or_scope"
             else:
-                ci = github.ci(head)
-                failed = github.failed_ci(head, number)
-                if failed is not None:
-                    ci = failed
-                # Failed CI is an explicit development repair, never broad discovery.
-                repair = ci is not None and ci.actionable and settings.only == number
-                if ci is None or not (ci.successful or repair):
+                try:
+                    ci = github.ci(head)
+                    repair = ci is not None and ci.actionable and settings.only == number
+                    if (ci is None and settings.only != number) or (ci is not None and not (ci.successful or repair)):
+                        reason = "required_ci"
+                    elif ci is not None and ci.successful and settings.only != number and github.reviewed(number, head):
+                        reason = "already_reviewed"
+                    else:
+                        failed = github.failed_ci(head, number)
+                        if failed is not None:
+                            ci = failed
+                        # Failed CI is an explicit development repair, never broad discovery.
+                        repair = ci is not None and ci.actionable and settings.only == number
+                        if ci is None or not (ci.successful or repair):
+                            reason = "required_ci"
+                        elif not repair and settings.only == number and github.reviewed(number, head):
+                            reason = "already_reviewed"
+                except CIObservationUnavailable:
                     reason = "required_ci"
-                elif not repair and github.reviewed(number, head):
-                    reason = "already_reviewed"
             observations.append({"number": number, "head": head, "state": reason or "eligible"})
             if reason is not None:
                 continue
@@ -515,8 +530,16 @@ class Supervisor:
             # Repeat fresh observations after preflight and immediately before the effect.
             if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
                 return "existing_runner"
-            current_ci = fresh_recovery(github, number, baseline) if recovery and baseline else github.workflow_ci(head, number, ci.workflow_id, ci.workflow_path) if repair else github.ci(head)
-            if target(github.current(number)) != admitted or current_ci != ci or (not repair and github.reviewed(number, head)) or (recovery and not independent_review_absent(number, head)):
+            if target(github.current(number)) != admitted:
+                observations[-1]["state"] = "eligibility_changed"
+                continue
+            try:
+                current_ci = fresh_recovery(github, number, baseline) if recovery and baseline else github.workflow_ci(head, number, ci.workflow_id, ci.workflow_path) if repair else github.ci(head)
+                if not recovery and not repair and current_ci == ci:
+                    current_ci = github.failed_ci(head, number) or current_ci
+            except CIObservationUnavailable:
+                current_ci = None
+            if current_ci != ci or (not repair and github.reviewed(number, head)) or (recovery and not independent_review_absent(number, head)):
                 observations[-1]["state"] = "eligibility_changed"
                 continue
             receipt.parent.mkdir(parents=True, mode=0o700, exist_ok=True)

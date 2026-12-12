@@ -71,7 +71,7 @@ class FakeGitHub:
         return self.ci(head) if self.trusted_workflow and (not failed_run or associations == [number]) else None
 
     def failed_ci(self, head, number):
-        return self.ci(head) if self.ci_status == "completed" and self.ci_conclusion in {"failure", "timed_out"} else None
+        return self.ci(head) if self.ci_status != "completed" or self.ci_conclusion != "success" else None
 
     def reviewed(self, number, head, *, published=False):
         return (number, head) in self.reviews

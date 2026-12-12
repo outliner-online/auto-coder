@@ -56,10 +56,21 @@ success. With `--only N`, a completed
 `failure` or `timed_out` also admits ordinary native repair. Running, queued,
 waiting, unknown, absent and cancelled results remain `required_ci`; this
 scheduler does not reinterpret cancellation or infer failures from model output.
+These are per-PR holds: an unsettled configured sibling leaves that PR at
+`required_ci` without an attempt receipt and scanning continues to unrelated
+eligible PRs in the same cycle. Missing or inconsistent target CI evidence also
+withholds that PR. Authentication, transport and circuit-breaker failures still
+hold the entire scan. Receipt, primary-CI and applicable prior-review fences are
+checked before additional configured-workflow reads.
 The newest run ID and its latest attempt shadow older results, including a
 pending rerun. The selected run is read by ID and the complete selection is read
 again; inconsistent identity or state refuses launch. The same run, attempt and
 terminal state must survive the post-preflight read immediately before reservation.
+An ordinary successful-CI claim rechecks configured siblings after preflight as
+well as primary CI. A sibling that became pending, unknown, failed or inconsistent
+withholds the claim at `eligibility_changed` and permits scanning the next PR;
+it does not turn the ordinary claim into a repair. The native child still owns
+the entire ordinary CI gate, including workflows outside the configured pair.
 An existing exact-head bot review suppresses successful-CI review scheduling,
 but cannot suppress a proven terminal failure on the explicit target. The native CLI
 still owns complete CI eligibility and admission. The scheduler rechecks the
@@ -260,6 +271,13 @@ boundaries with real receipt files and locks:
 ```sh
 bash scripts/test.sh --ci-tests-only tests/test_development_review_supervisor.py -q
 ```
+
+`tests/test_development_review_supervisor_fairness.py` drives production
+`GitHub.failed_ci` and the real scan against fixture-native REST results for two
+PRs. It verifies unsettled/missing/stale siblings and preflight changes withhold
+only their target, genuine repository-wide errors hold the scan, and the next
+eligible PR is scheduled once. The fixture does not replace CI selection with
+the simplified `FakeGitHub.failed_ci` helper.
 
 No live GitHub review, daemon migration, provider call, deployment or CI handoff
 is established by that test. Scheduler status stays local; actual reviews and

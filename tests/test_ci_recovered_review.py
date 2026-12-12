@@ -249,7 +249,7 @@ def test_new_receipt_holds_unsettled_sibling_despite_green_primary(rig, monkeypa
     native = SiblingNative()
     native.latest.update(status="queued", conclusion=None)
     monkeypatch.setattr(module, "GitHub", lambda *args: native.api)
-    assert module.main(rig.args + ["--only", str(NUMBER)]) == 1
+    assert module.main(rig.args + ["--only", str(NUMBER)]) == 0
     assert rig.calls == []
     assert not (rig.state / module.REPO / str(NUMBER) / HEAD).exists()
 

@@ -5477,6 +5477,17 @@ uncertainty, and mounts the production detail view for these facts. Run:
 bash scripts/test.sh --ci-tests-only tests/test_ci_recovered_review.py tests/test_development_review_supervisor.py tests/test_review_without_merge.py -q
 ```
 
+Development scan fairness is observability-neutral for the native dashboard:
+unsettled or inconsistent CI leaves a per-PR `required_ci` (or post-preflight
+`eligibility_changed`) observation in the existing local `status.json`, without
+creating a native processing attempt or event for that held PR. An unrelated
+eligible PR retains its normal native origin and stage emissions. Authentication,
+transport and circuit-breaker failures retain the scan-wide local `held` outcome.
+`tests/test_development_review_supervisor_fairness.py` verifies these observations,
+receipt absence, native scheduling and repository-failure controls through the
+production REST selector and scan. Run it with
+`bash scripts/test.sh --ci-tests-only tests/test_development_review_supervisor_fairness.py -q`.
+
 Scoped synchronous conflict failure also retains the existing failed repair
 outcome and base-update/remediation trace stages. The invocation scope now reaches
 conflict fallback, where local merge abort remains allowed and linked-Issue
