@@ -55,6 +55,30 @@ def test_review_role_selects_codex_client_mode_without_automatic_resume(validati
     assert client.capture_final_message is True
 
 
+def test_logical_review_restore_selects_only_original_backend_in_read_only_mode():
+    config = LLMBackendConfiguration.load_from_dict(
+        {
+            "backend_pr_adversarial_validation": {"order": ["original", "alternative"]},
+            "backends": {name: {"backend_type": "codex", "model": "gpt-6.1-terra", "options": ["exec", "--sandbox", "workspace-write"], "options_for_noedit": ["exec", "--sandbox", "read-only"]} for name in ("original", "alternative")},
+        }
+    )
+    with (
+        patch("auto_coder.cli_helpers.get_llm_config", return_value=config),
+        patch("auto_coder.codex_client.get_llm_config", return_value=config),
+        patch("auto_coder.codex_client.subprocess.run") as probe,
+        patch("auto_coder.quota_selector.evaluate_backend_quota", side_effect=lambda **kwargs: BackendQuotaEvaluation(kwargs["backend_name"])),
+        patch("auto_coder.quota_selector.rank_high_score_backends_by_quota", side_effect=lambda names, _config: names),
+    ):
+        probe.return_value.returncode = 0
+        manager = resolve_adversarial_validation_availability("pr", required_backend_name="original").backend_manager
+        refused = resolve_adversarial_validation_availability("pr", required_backend_name="unconfigured").backend_manager
+    assert manager is not None and refused is None
+    assert manager._all_backends == ["original"]
+    assert manager._automatic_session_resume is False
+    assert manager.get_current_backend_identity() == ("original", "codex", "gpt-6.1-terra")
+    assert manager._clients["original"].use_noedit_options is True
+
+
 class TestStrongPRAdversarialValidationConfiguration:
     """Test loading, saving, and getters for [backend_strong_pr_adversarial_validation]."""
 

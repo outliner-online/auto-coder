@@ -32,6 +32,12 @@ Logs remain execution evidence for the reviewer to interpret. They do not
 populate named-test success, mark Requirements VERIFIED, close findings, or
 change CI/merge eligibility.
 
+Opt-in [reviewer-requested CI repetitions](reviewer-requested-ci-repetitions.md)
+adds a separate fixed evidence profile for a controller-allowed existing job.
+That acquisition uses native step checkout proof and an attempt-bound official
+artifact; this generic prompt-excerpt collector does not grant rerun authority
+or named-scenario credit. Both feed the existing ordinary reviewer continuation.
+
 ## Collection limits and retrieval priority
 
 One collection reads at most four observed runs, one page of 25 jobs per run,

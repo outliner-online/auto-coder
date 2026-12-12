@@ -1079,7 +1079,7 @@ class AdversarialValidationAvailability:
     quota_policy_denial: bool = False
 
 
-def resolve_adversarial_validation_availability(validation_kind: Optional[str] = None, execution_cwd: Optional[str] = None) -> AdversarialValidationAvailability:
+def resolve_adversarial_validation_availability(validation_kind: Optional[str] = None, execution_cwd: Optional[str] = None, *, required_backend_name: Optional[str] = None) -> AdversarialValidationAvailability:
     """Resolve a PR/issue adversarial-validation backend, classifying exhaustion.
 
     Distinguishes three outcomes for the authoritative candidate route
@@ -1101,6 +1101,8 @@ def resolve_adversarial_validation_availability(validation_kind: Optional[str] =
     # is not synchronous-read-only-capable are excluded from the otherwise-valid
     # candidate set entirely (REQ-002): they can neither block nor cause EXHAUSTED.
     otherwise_valid = [b for b in raw_candidates if is_read_only_review_capable_backend(b, config) and _is_backend_enabled(b, config)]
+    if required_backend_name is not None:
+        otherwise_valid = [b for b in otherwise_valid if b == required_backend_name]
     if not otherwise_valid:
         return AdversarialValidationAvailability()
 
@@ -1145,7 +1147,7 @@ def resolve_adversarial_validation_availability(validation_kind: Optional[str] =
         quota_eligible,
         config,
         execution_cwd=execution_cwd,
-        use_noedit_options=validation_kind not in {"pr", "strong_pr"},
+        use_noedit_options=required_backend_name is not None or validation_kind not in {"pr", "strong_pr"},
     )
     return AdversarialValidationAvailability(backend_manager=manager)
 
