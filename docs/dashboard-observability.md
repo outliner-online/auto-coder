@@ -32,6 +32,44 @@ and refusal projection tests below remain the dashboard oracle; run
 `bash scripts/test.sh --ci-tests-only tests/test_codex_cloud_pr_review_flow.py
 tests/test_review_without_merge.py -q` alongside the scheduler regressions.
 
+Reviewer-requested CI repetitions continue through the ordinary
+`pr.adversarial-validation` producer. Outstanding acquisition and configuration/
+environment blocks emit `Deferred`, `effect=reviewer-ci-evidence` and
+`evidence_only=true`, `review_disposition=RECONCILIATION_WAIT`, with the examined
+head and bounded per-attempt diagnostics. Prompt capture includes the actual
+delivered repeat capability and evidence in the initial or focused reviewer turn.
+They are evidence waits, not implementation failure, successful repair, approval
+or merge. Existing stage/fact rendering displays them without a new schema or
+processing origin. Native readback only requests the existing independent review
+admission; subsequent ordinary review and CI/merge gates retain their authority.
+The public-entry regression
+`tests/test_effective_decision_pr_flow.py::test_public_ordinary_reviewer_requests_ci_repeat_and_resumes_with_evidence`
+joins a real reviewer response, durable rerun intent, unchanged-pending deduplication
+and a fresh attempt's delivery into the next normal review prompt. Run it with
+`bash scripts/test.sh --ci-tests-only` plus that explicit test selector, together
+with `tests/test_reviewer_ci_repeat.py` and `tests/test_reviewer_ci_profiles.py`.
+See [Reviewer-requested CI repetitions](client-features/reviewer-requested-ci-repetitions.md)
+for production entry, configuration, evidence limits and operator readback.
+The public handler's receipt-only pass, for green and non-green CI, emits the same stage as
+`Deferred`, with `effect=reviewer-ci-evidence-continuation`, `evidence_only=true`,
+the examined head, `delivered`, `delivery_modes` and `logical_review_ids` facts.
+Modes distinguish `review_context_restored` from `same_session_resumed`.
+It does not emit successful review,
+repair or merge evidence. The existing fact renderer displays delivery/refusal;
+no stage schema or processing origin is added. Runnable public-handler controls
+are `tests/test_effective_decision_pr_flow.py::test_public_handle_delivers_repeat_evidence_before_red_unknown_routes_once`
+and `::test_unrelated_red_pr_without_repeat_request_keeps_existing_route`, run
+through `bash scripts/test.sh --ci-tests-only` with those explicit selectors.
+They assert original logical-review delivery, no publication or effect on that
+pass, unchanged-digest suppression, and resumption of normal terminal routing.
+`tests/test_effective_decision_pr_flow.py::test_fresh_codex_manager_restores_same_logical_review_from_durable_ledger`
+adds first/next worker passes with fresh real BackendManager instances at a
+controlled provider boundary, explicit read-only delivery, persistent logical
+review/result identity, and no session-continuation claim for local Codex.
+Pending receipts emit `effect=reviewer-ci-evidence-pending` without a model turn.
+The 502/401/403 controls in `tests/test_reviewer_ci_repeat.py` distinguish
+retryable accepted-send readback from real permission refusal without another POST.
+
 Ordinary Codex review repair's current fence-construction refusal releases only
 its authenticated invocation's fresh reservation. The existing
 `pr.repair-delegation` producer reports the unsuccessful attempt as `FAILED`;
@@ -5467,6 +5505,39 @@ CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/
 ```
 
 See [Single-PR development review without merge](client-features/review-without-merge.md).
+
+The narrower Outliner CI recovery entry retains the same explicit origin.
+Its baseline identifies the actually failed native workflow, not a green sibling.
+The typed invocation artifact reports `independent_review` as `not_started` on
+the pre-review CI-failure branch or `entered` on coordinator entry. Neither value
+asserts publication. Ambiguous historical absence, native identity changes,
+attempt/audit uncertainty and the entire ordinary CI gate can defer recovery.
+Production `pr.adversarial-validation` deferrals explain native CI, prior-attempt,
+thread or adjudication refusal without claiming repair delivery. After ordinary
+publication completes, that stage reports `effect=ci-recovered-review`,
+`examined_head`, `review_status`, `repair_requested=false` and `merge_allowed=false`.
+Completion describes evaluation/publication, not a passing semantic verdict or
+merge readiness. The supervisor's separate local reservation is not a new
+dashboard origin. `tests/test_ci_recovered_review.py` joins the actual supervisor,
+public CLI and review publisher boundary, verifies one publication after a
+failed sibling recovers while primary CI stays green, retains an addressed claim
+under ordinary closure gates, checks effect-boundary changes and audit
+uncertainty, and mounts the production detail view for these facts. Run:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_ci_recovered_review.py tests/test_development_review_supervisor.py tests/test_review_without_merge.py -q
+```
+
+Development scan fairness is observability-neutral for the native dashboard:
+unsettled or inconsistent CI leaves a per-PR `required_ci` (or post-preflight
+`eligibility_changed`) observation in the existing local `status.json`, without
+creating a native processing attempt or event for that held PR. An unrelated
+eligible PR retains its normal native origin and stage emissions. Authentication,
+transport and circuit-breaker failures retain the scan-wide local `held` outcome.
+`tests/test_development_review_supervisor_fairness.py` verifies these observations,
+receipt absence, native scheduling and repository-failure controls through the
+production REST selector and scan. Run it with
+`bash scripts/test.sh --ci-tests-only tests/test_development_review_supervisor_fairness.py -q`.
 
 Scoped synchronous conflict failure also retains the existing failed repair
 outcome and base-update/remediation trace stages. The invocation scope now reaches

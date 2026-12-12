@@ -10,6 +10,7 @@ import ast
 import hashlib
 import json
 import re
+import sqlite3
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -4797,6 +4798,7 @@ def run_adversarial_validation(
     closure_input: Optional[ReviewExecutionInput] = None,
     accepted_finding_bridge: Optional[AcceptedFindingBridge] = None,
     native_recovery_continuation: NativeRecoveryContinuation | None = None,
+    ci_repeat_evidence_only: bool = False,
 ) -> AdversarialValidationResult:
     """Run strong-model adversarial validation on a green PR.
 
@@ -5099,6 +5101,22 @@ def run_adversarial_validation(
             )
         )
 
+    # Logical CI-result delivery survives provider conversation/workspace loss.
+    repeat_service_hint = None
+    repeat_owner_hint = None
+    restored_review_context = ""
+    if ci_repeat_evidence_only:
+        from .reviewer_ci_repeat import configured_repeat_service
+
+        try:
+            repeat_service_hint = configured_repeat_service(github_client, repo_name, pr_number, head_sha, context.validation_snapshot, tuple(item.requirement_id for item in context.issue_requirements))
+            repeat_owner_hint = repeat_service_hint.retained_reviewer()
+            restored_review_context = repeat_service_hint.restore_review_context(context.adopted_specification_id, context.requirement_manifest_identity)
+            if repeat_owner_hint is None:
+                raise ValueError("Original independent reviewer identity unavailable")
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary=str(exc), diagnostic_category="reviewer_ci_evidence_environment_block"))
+
     # 2. Select strong backend manager
     if backend_manager is None:
         from .cli_helpers import resolve_adversarial_validation_availability
@@ -5106,7 +5124,7 @@ def run_adversarial_validation(
         # The established adversarial validator is the ordinary PR review
         # path. Independent strong audits use pr_review_execution and the
         # separately resolved ``strong_pr`` route.
-        availability = resolve_adversarial_validation_availability(validation_kind="pr")
+        availability = resolve_adversarial_validation_availability(validation_kind="pr", required_backend_name=repeat_owner_hint.backend_name) if repeat_owner_hint is not None else resolve_adversarial_validation_availability(validation_kind="pr")
         backend_manager = availability.backend_manager
 
         if backend_manager is None and availability.exhausted:
@@ -5269,8 +5287,29 @@ def run_adversarial_validation(
             accepted_observations=retained_observation_projection,
             unfinished_observations=json.dumps([asdict(item) for item in _unfinished_observation_targets(retained_observations, retained_observations)], indent=2, sort_keys=True),
         )
-    else:
-        validation_evidence.observe_prompt("initial", prompt, _manifest_input(context), context.pr_body[: config.MAX_PROMPT_SIZE * 2])
+    from .reviewer_ci_repeat import RepeatReviewContext, RepeatReviewer, configured_repeat_service
+
+    try:
+        repeat_service = repeat_service_hint or configured_repeat_service(github_client, repo_name, pr_number, head_sha, context.validation_snapshot, tuple(requirement.requirement_id for requirement in context.issue_requirements))
+        repeat_packets = repeat_service.resume(allow_send=not ci_repeat_evidence_only) if native_recovery_continuation is None else []
+        repeat_owner = repeat_service.retained_reviewer() if ci_repeat_evidence_only else None
+        if ci_repeat_evidence_only:
+            if not repeat_packets or repeat_owner is None or manager_identity() != (repeat_owner.backend_name, repeat_owner.backend_type, repeat_owner.model_name):
+                return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Original independent reviewer owner unavailable", diagnostic_category="reviewer_ci_evidence_pending"))
+            if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Original logical review target is stale", diagnostic_category="reviewer_ci_evidence_environment_block"))
+            client = backend_manager._get_or_create_client(repeat_owner.backend_name)
+            native_resume = repeat_owner.backend_type.lower() in CLOUD_BACKEND_TYPES
+            local_resume = getattr(client, "supports_retained_local_continuation", False) is True and backend_manager.has_retained_local_session(repeat_owner.session_id)
+            delivery_mode = "same_session_resumed" if repeat_owner.session_id and (native_resume or local_resume) else "review_context_restored"
+            prompt = render_prompt("pr.reviewer_ci_repeat_evidence_only", original_prompt=restored_review_context, delivery_mode=delivery_mode)
+        if native_recovery_continuation is None:
+            extension = repeat_service.prompt()
+            if extension:
+                prompt += "\n\n" + extension
+            validation_evidence.observe_prompt("initial", prompt, _manifest_input(context), context.pr_body[: config.MAX_PROMPT_SIZE * 2])
+    except (ValueError, TypeError, OSError, sqlite3.Error) as exc:
+        return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Controller CI repeat configuration or durable evidence state unavailable", diagnostic_category="reviewer_ci_evidence_environment_block", diagnostic_reason=type(exc).__name__))
 
     def check_reviewer_response(response: str, recorded_gaps: Optional[Sequence[TestOracleGap]] = None) -> None:
         gaps = recorded_gaps if recorded_gaps is not None else lifecycle_session.test_oracle_gaps if lifecycle_session else ()
@@ -5286,7 +5325,14 @@ def run_adversarial_validation(
     if native_recovery_continuation is None:
         with ProgressStage("Adversarial validation"):
             verify_execution_target("LLM invocation")
-            if stored_session and stored_session.session_id and can_continue_stored_session:
+            if ci_repeat_evidence_only:
+                assert repeat_owner is not None
+                validation_evidence.observe_prompt("ci_repeat_evidence_only", prompt, _manifest_input(context))
+                if delivery_mode == "same_session_resumed":
+                    response = _continue_reviewer_session(backend_manager, repeat_owner.session_id, prompt, response_check=check_reviewer_response)
+                else:
+                    response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=True)
+            elif stored_session and stored_session.session_id and can_continue_stored_session:
                 response = _continue_reviewer_session(
                     backend_manager,
                     stored_session.session_id,
@@ -5299,6 +5345,25 @@ def run_adversarial_validation(
                 response = run_llm_prompt(prompt, backend_manager=backend_manager, is_noedit=not pr_review_designated())
         check_reviewer_response(response)
         verify_execution_target("LLM completion")
+        if ci_repeat_evidence_only and repeat_owner is not None and manager_identity() != (repeat_owner.backend_name, repeat_owner.backend_type, repeat_owner.model_name):
+            return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Original independent reviewer identity changed during delivery", diagnostic_category="reviewer_ci_evidence_pending"))
+        if repeat_service.jobs and not ci_repeat_evidence_only:
+            repeat_service.acknowledge(repeat_packets)
+        if ci_repeat_evidence_only:
+            if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
+                return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Logical review target changed during delivery", diagnostic_category="reviewer_ci_evidence_environment_block"))
+            receipts = repeat_service.record_delivery(repeat_packets, delivery_mode, response, getattr(backend_manager, "_last_session_id", "") or "")
+            return retain_evidence(
+                AdversarialValidationResult(result="INCONCLUSIVE", summary=f"CI repeat evidence delivered: {delivery_mode.replace('_', ' ')}; normal gates resume next pass", diagnostic_category="reviewer_ci_evidence_delivered", diagnostic_reason=json.dumps(receipts, sort_keys=True))
+            )
+        owner = RepeatReviewer(*manager_identity(), session_id=getattr(backend_manager, "_last_session_id", "") or "")
+        saved_context = RepeatReviewContext(prompt, context.adopted_specification_id, context.requirement_manifest_identity, context.validation_snapshot)
+        acquisition = repeat_service.request(response, reviewer=owner, review_context=saved_context)
+        if acquisition is not None:
+            repeat_packets = [acquisition]
+            return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary=f"Requested CI evidence: {acquisition['status']}; no preparatory reviewer turn", diagnostic_category="reviewer_ci_evidence_pending", diagnostic_reason=json.dumps(repeat_packets, sort_keys=True)))
+        if repeat_packets and any(packet["status"] not in {"evidence_ready", "assertion_failure"} for packet in repeat_packets):
+            return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Reviewer CI evidence obligation remains outstanding", diagnostic_category="reviewer_ci_evidence_pending", diagnostic_reason=json.dumps(repeat_packets, sort_keys=True)))
 
     used_backend, used_type, used_model = manager_identity()
     # Conversational continuity and the accepted review lifecycle are separate
@@ -5320,6 +5385,8 @@ def run_adversarial_validation(
             dynamic_check_requested=native_recovery_continuation.request.requested_target,
         )
     )
+    if repeat_packets and any(packet["status"] == "assertion_failure" for packet in repeat_packets) and result.result not in {"NEEDS_FIX", "NEEDS_TESTS"}:
+        return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Actual CI assertion failure requires the independent reviewer's non-pass assessment", diagnostic_category="reviewer_ci_evidence_pending", diagnostic_reason=json.dumps(repeat_packets, sort_keys=True)))
     current_gap_decision_ids = frozenset(gap.gap_id for gap in result.test_oracle_gaps)
     _log_contextual_parse_diagnostics(result, response, backend_manager, pr_number, "initial")
     result = _reconcile_reusable_recovered_evidence(result, effective_stored_session, context, head_sha)
@@ -6279,6 +6346,10 @@ def run_adversarial_validation(
         result.diagnostic_reason = f"{conflict.question} {conflict.observed_case} {conflict.why_existing_issue_is_insufficient}"
         result.summary = result.diagnostic_reason
     result.review_input_context_identity = validation_input_identity(context)
+    if repeat_packets and any(packet["status"] == "assertion_failure" for packet in repeat_packets) and result.result == "PASS":
+        result.result = "INCONCLUSIVE"
+        result.diagnostic_category = "reviewer_ci_evidence_pending"
+        result.diagnostic_reason = "Retained actual CI assertion failure has no valid independent non-pass assessment"
     result.accepted_finding_projection = project_accepted_findings(bridge, projection_target, claimed_review_threads, accepted_finding_dispositions(result, claimed_review_threads, accepted_projection, head_sha)) if accepted_projection.records else accepted_projection
 
     # A controller-selected fresh follow-up has its own provider identity.

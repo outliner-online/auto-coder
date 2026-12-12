@@ -33,6 +33,18 @@ examined head and a bounded reason. The explicit result remains Deferred because
 merge is prohibited; this is not evidence of provider acceptance or merge success.
 Unknown repair delivery retains its ordinary failure and duplicate-send controls.
 
+The Outliner supervisor's narrower
+`--review-after-ci-recovery HEAD:WORKFLOW_ID:RUN:ATTEMPT:PATH`
+capability also requires this scoped mode. It rechecks fresh same-head normal
+native success in the SAME configured workflow newer than its verified failed
+run/attempt and admits only an
+unattempted independent review. It cannot send repairs or merge; prior review
+attempts, audit records and unknown publication retain their durable fences.
+Claimed-addressed threads retain their ordinary independent-validation route.
+Historical uncertain invocations without typed review-absence proof remain
+blocked, including the supplied #6127 v1 receipt. See
+[the supervisor recovery contract](outliner-development-review-supervisor.md#first-independent-review-after-native-ci-recovery).
+
 Every merge entry is fenced before durable merge reconciliation, approval,
 merge/auto-merge or post-merge Issue closure. Closed-product settlement and PR
 closure recovery are also held in this mode. A passing review grants no merge

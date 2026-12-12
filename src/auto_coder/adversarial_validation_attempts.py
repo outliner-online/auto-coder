@@ -154,13 +154,18 @@ class AdversarialValidationAttemptRepository:
         state["next_sequence"] = next_sequence + 1
         return attempt
 
-    def start(self, pr_number: int, head_sha: str) -> AdversarialValidationAttempt:
+    def start(self, pr_number: int, head_sha: str, *, require_unattempted: bool = False) -> AdversarialValidationAttempt:
         # Starting an attempt participates in the same transition fence as
         # review-thread mutation/publication. Once an attempt has established
         # authority, a newer start cannot appear midway through those effects.
         with self.serialized_transition():
             with self._locked():
                 state = self._read()
+                if require_unattempted:
+                    attempts = state["attempts"]
+                    assert isinstance(attempts, list)
+                    if any(isinstance(item, dict) and item.get("pr_number") == pr_number and item.get("head_sha") == head_sha for item in attempts):
+                        raise RuntimeError("CI recovery cannot repeat an attempted independent review")
                 attempt = self._allocate_locked(state, pr_number, head_sha)
                 self._write(state)
                 return attempt
