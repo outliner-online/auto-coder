@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -7972,8 +7973,12 @@ def _coordinate_pr_review(
             # state is re-acquired: a saved PASS is not clearance while an
             # accepted correction is open, retained reconciliation resumes on
             # new evidence, and unchanged evidence waits without repeating work.
+            from .reviewer_ci_repeat import repeat_continuation_due
+
+            repeat_evidence_changed = repeat_continuation_due(github_client, repo_name, pr_number, head_sha)
+            saved_review_revalidation = saved_review_revalidation or repeat_evidence_changed
             reuse_assessment = _assess_saved_review_state(repo_name, pr_data, head_sha, published_status or recovery_status, claimed_review_threads, force_adversarial_validation, github_client, config)
-            if reuse_assessment.action == SAVED_REVIEW_WAIT and deferred_result is None:
+            if reuse_assessment.action == SAVED_REVIEW_WAIT and deferred_result is None and not repeat_evidence_changed:
                 _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reuse_assessment.reason)
                 return actions
             saved_review_revalidation = saved_review_revalidation or deferred_result is not None or reuse_assessment.action == SAVED_REVIEW_REVALIDATE
@@ -9066,6 +9071,7 @@ def _coordinate_pr_review(
                 # is what makes it self-recovering, not this stage's outcome.
                 is_error = val_result.result.strip().upper() == "ERROR"
                 is_exhausted = val_result.is_exhausted
+                ci_evidence_wait = val_result.diagnostic_category in {"reviewer_ci_evidence_pending", "reviewer_ci_evidence_environment_block"}
                 if is_error:
                     actions.append(f"ERROR: Adversarial validation failed for PR #{pr_number}: {val_result.summary}")
                 elif is_exhausted:
@@ -9077,14 +9083,17 @@ def _coordinate_pr_review(
                     pr_number,
                     "pr.adversarial-validation",
                     f"pr#{pr_number} adversarial validation",
-                    Outcome.FAILED if is_error else Outcome.DEFERRED if is_exhausted else Outcome.BLOCKED,
+                    Outcome.FAILED if is_error else Outcome.DEFERRED if is_exhausted or ci_evidence_wait else Outcome.BLOCKED,
                     {
                         "examined_head": head_sha,
                         "result": val_result.result,
                         "summary": val_result.summary,
                         "diagnostic_category": val_result.diagnostic_category,
                         "diagnostic_reason": val_result.diagnostic_reason,
-                        "review_disposition": (ReviewDisposition.RECONCILIATION_WAIT if effective_application is not None and effective_application.decision.next_action in {EffectiveNextAction.RECONCILIATION, EffectiveNextAction.CLOSURE_ACCEPTANCE} else ReviewDisposition.OPERATIONAL_FAILURE).value,
+                        **({"effect": "reviewer-ci-evidence", "evidence_only": True} if ci_evidence_wait else {}),
+                        "review_disposition": (
+                            ReviewDisposition.RECONCILIATION_WAIT if ci_evidence_wait or (effective_application is not None and effective_application.decision.next_action in {EffectiveNextAction.RECONCILIATION, EffectiveNextAction.CLOSURE_ACCEPTANCE}) else ReviewDisposition.OPERATIONAL_FAILURE
+                        ).value,
                         **({"retry_not_before_epoch": val_result.retry_not_before_epoch} if is_exhausted else {}),
                         **verification_trace_facts(val_result),
                     },
@@ -9704,6 +9713,90 @@ def _repair_current_review_while_stale_blocked(
     return CloudReviewRepairResult(feedback, delivered=getattr(feedback, "delivered", False), deferred=getattr(feedback, "deferred", False))
 
 
+def _continue_requested_ci_evidence_before_terminal_routes(github_client: Any, repo_name: str, pr_data: dict, config: AutomationConfig, actions: PRActionList, processing_status: Optional[ProcessedPRResult]) -> bool:
+    """One evidence-only delivery; no verdict publication or terminal effects."""
+    from .reviewer_ci_repeat import configured_repeat_service, repeat_continuation_due
+
+    pr_number = int(pr_data["number"])
+    head = str((pr_data.get("head") or {}).get("sha") or "")
+    if not head:
+        return False
+    due = repeat_continuation_due(github_client, repo_name, pr_number, head)
+    service = configured_repeat_service(github_client, repo_name, pr_number, head, "", ())
+    packets = service.packets() if service.jobs and service.path.exists() else []
+    waiting_states = {"accepted_pending", "pending", "send_unknown", "repeat_needed"}
+    waiting = bool(packets) and all(packet["status"] in waiting_states for packet in packets)
+    if waiting:
+        reason = "Requested CI repetition pending; retained intent awaits exact native evidence without another reviewer turn"
+        if any(packet["status"] == "repeat_needed" for packet in packets):
+            try:
+                _require_pr_automation(github_client, repo_name, pr_number)
+                if not _is_pr_adversarial_validation_enabled(config, repo_name):
+                    raise ValueError("Ordinary review is disabled")
+                live = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+                current = build_adversarial_validation_context(repo_name, live, config, github_client, bypass_cache=True)
+                if current.product_head_sha != head or current.requirement_manifest_error or current.evidence_retrieval_error or not current.validation_snapshot:
+                    raise ValueError("Current review target or adopted contract is unavailable")
+                scoped = configured_repeat_service(github_client, repo_name, pr_number, head, current.validation_snapshot, tuple(item.requirement_id for item in current.issue_requirements))
+                if scoped.retained_reviewer() is None:
+                    raise ValueError("Original reviewer identity unavailable")
+                scoped.restore_review_context(current.adopted_specification_id, current.requirement_manifest_identity)
+                # This is the remainder of the same authenticated request, not
+                # a new request or an extra reviewer turn. The ledger admits
+                # each native attempt at most once.
+                refreshed = scoped.resume(allow_send=True)
+                if refreshed and all(packet["status"] in waiting_states for packet in refreshed):
+                    reason = "Next requested CI repetition reconciled; awaiting exact native evidence"
+                else:
+                    reason = "Requested CI repetition changed during reconciliation; exact evidence will be delivered on the next pass"
+            except (ValueError, TypeError, OSError, sqlite3.Error, GitHubRequestError, PRAutomationRefused) as exc:
+                reason = f"Requested CI repetition cannot continue without the original current review context: {type(exc).__name__}"
+        actions.append(reason)
+        if processing_status is not None:
+            processing_status.outcome = PRProcessingOutcome.DEFERRED
+            processing_status.error = None
+        _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} CI evidence pending", Outcome.DEFERRED, {"effect": "reviewer-ci-evidence-pending", "evidence_only": True, "examined_head": head, "reason": reason})
+        return True
+    if not due:
+        return False
+    try:
+        checks = _check_github_actions_status(repo_name, pr_data, config, github_client)
+    except Exception as exc:
+        checks = GitHubActionsStatusResult(success=False, error=f"Native CI observation unavailable: {type(exc).__name__}")
+    delivered = False
+    delivery_facts: dict = {}
+    reason = "Original reviewer continuation unavailable"
+    try:
+        _require_pr_automation(github_client, repo_name, pr_number)
+        if not _is_pr_adversarial_validation_enabled(config, repo_name):
+            raise RuntimeError("Ordinary review is disabled")
+        resolve_reviewer_app_identity(repo_name)
+        with isolated_pr_head_worktree(repo_name, pr_number, head) as worktree:
+            snapshot = capture_review_workspace(worktree, head)
+            with bind_editable_review(snapshot):
+                result = run_adversarial_validation(repo_name, pr_data, config, github_client=github_client, execution_cwd=worktree, ci_status=checks, ci_repeat_evidence_only=True)
+                assert_review_workspace_unchanged()
+            delivered = result.diagnostic_category == "reviewer_ci_evidence_delivered"
+            reason = result.summary
+            if delivered:
+                receipts = json.loads(result.diagnostic_reason or "[]")
+                delivery_facts = {"delivery_modes": sorted({item["delivery_mode"] for item in receipts}), "logical_review_ids": [item["logical_review_id"] for item in receipts]}
+    except Exception as exc:
+        reason = f"CI evidence continuation unavailable: {type(exc).__name__}"
+    actions.append(reason)
+    if processing_status is not None:
+        processing_status.outcome = PRProcessingOutcome.DEFERRED
+        processing_status.error = None
+    _record_pr_stage(
+        pr_number,
+        "pr.adversarial-validation",
+        f"pr#{pr_number} CI evidence continuation",
+        Outcome.DEFERRED,
+        {"effect": "reviewer-ci-evidence-continuation", "evidence_only": True, "delivered": delivered, "examined_head": head, "reason": reason, "review_disposition": ReviewDisposition.RECONCILIATION_WAIT.value, **delivery_facts},
+    )
+    return True
+
+
 def _handle_pr_merge(
     github_client: Any,
     repo_name: str,
@@ -9771,6 +9864,9 @@ def _handle_pr_merge(
                     processing_status.outcome = PRProcessingOutcome.DEFERRED
                 _record_pr_stage(pr_number, "pr.ci-watch-registration", f"pr#{pr_number} CI watch registration", Outcome.DEFERRED, {"reason": str(exc)})
                 return actions
+
+        if _continue_requested_ci_evidence_before_terminal_routes(github_client, repo_name, pr_data, config, actions, processing_status):
+            return actions
 
         # Recovery owns only a selective CI effect. Its receipt is never a
         # successful test/merge verdict, and ordinary review/check gates still
