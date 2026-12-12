@@ -104,3 +104,22 @@ worker/scheduler/SQLite and dashboard-row regressions.
       - "Each process startup performs one fail-closed, cache-bypassing REST reconciliation of every currently open Issue and pull request before webhook-driven steady state begins. The scan emits stable identities through the same durable invalidation queue as webhooks and preserves the shared creation-anchored Issue stabilization deadline; it neither processes snapshots directly nor repeats on a timer. Partial enumeration keeps startup explicitly not reconciled and prevents steady-state loops from starting, while invalidation generations preserve newer concurrent webhook changes."
       - "A typed, definitely-not-sent governor deferral during a worker's strict authoritative refresh is retained on the same durable entity identity with its reason, API origin, generation, and an independent retry lower bound. The bound is no earlier than one second after handling, the governor deadline, the existing retry guard, or Issue stabilization; webhook and generic wakes cannot bypass it, restart recovery preserves it, and eligibility automatically wakes the ordinary strict-refresh path without holding worker or implementation capacity."
       - "A successful strict PR response must identify the requested pull request. Empty or mismatched metadata remains a visible malformed-authority error and leaves its reevaluation pending; only an authoritative 404 can represent absence."
+
+## Confirmed managed product PR non-delivery
+
+The ordinary closed-PR worker consumes the product merge policy's affirmative
+`closed_without_delivery` evidence separately from permission to finalize managed
+work. It retires only that PR's CI watches and completes the claimed invalidation
+generation, then uses the existing owner-reclamation scheduler and slot safeguards.
+This does not deliver or cancel the work, close its Issue, or start implementation.
+An active sibling remains independently monitored and can retain owner capacity.
+
+Unknown or in-flight merge effects, unavailable or conflicted evidence, formal
+specification holds, and external merges without required attribution still defer.
+A closed snapshot alone supplies no non-delivery authority. Watch retirement must
+persist before the worker acknowledges completion; failures retain a durable retry.
+Newer invalidations survive completion of the older claim, and a fresh open-PR
+refresh restores existing watch history through the normal reopening path.
+
+Successful PR-local retirement emits `pr.closed-nondelivery` as `COMPLETED` with
+`work_settled=false`; it is not a successful merge-delivery event.
