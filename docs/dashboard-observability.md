@@ -1,5 +1,14 @@
 # Dashboard observability verification
 
+The opt-in Outliner development review scheduler uses the unchanged explicit
+`process-issues` entry point and its ordinary review/repair/refusal trace
+producers. It adds no native processing origin, provider route, event schema,
+merge or completion authority; scheduler waits and uncertain receipts are local
+operator state, not dashboard success. The dashboard projection is therefore
+unchanged. Run `bash scripts/test.sh --ci-tests-only
+tests/test_development_review_supervisor.py -q` for scheduler admission, durable
+replay fences and outcome controls. See the [operator contract](client-features/outliner-development-review-supervisor.md).
+
 Ordinary Codex review repair's current fence-construction refusal releases only
 its authenticated invocation's fresh reservation. The existing
 `pr.repair-delegation` producer reports the unsuccessful attempt as `FAILED`;

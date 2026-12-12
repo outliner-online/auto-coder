@@ -1,0 +1,406 @@
+"""Opt-in Outliner PR scheduler; native process-issues retains all review authority."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+from loguru import logger
+
+REPO = "outliner-online/outliner"
+BOT = "outliner-online-reviewer[bot]"
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+@dataclass(frozen=True)
+class Settings:
+    source: Path
+    revision: str
+    python: Path
+    workspace: Path
+    state: Path
+    only: int | None = None
+    interval: int = 150
+    legacy_root: Path | None = None
+    legacy_exit: Path | None = None
+    legacy_pr: int | None = None
+    legacy_heads: tuple[str, ...] = ()
+
+
+def write_json(path: Path, value: dict) -> None:
+    """Publish receipts durably before any possible external effect."""
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    sync_directory(path.parent)
+
+
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def lock(stack: ExitStack, path: Path) -> int:
+    stream = stack.enter_context(path.open("a"))
+    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return stream.fileno()
+
+
+class GitHub:
+    """Same repository-bound authentication and REST adapter as the native CLI."""
+
+    def __init__(self) -> None:
+        from .util.gh_cache import create_controller_client
+
+        self.client = create_controller_client(REPO)
+        identity = self.client.get_authenticated_controller_identity(REPO)
+        if not identity.login or type(identity.account_id) is not int or identity.account_id <= 0:
+            raise ValueError("unexpected_controller_identity")
+        reviewer = self.client.reviewer_app_identity(REPO)
+        if reviewer.login != BOT or type(reviewer.app_id) is not int or reviewer.app_id <= 0:
+            raise ValueError("unexpected_reviewer_app")
+        self.api = self.client.api_for(REPO, extra_headers={"Cache-Control": "no-cache, no-store"})
+        account = self.api(f"/users/{quote(reviewer.login, safe='')}", verb="GET", timeout=25)
+        reviewer_id = account["id"]
+        if account["login"] != reviewer.login or type(reviewer_id) is not int or reviewer_id <= 0 or reviewer_id == identity.account_id:
+            raise ValueError("unexpected_reviewer_account")
+        self.reviewer_login = reviewer.login
+        self.account_id = reviewer_id
+
+    def get(self, suffix: str, **query):
+        return self.api(f"/repos/{REPO}/{suffix}", verb="GET", query=query, timeout=25)
+
+    def pages(self, suffix: str, key: str | None = None, **query) -> list:
+        result = []
+        for page in range(1, 101):
+            response = self.get(suffix, per_page=100, page=page, **query)
+            batch = response[key] if key else response
+            if not isinstance(batch, list):
+                raise ValueError("invalid_page")
+            result.extend(batch)
+            if len(batch) < 100:
+                return result
+        raise ValueError("pagination_bound")
+
+    def candidates(self, only: int | None) -> list:
+        if only is not None:
+            return [self.get(f"pulls/{only}")]
+        return self.pages("pulls", state="open", base="main", sort="created", direction="asc")
+
+    def current(self, number: int):
+        return self.get(f"pulls/{number}")
+
+    def ci(self, head: str) -> bool:
+        runs = self.pages("actions/runs", "workflow_runs", head_sha=head, event="pull_request")
+        matching = [run for run in runs if run["name"] == "CI" and run["head_sha"] == head]
+        latest = max(matching, key=lambda run: (int(run["id"]), int(run["run_attempt"])), default=None)
+        return latest is not None and latest["status"] == "completed" and latest["conclusion"] == "success"
+
+    def reviewed(self, number: int, head: str) -> bool:
+        return any(review.get("commit_id") == head and (review.get("user") or {}).get("login") == self.reviewer_login and (review.get("user") or {}).get("id") == self.account_id for review in self.pages(f"pulls/{number}/reviews"))
+
+
+def target(pr: dict) -> tuple[int, str] | None:
+    number = pr["number"]
+    head = pr["head"]["sha"]
+    if type(number) is not int or number <= 0 or not isinstance(head, str) or not SHA.fullmatch(head):
+        raise ValueError("invalid_target")
+    if pr["base"]["repo"]["full_name"] != REPO or pr["base"]["ref"] != "main" or pr["html_url"] != f"https://github.com/{REPO}/pull/{number}" or pr["state"] != "open" or pr.get("merged", False) or pr["draft"] is not False:
+        return None
+    return number, head
+
+
+def external_worker(proc: Path = Path("/proc")) -> bool:
+    """Fail closed if this host cannot inventory ordinary native workers."""
+    if not (proc / "self/cmdline").is_file():
+        raise RuntimeError("process_inventory_unavailable")
+    for directory in proc.iterdir():
+        if not directory.name.isdigit():
+            continue
+        try:
+            args = (directory / "cmdline").read_bytes().split(b"\0")
+        except FileNotFoundError:
+            continue
+        # Permission errors are intentionally not treated as proof of absence.
+        if b"process-issues" in args and (b"auto_coder.cli" in args or any(Path(os.fsdecode(arg)).name == "auto-coder" for arg in args if arg)):
+            return True
+    return False
+
+
+def environment(settings: Settings, evidence: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTHONHOME", "AUTO_CODER_SOURCE_REVISION", "AUTO_CODER_BUILD_IDENTITY_FILE"):
+        env.pop(key, None)
+    env.update(
+        PYTHONPATH=str(settings.source / "src"),
+        AUTO_CODER_WORKSPACE_ROOT=str(settings.workspace),
+        AUTO_CODER_LOCAL_CI_EVIDENCE_DIR=str(evidence),
+        AUTO_CODER_DISABLE_AUTO_UPDATE="1",
+        MUSE_NO_AUTO_UPDATE="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    return env
+
+
+def preflight(settings: Settings, evidence: Path) -> dict[str, str]:
+    def git(directory: Path, *args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(directory), *args], text=True, stderr=subprocess.DEVNULL, timeout=25).strip()
+
+    if os.getuid() == 0 or settings.source == settings.workspace or settings.source in settings.workspace.parents or settings.workspace in settings.source.parents:
+        raise ValueError("isolated_nonroot_checkout_required")
+    if git(settings.source, "rev-parse", "HEAD") != settings.revision:
+        raise ValueError("source_revision_mismatch")
+    if Path(__file__).resolve() != settings.source / "src/auto_coder/development_review_supervisor.py":
+        raise ValueError("supervisor_source_mismatch")
+    for directory in (settings.source, settings.workspace):
+        if git(directory, "--no-optional-locks", "status", "--porcelain"):
+            raise ValueError("dirty_checkout")
+    if not (settings.workspace / ".git").is_dir():
+        raise ValueError("dedicated_clone_required")
+    origins = git(settings.workspace, "config", "--no-includes", "--get-all", "remote.origin.url").splitlines()
+    if origins not in ([f"https://github.com/{REPO}.git"], [f"https://github.com/{REPO}"], [f"git@github.com:{REPO}.git"]):
+        raise ValueError("unexpected_origin")
+    env = environment(settings, evidence)
+    # Fixed local smoke program, never supplied by a PR or reviewer.
+    smoke = (
+        "from auto_coder.automation_config import AutomationConfig\n"
+        "from auto_coder.lock_manager import LockManager\n"
+        "from pathlib import Path\n"
+        "import auto_coder.cli\n"
+        f"if Path(auto_coder.cli.__file__).resolve() != Path({str(settings.source / 'src/auto_coder/cli.py')!r}):\n"
+        "    raise RuntimeError('native_source_mismatch')\n"
+        f"c = AutomationConfig(repo_name={REPO!r})\n"
+        "if c.VERIFICATION_PROBE_CONFIGURATION_ERROR is not None or c.VERIFICATION_PROBE_CONFIGURATION.enabled is not False:\n"
+        "    raise RuntimeError('verification_probes_not_disabled')\n"
+        "if LockManager().lock_file_path != Path.cwd()/'.git/auto-coder.lock':\n"
+        "    raise RuntimeError('unexpected_native_lock')\n"
+    )
+    subprocess.run([str(settings.python), "-B", "-c", smoke], cwd=settings.workspace, env=env, timeout=35, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return env
+
+
+def run_child(settings: Settings, number: int, attempt: Path, env: dict[str, str], descriptors: tuple[int, ...]) -> int:
+    command = [
+        str(settings.python),
+        "-B",
+        "-m",
+        "auto_coder.cli",
+        "process-issues",
+        "--repo",
+        REPO,
+        "--only",
+        f"https://github.com/{REPO}/pull/{number}",
+        "--review-without-merge",
+        "--no-auto-merge",
+        "--no-auto-merge-dependabot-prs",
+        "--skip-main-update",
+        "--no-force-clean-before-checkout",
+        "--disable-webhook",
+        "--log-level",
+        "INFO",
+        "--result-file",
+        str(attempt / "result.json"),
+        "--log-file",
+        str(attempt / "operator.log"),
+    ]
+    return subprocess.run(command, cwd=settings.workspace, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=descriptors).returncode
+
+
+class Supervisor:
+    def __init__(self, settings: Settings, github: GitHub, descriptors: tuple[int, ...]):
+        self.settings = settings
+        self.github = github
+        self.descriptors = descriptors
+        self.details: dict = {}
+
+    def status(self, state: str, **details: object) -> None:
+        write_json(
+            self.settings.state / "status.json",
+            {
+                "state": state,
+                "repository": REPO,
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+                "pid": os.getpid(),
+                **self.details,
+                **details,
+            },
+        )
+
+    def cycle(self) -> str:
+        settings, github = self.settings, self.github
+        if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
+            return "existing_runner"
+        if settings.legacy_exit is not None and not settings.legacy_exit.is_file():
+            return "legacy_in_flight"
+        candidates = [candidate for pr in github.candidates(settings.only) if (candidate := target(pr)) is not None]
+        self.details = {"eligible": len(candidates), "observed": []}
+        observations = self.details["observed"]
+        for admitted in candidates:
+            number, head = admitted
+            if settings.only is not None and number != settings.only:
+                raise ValueError("pinned_target_mismatch")
+            receipt = settings.state / REPO / str(number) / head
+            reason = None
+            if receipt.exists():
+                reason = "existing_receipt"
+            elif number == settings.legacy_pr and settings.legacy_root is not None and (head in settings.legacy_heads or (settings.legacy_root / head).exists()):
+                reason = "legacy_receipt"
+            elif target(github.current(number)) != admitted:
+                reason = "changed_head_or_scope"
+            elif github.reviewed(number, head):
+                reason = "already_reviewed"
+            elif not github.ci(head):
+                reason = "required_ci"
+            observations.append({"number": number, "head": head, "state": reason or "eligible"})
+            if reason is not None:
+                continue
+            evidence = settings.state / REPO / "ci-evidence" / str(number) / head
+            evidence.mkdir(parents=True, mode=0o700, exist_ok=True)
+            env = preflight(settings, evidence)
+            # Repeat fresh observations after preflight and immediately before the effect.
+            if target(github.current(number)) != admitted or not github.ci(head) or github.reviewed(number, head):
+                observations[-1]["state"] = "eligibility_changed"
+                continue
+            if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
+                return "existing_runner"
+            receipt.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            receipt.mkdir(mode=0o700)
+            write_json(receipt / "attempt.json", {"repository": REPO, "number": number, "head": head, "state": "uncertain"})
+            # Persist the reservation's directory entries before any external effect.
+            for ancestor in receipt.parents:
+                sync_directory(ancestor)
+                if ancestor == settings.state.parent:
+                    break
+            self.details.update(number=number, head=head)
+            self.status("running")
+            logger.info("running PR {}", number)
+            code = run_child(settings, number, receipt, env, self.descriptors)
+            outcome = "uncertain"
+            try:
+                result = json.loads((receipt / "result.json").read_text())
+                bound = (
+                    result["schema_version"] == 1
+                    and bool(result["invocation_id"])
+                    and result["repository"] == REPO
+                    and result["target_number"] == number
+                    and result["target_type"] == "pr"
+                    and result["execution_origin"] == "ordinary-explicit-process-issues"
+                    and result["target_outcome"] in {"success", "deferred"}
+                )
+                if code == 0 and bound and target(github.current(number)) == admitted and github.reviewed(number, head):
+                    outcome = "native_review_observed"
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            observations[-1]["state"] = outcome
+            write_json(receipt / "outcome.json", {"exit": code, "state": outcome})
+            return outcome
+        return "idle"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("source", "python", "workspace", "state"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--only", type=int)
+    parser.add_argument("--interval", type=int, default=150)
+    parser.add_argument("--once", action="store_true", help="one bounded cycle, at most one child")
+    migration = parser.add_mutually_exclusive_group(required=True)
+    migration.add_argument("--fresh-start", action="store_true")
+    migration.add_argument("--legacy-root", type=Path)
+    parser.add_argument("--legacy-exit", type=Path)
+    parser.add_argument("--legacy-pr", type=int)
+    parser.add_argument("--legacy-head", action="append", default=[])
+    args = parser.parse_args(argv)
+    if not SHA.fullmatch(args.revision) or (args.only is not None and args.only <= 0) or not 15 <= args.interval <= 900:
+        parser.error("invalid revision, PR number or interval (15..900)")
+    has_legacy_args = bool(args.legacy_exit or args.legacy_pr is not None or args.legacy_head)
+    if args.legacy_root and (args.legacy_exit is None or args.legacy_pr is None or args.legacy_pr <= 0):
+        parser.error("legacy-root requires legacy-exit and a positive legacy-pr")
+    if not args.legacy_root and has_legacy_args:
+        parser.error("legacy migration options require legacy-root")
+    if not all(SHA.fullmatch(head) for head in args.legacy_head):
+        parser.error("invalid legacy head")
+    if not args.python.is_file():
+        parser.error("python interpreter is missing")
+    os.umask(0o077)
+    settings = Settings(
+        args.source.resolve(strict=True),
+        args.revision,
+        args.python.absolute(),
+        args.workspace.resolve(strict=True),
+        args.state.resolve(),
+        args.only,
+        args.interval,
+        args.legacy_root.resolve(strict=True) if args.legacy_root else None,
+        args.legacy_exit.resolve() if args.legacy_exit else None,
+        args.legacy_pr,
+        tuple(args.legacy_head),
+    )
+    # Fixed per-repository ownership, independent of the selected receipt directory.
+    singleton = Path.home() / ".auto-coder/outliner-development"
+    singleton.mkdir(parents=True, mode=0o700, exist_ok=True)
+    settings.state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    logger.remove()
+    log_format = "{time} | {level} | {file}:{function}:{line} | {message}"
+    logger.add(sys.stderr, colorize=True, format=log_format)
+    logger.add(settings.state / "supervisor.log", rotation="1 MB", retention=3, format=log_format)
+    with ExitStack() as stack:
+        try:
+            descriptors = [lock(stack, singleton / "supervisor.lock")]
+            if settings.legacy_root is not None:
+                descriptors.append(lock(stack, settings.legacy_root / "supervisor.lock"))
+        except BlockingIOError:
+            logger.warning("existing_supervisor")
+            return 2
+        # Authentication stays lazy until the worker/migration wait fences clear.
+        supervisor = None
+        while True:
+            try:
+                if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
+                    state = "existing_runner"
+                elif settings.legacy_exit is not None and not settings.legacy_exit.is_file():
+                    state = "legacy_in_flight"
+                else:
+                    if supervisor is None:
+                        supervisor = Supervisor(settings, GitHub(), tuple(descriptors))
+                    state = supervisor.cycle()
+                if supervisor is not None:
+                    supervisor.status(state)
+                else:
+                    write_json(settings.state / "status.json", {"state": state, "repository": REPO, "checked_at": datetime.now(timezone.utc).isoformat(), "pid": os.getpid()})
+                logger.info(state)
+            except Exception as error:
+                # Never log exception text, HTTP bodies, argv or environment credentials.
+                logger.warning("held: {}", type(error).__name__)
+                if supervisor is not None:
+                    supervisor.status("held", error=type(error).__name__)
+                else:
+                    write_json(settings.state / "status.json", {"state": "held", "error": type(error).__name__, "checked_at": datetime.now(timezone.utc).isoformat(), "pid": os.getpid()})
+                if args.once:
+                    return 1
+            if args.once:
+                return 0
+            time.sleep(settings.interval)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
