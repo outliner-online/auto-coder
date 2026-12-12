@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Literal
 
 from .automation_config import AutomationConfig
+from .development_pr_admission import development_merge_observation
 from .issue_context import merge_closing_issue_references
 from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, MergeOperationStore
 from .security_utils import redact_string
@@ -265,7 +266,8 @@ class ProductMergePolicy:
             binding = self.contracts.product_role(repository, pr_number)
             if binding is None:
                 return ProductMergeOutcome("unmanaged", "No product workflow binding")
-            return self._reconcile(binding)
+            with development_merge_observation(repository, pr_number, self._operations, allow_unknown=True):
+                return self._reconcile(binding)
         except WorkConflict as exc:
             return ProductMergeOutcome("conflict", str(exc))
         except Exception as exc:

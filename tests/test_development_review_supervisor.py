@@ -81,7 +81,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "preflight", lambda *args: {})
     calls = []
 
-    def child(settings, number, attempt, env, descriptors):
+    def child(settings, number, attempt, env, descriptors, admitted_head=None):
         calls.append(number)
         assert len(descriptors) >= 1
         assert json.loads((attempt / "attempt.json").read_text())["state"] == "uncertain"
@@ -161,8 +161,9 @@ def test_entry_scans_all_one_child_per_cycle_and_no_replay(rig):
     assert (rig.state / module.REPO / "2" / HEAD / "outcome.json").is_file()
 
 
+@pytest.mark.parametrize("options", [[], ["--auto-merge"]])
 @pytest.mark.parametrize("change", ["draft", "closed", "base", "repo", "url", "stale", "ci", "reviewed"])
-def test_scope_and_fresh_authority(rig, change):
+def test_scope_and_fresh_authority(rig, change, options):
     rig.github.pulls = [pr()]
     value = rig.github.pulls[0]
     if change == "draft":
@@ -181,7 +182,7 @@ def test_scope_and_fresh_authority(rig, change):
         rig.github.green = False
     else:
         rig.github.reviews.add((1, HEAD))
-    assert module.main(rig.args) == 0
+    assert module.main(rig.args + options) == 0
     assert rig.calls == []
     assert status(rig) == "idle"
 
@@ -207,26 +208,28 @@ def test_pinned_pr(rig):
     assert rig.calls == [2]
 
 
+@pytest.mark.parametrize("auto_merge", [False, True])
 @pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
-def test_pinned_terminal_failure_uses_native_route_despite_prior_review(rig, conclusion):
+def test_pinned_terminal_failure_uses_native_route_despite_prior_review(rig, conclusion, auto_merge):
     rig.github.ci_conclusion = conclusion
     rig.github.reviews.add((1, HEAD))
-    args = rig.args + ["--only", "1"]
+    args = rig.args + ["--only", "1"] + (["--auto-merge"] if auto_merge else [])
     assert module.main(args) == 0
     assert rig.calls == [1]
     assert status(rig) == "native_repair_evaluated"
     receipt = rig.state / module.REPO / "1" / HEAD
     attempt = json.loads((receipt / "attempt.json").read_text())
-    assert attempt == {"repository": module.REPO, "number": 1, "head": HEAD, "state": "uncertain", "route": "native_repair", "ci_run_id": 10, "ci_attempt": 1}
+    assert attempt == {"repository": module.REPO, "number": 1, "head": HEAD, "state": "uncertain", "route": "native_repair", "auto_merge": auto_merge, "ci_run_id": 10, "ci_attempt": 1}
     assert module.main(args) == 0
     assert rig.calls == [1]
     assert not (rig.state / module.REPO / "2").exists()
 
 
+@pytest.mark.parametrize("options", [[], ["--auto-merge"]])
 @pytest.mark.parametrize("execution,conclusion", [("queued", None), ("in_progress", "failure"), ("waiting", None), ("unknown", "failure"), ("completed", None), ("completed", "cancelled"), ("completed", "neutral"), ("completed", "action_required"), ("completed", "unknown")])
-def test_non_actionable_ci_never_launches_even_pinned(rig, execution, conclusion):
+def test_non_actionable_ci_never_launches_even_pinned(rig, execution, conclusion, options):
     rig.github.ci_status, rig.github.ci_conclusion = execution, conclusion
-    assert module.main(rig.args + ["--only", "1"]) == 0
+    assert module.main(rig.args + ["--only", "1"] + options) == 0
     assert rig.calls == []
     assert not (rig.state / module.REPO / "1" / HEAD).exists()
 
@@ -277,15 +280,16 @@ def test_failed_ci_identity_change_during_preflight_fails_closed(rig, monkeypatc
     assert not (rig.state / module.REPO / "1" / HEAD).exists()
 
 
+@pytest.mark.parametrize("options", [[], ["--auto-merge"]])
 @pytest.mark.parametrize("filename", ["attempt.json", "outcome.json", None])
-def test_failed_ci_preserves_all_prior_receipt_fences(rig, filename):
+def test_failed_ci_preserves_all_prior_receipt_fences(rig, filename, options):
     receipt = rig.state / module.REPO / "1" / HEAD
     receipt.mkdir(parents=True)
     if filename:
         (receipt / filename).write_text('{"state":"uncertain"}')
     before = {p.name: p.read_bytes() for p in receipt.iterdir()}
     rig.github.ci_conclusion = "failure"
-    assert module.main(rig.args + ["--only", "1"]) == 0
+    assert module.main(rig.args + ["--only", "1"] + options) == 0
     assert rig.calls == []
     assert {p.name: p.read_bytes() for p in receipt.iterdir()} == before
 
@@ -307,11 +311,12 @@ def test_busy_fences_before_transport(rig, monkeypatch, kind):
         assert rig.calls == []
 
 
+@pytest.mark.parametrize("options", [[], ["--auto-merge"]])
 @pytest.mark.parametrize("failure", ["missing_result", "wrong_repo", "nonzero", "no_review", "exception"])
-def test_uncertain_attempt_never_replays(rig, monkeypatch, failure):
+def test_uncertain_attempt_never_replays(rig, monkeypatch, failure, options):
     rig.github.pulls = [pr()]
 
-    def child(settings, number, attempt, env, descriptors):
+    def child(settings, number, attempt, env, descriptors, admitted_head=None):
         rig.calls.append(number)
         if failure == "exception":
             raise OSError("lost child observation")
@@ -328,9 +333,9 @@ def test_uncertain_attempt_never_replays(rig, monkeypatch, failure):
         return 1 if failure == "nonzero" else 0
 
     monkeypatch.setattr(module, "run_child", child)
-    assert module.main(rig.args) == (1 if failure == "exception" else 0)
+    assert module.main(rig.args + options) == (1 if failure == "exception" else 0)
     assert status(rig) == ("held" if failure == "exception" else "uncertain")
-    assert module.main(rig.args) == 0
+    assert module.main(rig.args + options) == 0
     assert rig.calls == [1]
     assert status(rig) == "idle"
 
@@ -369,7 +374,8 @@ def test_legacy_migration_wait_and_all_existing_head_fences(rig, tmp_path):
     assert rig.calls == [6127]
 
 
-def test_command_is_exact_native_pr_only(rig, monkeypatch):
+@pytest.mark.parametrize("auto_merge", [False, True])
+def test_command_is_exact_native_pr_only(rig, monkeypatch, auto_merge):
     captured = []
 
     def run(command, **kwargs):
@@ -377,8 +383,8 @@ def test_command_is_exact_native_pr_only(rig, monkeypatch):
         return SimpleNamespace(returncode=17)
 
     monkeypatch.setattr(module.subprocess, "run", run)
-    settings = module.Settings(rig.source, HEAD, Path(sys.executable), rig.workspace, rig.state)
-    result = NATIVE_CHILD(settings, 23, rig.state, {"SAFE": "value"}, (5,))
+    settings = module.Settings(rig.source, HEAD, Path(sys.executable), rig.workspace, rig.state, auto_merge=auto_merge)
+    result = NATIVE_CHILD(settings, 23, rig.state, {"SAFE": "value"}, (5,), admitted_head=HEAD)
     assert result == 17
     command, kwargs = captured[0]
     assert command == [
@@ -391,8 +397,7 @@ def test_command_is_exact_native_pr_only(rig, monkeypatch):
         module.REPO,
         "--only",
         f"https://github.com/{module.REPO}/pull/23",
-        "--review-without-merge",
-        "--no-auto-merge",
+        *(["--auto-merge", "--ignore-dependabot-prs", "--outliner-admitted-head", HEAD] if auto_merge else ["--review-without-merge", "--no-auto-merge"]),
         "--no-auto-merge-dependabot-prs",
         "--skip-main-update",
         "--no-force-clean-before-checkout",
@@ -408,6 +413,81 @@ def test_command_is_exact_native_pr_only(rig, monkeypatch):
     assert kwargs["pass_fds"] == (5,)
     assert kwargs["stdout"] == subprocess.DEVNULL
     assert "shell" not in kwargs
+
+
+def test_auto_merge_startup_is_only_permission_not_completion(rig, monkeypatch):
+    def child(settings, *args, **kwargs):
+        assert settings.auto_merge is True
+        return rig.child(settings, *args, **kwargs)
+
+    monkeypatch.setattr(module, "run_child", child)
+    assert module.main(rig.args + ["--auto-merge"]) == 0
+    assert status(rig) == "native_review_observed"
+    receipt = rig.state / module.REPO / "1" / HEAD
+    assert json.loads((receipt / "attempt.json").read_text())["auto_merge"] is True
+    before = {p.name: p.read_bytes() for p in receipt.iterdir()}
+    rig.github.pulls = [pr()]
+    assert module.main(rig.args + ["--auto-merge"]) == 0
+    assert rig.calls == [1]
+    assert {p.name: p.read_bytes() for p in receipt.iterdir()} == before
+
+
+@pytest.mark.parametrize("code", [0, 1])
+@pytest.mark.parametrize("readback", ["merged", "open", "closed", "head", "repo", "base", "number", "sha", "unknown"])
+def test_merge_accounting_requires_exact_authoritative_readback(rig, monkeypatch, code, readback):
+    rig.github.pulls = [pr()]
+
+    def child(settings, number, attempt, env, descriptors, admitted_head=None):
+        rig.calls.append(number)
+        current = pr(state="closed", merged=True, merge_commit_sha="c" * 40)
+        if readback == "open":
+            current.update(state="open", merged=False)
+        elif readback == "closed":
+            current["merged"] = False
+        elif readback == "head":
+            current["head"]["sha"] = OTHER
+        elif readback == "repo":
+            current["base"]["repo"]["full_name"] = "other/repo"
+        elif readback == "base":
+            current["base"]["ref"] = "release"
+        elif readback == "number":
+            current["number"] = 2
+        elif readback == "sha":
+            current["merge_commit_sha"] = None
+        elif readback == "unknown":
+            current["merged"] = None
+        monkeypatch.setattr(rig.github, "current", lambda _: current)
+        # Neither an exit code nor native success prose supplies merge evidence.
+        module.write_json(attempt / "result.json", {"target_outcome": "success", "message": "merged"})
+        return code
+
+    monkeypatch.setattr(module, "run_child", child)
+    assert module.main(rig.args + ["--auto-merge"]) == 0
+    assert status(rig) == ("merge_observed" if readback == "merged" else "uncertain")
+    outcome = json.loads((rig.state / module.REPO / "1" / HEAD / "outcome.json").read_text())
+    expected = {"exit": code, "state": "merge_observed", "merge_commit_sha": "c" * 40} if readback == "merged" else {"exit": code, "state": "uncertain"}
+    assert outcome == expected
+    assert module.main(rig.args + ["--auto-merge"]) == 0
+    assert rig.calls == [1]
+
+
+@pytest.mark.parametrize("options", [["--repo", "other/repo"], ["--backend", "unknown"], ["--enable-webhook"], ["--force"], ["--retry"], ["--resume"]])
+def test_opt_in_does_not_expand_operator_scope(rig, options):
+    with pytest.raises(SystemExit) as error:
+        module.main(rig.args + ["--auto-merge"] + options)
+    assert error.value.code == 2
+    assert rig.github.list_calls == 0
+    assert rig.calls == []
+
+
+@pytest.mark.parametrize("field", ["base", "head", "html_url", "draft"])
+def test_opt_in_unknown_scope_is_held_before_effect(rig, field):
+    rig.github.pulls = [pr()]
+    del rig.github.pulls[0][field]
+    assert module.main(rig.args + ["--auto-merge"]) == 1
+    assert status(rig) == "held"
+    assert rig.calls == []
+    assert not (rig.state / module.REPO).exists()
 
 
 def test_native_pagination_and_latest_ci():
@@ -632,10 +712,10 @@ def test_cli_preserves_virtualenv_interpreter_path(rig, monkeypatch, tmp_path):
     monkeypatch.setattr(module, "preflight", lambda settings, evidence: {})
     native = rig.child
 
-    def child(settings, *args):
+    def child(settings, *args, **kwargs):
         assert settings.python == interpreter
         assert settings.python.is_symlink()
-        return native(settings, *args)
+        return native(settings, *args, **kwargs)
 
     monkeypatch.setattr(module, "run_child", child)
     rig.args[rig.args.index("--python") + 1] = str(interpreter)
@@ -665,7 +745,8 @@ def test_real_child_retains_singleton_after_parent_release(tmp_path):
         assert module.lock(replacement, path) >= 0
 
 
-def test_real_native_cli_accepts_scheduler_flags_offline(tmp_path):
+@pytest.mark.parametrize("auto_merge", [False, True])
+def test_real_native_cli_accepts_scheduler_flags_offline(tmp_path, auto_merge):
     result = subprocess.run(
         [
             sys.executable,
@@ -677,8 +758,7 @@ def test_real_native_cli_accepts_scheduler_flags_offline(tmp_path):
             module.REPO,
             "--only",
             f"https://github.com/{module.REPO}/pull/6127",
-            "--review-without-merge",
-            "--no-auto-merge",
+            *(["--auto-merge", "--ignore-dependabot-prs", "--outliner-admitted-head", HEAD] if auto_merge else ["--review-without-merge", "--no-auto-merge"]),
             "--no-auto-merge-dependabot-prs",
             "--skip-main-update",
             "--no-force-clean-before-checkout",
@@ -707,8 +787,9 @@ def test_missing_process_inventory_refuses(tmp_path):
         PROCESS_INVENTORY(tmp_path)
 
 
-def test_malformed_head_never_reaches_child(rig):
+@pytest.mark.parametrize("options", [[], ["--auto-merge"]])
+def test_malformed_head_never_reaches_child(rig, options):
     rig.github.pulls = [pr(head="../../unsafe")]
-    assert module.main(rig.args) == 1
+    assert module.main(rig.args + options) == 1
     assert rig.calls == []
     assert status(rig) == "held"
