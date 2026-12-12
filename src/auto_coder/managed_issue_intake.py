@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .github_request_governor import GitHubRequestDeferred
-from .managed_family import FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope
+from .managed_family import DependencySyncPending, FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope
 from .managed_family_admission import FamilyAdmission, managed_family_gate
 from .managed_specification_workflow import ManagedSpecificationWorkflow
 from .objective_evidence import extract_objective
@@ -370,8 +370,10 @@ class ManagedIssueIntake:
 
     @staticmethod
     def _verify_changed_children(workflow: ManagedSpecificationWorkflow, repository: str, retained: tuple[_Issue, ...], current: tuple[_Issue, ...], submitted_at: datetime) -> None:
-        # The caller has matched the ordered member identities and graph.
-        for original, live in zip(retained[1:], current[1:]):
+        # The caller has matched either the entire graph or the two endpoints of a pending write.
+        originals = {item.number: item for item in retained[1:]}
+        for live in current[1:]:
+            original = originals[live.number]
             if original == live:
                 continue
             events = workflow.github.get_issue_timeline_strict(repository, live.number)
@@ -435,7 +437,8 @@ class ManagedIssueIntake:
             request = f"native-issue-submission:{digest}"
             # Preserve the exact accepted intent even if the specification pair
             # is temporarily unavailable and a later observation must retry.
-            graph = workflow.authority._stable_issues(repository, issue)
+            family = workflow.authority.observe_submission(repository, issue)
+            graph = family.issues
             retained = self._retained(request, stamp)
             if retained is None:
                 self._pin(request, graph, raw, stamp)
@@ -459,6 +462,8 @@ class ManagedIssueIntake:
                 if self._event(workflow, repository, fetch(repository, issue, fresh=True), since, allowed) != (event, stamp):
                     raise _OwnerSubmissionRequired("The owner submission changed before admission; retry the current event")
 
+            if family.changes:
+                workflow.authority.reconcile_submission(repository, retained, pair, request, verify_submission)
             plan = workflow.authority.submit(repository, issue, request, pair=pair, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
             publication = workflow.advance(plan)
             gate = managed_family_gate(workflow.github, repository, issue, work=self.work)
@@ -475,6 +480,6 @@ class ManagedIssueIntake:
         except _OwnerSubmissionRequired as exc:
             return FamilyAdmission("deferred", str(exc))
         except FamilyDeferred as exc:
-            return FamilyAdmission("deferred", redact_string(str(exc)), retryable=exc.__cause__ is not None, failure=exc)
+            return FamilyAdmission("deferred", redact_string(str(exc)), retryable=isinstance(exc, DependencySyncPending) or exc.__cause__ is not None, failure=exc)
         except Exception as exc:
             return FamilyAdmission("deferred", redact_string(str(exc) or type(exc).__name__), retryable=True, failure=exc)

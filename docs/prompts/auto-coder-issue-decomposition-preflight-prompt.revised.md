@@ -274,7 +274,7 @@ Therefore, before creating Issues:
 - reject cyclic dependency graphs before creation;
 - never use Issue numbers, child creation order, or prose such as “depends on #123” as a substitute for `Blocked-By:`;
 - create dependency roots and prerequisites before their dependents so every child's initial body can contain its final `Blocked-By:` references at creation time;
-- establish matching native sub-Issue and blocked-by relationships. A dependent child needs verified product delivery by each prerequisite. Closing a sibling or completing a planning PR alone does not establish delivery.
+- establish matching native sub-Issue relationships. For owner review, Auto-Coder synchronizes the declared sibling dependencies before drafting. For explicit `submit-work`, establish matching native blocked-by relationships first. A dependent child needs verified product delivery by each prerequisite. Closing a sibling or completing a planning PR alone does not establish delivery.
 
 Treat `Blocked-By:` as structural metadata, not as a merge-blocking Requirement. An explicitly empty declaration means the child has no declared incoming sibling dependency; omission is not equivalent and must not be used for generated children.
 
@@ -734,7 +734,7 @@ Optimize for reducing consequential implementation decisions,
 not for maximizing prompt length.
 ### 9. Issue authoring rules
 
-For each product Issue, write a single `## Objective` with the fixed one- or two-sentence purpose. Add `## Context` for informative evidence when helpful. A tracking parent also records child and dependency coordination. Generated children include `Parent-Issue: #<actual parent>` and exactly one `Blocked-By:` line, empty for a root or listing its actual prerequisite siblings. Keep native relationships in agreement. A standalone Issue has no parent or sibling prerequisites.
+For each product Issue, write a single `## Objective` with the fixed one- or two-sentence purpose. Add `## Context` for informative evidence when helpful. A tracking parent also records child and dependency coordination. Generated children include `Parent-Issue: #<actual parent>` and exactly one `Blocked-By:` line, empty for a root or listing its actual prerequisite siblings. Keep native parent relationships in agreement and follow §10a for dependency synchronization. A standalone Issue has no parent or sibling prerequisites.
 
 For each implementation member, author the following on its **registered specification PR** under `changes/<Issue number>.md`.
 
@@ -775,13 +775,15 @@ Otherwise, create the tracking parent first, then create children in a topologic
 
 ### 10a. Submit the completed intent and native graph
 
-Have the authorized owner submit the standalone Issue or the native tracking parent after the intended family and edges are complete. An operator can use the ordinary explicit submission:
+After completing the declarations and native parent links, the authorized owner can submit the standalone Issue or the tracking parent with a fresh `review-ready` label. For a new family, Auto-Coder validates the whole graph, synchronizes the declared dependencies and confirms a matching GitHub readback before drafting. This path needs no separate command.
+
+An operator can instead establish the matching native dependencies first and use the explicit submission:
 
 ```sh
 auto-coder management submit-work --repo org/product --issue 17 --request-id owner-submission-17
 ```
 
-Use a stable request ID for a retry of the same submission. A fresh owner submission label requests normal evaluation. An existing label and an old approval cannot establish a post-cutover request. Use the returned group details to locate the registered PR in the distinct specification repository. Review and repair requirements there. Never use this flow to publish implementation guidance into the product Issue. If a decision, repository access, or native graph is missing, report the actual status and obtain that evidence before advancing.
+Use a stable request ID for a retry of the same submission. An existing label and an old approval cannot establish a post-cutover request. Use the returned group details to locate the registered PR in the distinct specification repository. Review and repair requirements there. Never use this flow to publish implementation guidance into the product Issue. If a decision, repository access, or native graph is missing, report the actual status and obtain that evidence before advancing.
 
 The controller adopts the exact confirmed specification revision and supplies its immutable links to product implementation. The result may be a verified product PR merge or a verified no-change outcome. Specification cleanup proceeds separately, preserving the adopted file in Git history. For installation and bootstrap ordering, see the [operator cutover runbook](../client-features/specification-workflow-cutover.md).
 

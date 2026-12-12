@@ -4,9 +4,21 @@ An operator can submit a product Issue or a tracking Issue with its native direc
 children. The submitted plan records each member's fixed Objective, complete
 original title and Markdown body, native Issue ID, and submission revision.
 Configure the product's [dedicated specification repository](dedicated-specification-repository-bindings.md)
-and establish the native parent and dependency relationships before submission.
-Each dependency must be a direct sibling. If an Issue contains a parent or
-dependency declaration, its declaration and native relationships must agree.
+and link each direct child to its tracking parent in GitHub before submission.
+A child's `Parent-Issue:` must agree with its native parent. Only direct
+siblings in the same repository can be prerequisites.
+
+For a new family, the authorized owner can apply `review-ready` to the tracking
+parent after completing the child declarations. No separate `submit-work`
+command or child label is needed. Auto-Coder validates the complete desired
+graph for cycles and invalid references before changing any dependency.
+It then [synchronizes declared dependencies](native-sibling-dependency-reconciliation.md)
+and reads the family back from GitHub. Only a confirmed match allows plan
+acceptance and specification drafting. An open prerequisite can be part of
+the same draft.
+
+For the explicit management command below, establish the matching native
+dependencies first. This command checks the graph without changing it.
 
 ```sh
 auto-coder management submit-work --repo org/product --issue 12 --request-id release-12

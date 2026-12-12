@@ -3908,9 +3908,8 @@ class GitHubClient:
     def get_blocking_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
         return self._get_issue_dependencies_strict(repo_name, issue_number, "blocking")
 
-    @retry_with_backoff()
     def mutate_blocked_by_strict(self, repo_name: str, issue_number: int, dependency_id: int, *, add: bool) -> None:
-        """Add/remove an incoming dependency using its stable GitHub Issue ID."""
+        """Send once by stable Issue ID. A lost reply requires a fresh graph before another write."""
         owner, repo = repo_name.split("/")
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         base = f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by"

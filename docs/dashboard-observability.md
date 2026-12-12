@@ -2244,6 +2244,12 @@ regression above uses the production reconciliation path, checks whether dispatc
 is reached independently, and renders the actual collector event in the detail
 view. No static diagram mapping or new dashboard request is needed.
 
+For a new owner submission, `issue.specification-intake` reports invalid
+sibling declarations as blocked and unconfirmed dependency writes as deferred.
+A tracking plan requires fresh GitHub agreement before drafting. The
+`test_review_` cases in `tests/test_managed_issue_intake.py` cover validation,
+readback, retry and specification publication through this intake.
+
 For a managed family, the same sibling gate checks the child’s adopted specification
 and its prerequisites’ verified product results. Tracking parents emit
 `issue.container-parent-completion` separately. The execution detail includes the
