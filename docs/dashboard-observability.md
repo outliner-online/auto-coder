@@ -1,5 +1,24 @@
 # Dashboard observability verification
 
+The opt-in Outliner development review scheduler uses the unchanged explicit
+`process-issues` entry point and its ordinary review/repair/refusal trace
+producers. It adds no native processing origin, provider route, event schema,
+merge or completion authority; scheduler waits and uncertain receipts are local
+operator state, not dashboard success. The dashboard projection is therefore
+unchanged. Run `bash scripts/test.sh --ci-tests-only
+tests/test_development_review_supervisor.py -q` for scheduler admission, durable
+replay fences and outcome controls. See the [operator contract](client-features/outliner-development-review-supervisor.md).
+Explicit `--only` terminal-failure admission now reaches those same native
+producers; broad discovery retains its green-CI requirement. The local
+`native_repair_evaluated` outcome establishes only a bound native evaluation,
+never accepted delivery or implementation progress. The local attempt pins run
+ID/attempt; no stdout or scheduler result synthesizes dashboard CI or repair
+success. This is observability-neutral for the production-to-view contract:
+native routing and trace producers are unchanged. The native failed-CI intake
+and refusal projection tests below remain the dashboard oracle; run
+`bash scripts/test.sh --ci-tests-only tests/test_codex_cloud_pr_review_flow.py
+tests/test_review_without_merge.py -q` alongside the scheduler regressions.
+
 Reviewer-requested CI repetitions continue through the ordinary
 `pr.adversarial-validation` producer. Outstanding acquisition and configuration/
 environment blocks emit `Deferred`, `effect=reviewer-ci-evidence` and
