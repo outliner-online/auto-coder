@@ -19,7 +19,7 @@ from .prompt_loader import render_prompt
 from .requirement_contract import NormativeRequirement, build_normative_issue_manifest
 from .specification_artifact import _artifact_contract_body, canonical_specification_path
 from .specification_candidate_family import CandidateFamilyEvidence
-from .specification_candidate_publication import _checkout_objects
+from .specification_product_source import ProductSourceUnavailable, prepare_product_source
 from .util.gh_cache import GitHubClient
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
@@ -365,24 +365,29 @@ def evaluate_candidate(
         if family.implementation_repository != implementation_repository or family.specification_repository != specification_repository or set(family.selected) != members:
             raise ValueError("Candidate family input differs from its selected repository and Issue group")
         data["family"] = family.review_scope()
-    if product_client is not None:
-        # A runtime object cache can be empty when the controller starts outside P.
-        # Fetch only the pinned product commit with P's scoped read credential.
-        _checkout_objects(source_checkout, implementation_repository, source_revision, github=product_client)
+    prepare_product_source(source_checkout, implementation_repository, source_revision, github=product_client)
     with TemporaryDirectory(prefix="auto-coder-spec-preflight-") as directory:
         checkout = Path(directory) / "product"
-        _git(Path(directory), "clone", "--shared", "--no-checkout", "--", str(source_checkout.resolve()), str(checkout))
         try:
+            # A runtime object cache can have an unborn HEAD and no refs. Local
+            # clone may treat it as empty and omit the alternates relationship.
+            object_format = _git(source_checkout, "rev-parse", "--show-object-format").decode().strip()
+            objects = _git(source_checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects").rstrip(b"\n")
+            _git(Path(directory), "init", "--quiet", "--template=", "--object-format=" + object_format, "--", str(checkout))
+            # Native local clone copies line-delimited absolute alternates;
+            # quoted entries cannot survive that downstream private clone.
+            if b"\n" in objects:
+                raise ValueError("Product object directory cannot be represented in native clone alternates")
+            (checkout / ".git" / "objects" / "info" / "alternates").write_bytes(objects + b"\n")
             commit = _git(checkout, "rev-parse", "--verify", source_revision + "^{commit}")
-        except ValueError:
-            # A running controller's product checkout can lag the recorded GitHub branch.
-            # Fetch the one named object only into the disposable checkout.
-            _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, source_revision)
-            commit = _git(checkout, "rev-parse", "--verify", source_revision + "^{commit}")
-        if commit.decode().strip() != source_revision:
-            raise ValueError("Identified product revision is not a commit")
-        _git(checkout, "checkout", "--detach", source_revision)
-        data["product_files"] = _source_preview(checkout, source_revision)
+            if commit.decode().strip() != source_revision:
+                raise ValueError("Identified product revision is not a commit")
+            _git(checkout, "checkout", "--detach", source_revision)
+            # Checkout can return zero after reporting an unreadable tracked blob.
+            _git(checkout, "diff", "--quiet", "--no-ext-diff", "--no-textconv", source_revision, "--")
+            data["product_files"] = _source_preview(checkout, source_revision)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ProductSourceUnavailable(f"Product source unavailable at {source_revision}: {exc}") from None
         # Backends escape literal @ mentions. Encoding them as JSON escapes
         # preserves the decoded Issue bytes across those transports.
         evidence = json.dumps(data, ensure_ascii=False, sort_keys=True).replace("@", r"\u0040")
