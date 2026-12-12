@@ -48,9 +48,11 @@ discovery of a different head. `--once` runs one
 bounded cycle and at most one child. `--interval 150` controls the continuous
 cycle interval (15–900 seconds). Each idle cycle makes one list traversal with
 native REST pagination, oldest first, filtered to `main`; failures and pagination
-beyond 100 pages hold the cycle. CI observation selects only `CI` workflows with
-event `pull_request` and the exact PR head (not push, dispatch or other workflow
-results). Broad discovery still requires success. With `--only N`, a completed
+beyond 100 pages hold the cycle. Primary discovery selects `CI` workflows with
+event `pull_request` and the exact PR head (not push or dispatch results).
+Configured native failure selection additionally examines `On-premises Compose`;
+its failure cannot be hidden by a green primary. Broad discovery still requires
+success. With `--only N`, a completed
 `failure` or `timed_out` also admits ordinary native repair. Running, queued,
 waiting, unknown, absent and cancelled results remain `required_ci`; this
 scheduler does not reinterpret cancellation or infer failures from model output.
@@ -72,8 +74,9 @@ private result/log paths. The existing native review gate, auth, lock layers,
 adoption, repair ownership and unknown-delivery rules remain authoritative.
 Native local CI evidence is placed beside the PR receipts; no CI implementation
 is copied into the scheduler. Optional subsequent ordinary closure is deliberately
-not enabled: there is at most one scheduled attempt per PR/head, including after
-Strong FINDINGS or uncertain repair delivery.
+not enabled: review attempts remain one-shot per PR/head, including after
+Strong FINDINGS or uncertain delivery. A confirmed CI repair evaluation has the
+separate first-review recovery described below.
 
 ## Migration from a previous single-PR supervisor
 
@@ -115,7 +118,7 @@ outside this local exclusion contract.
 
 Receipts live at `$PRIVATE_STATE/outliner-online/outliner/PR/HEAD/`.
 `attempt.json` is fsynced before launch; merely having that head directory blocks
-all future scheduling for it, including a crash between mkdir and writing.
+replaying that attempt, including a crash between mkdir and writing.
 An existing bot review for the current exact head also blocks successful-CI launch.
 All receipt and migration fences apply equally to failed CI; selecting a failed
 attempt never resets accepted or uncertain work. `attempt.json` additionally pins
@@ -159,6 +162,97 @@ procedure. Keep the old receipt immutable; a new head is a new scheduling key.
 `--once` returns 2 for singleton contention, 1 for a held error, and 0 for a
 completed observation cycle; zero is not a successful child outcome. Inspect
 `status.json` and the exact-head outcome.
+
+## First independent review after native CI recovery
+
+New explicit failed-CI scheduling examines the configured native workflows `CI`
+(`.github/workflows/ci.yml`) and `On-premises Compose`
+(`.github/workflows/ci-onprem.yml`). It records `failure_baseline` from an actual
+current failed workflow, including its native workflow ID, run, attempt and path.
+An already-green primary workflow cannot stand in for a failed sibling. Broad
+discovery holds configured failures; ordinary native processing still owns the
+complete CI gate for every workflow/check, including those outside this pair.
+
+A retained repair attempt can release only its unstarted independent review
+slot. The bound native invocation result must contain controller-produced
+`independent_review={repository, number, head, state: "not_started"}` and a
+confirmed pre-review repair disposition. Native processing emits this typed fact
+on the failed-CI branch before repair, and records `entered` on review entry.
+Entry, exit zero, deferred status, absent edits, a repair receipt and action text
+are never publication proof or substitutes for this fact. The original repair
+files remain immutable. A normal automatic recovery additionally requires a
+`native_repair_evaluated` outcome and the recorded typed failed-workflow baseline.
+
+For a historical all-repository receipt lacking that baseline, the operator may
+select one bounded observation using all of these flags together:
+
+```sh
+--only 6127 --expected-head 63cb5e09985d841c4d366aa358b9b2f11f2fd87c --once \
+--recover-workflow .github/workflows/ci-onprem.yml \
+--workflow-id <verified-native-workflow-ID> --failed-run 48918899043 --failed-attempt 1
+```
+
+This selects the existing ordinary state root, not `legacy-root`. It cannot
+override migration fences, missing/contradictory scope, or an uncertain prior
+independent review. A historical receipt without the typed `not_started` fact
+cannot recover through this mode, even when its prose mentions CI failure and
+accepted repair. Do not manufacture that fact or rewrite the old receipt.
+The supplied v1 #6127 historical evidence lacks it, so that receipt remains
+blocked on the evidence supplied here. Native/ledger absence alone cannot prove
+an arbitrary uncertain invocation never sent a review.
+
+Fresh REST reads must validate the original failed run's exact immutable attempt,
+repository, head, PR association, configured path and native workflow resource.
+The current open non-draft PR must retain its head, and the latest selection for
+that SAME workflow must have a newer run/attempt and completed success. Exact-run
+and repeated-list reads must agree, including after preflight. Missing or stale
+identity, unknown setup, pending reruns, an existing exact-head bot review, or
+known/started/uncertain same-head attempt, audit, deferred-publication or retained
+decision records hold recovery. Unfinished legacy reviewer output also holds,
+without recovering its owner or retiring its output. An audit outage or truncated
+history also holds.
+Native CI and the entire ordinary CI gate are read again before review invocation
+and before publication; another green workflow cannot authorize recovery.
+
+Before launch the scheduler fsyncs `HEAD/recovered-review/attempt.json`, binding
+the original failed workflow, observed success and digest of the three unchanged
+historical files, then passes
+`--review-after-ci-recovery HEAD:WORKFLOW_ID:FAILED_RUN:FAILED_ATTEMPT:PATH` to the
+existing scoped CLI together with `--review-recovery-receipt <reserved attempt.json>`.
+The CLI verifies that reservation and original proof at admission and both effect
+boundaries. A baseline alone cannot bypass historical uncertainty; changed history,
+missing reservation or a different success identity holds. That capability requires `--review-without-merge` and
+`--no-auto-merge`. The native attempt store atomically admits only its first
+attempt. Ordinary admission, ownership, specification, speculation, conflict,
+closure and review-thread gates remain authoritative. Addressed/claimed threads
+may reach independent review under those ordinary gates; blocking unresolved
+threads cannot initiate repair here. CI/conflict repair, CI reruns, deployment
+approval, adjudication effects and corrective handoffs are prohibited.
+
+Publication uses the ordinary publisher and journals. Only a bound native result,
+zero exit, unchanged head and authenticated native exact-head review establish
+`native_review_observed`; its native state must be submitted and have a submission
+timestamp. A pending or incomplete native review blocks admission but is not
+publication proof. Every recovery launch, including unknown publication,
+crash or refusal, spends the separate reservation across restarts and duplicate
+or reordered notifications. A refused child does not promise a later automatic
+retry. Original receipts and migration fences remain unchanged.
+
+This does not retry Compose setup or consume `outliner.compose-ci/v1` stage JSON
+as retry authority. It is separate from #3153 local verification environment
+recovery, #2275 legacy Jules waiting, #3181 reviewer-requested repeat review and
+#3179 confirmed CI-failure repair. Source changes in Auto-Coder do not authorize
+another product review. Offline proof is in `tests/test_ci_recovered_review.py`,
+which joins this scheduler to the actual public CLI using fake native evidence.
+Exact live proof for Outliner #6127 at
+`63cb5e09985d841c4d366aa358b9b2f11f2fd87c` can wait for natural, independently
+verified normal **Compose** success newer than run `48918899043` attempt `1`, plus
+provable independent-review absence and the entire ordinary CI gate. Primary `CI`
+run `48918899262` attempt `1` was already successful; its replay cannot recover
+this case. The failed
+Chromium OS-dependency preparation (job `150452810074`, exit 100, tests unstarted)
+and PR #6137's stage diagnostics alone do not authorize recovery. Operator
+publication/handoff and live verification remain separate from workspace tests.
 
 Offline verification through this entry point uses fake GitHub and process
 boundaries with real receipt files and locks:

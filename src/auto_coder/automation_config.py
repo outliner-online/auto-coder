@@ -785,6 +785,8 @@ class AutomationConfig:
 
     # Invocation-only capability, never loaded from operator configuration.
     review_without_merge_pr_url: Optional[str] = None
+    review_after_ci_recovery: Optional[str] = None
+    review_recovery_receipt: Optional[Path] = None
 
     # Pipeline feature switches (defaults to True)
     issue_specification_validation: bool = True

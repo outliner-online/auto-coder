@@ -47,11 +47,29 @@ class EditingInvocationEvidence:
     purpose: str = ""
 
 
+@dataclass(frozen=True)
+class IndependentReviewEvidence:
+    repository: str = ""
+    number: int = 0
+    head: str = ""
+    state: str = "unknown"
+
+
 _invocations: ContextVar[tuple[EditingInvocationEvidence, ...]] = ContextVar("pr_processing_invocations", default=())
+_independent_review: ContextVar[IndependentReviewEvidence | None] = ContextVar("pr_independent_review", default=None)
 
 
 def begin_invocation_observation() -> None:
     _invocations.set(())
+    _independent_review.set(None)
+
+
+def record_independent_review(repository: str, number: int, head: str, state: str) -> None:
+    _independent_review.set(IndependentReviewEvidence(repository, number, head, state))
+
+
+def observed_independent_review() -> IndependentReviewEvidence | None:
+    return _independent_review.get()
 
 
 def record_editing_invocation(manager: object | None, purpose: str, repository: str) -> None:
@@ -105,9 +123,10 @@ def project_repair(result: PRRepairResult | None) -> RepairEvidence | None:
     )
 
 
-def redacted_dict(value: RepairEvidence | FinalGateEvidence | EditingInvocationEvidence | None) -> dict[str, object] | None:
+def redacted_dict(value: RepairEvidence | FinalGateEvidence | EditingInvocationEvidence | IndependentReviewEvidence | None) -> dict[str, object] | None:
     if value is None:
         return None
     raw = asdict(value)
-    raw["actions"] = list(raw.get("actions", [])) if "actions" in raw else raw.get("actions")
+    if not isinstance(value, IndependentReviewEvidence):
+        raw["actions"] = list(raw.get("actions", [])) if "actions" in raw else raw.get("actions")
     return cast(dict[str, object], redact_data(raw))

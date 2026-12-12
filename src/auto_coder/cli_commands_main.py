@@ -20,7 +20,7 @@ from .git_utils import extract_number_from_branch, get_current_branch
 from .health_monitor import get_health_monitor, start_health_monitoring
 from .llm_backend_config import TASK_ONLY_BACKEND_TYPES, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
 from .logger_config import get_logger, setup_logger
-from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_invocations, redacted_dict
+from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_independent_review, observed_invocations, redacted_dict
 from .progress_footer import setup_progress_footer_logging
 from .security_utils import redact_data, redact_string
 from .util.gh_cache import GitHubClient, create_controller_client
@@ -179,6 +179,8 @@ async def _run_process_issues_daemon(
 )
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
+@click.option("--review-after-ci-recovery", help="Outliner review only after same-workflow recovery; failed HEAD:WORKFLOW_ID:RUN:ATTEMPT:PATH baseline. Requires --review-without-merge.")
+@click.option("--review-recovery-receipt", type=click.Path(dir_okay=False, path_type=Path), help="Durable supervisor recovery attempt.json; required with --review-after-ci-recovery.")
 @click.option(
     "--log-level",
     default="INFO",
@@ -215,11 +217,25 @@ def process_issues(
     retry: bool = False,
     resume: bool = False,
     review_without_merge: bool = False,
+    review_after_ci_recovery: Optional[str] = None,
+    review_recovery_receipt: Optional[Path] = None,
 ) -> None:
     """Process GitHub issues and PRs using AI CLI (codex or gemini)."""
 
     parent_context = click.get_current_context().parent
     operator_force = bool(parent_context and parent_context.params.get("force"))
+    if (review_after_ci_recovery is None) != (review_recovery_receipt is None):
+        raise click.UsageError("--review-after-ci-recovery and --review-recovery-receipt must be supplied together")
+
+    if review_after_ci_recovery is not None:
+        from .development_review_supervisor import recovery_baseline
+
+        try:
+            recovery_baseline(review_after_ci_recovery)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+        if not review_without_merge:
+            raise click.UsageError("--review-after-ci-recovery requires --review-without-merge")
 
     if review_without_merge:
         if operator_force or retry or resume or auto_merge or force_clean_before_checkout:
@@ -234,6 +250,8 @@ def process_issues(
 
     # Get repository name (from parameter, auto-detect, or --only URL)
     repo_name = get_repo_or_detect(repo, fallback_url=only_target)
+    if review_after_ci_recovery is not None and repo_name != "outliner-online/outliner":
+        raise click.UsageError("--review-after-ci-recovery is restricted to Outliner")
     if review_without_merge and (only_target is None or only_target != f"https://github.com/{repo_name}/pull/{only_target.rsplit('/', 1)[-1]}"):
         raise click.UsageError("--review-without-merge target must belong to the selected repository")
     from .deployment_channel import validate_repository_ownership
@@ -397,6 +415,8 @@ def process_issues(
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
     engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
+    engine_config.review_after_ci_recovery = review_after_ci_recovery
+    engine_config.review_recovery_receipt = review_recovery_receipt
     engine_config.AUTO_MERGE_DEPENDABOT_PRS = bool(auto_merge_dependabot_prs)
     engine_config.DISABLE_LABELS = bool(disable_labels)
     engine_config.FORCE_CLEAN_BEFORE_CHECKOUT = bool(force_clean_before_checkout)
@@ -564,6 +584,7 @@ def process_issues(
                         "repair": redacted_dict(result.get("repair_result")),
                         "final_gate": redacted_dict(result.get("final_gate")),
                         "editing_invocations": [redacted_dict(item) for item in observed_invocations()],
+                        "independent_review": redacted_dict(observed_independent_review()),
                     },
                     sort_keys=True,
                 )

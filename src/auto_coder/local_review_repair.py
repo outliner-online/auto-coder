@@ -490,11 +490,12 @@ class LocalReviewRepairStore:
             connection.commit()
             return True
 
-    def get_unfinished(self, request: LocalReviewRepairRequest, *, feedback_prefix: str) -> Optional[LocalReviewRepairRecord]:
-        """Observe owned unfinished output, recovering only proven dead owners."""
+    def get_unfinished(self, request: LocalReviewRepairRequest, *, feedback_prefix: str, recover_dead_owners: bool = True) -> Optional[LocalReviewRepairRecord]:
+        """Observe unfinished output; admission-only readers leave owners unchanged."""
         with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            self._recover_dead_owners(connection, request)
+            if recover_dead_owners:
+                connection.execute("BEGIN IMMEDIATE")
+                self._recover_dead_owners(connection, request)
             rows = connection.execute(
                 "SELECT attempt_id, feedback_json FROM local_review_repair_attempts " "WHERE repository=? AND pr_number=? " "AND phase IN ('executing', 'indeterminate', 'publication_pending') " "ORDER BY updated_at DESC",
                 (request.repository, request.pr_number),

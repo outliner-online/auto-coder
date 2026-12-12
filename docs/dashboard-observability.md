@@ -5455,6 +5455,28 @@ CI=true INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/
 
 See [Single-PR development review without merge](client-features/review-without-merge.md).
 
+The narrower Outliner CI recovery entry retains the same explicit origin.
+Its baseline identifies the actually failed native workflow, not a green sibling.
+The typed invocation artifact reports `independent_review` as `not_started` on
+the pre-review CI-failure branch or `entered` on coordinator entry. Neither value
+asserts publication. Ambiguous historical absence, native identity changes,
+attempt/audit uncertainty and the entire ordinary CI gate can defer recovery.
+Production `pr.adversarial-validation` deferrals explain native CI, prior-attempt,
+thread or adjudication refusal without claiming repair delivery. After ordinary
+publication completes, that stage reports `effect=ci-recovered-review`,
+`examined_head`, `review_status`, `repair_requested=false` and `merge_allowed=false`.
+Completion describes evaluation/publication, not a passing semantic verdict or
+merge readiness. The supervisor's separate local reservation is not a new
+dashboard origin. `tests/test_ci_recovered_review.py` joins the actual supervisor,
+public CLI and review publisher boundary, verifies one publication after a
+failed sibling recovers while primary CI stays green, retains an addressed claim
+under ordinary closure gates, checks effect-boundary changes and audit
+uncertainty, and mounts the production detail view for these facts. Run:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_ci_recovered_review.py tests/test_development_review_supervisor.py tests/test_review_without_merge.py -q
+```
+
 Scoped synchronous conflict failure also retains the existing failed repair
 outcome and base-update/remediation trace stages. The invocation scope now reaches
 conflict fallback, where local merge abort remains allowed and linked-Issue
