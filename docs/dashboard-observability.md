@@ -1410,6 +1410,14 @@ existing `llm.local-execution` production-to-view contract and its runnable
 dashboard tests remain the authoritative visual observability coverage; focused
 comment/outbox regressions live in
 `tests/test_local_issue_start_notification.py`.
+Indeterminate readback pacing (#3184) adds only a durable eligibility deadline
+inside that notification side effect. It changes no processing admission,
+provider execution, settlement outcome or structured trace field, so production
+trace emissions and the mounted dashboard projection remain unchanged.
+`tests/test_local_issue_start_notification_pacing.py::test_runner_readback_pacing_survives_restart_and_eventually_confirms`
+checks the ordinary recovery path across restart, failed reads and GitHub
+cooldown, with exact transport counts and zero provider execution. Run
+`bash scripts/test.sh --ci-tests-only tests/test_local_issue_start_notification_pacing.py tests/test_local_issue_start_notification.py`.
 
 `tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
 drives the real shared manager boundary with controlled client calls, asserts

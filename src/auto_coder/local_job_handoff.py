@@ -48,6 +48,9 @@ class LocalJobStoreUnavailable(RuntimeError):
     """Authoritative local-job enumeration could not be established."""
 
 
+START_NOTIFICATION_RECONCILE_INTERVAL_SECONDS = 60.0
+
+
 class StartNotificationState(str, Enum):
     """Durable delivery knowledge for a local Issue start notification."""
 
@@ -308,6 +311,7 @@ class LocalStartNotification:
     marker: str
     state: StartNotificationState
     diagnostic: str = ""
+    reconcile_after: float = 0.0
 
 
 def default_local_job_db_path() -> Path:
@@ -409,6 +413,15 @@ class LocalJobStore:
                 model_name TEXT NOT NULL, marker TEXT NOT NULL UNIQUE,
                 state TEXT NOT NULL, diagnostic TEXT NOT NULL DEFAULT '',
                 updated_at REAL NOT NULL)""")
+            notification_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(local_start_notifications)")}
+            if "reconcile_after" not in notification_columns:
+                # Mature stores need no writer lock. On upgrade, recheck after
+                # acquiring it because another constructor may have migrated.
+                connection.execute("BEGIN IMMEDIATE")
+                notification_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(local_start_notifications)")}
+                if "reconcile_after" not in notification_columns:
+                    connection.execute("ALTER TABLE local_start_notifications ADD COLUMN reconcile_after REAL NOT NULL DEFAULT 0")
+                connection.commit()
             connection.execute("""CREATE TABLE IF NOT EXISTS local_job_continuations (
                 job_id TEXT PRIMARY KEY, execution_incarnation TEXT NOT NULL,
                 executor_token TEXT NOT NULL, provider_session TEXT NOT NULL UNIQUE,
@@ -449,6 +462,7 @@ class LocalJobStore:
             marker=str(row["marker"]),
             state=StartNotificationState(str(row["state"])),
             diagnostic=str(row["diagnostic"]),
+            reconcile_after=float(row["reconcile_after"]),
         )
 
     def observe_issue_start(self, job: LocalJobRecord, *, backend_name: str, model_name: str, marker: str) -> Optional[LocalStartNotification]:
@@ -496,13 +510,31 @@ class LocalJobStore:
         except (OSError, sqlite3.Error) as exc:
             raise RuntimeError(f"local start notification state update failed for {job_id}") from exc
 
+    def claim_start_notification_readback(self, job_id: str) -> bool:
+        """Reserve a durable read slot before I/O, including across controller restarts."""
+        now = time.time()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE local_start_notifications SET reconcile_after=? " "WHERE job_id=? AND state=? AND reconcile_after<=?",
+                (now + START_NOTIFICATION_RECONCILE_INTERVAL_SECONDS, job_id, StartNotificationState.INDETERMINATE.value, now),
+            )
+        return cursor.rowcount == 1
+
+    def defer_start_notification_readback(self, job_id: str, retry_at: float = 0.0) -> None:
+        """Pace missing/unavailable evidence without changing delivery knowledge."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE local_start_notifications SET reconcile_after=MAX(reconcile_after, ?) " "WHERE job_id=? AND state=?",
+                (max(time.time() + START_NOTIFICATION_RECONCILE_INTERVAL_SECONDS, retry_at), job_id, StartNotificationState.INDETERMINATE.value),
+            )
+
     def recoverable_start_notifications(self) -> tuple[LocalStartNotification, ...]:
         """Return notifications needing safe send or exact-marker reconciliation."""
         try:
             with self._connect() as connection:
                 rows = connection.execute(
-                    "SELECT * FROM local_start_notifications WHERE state != ? ORDER BY updated_at",
-                    (StartNotificationState.CONFIRMED.value,),
+                    "SELECT * FROM local_start_notifications WHERE state IN (?, ?) " "OR (state=? AND reconcile_after<=?) ORDER BY updated_at",
+                    (StartNotificationState.PENDING.value, StartNotificationState.DEFINITELY_UNSENT.value, StartNotificationState.INDETERMINATE.value, time.time()),
                 ).fetchall()
             return tuple(self._start_notification(row) for row in rows)
         except (OSError, sqlite3.Error, ValueError) as exc:
