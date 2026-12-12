@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -105,6 +106,36 @@ def rig(tmp_path, monkeypatch):
 
 def status(rig):
     return json.loads((rig.state / "status.json").read_text())["state"]
+
+
+def test_callable_entry_preserves_callers_umask(rig):
+    previous = os.umask(0o022)
+    try:
+        assert module.main(rig.args) == 0
+        assert os.umask(0o022) == 0o022
+    finally:
+        os.umask(previous)
+
+
+def test_standalone_entry_keeps_private_daemon_umask():
+    probe = """
+import os
+import runpy
+import sys
+
+module = "auto_coder.development_review_supervisor"
+os.umask(0o022)
+sys.argv = [module, "--help"]
+try:
+    runpy.run_module(module, run_name="__main__", alter_sys=True)
+except SystemExit as exc:
+    assert exc.code == 0
+    assert os.umask(0o022) == 0o077
+else:
+    raise AssertionError("CLI did not exit")
+"""
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 def test_entry_scans_all_one_child_per_cycle_and_no_replay(rig):

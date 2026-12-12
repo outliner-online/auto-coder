@@ -341,7 +341,6 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("invalid legacy head")
     if not args.python.is_file():
         parser.error("python interpreter is missing")
-    os.umask(0o077)
     settings = Settings(
         args.source.resolve(strict=True),
         args.revision,
@@ -403,4 +402,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This mask protects the standalone daemon's state. Do not leak a
+    # process-global change to a caller running main() in its own process.
+    os.umask(0o077)
     raise SystemExit(main())
