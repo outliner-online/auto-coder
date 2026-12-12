@@ -12,9 +12,10 @@ from typing import Any
 
 from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, ObjectiveExtraction, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
 from .parent_issue_reconciliation import ParentDeclarationStatus, parse_parent_declaration
+from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .sibling_dependencies import BlockedByDeclarationStatus, GraphValidity, IssueEvidence, IssueState, IssueType, evaluate_family_graph, parse_blocked_by_declaration
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, workflow_repository_client
-from .specification_work_state import WorkConflict, WorkStateStore, _encoded, _pair
+from .specification_work_state import WorkConflict, WorkState, WorkStateStore, _encoded, _pair
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowPrBinding
 
@@ -27,6 +28,10 @@ class FamilyBlocked(WorkConflict):
 
 class FamilyDeferred(WorkConflict):
     """Current, complete and attributable family evidence is unavailable."""
+
+
+class DependencySyncPending(FamilyDeferred):
+    """Fresh dependency evidence has not yet confirmed an authorized change."""
 
 
 @dataclass(frozen=True)
@@ -227,6 +232,11 @@ class ManagedFamilyStore:
         if self.by_root(plan.pair.implementation.canonical_name, plan.root.issue) != plan:
             raise FamilyBlocked("This submitted family generation is no longer current")
 
+    @staticmethod
+    def _require_available(state: WorkState, *, tracking_root: bool) -> None:
+        if state.hold or state.reservation or state.adopted or state.terminal or (tracking_root and state.generation):
+            raise FamilyBlocked(f"Issue #{state.issue_number} already has independent ordered work")
+
     def _change_allowed(self, db: sqlite3.Connection, plan: FamilyPlan, previous: FamilyPlan | None) -> None:
         repo, root = plan.pair.implementation.canonical_name.casefold(), plan.root.issue
         if previous:
@@ -249,8 +259,8 @@ class ManagedFamilyStore:
             state = self.work._work(db, repo, member.issue)
             if op and not op["active"] and replace(self._get(db, op["plan"]).member(member.issue), submission=None) != replace(member, submission=None):
                 raise FamilyBlocked("A revised family cannot silently repurpose a removed work identity")
-            if not op and (state.hold or state.reservation or state.adopted or state.terminal or (plan.tracking and member.issue == root and state.generation)):
-                raise FamilyBlocked(f"Issue #{member.issue} already has independent ordered work")
+            if not op:
+                self._require_available(state, tracking_root=plan.tracking and member.issue == root)
 
     def accept(self, plan: FamilyPlan, pairs: SpecificationPairStore, previous: str | None) -> FamilyPlan:
         repo = plan.pair.implementation.canonical_name.casefold()
@@ -330,10 +340,37 @@ class _Issue:
     state: str
     dependencies: tuple[int, ...]
 
+    @property
+    def declaration_status(self) -> BlockedByDeclarationStatus:
+        return parse_blocked_by_declaration(self.body, parse_parent_declaration(self.body).status).status
 
-def _submission_scope(issues: tuple[_Issue, ...]) -> tuple[tuple[int, int, str, tuple[int, ...], ObjectiveExtraction], ...]:
-    """Compare the live membership and fixed intent without replacing submitted text."""
-    return tuple((item.number, item.native_id, item.state, item.dependencies, extract_objective(item.body)) for item in issues)
+
+@dataclass(frozen=True, order=True)
+class _DependencyChange:
+    # Sort all removals before additions so reversing an edge never creates a transient cycle.
+    add: bool
+    child: int
+    prerequisite: int
+
+
+@dataclass(frozen=True)
+class _FamilyObservation:
+    issues: tuple[_Issue, ...]
+    incoming: dict[int, frozenset[int]]
+
+    @property
+    def changes(self) -> tuple[_DependencyChange, ...]:
+        changes: list[_DependencyChange] = []
+        for child in self.issues[1:]:
+            if child.declaration_status is BlockedByDeclarationStatus.SUPPORTED:
+                desired = set(child.dependencies)
+                changes.extend(_DependencyChange(target in desired, child.number, target) for target in self.incoming[child.number] ^ desired)
+        return tuple(sorted(changes))
+
+
+def _submission_scope(issues: tuple[_Issue, ...]) -> tuple[tuple[int, int, str, tuple[int, ...], BlockedByDeclarationStatus, ObjectiveExtraction], ...]:
+    """An omitted declaration and explicit consent to manage the same set are distinct."""
+    return tuple((item.number, item.native_id, item.state, item.dependencies, item.declaration_status, extract_objective(item.body)) for item in issues)
 
 
 def _number(value: object) -> int:
@@ -402,13 +439,14 @@ class ManagedFamilyAuthority:
             if ref["ref"] != "refs/heads/" + identity.target_branch:
                 raise FamilyBlocked("The native target branch differs from the admitted repository pair")
 
-    def _read(self, repo: str, root: int) -> tuple[_Issue, ...]:
+    def _read(self, repo: str, root: int) -> _FamilyObservation:
         members = _links(repo, self.github.get_direct_sub_issues_strict(repo, root, fresh=True))
         if root in members:
             raise FamilyBlocked("A tracking parent cannot be its own direct child")
         known_ids: dict[int, int] = {}
         issues = []
         evidence: dict[int, IssueEvidence] = {}
+        incoming: dict[int, frozenset[int]] = {}
         for number in (root, *sorted(members)):
             raw = self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
             n, issue_id = _link(repo, raw)
@@ -454,24 +492,90 @@ class ManagedFamilyAuthority:
                     raise FamilyBlocked("The prerequisite has a conflicting native Issue identity")
             deps = tuple(sorted(declared.dependencies if declared.dependencies is not None else native))
             if n != root:
-                evidence[n] = IssueEvidence(n, repo, IssueType.ISSUE, IssueState.CLOSED if raw["state"] == "closed" else IssueState.OPEN, root, body, frozenset(native))
+                incoming[n] = frozenset(native)
+                evidence[n] = IssueEvidence(n, repo, IssueType.ISSUE, IssueState.CLOSED if raw["state"] == "closed" else IssueState.OPEN, root, body, incoming[n])
             title = raw.get("title")
             issues.append(_Issue(n, issue_id, body, updated, title if isinstance(title, str) else None, raw["state"], deps))
         graph = evaluate_family_graph(evidence, root, repo)
         for result in graph.results.values():
             if result.is_valid_graph is GraphValidity.INVALID:
                 raise FamilyBlocked(result.reason or "The submitted prerequisite graph is invalid")
-            if result.is_valid_graph is not GraphValidity.VALID or result.is_synchronized is not True:
-                raise FamilyDeferred(result.reason or "The declared and native prerequisite graph must be reconciled")
-        return tuple(issues)
+            if result.is_valid_graph is not GraphValidity.VALID or result.desired_dependencies is None:
+                raise FamilyDeferred(result.reason or "The submitted prerequisite graph is unresolved")
+        return _FamilyObservation(tuple(issues), incoming)
 
-    def _stable_issues(self, repo: str, root: int) -> tuple[_Issue, ...]:
-        # Observe exactly the root and its current direct children twice. No
-        # ownership authority is inferred by walking sibling references recursively.
+    def observe_submission(self, repo: str, root: int) -> _FamilyObservation:
+        """Validate the entire desired graph and require stable native evidence, including the delta."""
         first = self._read(repo, root)
         if first != self._read(repo, root):
-            raise FamilyDeferred("The native family or a submitted revision changed during observation")
+            raise DependencySyncPending("The native family or a submitted revision changed during observation")
         return first
+
+    def _stable_issues(self, repo: str, root: int) -> tuple[_Issue, ...]:
+        observation = self.observe_submission(repo, root)
+        if observation.changes:
+            raise DependencySyncPending("The declared and native prerequisite graph must be reconciled")
+        return observation.issues
+
+    def reconcile_submission(
+        self,
+        repo: str,
+        retained: tuple[_Issue, ...],
+        pair: ResolvedSpecificationPair,
+        request: str,
+        verify_submission: Callable[[tuple[_Issue, ...]], None],
+    ) -> None:
+        """Only a pinned native owner event can authorize pre-plan sibling writes."""
+        root = retained[0].number
+        path = lock_path(repo.casefold(), self.store.work.path, "family-dependencies", str(root))
+        ensure_lock_directory(path)
+        with file_lock(path, reentrant=False):
+            self._pair(repo, pair)
+            self._pairs(pair, tuple(member.number for member in retained[1:]), request, required=False)
+            current = self.observe_submission(repo, root)
+            if _submission_scope(current.issues) != _submission_scope(retained):
+                raise FamilyDeferred("The submitted family or dependency declarations changed before synchronization")
+            members = {item.number: item for item in current.issues}
+            for member in current.issues:
+                self._require_unmanaged(repo, member, root, pair)
+            verify_submission(current.issues)
+            expected = {number: set(edges) for number, edges in current.incoming.items()}
+            for change in current.changes:
+                # Recheck the two endpoints and owner at the write boundary. The two full
+                # graph checks surround the batch rather than scanning every sibling per edge.
+                child, target = members[change.child], members[change.prerequisite]
+                endpoints = tuple(self._live_endpoint(repo, item, members[root]) for item in (child, target))
+                actual = _links(repo, self.github.get_blocked_by_strict(repo, child.number, fresh=True))
+                edges = expected[child.number]
+                if actual != {number: members[number].native_id for number in edges}:
+                    raise DependencySyncPending(f"Incoming dependencies for #{child.number} changed during synchronization")
+                for item in (members[root], *endpoints):
+                    self._require_unmanaged(repo, item, root, pair)
+                verify_submission((members[root], *endpoints))
+                self.github.mutate_blocked_by_strict(repo, child.number, target.native_id, add=change.add)
+                if change.add:
+                    edges.add(target.number)
+                else:
+                    edges.remove(target.number)
+            # submit() requires a fresh, stable, exact readback before it can accept a plan.
+
+    def _require_unmanaged(self, repo: str, member: _Issue, root: int, pair: ResolvedSpecificationPair) -> None:
+        if self.store.for_issue(repo, member.number) is not None:
+            raise FamilyDeferred("An accepted family already owns this Issue")
+        if self.store.work.known_issue_id(repo, member.number) not in (None, member.native_id):
+            raise FamilyBlocked(f"Conflicting native Issue identity for #{member.number}")
+        self.store._require_available(self.store.work.work(repo, member.number), tracking_root=member.number == root)
+        if self.store.work.ordered_pair(repo, member.number) not in (None, pair):
+            raise FamilyBlocked(f"Conflicting ordered repository pair for #{member.number}")
+
+    def _live_endpoint(self, repo: str, member: _Issue, root: _Issue) -> _Issue:
+        raw = self.github.get_issue_dispatch_snapshot_strict(repo, member.number, fresh=True)
+        parent = self.github.get_parent_issue_details_strict(repo, member.number, fresh=True)
+        if _link(repo, raw) != (member.number, member.native_id) or _link(repo, parent) != (root.number, root.native_id):
+            raise FamilyDeferred("An Issue or its tracking parent changed during dependency synchronization")
+        if raw.get("state") != "open" or raw.get("body") != member.body or not raw.get("updated_at"):
+            raise DependencySyncPending(f"Member #{member.number} changed during dependency synchronization")
+        return replace(member, updated_at=raw["updated_at"])
 
     def _members(self, repo: str, issues: tuple[_Issue, ...], *, capture_request: str | None) -> tuple[FamilyMember, ...]:
         anchors = self.anchors_for(repo)

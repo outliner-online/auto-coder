@@ -9,35 +9,53 @@ only when their repository identity matches the monitored repository. Startup
 performs the same open-Issue reconstruction, while creation-anchored
 stabilization remains the only fixed eligibility delay.
 
-After the Issue creation-stabilization window, production intake treats a
-supported `Blocked-By:` line as the complete desired native GitHub incoming
-dependency set. It first materializes declared parent relationships, requires
-every dependency to be a distinct direct sibling Issue, validates the complete
-family (including closed children) for cycles, and then reconciles GitHub using
-stable Issue IDs with complete incoming/reverse pagination and authoritative
-readback. Removing the declaration leaves native dependencies unmanaged, while
-an explicitly empty declaration clears them for a supported child declaration.
+## Initial owner submission for specification review
+
+The tracking parent and its direct children must already be linked in GitHub.
+An authorized owner can request review by applying `review-ready` to the
+parent. For each child with a supported `Parent-Issue:`, `Blocked-By: #17, #19`
+specifies the complete set of its direct prerequisites. An empty `Blocked-By:`
+clears incoming sibling dependencies. Omitting the declaration preserves the
+native dependencies and includes them in validation.
+
+Before any dependency write, Auto-Coder checks the entire desired graph,
+including native edges retained for children without declarations. Every
+target must be a distinct sibling Issue in the same repository. A cycle,
+self-reference, conflicting declaration or invalid family relationship stops
+the submission without changing any edge. Incomplete observations defer it.
+
+For a valid submission, Auto-Coder applies only the required removals and
+additions using stable GitHub Issue IDs. It reads the full family back from
+GitHub and checks its identity, membership and incoming dependencies against
+the submitted intent before accepting a plan or drafting a specification.
+A successful write response alone cannot satisfy this check. After a partial
+update or lost response, a retry checks the current submission and reads
+the graph again so it can apply only the remaining changes.
+
+Ordinary observation without a valid submission cannot change dependencies.
+Verification of an accepted plan and the explicit `management submit-work`
+command require matching native dependencies and do not repair differences.
+
+## Declaration and implementation rules
+
 A standalone Issue may carry an empty `Blocked-By:` to mean no sibling
 prerequisites only when its parent declaration is absent and a strict GitHub
 read confirms no native parent. Nonempty/malformed declarations, invalid parent
 metadata, native children without supported parent declarations, and unavailable
-parent reads do not receive this exception. This avoids indefinitely waiting for
-an undeclared parent on otherwise eligible standalone Issues. The final dispatch
-check emits `issue.sibling-dependency-gate` with completed (dependency check
-satisfied), blocked (invalid), or deferred (waiting/unavailable); satisfaction
-alone is not implementation completion.
+parent reads do not receive this exception.
 
-Malformed, conflicting, non-sibling, nonexistent, pull-request, and cyclic
-declarations are rejected before implementation ownership. A marked actionable
-diagnostic is reused across retries, and readiness is withdrawn independently
-from both the declaring child and its current authoritative parent. Operational
-or ambiguous GitHub failures fail closed without asserting a specification
-defect or withdrawing readiness. Valid open direct or transitive prerequisites
-defer implementation while allowing specification review. In a
+Valid open direct or transitive prerequisites defer implementation while
+allowing specification review. In a
 [submitted specification family](managed-family-submission.md), a prerequisite
 is satisfied by its verified product integration or verified no-change outcome.
-Its specification cleanup is independently tracked. The earlier Issue-body
-workflow used native closure as its dependency evidence.
+Its specification cleanup is independently tracked.
+
+The earlier Issue-body workflow used native closure as dependency evidence.
+Its final dispatch check reported `issue.sibling-dependency-gate` as completed
+(dependency check satisfied), blocked (invalid), or deferred (waiting or
+unavailable). Invalid declarations led to a reusable diagnostic and withdrawal
+of readiness from the declaring child and its parent. Ambiguous or failed
+GitHub operations deferred processing without withdrawing readiness.
 
 Issue numbers do not imply precedence. Independent eligible siblings may run
 concurrently; numeric ordering is used only as a deterministic presentation

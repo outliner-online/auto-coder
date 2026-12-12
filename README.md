@@ -508,7 +508,9 @@ When you run `auto-coder process` from a non-main branch, the system automatical
 
 ## Issue work and specification PRs
 
-Create the product Issue with a short, fixed Objective. Add relevant context and native parent/dependency relationships. Configure a distinct specification repository for this product, then submit the Issue or its tracking parent. The running controller prepares a registered specification PR there. Write stable requirements and acceptance scenarios in `changes/<product Issue number>.md`. The approved commit and path identify the contract for implementation and product PR review.
+Create the product Issue with a short, fixed Objective and relevant context. Configure a distinct specification repository. For a family, link the children to their tracking parent in GitHub and declare each child's direct prerequisites with `Blocked-By:`. The authorized owner can apply `review-ready` to the Issue or tracking parent. Auto-Coder validates the [submitted family](docs/client-features/managed-family-submission.md), synchronizes the declared dependencies and confirms them on GitHub before drafting the specification PR. Write stable requirements and acceptance scenarios in `changes/<product Issue number>.md`. The approved commit and path identify the contract for implementation and product PR review.
+
+Alternatively, establish matching native dependencies first and submit explicitly.
 
 ```sh
 auto-coder management submit-work --repo example/product --issue 17 --request-id operator-17
