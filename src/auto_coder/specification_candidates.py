@@ -17,6 +17,7 @@ from .specification_candidate_checks import CandidateFeedback, candidate_feedbac
 from .specification_candidate_family import CandidateFamilyEvidence, family_evidence, selected_original_issues
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher
 from .specification_candidate_state import CandidateIdentity, CandidateStore, CandidateTicket
+from .specification_product_source import ProductSourceUnavailable
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrMemberIdentity, WorkflowPrPurpose
@@ -268,7 +269,7 @@ class SpecificationCandidateService:
                 selection=selected.option if selected else None,
                 prompt_runner=self.prompt_runner,
             )
-        except CandidateInputTooLarge as exc:
+        except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
             return CandidateResult("deferred", str(exc))
         try:
             current = self._draft_inputs(numbers, attempt)
@@ -488,7 +489,7 @@ class SpecificationCandidateService:
         else:
             try:
                 result = await asyncio.to_thread(self._evaluate, "review", review, review.invalid_contracts + feedback.blockers + feedback.comments, selected)
-            except CandidateInputTooLarge as exc:
+            except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
                 return CandidateResult("deferred", str(exc), review.binding, ticket)
             except ValueError as exc:
                 if not work.family:
@@ -502,7 +503,7 @@ class SpecificationCandidateService:
             if status == "repair":
                 try:
                     repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
-                except CandidateInputTooLarge as exc:
+                except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
                     return CandidateResult("deferred", str(exc), review.binding, ticket)
                 if repair.status == "decision":
                     result = repair

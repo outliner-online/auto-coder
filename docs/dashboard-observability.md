@@ -5261,6 +5261,28 @@ or the cause of a live denial.
 
 ### Original Issue evidence in managed specification review
 
+Pinned-product object preparation (#3186) also uses the existing candidate
+`deferred` result and diagnostic: `Product source unavailable at <pinned SHA>`.
+The failing draft/review/repair call never starts a model execution or publishes
+a candidate/review. There is no new processing origin, provider route, durable
+resumption path, trace schema or dashboard projection field, so no production
+trace emission change is required. The source refusal is not a model verdict.
+See [pinned product objects](client-features/specification-pinned-product-objects.md).
+Run `bash scripts/test.sh --ci-tests-only tests/test_specification_partial_clone.py`:
+the native clone/private-launch cases verify exact source materialization and
+hydrated reuse, including 3297 missing blobs acquired through one disposable
+depth-one exact-commit fetch and a warmed retry with canonical transport offline.
+Unavailable-source, full-acquisition deadline and service cases verify refusal
+before the affected backend call and before publication on repeated attempts.
+The full-acquisition path uses the same existing deferral and adds no trace event
+or provider route. Ref-less runtime object caches use explicit disposable
+alternates rather than relying on an advertised source HEAD. This is only a
+checkout-construction correction at the same preflight boundary: it adds no
+processing origin, provider route, durable state, outcome, trace or projection.
+Run `bash scripts/test.sh --ci-tests-only tests/test_specification_ref_less_product.py`
+for actual runtime-cache hydration, pinned private patch capture, warmed offline
+reuse and source-unavailable/no-publication/same-attempt recovery controls.
+
 Native intake temporarily deferred on repository-pair resolution resumes from
 the retained owner event after restart. The worker checks current authority and
 graph before continuing the same intake route. A missing or inapplicable

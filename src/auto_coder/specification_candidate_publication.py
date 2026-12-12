@@ -91,20 +91,40 @@ def _checkout_objects(checkout: Path, repository: str, *commits: str, github: Gi
         try:
             _git(checkout, "cat-file", "-e", sha + "^{commit}")
         except subprocess.CalledProcessError:
-            if isinstance(github, GitHubClient) and getattr(github, "_auth_provider", None) is not None:
-                credential = github._credential_for(repository, {"contents": "read"})
-                if credential.repository.casefold() != repository.casefold() or credential.api_origin != "https://api.github.com" or not credential.token:
-                    raise ValueError("No matching repository credential for the requested Git object")
-                remote = f"https://github.com/{repository}.git"
-                auth = base64.b64encode(("x-access-token:" + credential.token).encode()).decode("ascii")
-                # The read credential applies only to this fetch and this repository URL.
-                env = {**os.environ, "AUTO_CODER_GIT_READ_HEADER": "Authorization: Basic " + auth, "GIT_TERMINAL_PROMPT": "0"}
-                result = subprocess.run(["git", "--no-replace-objects", "--config-env=http." + remote + ".extraHeader=AUTO_CODER_GIT_READ_HEADER", "-c", "http.followRedirects=false", "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, sha], cwd=checkout, capture_output=True, env=env)
-                if result.returncode:
-                    raise RuntimeError(f"Could not fetch the recorded Git object from {repository}")
-            else:
-                _git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "origin", sha)
+            _fetch_objects(checkout, repository, (sha,), github=github)
             _git(checkout, "cat-file", "-e", sha + "^{commit}")
+
+
+def _fetch_objects(checkout: Path, repository: str, objects: tuple[str, ...], *, github: GitHubClient | None = None, timeout: float = 120, full_commit: bool = False) -> None:
+    """Acquire named objects through the existing repository-scoped read authority."""
+    remote = f"https://github.com/{repository}.git"
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    options = ["-c", "http.followRedirects=false"]
+    fetch_options: list[str] = []
+    if full_commit:
+        if len(objects) != 1:
+            raise ValueError("Full product acquisition requires one exact commit")
+        _sha(objects[0])
+        # This mode is used only in an empty disposable repository, never in P.
+        options += ["-c", "fetch.unpackLimit=1", "-c", "pack.threads=1"]
+        fetch_options = ["--depth=1", "--no-filter", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-commit-graph"]
+    if isinstance(github, GitHubClient) and getattr(github, "_auth_provider", None) is not None:
+        credential = github._credential_for(repository, {"contents": "read"})
+        if credential.repository.casefold() != repository.casefold() or credential.api_origin != "https://api.github.com" or not credential.token:
+            raise ValueError("No matching repository credential for the requested Git object")
+        auth = base64.b64encode(("x-access-token:" + credential.token).encode()).decode("ascii")
+        # The read credential applies only to this fetch and this repository URL.
+        env["AUTO_CODER_GIT_READ_HEADER"] = "Authorization: Basic " + auth
+        options += ["--config-env=http." + remote + ".extraHeader=AUTO_CODER_GIT_READ_HEADER"]
+    result = subprocess.run(
+        ["git", "--no-replace-objects", *options, "fetch", "--no-tags", "--no-write-fetch-head", *fetch_options, "--", remote, *objects],
+        cwd=checkout,
+        capture_output=True,
+        env=env,
+        timeout=timeout,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not fetch the recorded Git objects from {repository}")
 
 
 def _changed_paths(binding: WorkflowPrBinding, checkout: Path, base: str, head: str) -> tuple[str, ...]:

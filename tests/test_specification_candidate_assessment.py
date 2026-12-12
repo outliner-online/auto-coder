@@ -417,7 +417,7 @@ def test_original_issue_fidelity_cases_render_the_runtime_prompt():
     assert "Preserve the mandatory CI check" in title_only["documents"]["42"]
 
 
-def test_missing_product_object_is_fetched_into_private_checkout_without_touching_operator_repository(subject, tmp_path_factory, monkeypatch):
+def test_missing_product_commit_hydrates_only_operator_object_cache(subject, tmp_path_factory, monkeypatch):
     upstream = tmp_path_factory.mktemp("advanced-product")
     git(upstream, "clone", "-q", "--no-hardlinks", str(subject["source_checkout"]), ".")
     git(upstream, "config", "user.name", "Example")
@@ -426,18 +426,21 @@ def test_missing_product_object_is_fetched_into_private_checkout_without_touchin
     git(upstream, "commit", "-qam", "remote-only")
     new_sha = git(upstream, "rev-parse", "HEAD")
     subject["source_revision"] = new_sha
-    git_call = candidate._git
+    original = subprocess.run
     destinations = []
+    checkout = subject["source_checkout"]
+    before = (git(checkout, "rev-parse", "HEAD"), (checkout / ".git/index").read_bytes(), (checkout / "retry.py").read_bytes())
 
-    def local_transport(directory, *args):
-        if args[0] == "fetch":
-            assert args == ("fetch", "--no-tags", "--no-write-fetch-head", "--", "https://github.com/example/product.git", new_sha)
-            destinations.append(directory)
-            return git_call(directory, *args[:-2], str(upstream), args[-1])
-        return git_call(directory, *args)
+    def local_transport(args, **kwargs):
+        if "fetch" in args:
+            assert args[-2:] == ["https://github.com/example/product.git", new_sha]
+            destinations.append(kwargs["cwd"])
+            args = [str(upstream) if arg == "https://github.com/example/product.git" else arg for arg in args]
+        return original(args, **kwargs)
 
-    monkeypatch.setattr(candidate, "_git", local_transport)
+    monkeypatch.setattr(subprocess, "run", local_transport)
     result = assess(subject, "ready", source_evidence=[{"path": "retry.py", "excerpt": "return 5"}])
     assert result.status == "ready"
-    assert len(destinations) == 1 and not destinations[0].exists()
-    assert subprocess.run(["git", "-C", str(subject["source_checkout"]), "cat-file", "-e", new_sha], capture_output=True).returncode != 0
+    assert destinations == [checkout]
+    assert git(checkout, "cat-file", "-t", new_sha) == "commit"
+    assert before == (git(checkout, "rev-parse", "HEAD"), (checkout / ".git/index").read_bytes(), (checkout / "retry.py").read_bytes())
