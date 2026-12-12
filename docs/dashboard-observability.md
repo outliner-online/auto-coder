@@ -5656,3 +5656,21 @@ child effects; missing or malformed opening evidence remains pending. The
 regressions in the same #3165 file drive native intake, grouped adoption,
 full-slot routing, scheduler reload and owner-change holds. This adds no provider
 reads, work identity, trace origin or dashboard occupancy/execution state.
+
+## Confirmed closed product PR non-delivery (Issue #3187)
+
+The ordinary durable invalidation worker emits `pr.closed-nondelivery` with
+`Outcome.COMPLETED`, the policy reason and `work_settled=false` only after
+PR-local watch retirement and the existing owner-reclamation scheduling path.
+This marks completion of PR monitoring, not product delivery or cancellation.
+Uncertain policy results retain `pr.merge-delivery` / `Outcome.DEFERRED`; an
+actual watch-persistence failure retains `worker.failure-backoff` and its durable
+retry. The existing generic stage evidence projection displays these facts;
+there is no provider route or event-schema change.
+
+Runnable production-worker coverage:
+`tests/test_closed_product_invalidation.py` verifies persisted queue/watch state,
+restart, active sibling preservation, unresolved native attempts, evidence failure,
+external merge without attribution, evidence hold, reopened/newer generation,
+and persistence failure. The successful closure test also checks the completed
+stage's projected facts and absence of a merge-delivery completion.

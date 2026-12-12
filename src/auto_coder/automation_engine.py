@@ -17,9 +17,12 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Union, cast
 
 import httpx
+
+if TYPE_CHECKING:
+    from .specification_product_merge import ProductMergeOutcome
 
 from . import fix_to_pass_tests_runner as fix_to_pass_tests_runner_module
 from .adversarial_validation_scheduler import AdversarialValidationScheduler
@@ -4780,7 +4783,9 @@ class AutomationEngine:
                     if is_closed:
                         logger.info(f"Worker {worker_id} skipping closed {candidate.type} #{item_number}")
                         if candidate.type == "pr":
-                            if not await asyncio.to_thread(self._reconcile_closed_product_merge, repo_name, int(item_number)):
+                            merge_outcome = await asyncio.to_thread(self._reconcile_closed_product_merge_outcome, repo_name, int(item_number))
+                            terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
+                            if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
                                 if invalidation_claim is not None:
                                     await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
                                     deferral_committed = True
@@ -4794,6 +4799,13 @@ class AutomationEngine:
                             # ordinary mutating PR work) must still make the old
                             # owner eligible for reclamation.
                             await asyncio.to_thread(self._schedule_pr_owner_reclamation, repo_name, candidate.data)
+                            if terminal_nondelivery:
+                                try:
+                                    with get_trace_collector().start_execution(repository=repo_name, item_type="pr", item_number=int(item_number), origin="durable-invalidation-worker", stage_id="pr.closed-nondelivery", label=f"pr#{item_number} closed without delivery") as handle:
+                                        _record_pr_stage_result(int(item_number), "pr.closed-nondelivery", f"pr#{item_number} closed without delivery", Outcome.COMPLETED, {"reason": merge_outcome.reason, "work_settled": False})
+                                        handle.set_outcome(Outcome.COMPLETED)
+                                except Exception:
+                                    logger.opt(exception=True).debug("Closed PR non-delivery diagnostic failed; preserving retirement")
                             self.notify_pr_merged_or_closed()
                         decision_completed = True
                         continue
@@ -7621,9 +7633,18 @@ class AutomationEngine:
         return True
 
     def _reconcile_closed_product_merge(self, repo_name: str, pr_number: int) -> bool:
+        # Finalization/resumption callers retain their settlement-only gate.
+        result = self._reconcile_closed_product_merge_outcome(repo_name, pr_number)
+        if result.closed_without_delivery:
+            _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
+        return result.permitted_to_finalize
+
+    def _reconcile_closed_product_merge_outcome(self, repo_name: str, pr_number: int) -> "ProductMergeOutcome":
+        """Keep affirmative PR non-delivery separate from work settlement permission."""
+        from .specification_product_merge import ProductMergeOutcome, product_merge_policy
+
         if self.config.review_without_merge_pr_url:
-            return False
-        from .specification_product_merge import product_merge_policy
+            return ProductMergeOutcome("pending", "Review without merge does not reconcile product delivery")
 
         result = product_merge_policy(self.github).reconcile(repo_name, pr_number)
         if result.permitted_to_finalize:
@@ -7631,10 +7652,10 @@ class AutomationEngine:
                 from .managed_work_settlement import reconcile_managed_delivery
 
                 reconcile_managed_delivery(self.github, result.decision)
-            return True
-        _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
-        logger.info("Product merge reconciliation for {}#{} remains {}: {}", repo_name, pr_number, result.status, result.reason)
-        return False
+        elif not result.closed_without_delivery:
+            _record_pr_stage_result(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"status": result.status, "reason": result.reason})
+            logger.info("Product merge reconciliation for {}#{} remains {}: {}", repo_name, pr_number, result.status, result.reason)
+        return result
 
     def _schedule_pending_pr_capacity_check(self, repo_name: str, pr_data: Dict[str, Any], observed_pause: bool) -> None:
         """Wake capacity reconciliation without retiring PR checkpoints or starting work."""
