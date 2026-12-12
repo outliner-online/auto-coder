@@ -47,6 +47,7 @@ class FakeGitHub:
         self.failure = False
         self.stale = False
         self.observations = []
+        self.trusted_workflow = True
 
     def candidates(self, only):
         self.list_calls += 1
@@ -63,9 +64,16 @@ class FakeGitHub:
 
     def ci(self, head):
         self.observations.append(("ci", head))
-        return module.PrimaryCI(self.run_id, self.attempt, head, self.ci_status, self.ci_conclusion) if self.green else None
+        return module.PrimaryCI(self.run_id, self.attempt, head, self.ci_status, self.ci_conclusion, 7, ".github/workflows/ci.yml") if self.green else None
 
-    def reviewed(self, number, head):
+    def workflow_ci(self, head, number, workflow, path, failed_run=0, failed_attempt=0):
+        associations = [pr["number"] for pr in self.pulls if pr["head"]["sha"] == head]
+        return self.ci(head) if self.trusted_workflow and (not failed_run or associations == [number]) else None
+
+    def failed_ci(self, head, number):
+        return self.ci(head) if self.ci_status != "completed" or self.ci_conclusion != "success" else None
+
+    def reviewed(self, number, head, *, published=False):
         return (number, head) in self.reviews
 
 
@@ -77,7 +85,7 @@ def rig(tmp_path, monkeypatch):
     source.mkdir()
     workspace.mkdir()
     github = FakeGitHub()
-    monkeypatch.setattr(module, "GitHub", lambda: github)
+    monkeypatch.setattr(module, "GitHub", lambda *args: github)
     monkeypatch.setattr(module, "preflight", lambda *args: {})
     calls = []
 
@@ -217,7 +225,7 @@ def test_pinned_terminal_failure_uses_native_route_despite_prior_review(rig, con
     assert status(rig) == "native_repair_evaluated"
     receipt = rig.state / module.REPO / "1" / HEAD
     attempt = json.loads((receipt / "attempt.json").read_text())
-    assert attempt == {"repository": module.REPO, "number": 1, "head": HEAD, "state": "uncertain", "route": "native_repair", "ci_run_id": 10, "ci_attempt": 1}
+    assert attempt == {"repository": module.REPO, "number": 1, "head": HEAD, "state": "uncertain", "route": "native_repair", "ci_run_id": 10, "ci_attempt": 1, "failure_baseline": f"{HEAD}:7:10:1:.github/workflows/ci.yml"}
     assert module.main(args) == 0
     assert rig.calls == [1]
     assert not (rig.state / module.REPO / "2").exists()
@@ -369,7 +377,8 @@ def test_legacy_migration_wait_and_all_existing_head_fences(rig, tmp_path):
     assert rig.calls == [6127]
 
 
-def test_command_is_exact_native_pr_only(rig, monkeypatch):
+@pytest.mark.parametrize("recovery", [False, True])
+def test_command_is_exact_native_pr_only(rig, monkeypatch, recovery):
     captured = []
 
     def run(command, **kwargs):
@@ -377,6 +386,8 @@ def test_command_is_exact_native_pr_only(rig, monkeypatch):
         return SimpleNamespace(returncode=17)
 
     monkeypatch.setattr(module.subprocess, "run", run)
+    rig.state.mkdir()
+    module.write_json(rig.state / "attempt.json", {"state": "uncertain", **({"recovery_baseline": f"{HEAD}:7:10:1:.github/workflows/ci.yml"} if recovery else {})})
     settings = module.Settings(rig.source, HEAD, Path(sys.executable), rig.workspace, rig.state)
     result = NATIVE_CHILD(settings, 23, rig.state, {"SAFE": "value"}, (5,))
     assert result == 17
@@ -403,7 +414,7 @@ def test_command_is_exact_native_pr_only(rig, monkeypatch):
         str(rig.state / "result.json"),
         "--log-file",
         str(rig.state / "operator.log"),
-    ]
+    ] + (["--review-after-ci-recovery", f"{HEAD}:7:10:1:.github/workflows/ci.yml", "--review-recovery-receipt", str(rig.state / "attempt.json")] if recovery else [])
     assert kwargs["cwd"] == rig.workspace
     assert kwargs["pass_fds"] == (5,)
     assert kwargs["stdout"] == subprocess.DEVNULL
