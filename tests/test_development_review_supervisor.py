@@ -40,6 +40,10 @@ class FakeGitHub:
         self.list_calls = 0
         self.reviews = set()
         self.green = True
+        self.ci_status = "completed"
+        self.ci_conclusion = "success"
+        self.run_id = 10
+        self.attempt = 1
         self.failure = False
         self.stale = False
         self.observations = []
@@ -59,7 +63,7 @@ class FakeGitHub:
 
     def ci(self, head):
         self.observations.append(("ci", head))
-        return self.green
+        return module.PrimaryCI(self.run_id, self.attempt, head, self.ci_status, self.ci_conclusion) if self.green else None
 
     def reviewed(self, number, head):
         return (number, head) in self.reviews
@@ -203,6 +207,89 @@ def test_pinned_pr(rig):
     assert rig.calls == [2]
 
 
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
+def test_pinned_terminal_failure_uses_native_route_despite_prior_review(rig, conclusion):
+    rig.github.ci_conclusion = conclusion
+    rig.github.reviews.add((1, HEAD))
+    args = rig.args + ["--only", "1"]
+    assert module.main(args) == 0
+    assert rig.calls == [1]
+    assert status(rig) == "native_repair_evaluated"
+    receipt = rig.state / module.REPO / "1" / HEAD
+    attempt = json.loads((receipt / "attempt.json").read_text())
+    assert attempt == {"repository": module.REPO, "number": 1, "head": HEAD, "state": "uncertain", "route": "native_repair", "ci_run_id": 10, "ci_attempt": 1}
+    assert module.main(args) == 0
+    assert rig.calls == [1]
+    assert not (rig.state / module.REPO / "2").exists()
+
+
+@pytest.mark.parametrize("execution,conclusion", [("queued", None), ("in_progress", "failure"), ("waiting", None), ("unknown", "failure"), ("completed", None), ("completed", "cancelled"), ("completed", "neutral"), ("completed", "action_required"), ("completed", "unknown")])
+def test_non_actionable_ci_never_launches_even_pinned(rig, execution, conclusion):
+    rig.github.ci_status, rig.github.ci_conclusion = execution, conclusion
+    assert module.main(rig.args + ["--only", "1"]) == 0
+    assert rig.calls == []
+    assert not (rig.state / module.REPO / "1" / HEAD).exists()
+
+
+def test_terminal_failure_requires_explicit_target(rig):
+    rig.github.ci_conclusion = "failure"
+    assert module.main(rig.args) == 0
+    assert rig.calls == []
+
+
+def test_expected_head_fences_initial_discovery(rig):
+    rig.github.ci_conclusion = "failure"
+    assert module.main(rig.args + ["--only", "1", "--expected-head", OTHER]) == 0
+    assert rig.calls == []
+    assert rig.github.observations == []
+    assert module.main(rig.args + ["--only", "1", "--expected-head", HEAD]) == 0
+    assert rig.calls == [1]
+
+
+@pytest.mark.parametrize("options", [["--expected-head", HEAD], ["--only", "1", "--expected-head", "bad"]])
+def test_invalid_expected_head_rejected_before_transport(rig, options):
+    with pytest.raises(SystemExit) as error:
+        module.main(rig.args + options)
+    assert error.value.code == 2
+    assert rig.github.list_calls == 0
+
+
+@pytest.mark.parametrize("change", ["head", "run", "attempt", "pending", "healed"])
+def test_failed_ci_identity_change_during_preflight_fails_closed(rig, monkeypatch, change):
+    rig.github.ci_conclusion = "failure"
+
+    def preflight(*args):
+        if change == "head":
+            rig.github.stale = True
+        elif change == "run":
+            rig.github.run_id += 1
+        elif change == "attempt":
+            rig.github.attempt += 1
+        elif change == "pending":
+            rig.github.ci_status = "queued"
+        else:
+            rig.github.ci_conclusion = "success"
+        return {}
+
+    monkeypatch.setattr(module, "preflight", preflight)
+    assert module.main(rig.args + ["--only", "1"]) == 0
+    assert rig.calls == []
+    assert not (rig.state / module.REPO / "1" / HEAD).exists()
+
+
+@pytest.mark.parametrize("filename", ["attempt.json", "outcome.json", None])
+def test_failed_ci_preserves_all_prior_receipt_fences(rig, filename):
+    receipt = rig.state / module.REPO / "1" / HEAD
+    receipt.mkdir(parents=True)
+    if filename:
+        (receipt / filename).write_text('{"state":"uncertain"}')
+    before = {p.name: p.read_bytes() for p in receipt.iterdir()}
+    rig.github.ci_conclusion = "failure"
+    assert module.main(rig.args + ["--only", "1"]) == 0
+    assert rig.calls == []
+    assert {p.name: p.read_bytes() for p in receipt.iterdir()} == before
+
+
 @pytest.mark.parametrize("kind", ["worker", "native_lock", "singleton"])
 def test_busy_fences_before_transport(rig, monkeypatch, kind):
     with ExitStack() as stack:
@@ -336,10 +423,74 @@ def test_native_pagination_and_latest_ci():
     assert [query["page"] for _, query in calls] == [1, 2]
     assert all(query["base"] == "main" and query["state"] == "open" for _, query in calls)
     api.pages = lambda *a, **kw: [
-        {"id": 1, "run_attempt": 1, "head_sha": HEAD, "name": "CI", "status": "completed", "conclusion": "success"},
-        {"id": 2, "run_attempt": 1, "head_sha": HEAD, "name": "CI", "status": "queued", "conclusion": None},
+        {"id": 1, "run_attempt": 1, "head_sha": HEAD, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success"},
+        {"id": 2, "run_attempt": 1, "head_sha": HEAD, "name": "CI", "event": "pull_request", "status": "queued", "conclusion": None},
     ]
-    assert api.ci(HEAD) is False
+    api.get = lambda *a, **kw: api.pages()[1]
+    assert api.ci(HEAD) == module.PrimaryCI(2, 1, HEAD, "queued", None)
+
+
+@pytest.mark.parametrize("change", ["head", "attempt", "run", "pending", "event", "workflow"])
+def test_primary_ci_exact_run_reread_and_newest_selection(change):
+    api = object.__new__(module.GitHub)
+    failed = {"id": 10, "run_attempt": 1, "head_sha": HEAD, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure"}
+    replacement = dict(failed)
+    if change == "head":
+        replacement["head_sha"] = OTHER
+    elif change == "attempt":
+        replacement["run_attempt"] = 2
+    elif change == "run":
+        replacement["id"] = 11
+    elif change == "pending":
+        replacement.update(status="in_progress", conclusion=None)
+    elif change == "event":
+        replacement["event"] = "push"
+    else:
+        replacement["name"] = "Other CI"
+    reads = []
+
+    def pages(suffix, key, **query):
+        assert (suffix, key, query) == ("actions/runs", "workflow_runs", {"head_sha": HEAD, "event": "pull_request"})
+        reads.append("list")
+        return [failed]
+
+    def get(suffix):
+        assert suffix == "actions/runs/10"
+        reads.append("exact")
+        return replacement
+
+    api.pages, api.get = pages, get
+    if change in {"head", "event", "workflow"}:
+        with pytest.raises(ValueError, match="invalid_primary_ci_identity"):
+            api.ci(HEAD)
+    else:
+        assert api.ci(HEAD) is None
+    assert reads[:2] == ["list", "exact"]
+
+
+@pytest.mark.parametrize("rerun", [False, True])
+def test_new_pending_run_or_attempt_shadows_terminal_failure(rerun):
+    api = object.__new__(module.GitHub)
+    failed = {"id": 10, "run_attempt": 1, "head_sha": HEAD, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure"}
+    pending = {**failed, "id": 10 if rerun else 11, "run_attempt": 2 if rerun else 1, "status": "queued", "conclusion": None}
+    api.pages = lambda *a, **kw: [pending, failed]
+    api.get = lambda *a, **kw: pending
+    observed = api.ci(HEAD)
+    assert observed == module.PrimaryCI(pending["id"], pending["run_attempt"], HEAD, "queued", None)
+    assert not observed.actionable
+    # A new pending run discovered after the exact read also fences admission.
+    pages = iter([[failed], [failed, pending]])
+    api.pages = lambda *a, **kw: next(pages)
+    api.get = lambda *a, **kw: failed
+    assert api.ci(HEAD) is None
+
+
+def test_primary_ci_excludes_wrong_head_event_and_other_workflow():
+    api = object.__new__(module.GitHub)
+    failed = {"id": 10, "run_attempt": 1, "head_sha": HEAD, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure"}
+    api.pages = lambda *a, **kw: [{**failed, "head_sha": OTHER}, {**failed, "event": "push"}, {**failed, "name": "Release"}]
+    api.get = lambda *a, **kw: pytest.fail("must not read unrelated run")
+    assert api.ci(HEAD) is None
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "1;echo unsafe"])

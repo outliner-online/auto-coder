@@ -42,12 +42,24 @@ PYTHONPATH="$SOURCE/src" "$PYTHON" -B -m auto_coder.development_review_superviso
   --workspace "$OUTLINER_CLONE" --state "$PRIVATE_STATE" --fresh-start
 ```
 
-Use `--only 6127` to pin one validated positive PR number. `--once` runs one
+Use `--only 6127` to pin one validated positive PR number. Add
+`--expected-head <40-character SHA>` with `--only` to refuse even initial
+discovery of a different head. `--once` runs one
 bounded cycle and at most one child. `--interval 150` controls the continuous
 cycle interval (15–900 seconds). Each idle cycle makes one list traversal with
 native REST pagination, oldest first, filtered to `main`; failures and pagination
-beyond 100 pages hold the cycle. CI observation requires the latest exact-head
-`CI` pull-request workflow run to have completed successfully. The native CLI
+beyond 100 pages hold the cycle. CI observation selects only `CI` workflows with
+event `pull_request` and the exact PR head (not push, dispatch or other workflow
+results). Broad discovery still requires success. With `--only N`, a completed
+`failure` or `timed_out` also admits ordinary native repair. Running, queued,
+waiting, unknown, absent and cancelled results remain `required_ci`; this
+scheduler does not reinterpret cancellation or infer failures from model output.
+The newest run ID and its latest attempt shadow older results, including a
+pending rerun. The selected run is read by ID and the complete selection is read
+again; inconsistent identity or state refuses launch. The same run, attempt and
+terminal state must survive the post-preflight read immediately before reservation.
+An existing exact-head bot review suppresses successful-CI review scheduling,
+but cannot suppress a proven terminal failure on the explicit target. The native CLI
 still owns complete CI eligibility and admission. The scheduler rechecks the
 current PR, CI and native bot review after local preflight, before reserving work.
 It never discovers Issues or infers authority from a linked Issue.
@@ -104,7 +116,10 @@ outside this local exclusion contract.
 Receipts live at `$PRIVATE_STATE/outliner-online/outliner/PR/HEAD/`.
 `attempt.json` is fsynced before launch; merely having that head directory blocks
 all future scheduling for it, including a crash between mkdir and writing.
-An existing bot review for the current exact head also blocks launch.
+An existing bot review for the current exact head also blocks successful-CI launch.
+All receipt and migration fences apply equally to failed CI; selecting a failed
+attempt never resets accepted or uncertain work. `attempt.json` additionally pins
+the CI run ID, attempt and `native_review` or `native_repair` scheduling route.
 `outcome.json` reports `native_review_observed` only with exit zero, a fresh
 bound native result, an unchanged current head, and an authenticated bot review
 on that head. This means an observed review, never merge, repair delivery, or
@@ -112,6 +127,31 @@ product success. Missing/malformed results, changed heads, nonzero exit,
 transport loss or absent bot review remain `uncertain`. `status.json` and the
 rotating supervisor log expose bounded scheduler states; native operator logs
 and result files retain native redaction. Child stdout/stderr are discarded.
+For failed-CI scheduling, exit zero plus a bound native success/deferred result
+and unchanged head reports only `native_repair_evaluated`. It does not assert
+review publication, repair acceptance, execution, code publication or CI success.
+Read the native result, operator log and durable delivery journals separately.
+
+The existing failed-CI Codex route prioritizes actionable unresolved review
+threads before generic CI continuation. A newly delivered, pending, rejected or
+unavailable review request stops that evaluation. Only the native receipt-only
+waits (`actionable_feedback_already_delivered` and
+`unclassified_same_author_reply`) may fall through to CI continuation, without
+sending a no-commit checkpoint. The native owner, adoption, allowance, uncertain
+delivery and fresh CI authority gates remain authoritative. This scheduler adds
+no provider transport and does not override a concrete native refusal.
+
+For an authorized single-target verification, append
+`--only 6128 --expected-head 34d297c011a84c3f7173e5fd436b0bf9790ccd1e --once` to the
+installation command, retaining the same private state, HOME, migration arguments
+and locks. Before launch the operator must confirm the expected open non-draft
+head and primary workflow run/attempt; the scheduler then pins its own fresh
+observation. Never run broad discovery during that verification or substitute a
+new state root to bypass a retained receipt. Root should collect the selected
+run/attempt and native failed job/check evidence, both review correction IDs,
+`attempt.json`, `outcome.json`, native result/log, and the existing owner's
+delivery/refusal receipts. A real accepted delivery still needs separate evidence
+of execution, publication, CI and independent review before ordinary merge.
 
 Never delete an uncertain receipt to retry automatically. Inspect the native
 review/repair journals and current GitHub state through the ordinary operator

@@ -36,6 +36,24 @@ class Settings:
     legacy_exit: Path | None = None
     legacy_pr: int | None = None
     legacy_heads: tuple[str, ...] = ()
+    expected_head: str | None = None
+
+
+@dataclass(frozen=True)
+class PrimaryCI:
+    run_id: int
+    attempt: int
+    head: str
+    status: str
+    conclusion: str | None
+
+    @property
+    def successful(self) -> bool:
+        return self.status == "completed" and self.conclusion == "success"
+
+    @property
+    def actionable(self) -> bool:
+        return self.status == "completed" and self.conclusion in {"failure", "timed_out"}
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -108,11 +126,24 @@ class GitHub:
     def current(self, number: int):
         return self.get(f"pulls/{number}")
 
-    def ci(self, head: str) -> bool:
-        runs = self.pages("actions/runs", "workflow_runs", head_sha=head, event="pull_request")
-        matching = [run for run in runs if run["name"] == "CI" and run["head_sha"] == head]
-        latest = max(matching, key=lambda run: (int(run["id"]), int(run["run_attempt"])), default=None)
-        return latest is not None and latest["status"] == "completed" and latest["conclusion"] == "success"
+    def ci(self, head: str) -> PrimaryCI | None:
+        def selected() -> PrimaryCI | None:
+            runs = self.pages("actions/runs", "workflow_runs", head_sha=head, event="pull_request")
+            matching = [run for run in runs if run["name"] == "CI" and run["head_sha"] == head and run["event"] == "pull_request"]
+            latest = max(matching, key=lambda run: (int(run["id"]), int(run["run_attempt"])), default=None)
+            return snapshot(latest) if latest is not None else None
+
+        def snapshot(run: dict) -> PrimaryCI:
+            if run["head_sha"] != head or run["name"] != "CI" or run["event"] != "pull_request" or type(run["id"]) is not int or run["id"] <= 0 or type(run["run_attempt"]) is not int or run["run_attempt"] <= 0:
+                raise ValueError("invalid_primary_ci_identity")
+            return PrimaryCI(run["id"], run["run_attempt"], head, run["status"], run["conclusion"])
+
+        latest = selected()
+        if latest is None:
+            return None
+        # Read the run itself, then reject any newer run/attempt or state change.
+        exact = snapshot(self.get(f"actions/runs/{latest.run_id}"))
+        return exact if exact == latest == selected() else None
 
     def reviewed(self, number: int, head: str) -> bool:
         return any(review.get("commit_id") == head and (review.get("user") or {}).get("login") == self.reviewer_login and (review.get("user") or {}).get("id") == self.account_id for review in self.pages(f"pulls/{number}/reviews"))
@@ -257,6 +288,9 @@ class Supervisor:
             number, head = admitted
             if settings.only is not None and number != settings.only:
                 raise ValueError("pinned_target_mismatch")
+            if settings.expected_head is not None and head != settings.expected_head:
+                observations.append({"number": number, "head": head, "state": "changed_head_or_scope"})
+                continue
             receipt = settings.state / REPO / str(number) / head
             reason = None
             if receipt.exists():
@@ -265,25 +299,30 @@ class Supervisor:
                 reason = "legacy_receipt"
             elif target(github.current(number)) != admitted:
                 reason = "changed_head_or_scope"
-            elif github.reviewed(number, head):
-                reason = "already_reviewed"
-            elif not github.ci(head):
-                reason = "required_ci"
+            else:
+                ci = github.ci(head)
+                # Failed CI is an explicit development repair, never broad discovery.
+                repair = ci is not None and ci.actionable and settings.only == number
+                if ci is None or not (ci.successful or repair):
+                    reason = "required_ci"
+                elif not repair and github.reviewed(number, head):
+                    reason = "already_reviewed"
             observations.append({"number": number, "head": head, "state": reason or "eligible"})
             if reason is not None:
                 continue
+            assert ci is not None
             evidence = settings.state / REPO / "ci-evidence" / str(number) / head
             evidence.mkdir(parents=True, mode=0o700, exist_ok=True)
             env = preflight(settings, evidence)
             # Repeat fresh observations after preflight and immediately before the effect.
-            if target(github.current(number)) != admitted or not github.ci(head) or github.reviewed(number, head):
-                observations[-1]["state"] = "eligibility_changed"
-                continue
             if external_worker() or (settings.workspace / ".git/auto-coder.lock").exists():
                 return "existing_runner"
+            if target(github.current(number)) != admitted or github.ci(head) != ci or (not repair and github.reviewed(number, head)):
+                observations[-1]["state"] = "eligibility_changed"
+                continue
             receipt.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             receipt.mkdir(mode=0o700)
-            write_json(receipt / "attempt.json", {"repository": REPO, "number": number, "head": head, "state": "uncertain"})
+            write_json(receipt / "attempt.json", {"repository": REPO, "number": number, "head": head, "state": "uncertain", "route": "native_repair" if repair else "native_review", "ci_run_id": ci.run_id, "ci_attempt": ci.attempt})
             # Persist the reservation's directory entries before any external effect.
             for ancestor in receipt.parents:
                 sync_directory(ancestor)
@@ -305,8 +344,11 @@ class Supervisor:
                     and result["execution_origin"] == "ordinary-explicit-process-issues"
                     and result["target_outcome"] in {"success", "deferred"}
                 )
-                if code == 0 and bound and target(github.current(number)) == admitted and github.reviewed(number, head):
-                    outcome = "native_review_observed"
+                if code == 0 and bound and target(github.current(number)) == admitted:
+                    if repair:
+                        outcome = "native_repair_evaluated"
+                    elif github.reviewed(number, head):
+                        outcome = "native_review_observed"
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             observations[-1]["state"] = outcome
@@ -321,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--only", type=int)
+    parser.add_argument("--expected-head", help="require this exact PR head with --only")
     parser.add_argument("--interval", type=int, default=150)
     parser.add_argument("--once", action="store_true", help="one bounded cycle, at most one child")
     migration = parser.add_mutually_exclusive_group(required=True)
@@ -332,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not SHA.fullmatch(args.revision) or (args.only is not None and args.only <= 0) or not 15 <= args.interval <= 900:
         parser.error("invalid revision, PR number or interval (15..900)")
+    if args.expected_head is not None and (args.only is None or not SHA.fullmatch(args.expected_head)):
+        parser.error("expected-head requires --only and a full lowercase commit SHA")
     has_legacy_args = bool(args.legacy_exit or args.legacy_pr is not None or args.legacy_head)
     if args.legacy_root and (args.legacy_exit is None or args.legacy_pr is None or args.legacy_pr <= 0):
         parser.error("legacy-root requires legacy-exit and a positive legacy-pr")
@@ -353,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
         args.legacy_exit.resolve() if args.legacy_exit else None,
         args.legacy_pr,
         tuple(args.legacy_head),
+        args.expected_head,
     )
     # Fixed per-repository ownership, independent of the selected receipt directory.
     singleton = Path.home() / ".auto-coder/outliner-development"
