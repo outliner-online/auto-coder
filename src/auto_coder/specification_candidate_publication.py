@@ -470,10 +470,14 @@ class SpecificationCandidatePublisher:
             return False
         return self.reviewer_for(binding.repository).get_identity().matches_login(login)
 
+    @staticmethod
+    def findings_body(binding: WorkflowPrBinding, expected_head: str, body: str) -> str:
+        return f"<!-- specification-findings:{binding.binding_id}:{expected_head} -->\n\n{body}"
+
     def publish_findings(self, binding: WorkflowPrBinding, expected_head: str, body: str) -> int:
         """Reconcile or publish one authenticated COMMENT review pinned to the candidate commit."""
         number, _ = self._current(binding, expected_head)
-        body = f"<!-- specification-findings:{binding.binding_id}:{expected_head} -->\n\n{body}"
+        body = self.findings_body(binding, expected_head, body)
         reviewer = self.reviewer_for(binding.repository)
         lock = lock_path(binding.repository, self.ledger_for(binding.repository).path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)

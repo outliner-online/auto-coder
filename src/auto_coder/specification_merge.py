@@ -16,6 +16,7 @@ from .pr_automation_guard import assess_pr_automation
 from .specification_adoption import AdoptionOutcome, SpecificationAdoptionService
 from .specification_candidate_publication import _git
 from .specification_candidate_state import CandidateTicket
+from .specification_candidates import PublishedPass
 from .specification_repository import ResolvedRepositoryIdentity
 from .specification_work_state import SpecificationMergeAttempt
 from .util.gh_cache import GitHubClient
@@ -108,7 +109,7 @@ class SpecificationMergeService:
         if not self.operations.record_confirmed_unsent(native.identity, EffectName.MERGE, effect.attempt_id, effect.generation, "Specification work claim was never acquired and has been fenced"):
             raise ValueError("Native specification attempt changed during pre-send recovery")
 
-    async def advance(self, engine: AutomationEngine, observation: PlanningPrObservation) -> AdoptionOutcome:
+    async def advance(self, engine: AutomationEngine, observation: PlanningPrObservation, *, published: PublishedPass | None = None) -> AdoptionOutcome:
         binding_id = observation.binding_id
         try:
             op = await asyncio.to_thread(self.adoption.store.specification, binding_id)
@@ -122,36 +123,58 @@ class SpecificationMergeService:
             possible = await asyncio.to_thread(self.adoption.store.possible_spec_merge, binding_id)
             if op.state in {"adopted", "withdrawn", "rejected"} or observation.state != "open" or possible is not None:
                 return await asyncio.to_thread(self.adoption.reconcile, binding_id)
-            history = await asyncio.to_thread(self.candidates.state.history, binding_id)
-            if not history or history[-1].status != "ready":
-                raise ValueError("The specification PR awaits an approved whole-member candidate")
-            ticket = history[-1].ticket
-            if (ticket.identity.head_sha, ticket.identity.observation_revision, ticket.identity.delivery_id) != (observation.head_sha, observation.revision, observation.delivery_id):
-                raise ValueError("The approved specification candidate does not identify this observation")
-            outcome = await self.adoption.authorize(engine, ticket)
-            if outcome.status != "authorized":
-                return outcome
+            if published is not None:
+                if published.review.binding != op.binding or published.review.observation != observation:
+                    raise ValueError("Published findings do not match this registered specification")
+            else:
+                history = await asyncio.to_thread(self.candidates.state.history, binding_id)
+                if not history or history[-1].status != "ready":
+                    raise ValueError("The specification PR awaits an approved whole-member candidate")
+                ticket = history[-1].ticket
+                if (ticket.identity.head_sha, ticket.identity.observation_revision, ticket.identity.delivery_id) != (observation.head_sha, observation.revision, observation.delivery_id):
+                    raise ValueError("The approved specification candidate does not identify this observation")
+                outcome = await self.adoption.authorize(engine, ticket)
+                if outcome.status != "authorized":
+                    return outcome
             loop = asyncio.get_running_loop()
+            publication_checked = False
 
             def authorize(identity: MergeOperationIdentity, generation: int, attempt_id: str) -> None:
+                nonlocal publication_checked
                 # The adapter runs in a worker thread. Refresh the candidate on the owning
                 # event loop before claiming the entire group in the ordering authority.
                 if (identity.api_origin, identity.repository, identity.pr_number) != ("https://api.github.com", observation.repository, observation.pr_number):
                     raise ValueError("The reserved native attempt is outside the registered specification repository")
-                current = asyncio.run_coroutine_threadsafe(self.adoption.authorize(engine, ticket), loop).result()
-                if current.status != "authorized":
-                    raise ValueError(current.reason or "The passing candidate was superseded")
+                if published is None:
+                    current = asyncio.run_coroutine_threadsafe(self.adoption.authorize(engine, ticket), loop).result()
+                    if current.status != "authorized":
+                        raise ValueError(current.reason or "The passing candidate was superseded")
                 check_planning_merge(self.candidates.planning, self.candidates.specification_checkout, op.binding, op.pair.specification, observation.pr_number, observation.head_sha)
+                # A newly posted review has no merge authority by itself. Complete its
+                # observation only here, after the native guards and inside the reservation.
+                if published is not None:
+                    publication_checked = True
+                    approved = asyncio.run_coroutine_threadsafe(self.adoption.authorize_published(engine, published), loop).result()
+                else:
+                    if not asyncio.run_coroutine_threadsafe(self.candidates.ready_for_adoption(engine, ticket), loop).result():
+                        raise ValueError("The candidate decision changed before the specification merge")
+                    approved = ticket
                 record = self.operations.get_attempt(identity, EffectName.MERGE, generation, attempt_id)
                 if not record or record.expected_head_sha != observation.head_sha or record.outcome != "reserved" or record.attempt_scope != "specification:" + binding_id:
                     raise ValueError("The adapter no longer owns the exact specification merge attempt")
-                # Only the same reviewed inputs and owner decision can authorize this group.
-                # Re-read every open member's Objective after the last S-side guard read.
-                if not asyncio.run_coroutine_threadsafe(self.candidates.ready_for_adoption(engine, ticket), loop).result():
-                    raise ValueError("The candidate decision changed before the specification merge")
-                self.adoption.store.claim_spec_merge(binding_id, ticket, SpecificationMergeAttempt(identity.repository, identity.pr_number, observation.head_sha, generation, attempt_id))
+                if not self.candidates.state.ready(approved):
+                    raise ValueError("The candidate decision was superseded before the work claim")
+                self.adoption.store.claim_spec_merge(binding_id, approved, SpecificationMergeAttempt(identity.repository, identity.pr_number, observation.head_sha, generation, attempt_id))
 
-            await asyncio.to_thread(send_planning_merge, self.operations, self.candidates.planning, op.pair.specification, observation, "specification:" + binding_id, lambda native: self._retire_unclaimed(binding_id, native), authorize)
+            try:
+                await asyncio.to_thread(send_planning_merge, self.operations, self.candidates.planning, op.pair.specification, observation, "specification:" + binding_id, lambda native: self._retire_unclaimed(binding_id, native), authorize)
+            except Exception:
+                # A native policy or retry gate can defer the send before the final read.
+                # Preserve a verified open-PR decision for recovery without sending or
+                # retrying an already attempted confirmation.
+                if published is not None and not publication_checked:
+                    await self.adoption.authorize_published(engine, published)
+                raise
             return await asyncio.to_thread(self.adoption.reconcile, binding_id)
         except Exception as exc:
             return AdoptionOutcome("pending", binding_id, str(exc) or type(exc).__name__)
