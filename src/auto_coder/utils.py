@@ -957,6 +957,7 @@ class CommandExecutor:
         idle_timeout: Optional[int] = None,
         use_pty: bool = False,
         stdin_text: Optional[str] = None,
+        stdout_observer: Optional[Callable[[bytes], None]] = None,
     ) -> CommandResult:
         """Run a command with consistent error handling.
 
@@ -1111,6 +1112,7 @@ class CommandExecutor:
                 cwd=binding.workspace,
                 environment=launch_env,
                 protected_paths=(binding.caller_root, binding.caller_git_dir, binding.caller_common_dir),
+                stdout_observer=stdout_observer,
             )
             result = supervised.supervisor.run(request, boundary=boundary)
             if result.writer_complete:
@@ -1164,6 +1166,16 @@ class CommandExecutor:
             )
 
         process_observation = CommandProcessObservation()
+        original_on_stream = on_stream
+        if stdout_observer is not None:
+
+            def observe_stream(name: str, chunk: str) -> None:
+                if name == "stdout":
+                    stdout_observer(chunk.encode("utf-8"))
+                if original_on_stream is not None:
+                    original_on_stream(name, chunk)
+
+            on_stream = observe_stream
         try:
             if should_stream:
                 return_code, stdout, stderr = cls._run_with_streaming(

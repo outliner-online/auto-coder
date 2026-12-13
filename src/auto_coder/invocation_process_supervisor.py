@@ -106,6 +106,7 @@ class InvocationLaunch:
     runtime_inputs: tuple[Path, ...] = ()
     purpose: InvocationPurpose = InvocationPurpose.PROVIDER
     max_output_bytes: Optional[int] = None
+    stdout_observer: Optional[Callable[[bytes], None]] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -446,7 +447,7 @@ class InvocationProcessSupervisor:
         stdout_chunks = _OutputCapture(request.max_output_bytes)
         stderr_chunks = _OutputCapture(request.max_output_bytes)
         readers = [
-            self._start_reader(process.stdout, stdout_chunks),
+            self._start_reader(process.stdout, stdout_chunks, request.stdout_observer),
             self._start_reader(process.stderr, stderr_chunks),
         ]
         input_writer = self._start_writer(process.stdin, (request.prompt or "").encode("utf-8"))
@@ -596,7 +597,7 @@ class InvocationProcessSupervisor:
         return True
 
     @staticmethod
-    def _start_reader(stream: Optional[IO[bytes]], chunks: _OutputCapture) -> Optional[threading.Thread]:
+    def _start_reader(stream: Optional[IO[bytes]], chunks: _OutputCapture, observer: Optional[Callable[[bytes], None]] = None) -> Optional[threading.Thread]:
         if stream is None:
             return None
 
@@ -604,6 +605,8 @@ class InvocationProcessSupervisor:
             try:
                 while chunk := os.read(stream.fileno(), 65536):
                     chunks.append(chunk)
+                    if observer is not None:
+                        observer(chunk)
                 with chunks.lock:
                     chunks.complete = True
             except OSError:

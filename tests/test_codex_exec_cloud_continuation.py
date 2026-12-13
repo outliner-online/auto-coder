@@ -41,6 +41,7 @@ class ProviderCall:
 class ProviderTransport:
     responses: list[CommandResult] = field(default_factory=list)
     calls: list[ProviderCall] = field(default_factory=list)
+    observe_stdout: bool = True
 
 
 def _reply(session_id: str, answer: str) -> CommandResult:
@@ -72,6 +73,8 @@ def transport(monkeypatch):
         )
         assert state.responses, "An unexpected provider submission reached the transport"
         result = state.responses.pop(0)
+        if state.observe_stdout:
+            kwargs["stdout_observer"](result.stdout.encode("utf-8"))
         if result.direct_process_complete:
             boundary.record_direct_process_completion(binding.invocation_id)
         boundary.record_violation_observation(binding.invocation_id)
@@ -257,3 +260,30 @@ def test_changed_caller_checkpoint_refuses_resume_before_provider(manager, repo,
     assert len(transport.calls) == 1
     assert (repo / "tracked").read_text() == "new caller change\n"
     assert (workspace / "tracked").read_text() == "first\n"
+
+
+def test_completed_stdout_without_observation_cannot_import_or_authorize_session(manager, client, repo, transport, cumulative_responses):  # noqa: F811
+    first, _ = cumulative_responses
+    transport.responses.append(_reply(S1, first))
+    transport.observe_stdout = False
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    index = (repo / ".git/index").read_bytes()
+    status = _git(repo, "status", "--porcelain")
+
+    with pytest.raises(RuntimeError, match="start evidence could not be validated or persisted.*No Cloud thread UUID observed; remote creation unknown"):
+        manager._run_llm_cli("Import the completed edit")
+
+    assert len(transport.calls) == 1
+    assert client.get_cloud_start_receipt().status == "unobserved"
+    assert client.get_cloud_start_receipt().thread_id is None
+    assert client.get_last_session_id() is None
+    assert manager.get_last_session_id() is None
+    assert not client._sessions
+    assert not manager._retained_local_sessions
+    with pytest.raises(LocalContinuationError, match="no retained controller-owned binding exists for this session"):
+        manager.authorize_retained_local_session_reuse(S1)
+    assert (repo / "tracked").read_text() == "before\n"
+    assert not (repo / "new file").exists()
+    assert _git(repo, "status", "--porcelain") == status
+    assert _git(repo, "rev-parse", "HEAD").strip() == head
+    assert (repo / ".git/index").read_bytes() == index
