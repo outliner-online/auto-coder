@@ -22,6 +22,19 @@ part of its unfinished generation. Definitely-not-sent governor deferrals retain
 their existing independent deadlines, and cancellation still releases interrupted
 work for recovery.
 
+An ordinary managed Codex Cloud Issue's structured, same-execution pre-submission
+read deferral retains `issue_provider_read_deferred` at its recorded deadline,
+plus any later existing queue or stabilization bound. It does not use the generic
+60-second failure retry or specification-intake classification. The worker stops
+with its processing claim intact if this write fails. Refill and pending Issue
+evaluation can hand the exact wait to this same native queue without taking an
+existing claim. An older in-flight evaluation leaves a follow-up generation and
+preserves this deadline when it completes. Generic notifications and restart do
+not shorten it. Early queued races re-park before authority reads; due selection
+re-enters all normal Issue, edition, generation, ownership and provider gates.
+See `tests/test_ordinary_cloud_read_wait_worker.py` for production-worker,
+resumption, failure, unknown-delivery and handoff regressions at both read sites.
+
 For a previously verified managed Codex publication whose required source
 Issue GET returns HTTP 500, 502, 503 or 504, or a classified 403/429 throttle,
 the worker retains the same PR invalidation with the HTTP status and a deadline

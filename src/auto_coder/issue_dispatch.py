@@ -8,17 +8,19 @@ starting while ownership is uncertain.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .cloud_manager import CloudManager, CloudTaskBinding
 from .cloud_run import CloudRun, CloudRunRepository
+from .issue_provider_deferral import IssueProviderReadDeferral
 from .logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -75,6 +77,7 @@ class AdapterOutcome:
     provider_reference: str = ""
     diagnostic: str = ""
     tracking_complete: bool = True
+    read_deferral: Optional[IssueProviderReadDeferral] = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,7 @@ class DispatchResult:
     tracking_complete: bool = True
     claim_incarnation: str = ""
     admitted: bool = False
+    read_deferral: Optional[IssueProviderReadDeferral] = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +204,18 @@ class IssueDispatchGuard:
                 PRIMARY KEY (repository_owner, repository_name, issue_number)
             )
             """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS issue_dispatch_read_deferrals (
+                repository_owner TEXT NOT NULL,
+                repository_name TEXT NOT NULL,
+                issue_number INTEGER NOT NULL,
+                attempt_id TEXT NOT NULL,
+                incarnation TEXT NOT NULL,
+                guard_snapshot TEXT NOT NULL,
+                evidence TEXT NOT NULL,
+                PRIMARY KEY (repository_owner, repository_name, issue_number, attempt_id, incarnation)
+            )
+            """)
 
     @staticmethod
     def _key(identity: IssueAttemptIdentity) -> tuple[object, ...]:
@@ -210,10 +226,26 @@ class IssueDispatchGuard:
             identity.implementation_attempt_id,
         )
 
-    @staticmethod
-    def _result_from_row(identity: IssueAttemptIdentity, row: sqlite3.Row, diagnostic: str = "") -> DispatchResult:
+    def _result_from_row(self, connection: sqlite3.Connection, identity: IssueAttemptIdentity, row: sqlite3.Row, diagnostic: str = "") -> DispatchResult:
         stored_state = str(row["state"])
         outcome = DispatchOutcome.INDETERMINATE if stored_state in {"pending", "invoking", "local_job_handoff"} else DispatchOutcome(stored_state)
+        side = connection.execute(
+            "SELECT guard_snapshot, evidence FROM issue_dispatch_read_deferrals WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=? AND incarnation=?",
+            (*self._key(identity), row["incarnation"]),
+        ).fetchone()
+        # An old writer knows only the unchanged handoff row. Any change it
+        # makes invalidates this attestation, even within the same incarnation.
+        evidence = None
+        if side is not None and side["guard_snapshot"] == json.dumps(list(row)):
+            evidence = IssueProviderReadDeferral(**json.loads(side["evidence"]))
+            if (
+                stored_state != DispatchOutcome.DEFERRED.value
+                or row["provider"] != "codex-cloud"
+                or row["provider_reference"]
+                or not row["tracking_complete"]
+                or (evidence.repository, evidence.issue_number, evidence.attempt, evidence.incarnation) != (identity.full_repository_name, identity.issue_number, identity.implementation_attempt_id, row["incarnation"])
+            ):
+                raise ValueError("Read evidence does not match the exact suppressing handoff")
         return DispatchResult(
             identity=identity,
             outcome=outcome,
@@ -223,6 +255,13 @@ class IssueDispatchGuard:
             diagnostic=diagnostic or str(row["diagnostic"]),
             tracking_complete=bool(row["tracking_complete"]),
             claim_incarnation=str(row["incarnation"]),
+            read_deferral=evidence,
+        )
+
+    def _delete_read_deferral(self, connection: sqlite3.Connection, identity: IssueAttemptIdentity, incarnation: str) -> None:
+        connection.execute(
+            "DELETE FROM issue_dispatch_read_deferrals WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=? AND incarnation=?",
+            (*self._key(identity), incarnation),
         )
 
     def _resolve_other_attempt_attribution(
@@ -359,7 +398,7 @@ class IssueDispatchGuard:
             "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=?",
             self._key(identity),
         ).fetchone()
-        return self._result_from_row(identity, row)
+        return self._result_from_row(connection, identity, row)
 
     def inspect(self, identity: IssueAttemptIdentity, *, import_legacy: bool = True) -> Optional[DispatchResult]:
         """Return current ownership, importing legacy evidence before reporting empty."""
@@ -370,7 +409,7 @@ class IssueDispatchGuard:
                     "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=?",
                     self._key(identity),
                 ).fetchone()
-                result = self._result_from_row(identity, row) if row is not None else self._materialize_legacy(connection, identity) if import_legacy else None
+                result = self._result_from_row(connection, identity, row) if row is not None else self._materialize_legacy(connection, identity) if import_legacy else None
                 connection.execute("COMMIT")
                 return result
         except Exception as exc:
@@ -388,13 +427,14 @@ class IssueDispatchGuard:
         """
         try:
             with self._process_lock, self._connect() as connection:
+                connection.execute("BEGIN")
                 row = connection.execute(
                     "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=? AND state='pending'",
                     self._key(identity),
                 ).fetchone()
-            if row is None:
-                return None
-            return replace(self._result_from_row(identity, row), admitted=True)
+                result = replace(self._result_from_row(connection, identity, row), admitted=True) if row is not None else None
+                connection.execute("COMMIT")
+                return result
         except Exception as exc:
             logger.error(f"Pending Issue dispatch ownership read failed for {identity}: {exc}")
             return None
@@ -418,13 +458,14 @@ class IssueDispatchGuard:
         """Return a transferable claim or its already-transferred incarnation."""
         try:
             with self._process_lock, self._connect() as connection:
+                connection.execute("BEGIN")
                 row = connection.execute(
                     "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? " "AND issue_number=? AND attempt_id=? AND state IN ('pending', 'local_job_handoff')",
                     self._key(identity),
                 ).fetchone()
-            if row is None:
-                return None
-            return replace(self._result_from_row(identity, row), admitted=str(row["state"]) == "pending")
+                result = replace(self._result_from_row(connection, identity, row), admitted=str(row["state"]) == "pending") if row is not None else None
+                connection.execute("COMMIT")
+                return result
         except Exception as exc:
             logger.error(f"Local-job Issue ownership read failed for {identity}: {exc}")
             return None
@@ -511,9 +552,20 @@ class IssueDispatchGuard:
                     "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=?",
                     self._key(identity),
                 ).fetchone()
+                retained = self._result_from_row(connection, identity, row) if row is not None else None
+                if retained is not None and retained.read_deferral is not None:
+                    evidence = retained.read_deferral
+                    if evidence.retry_at <= time.time():
+                        connection.execute(
+                            "DELETE FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=? AND incarnation=?",
+                            (*self._key(identity), retained.claim_incarnation),
+                        )
+                        self._delete_read_deferral(connection, identity, retained.claim_incarnation)
+                        row = None
                 if row is not None:
+                    result = self._result_from_row(connection, identity, row, "logical attempt already has suppressing ownership")
                     connection.execute("COMMIT")
-                    return self._result_from_row(identity, row, "logical attempt already has suppressing ownership")
+                    return result
                 legacy = self._materialize_legacy(connection, identity, allow_unassociated_binding=authorize_new_attempt)
                 if legacy is not None:
                     connection.execute("COMMIT")
@@ -577,10 +629,20 @@ class IssueDispatchGuard:
                         )
                     return replace(claim, outcome=DispatchOutcome.DEFERRED, diagnostic="claim ownership transferred to durable local job", tracking_complete=False, admitted=False)
                 current_reference = str(row["provider_reference"])
+                if observation.read_deferral is not None:
+                    evidence = observation.read_deferral
+                    if (
+                        observation.outcome is not DispatchOutcome.DEFERRED
+                        or str(row["state"]) != "invoking"
+                        or current_reference
+                        or (evidence.repository, evidence.issue_number, evidence.attempt, evidence.incarnation) != (claim.identity.full_repository_name, claim.identity.issue_number, claim.identity.implementation_attempt_id, claim.claim_incarnation)
+                    ):
+                        raise ValueError("Read deferral does not own the exact invoking execution")
                 if current_reference and observation.provider_reference and current_reference != observation.provider_reference:
+                    retained = self._result_from_row(connection, claim.identity, row)
                     connection.execute("COMMIT")
                     return replace(
-                        self._result_from_row(claim.identity, row),
+                        retained,
                         outcome=DispatchOutcome.DEFERRED,
                         diagnostic="contradictory provider task/session reference",
                         tracking_complete=False,
@@ -592,6 +654,7 @@ class IssueDispatchGuard:
                     )
                     if cursor.rowcount != 1:
                         raise OSError("confirmed release did not remove the current claim")
+                    self._delete_read_deferral(connection, claim.identity, claim.claim_incarnation)
                     connection.execute("COMMIT")
                     return replace(
                         claim,
@@ -612,6 +675,16 @@ class IssueDispatchGuard:
                         claim.claim_incarnation,
                     ),
                 )
+                self._delete_read_deferral(connection, claim.identity, claim.claim_incarnation)
+                if observation.read_deferral is not None:
+                    settled_row = connection.execute(
+                        "SELECT * FROM issue_dispatch_handoffs WHERE repository_owner=? AND repository_name=? AND issue_number=? AND attempt_id=? AND incarnation=?",
+                        (*self._key(claim.identity), claim.claim_incarnation),
+                    ).fetchone()
+                    connection.execute(
+                        "INSERT INTO issue_dispatch_read_deferrals VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (*self._key(claim.identity), claim.claim_incarnation, json.dumps(list(settled_row)), json.dumps(asdict(observation.read_deferral))),
+                    )
                 connection.execute("COMMIT")
                 return replace(
                     claim,
@@ -620,6 +693,7 @@ class IssueDispatchGuard:
                     diagnostic=observation.diagnostic,
                     tracking_complete=observation.tracking_complete,
                     admitted=False,
+                    read_deferral=observation.read_deferral,
                 )
         except Exception as exc:
             logger.error(f"Issue dispatch finalization failed for {claim.identity}: {exc}")

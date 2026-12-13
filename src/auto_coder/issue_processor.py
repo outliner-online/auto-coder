@@ -607,11 +607,22 @@ def _process_issue_codex_cloud_mode(
     from .cloud_manager import CloudTaskBinding
     from .cloud_run import CloudRun, CloudRunRepository
     from .codex_cloud_client import CodexCloudClient, CodexSubmissionOutcome
+    from .issue_provider_deferral import IssueProviderNotStarted, IssueProviderReadDeferral, retryable_read_deferral
 
     issue_number = issue_data["number"]
+
+    def unsent_read(exc: Exception, phase: str) -> Optional[IssueProviderReadDeferral]:
+        deferred = retryable_read_deferral(exc)
+        if deferred is None or manual_retry or retry_authority is not None or managed_contract is None or not implementation_attempt or not implementation_incarnation:
+            return None
+        return IssueProviderReadDeferral(repo_name, int(issue_number), managed_contract.adoption.adoption_id, implementation_attempt, implementation_incarnation, phase, deferred.reason, deferred.retry_at)
+
     try:
         managed_contract = revalidate_issue_provider(github_client, repo_name, int(issue_number), managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
     except Exception as exc:
+        evidence = unsent_read(exc, "provider-entry")
+        if evidence is not None:
+            raise IssueProviderNotStarted(evidence) from exc
         return [f"Deferred implementation for issue #{issue_number}: {exc}"]
     specification_pair = managed_contract.adoption.pair
     issue_title = issue_data.get("title", "Unknown")
@@ -840,7 +851,20 @@ def _process_issue_codex_cloud_mode(
         return [f"Deferred Codex Cloud task for issue #{issue_number}: retirement accounting is unavailable: {exc}"]
 
     def claim_and_submit():
-        revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
+        try:
+            revalidate_issue_provider(github_client, repo_name, issue_number, managed_contract, implementation_attempt, implementation_incarnation, slots=implementation_slots)
+        except Exception as exc:
+            evidence = unsent_read(exc, "fenced-revalidation")
+            if evidence is None:
+                raise
+            # execute() registered this exact operation and still holds the owner
+            # lock. Neither the CloudRun claim nor submission has been entered.
+            # Any failed durable cleanup propagates as unknown, never as release.
+            fence.record_delivery(work_identity, accepted=False, indeterminate=False, evidence_id=f"github-read:{evidence.phase}:{implementation_incarnation}:{evidence.retry_at}")
+            result = WorkflowPrBindingRepository(repo_name).retire(publication_role.binding.binding_id, prepared_binding=publication_role.binding, require_unpublished=True)
+            if result.disposition is not WorkflowBindingDisposition.CONFIRMED:
+                raise RuntimeError(f"Could not settle exact unpublished role: {result.diagnostic}") from exc
+            raise IssueProviderNotStarted(evidence) from exc
         retained, acquired = cloud_run_repo.acquire_submission_claim(claim)
         if not acquired:
             raise RuntimeError("a suppressing submission claim already exists")
@@ -849,6 +873,8 @@ def _process_issue_codex_cloud_mode(
 
     try:
         claim, submission = fence.execute(work_identity, claim_and_submit)
+    except IssueProviderNotStarted:
+        raise
     except AutoCoderUsageLimitError:
         if retry_dispatch is not None and retry_authority is not None:
             retry_dispatch.record_outcome(retry_authority.request_id, "definitely-not-started", diagnostic="usage limit before submission")

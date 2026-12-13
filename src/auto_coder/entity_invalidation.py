@@ -11,6 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
+from .issue_provider_deferral import IssueProviderReadDeferral
 from .logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -1170,19 +1171,26 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             row = self._connection.execute(
-                """SELECT generation, claimed_generation, state FROM entity_invalidations
+                """SELECT generation, claimed_generation, state, deferral_reason FROM entity_invalidations
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?""",
                 (identity.repository, identity.entity_type, identity.number),
             ).fetchone()
             if row is None or row[1] != claim.generation or row[2] != "processing":
                 return CompletionTransition(CompletionOutcome.STALE_NO_OP, False, None)
             if row[0] > claim.generation:
-                self._connection.execute(
-                    """UPDATE entity_invalidations SET state = 'dirty', claimed_generation = NULL,
+                if row[3] == "issue_provider_read_deferred":
+                    self._connection.execute(
+                        """UPDATE entity_invalidations SET state = 'dirty', claimed_generation = NULL
+                           WHERE repository = ? AND entity_type = ? AND entity_number = ?""",
+                        (identity.repository, identity.entity_type, identity.number),
+                    )
+                else:
+                    self._connection.execute(
+                        """UPDATE entity_invalidations SET state = 'dirty', claimed_generation = NULL,
                            retry_not_before = NULL, deferral_reason = NULL, deferral_api_origin = NULL
                        WHERE repository = ? AND entity_type = ? AND entity_number = ?""",
-                    (identity.repository, identity.entity_type, identity.number),
-                )
+                        (identity.repository, identity.entity_type, identity.number),
+                    )
                 return CompletionTransition(CompletionOutcome.FOLLOWUP_PENDING, True, int(row[0]))
             self._connection.execute(
                 "DELETE FROM entity_invalidations WHERE repository = ? AND entity_type = ? AND entity_number = ?",
@@ -1278,6 +1286,34 @@ class DurableInvalidationQueue:
             if cursor.rowcount != 1:
                 raise RuntimeError("invalidation deferral transition was not committed")
         return DeferredInvalidation(identity, int(generation), deadline, reason, api_origin)
+
+    def retain_issue_dispatch_wait(self, evidence: IssueProviderReadDeferral, retry_at: float) -> DeferredInvalidation:
+        """Transfer an already-proven unsent dispatch wait into ordinary queue custody.
+
+        Unlike a claimed worker deferral, refill and pending-work callers may
+        have no native invalidation yet. Never steal an existing queue claim or
+        clear a stricter stabilization/retry bound. An in-flight older evaluation
+        must leave a follow-up generation rather than acknowledge this wait.
+        """
+        identity = EntityIdentity(evidence.repository, "issue", evidence.issue_number)
+        if not math.isfinite(retry_at) or retry_at < evidence.retry_at:
+            raise ValueError("Dispatch wake cannot precede its proven read deadline")
+        deadline = max(time.time() + 1, retry_at)
+        reason = "issue_provider_read_deferred"
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                """INSERT INTO entity_invalidations
+                   (repository, entity_type, entity_number, generation, state,
+                    retry_not_before, deferral_reason)
+                   VALUES (?, 'issue', ?, 1, 'dirty', ?, ?)
+                   ON CONFLICT(repository, entity_type, entity_number) DO UPDATE SET
+                       generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END,
+                       retry_not_before = MAX(COALESCE(retry_not_before, 0), COALESCE(not_before, 0), excluded.retry_not_before),
+                       deferral_reason = excluded.deferral_reason, deferral_api_origin = NULL
+                   RETURNING generation, retry_not_before""",
+                (identity.repository, identity.number, deadline, reason),
+            ).fetchone()
+        return DeferredInvalidation(identity, int(row[0]), float(row[1]), reason, None)
 
     def wake_dependency_waiters(self, repository: str) -> None:
         """Issue notifications may release advisory waits, never GitHub cooldowns."""
