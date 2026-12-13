@@ -5782,3 +5782,24 @@ executor-handoff coverage. The typed-error regression in that file verifies
 exception identity and retained sibling progress. The existing mounted intake
 and final-worker regressions still check the unchanged trace/view contract.
 The bounded command above includes the new cases.
+
+The revision-boundary correction at draft #3195 head
+`a1366a7b990e981e13e933ef9441e99c31206778` carries the verified member-delivery
+revision tuple alongside the exact native observation. Local positive projection
+rechecks that tuple and the accepted plan after snapshot staging. A known
+relationship-only invalidation therefore withholds readiness rows/intents and
+wakes even when Issue text/version snapshots still match. It leaves the actual
+durable invalidation and any later generation available for normal processing.
+No new processing origin, provider route, trace event/fact, durable state schema
+or completion meaning is introduced. Initial intake traces and the existing
+mounted renderer remain unchanged; this is a local revocation check over the
+existing delivery journal, not a new authorization receipt or product effect.
+
+`test_reconciliation_rechecks_member_revisions_before_positive_publication` in
+`tests/test_managed_family_routing_observation.py` drives the ordinary reconciler,
+real queue/journal and follow-up claims with early/late signals. It checks rows,
+intents, wakes, unchanged native Issue fields, retryable deferral and later exact
+adopted generations. An unchanged control and the original member-failure/drift
+cases retain their previous outcomes. The bounded command above includes the
+regression; the existing intake and final-worker mounted controls still exercise
+the unchanged view contract. Deterministic offloads do not prove OS scheduling.

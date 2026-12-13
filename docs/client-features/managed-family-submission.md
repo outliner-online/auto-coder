@@ -423,3 +423,25 @@ for deterministic state-transition evidence; this does not prove OS executor
 handoff. `test_projection_request_failure_keeps_checked_sibling_and_original_error`
 checks unchanged native admission, throttle and transport errors. The earlier
 registered/lane drift and exact sibling-preservation regressions remain required.
+
+Before positive local publication, the decision rechecks the same accepted plan
+and every root/member native-delivery revision captured with its successful
+verification. A relationship-only invalidation can revoke that boundary even
+when all individual Issue snapshots remain unchanged. Known revocation or an
+unreadable boundary discards staged rows/intents and withdraws affected family
+rows; it does not acknowledge or replace the durable changed-Issue obligation.
+The normal invalidation consumer retains reevaluation and any newer follow-up.
+An unchanged boundary adds only local reads, not another native topology scan.
+A member's unavailable read can still invalidate cache reuse without erasing
+this decision's original revision tuple; healthy independently checked siblings
+retain their existing behavior when that boundary remains current.
+
+`test_reconciliation_rechecks_member_revisions_before_positive_publication`
+exercises early/late relationship-only changes on a different family member
+through the real ordinary reconciler and local invalidation store. It asserts
+zero stale rows, intents and wakes, unchanged Issue snapshots, both stability
+reads, a surviving claim across queue reconstruction, retryable native deferral,
+and a real follow-up generation that restores exact adopted eligibility after
+a later valid change. The unchanged control retains two rows/two wakes. Thread
+offloads are explicit deterministic fixtures; no OS handoff or live effects are
+claimed. The existing member-refusal/Objective-drift controls remain required.

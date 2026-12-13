@@ -701,3 +701,101 @@ def test_projection_request_failure_keeps_checked_sibling_and_original_error(tmp
     assert (row.target_number, row.generation) == (11, expected.generation)
     assert wakes == [1] and reads == Counter({11: 2, 12: 2})
     assert s.sends == []
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.parametrize("signal_at", [None, 11, 12], ids=["unchanged", "early-projection", "late-projection"])
+def test_reconciliation_rechecks_member_revisions_before_positive_publication(tmp_path, monkeypatch, signal_at):
+    import socket
+
+    from auto_coder.entity_invalidation import DurableInvalidationQueue
+    from tests.test_managed_family_admission import PRODUCT as product
+    from tests.test_managed_family_admission import Scenario
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("External product effects are forbidden in this revision-fence fixture")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    s = Scenario(tmp_path, monkeypatch)
+    s.adopt((11, 12))
+    generations = {n: s.gate(n).generation for n in (11, 12)}
+    invalidation_path = tmp_path / "observed-changes.sqlite3"
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(invalidation_path))
+    engine = AutomationEngine(s.github, AutomationConfig(repo_name=product))
+    monkeypatch.setattr(engine, "_process_single_candidate", forbidden)
+    api = s.github.api_for
+
+    def read_only(repo, **options):
+        assert options.get("required_permissions", {}) in ({}, {"contents": "read"})
+        return api(repo, **options)
+
+    monkeypatch.setattr(s.github, "api_for", read_only)
+    identity = EntityIdentity(product, "issue", 13)
+    assert engine.invalidations.issue_change_revision(identity) == 0
+    assert engine.issue_stage_routing.pending(product, "implementation") == ()
+    reads = Counter()
+    wakes = []
+    monkeypatch.setattr(engine, "_wake_pending_work", lambda: wakes.append(1))
+    fetch = s.github.get_issue_dispatch_snapshot_strict
+    snapshots = {n: dict(raw) for n, raw in s.github.issues.items()}
+
+    def native(repo, number, *, fresh=False):
+        reads[number, fresh] += 1
+        if number == signal_at and not fresh and reads[number, fresh] == 2:
+            s.github.dependencies[13] = (11,)
+            assert engine.invalidations.invalidate(identity, "relationship-change-during-projection", "issues", "edited")
+            assert engine.invalidations.issue_change_revision(identity) == 1
+        return fetch(repo, number, fresh=fresh)
+
+    async def inline_offload(call, *args, **kwargs):
+        return call(*args, **kwargs)
+
+    monkeypatch.setattr(s.github, "get_issue_dispatch_snapshot_strict", native)
+    monkeypatch.setattr(asyncio, "to_thread", inline_offload)
+    assert asyncio.run(engine._reconcile_managed_families(product)) == set(s.plan.member_numbers)
+    rows = engine.issue_stage_routing.pending(product, "implementation")
+    expected = (11, 12) if signal_at is None else ()
+    print("publication revision boundary:", signal_at, "rows", tuple(row.target_number for row in rows), "wakes", len(wakes), "Issue reads", dict(reads))
+    assert tuple(row.target_number for row in rows) == expected
+    assert len(wakes) == len(expected)
+    assert {row.target_number: row.generation for row in rows} == {n: generations[n] for n in expected}
+    assert s.github.issues == snapshots  # The signal changes relationships only.
+    assert {n: reads[n, True] for n in (10, 11, 12, 13)} == {n: 2 for n in (10, 11, 12, 13)}
+    with s.work._transaction() as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='managed_readiness_projections'").fetchone()
+        intents = tuple(row[0] for row in db.execute("SELECT issue FROM managed_readiness_projections ORDER BY issue")) if exists else ()
+    assert intents == expected
+    assert s.sends == []
+    if signal_at is None:
+        assert engine.invalidations.claim(product) is None
+        return
+
+    # Maintenance owns no invalidation claim: known revocation must leave the
+    # real durable queue available for the normal changed-Issue consumer.
+    retained = DurableInvalidationQueue(invalidation_path)
+    assert retained.issue_change_revision(identity) == 1
+    claim = retained.claim(product)
+    assert claim is not None and claim.identity == identity
+    assert retained.begin_processing(claim)
+    deferred = engine.observe_managed_issue(product, 13, fresh_invalidation=True)
+    assert deferred.status == "deferred" and deferred.retryable and not deferred.eligible
+    assert s.gate(11).status == "deferred"
+    # A new attributable change during processing must retain its follow-up.
+    s.github.dependencies[13] = (11, 12)
+    assert retained.invalidate(identity, "relationship-restored-during-processing", "issues", "edited")
+    assert retained.complete(claim)
+    followup = retained.claim(product)
+    assert followup is not None and followup.identity == identity and followup.generation > claim.generation
+    assert retained.begin_processing(followup)
+    assert asyncio.run(engine._reconcile_managed_families(product)) == set(s.plan.member_numbers)
+    rows = engine.issue_stage_routing.pending(product, "implementation")
+    assert {row.target_number: row.generation for row in rows} == generations
+    assert wakes == [1, 1]
+    with s.work._transaction() as db:
+        restored_intents = dict(db.execute("SELECT issue,generation FROM managed_readiness_projections"))
+    assert restored_intents == generations
+    assert not retained.complete(followup)
+    assert retained.claim(product) is None
+    assert retained.issue_change_revision(identity) == 2
+    assert s.sends == []

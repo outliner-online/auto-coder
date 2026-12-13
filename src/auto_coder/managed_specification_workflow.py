@@ -118,6 +118,7 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
     repository = plan.pair.implementation.canonical_name
     if routing_repository.casefold() != repository.casefold():
         raise FamilyBlocked("The implementation lane does not belong to this submitted repository")
+    routing_pass = routing_pass or engine._family_routing_pass()
     routing = engine.issue_stage_routing
     if plan.tracking:
         routing.remove_target(routing_repository, plan.root.issue)
@@ -130,6 +131,7 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
         gates = decision.gates
     projections = []
     request_failure: Exception | None = None
+    revoked = False
     for number in plan.member_numbers:
         routing.remove(routing_repository, REVIEW_STAGE, number)
         gate = gates[number]
@@ -152,17 +154,23 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
         if decision is None or not decision.matches_issue(repository, number, snapshot):
             if routing_pass is not None:
                 routing_pass.observe_issue(repository, number, snapshot, plan=plan)
-            # Every gate in this projection depended on the revoked graph.
-            # Withdraw preexisting rows too, including earlier members, and
-            # publish neither staged eligibility nor presentation intents.
-            for member in plan.member_numbers:
-                routing.remove(routing_repository, REVIEW_STAGE, member)
-                routing.remove(routing_repository, IMPLEMENTATION_STAGE, member)
-            return False
+            revoked = True
+            break
         if snapshot.get("id") != plan.member(number).native_id or snapshot.get("state") != "open":
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
         projections.append((number, gate, snapshot))
+    if revoked or (decision is not None and any(gate.eligible for gate in gates.values()) and not decision.publication_current(engine.github, routing_pass)):
+        # The exact revision boundary survives member-local cache eviction.
+        # A known change on any member revokes all gates before publication;
+        # the normal durable invalidation claim remains untouched for retry.
+        routing_pass.invalidate(plan)
+        for member in plan.member_numbers:
+            routing.remove(routing_repository, REVIEW_STAGE, member)
+            routing.remove(routing_repository, IMPLEMENTATION_STAGE, member)
+        if request_failure is not None:
+            raise request_failure
+        return False
     for number, gate, snapshot in projections:
         routing.reconcile(implementation_classification(routing_repository, number, gate.generation, engine._issue_refill_priority(snapshot), True, (), family_parent_number=plan.root.issue if plan.tracking else None))
         try:

@@ -365,3 +365,13 @@ local readiness intents. These deterministic offload fixtures exercise productio
 state transitions, not OS thread handoff. Typed request errors keep their identity
 and metadata. The existing mounted intake/final-worker checks remain the view
 oracle: no event schema, origin, provider route or completion meaning changes.
+
+A family decision also retains its verified native-delivery revision boundary
+through local positive publication. The real reconciler regression
+`test_reconciliation_rechecks_member_revisions_before_positive_publication`
+rejects early/late relationship-only revocation despite unchanged Issue fields,
+checks zero readiness rows/intents/wakes, and follows the real durable claim to
+a later valid generation. The unchanged control and prior composed failures
+remain covered. This reuses the delivery journal without a new trace schema,
+origin or completion claim; existing mounted intake/final-worker regressions
+remain the view controls. Its inline offloads are explicitly deterministic.
