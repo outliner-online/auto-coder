@@ -89,7 +89,7 @@ def consume_invalidations(engine, repository, *, shutdown=True):
 
 
 class Scenario:
-    def __init__(self, path, monkeypatch):
+    def __init__(self, path, monkeypatch, *, sibling_head=HEAD):
         monkeypatch.setattr(TraceCollector, "_instance", None)
         monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(path / "queue.db"))
         self.path = path
@@ -101,6 +101,7 @@ class Scenario:
 
         self.reject_execution = reject_execution
         self.native = Native()
+        self.native.prs[32]["head"]["sha"] = sibling_head
         self.work = WorkStateStore(path / "work.db")
         seed(self.work, 17)
         self.ledger = WorkflowPrBindingRepository(PRODUCT, path / "roles.json", path / "claims.json")
@@ -124,7 +125,7 @@ class Scenario:
         self.history = self.work.history(PRODUCT, 17)
         self.engine = self.restart()
         for number in (31, 32):
-            assert self.engine.invalidations.ensure_ci_watch(PRODUCT, number, HEAD, now=time.time() + 10000)
+            assert self.engine.invalidations.ensure_ci_watch(PRODUCT, number, self.native.prs[number]["head"]["sha"], now=time.time() + 10000)
         self.identity = EntityIdentity(PRODUCT, "pr", 31)
         self.engine.invalidations.invalidate(self.identity, delivery_id="closed-31")
 
@@ -283,20 +284,142 @@ def test_ci_event_and_duplicates_preserve_independent_retry_guards(tmp_path, mon
     assert queue.get_deferred(identity).retry_not_before == (402.0 if reason == EXTERNAL_MERGE_APPROVAL_WAIT else 400.0)
 
 
-@pytest.mark.parametrize("fresh", [False, True])
-def test_notification_during_old_reconciliation_only_releases_fresh_wait(tmp_path, monkeypatch, fresh):
+@pytest.mark.parametrize("source", ["native", "unchanged", "unsupported", "other-target", "duplicate"])
+def test_notification_during_old_reconciliation_only_releases_fresh_wait(tmp_path, monkeypatch, source):
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    queue = DurableInvalidationQueue(tmp_path / "queue.db")
+    identity = EntityIdentity(PRODUCT, "pr", 31)
+    queue.invalidate(identity)
+    if source == "duplicate":
+        assert queue.invalidate(identity, "fresh-review", "pull_request_review", "submitted")
+    claim = queue.claim(PRODUCT)
+    assert queue.begin_processing(claim)
+    if source in {"native", "duplicate"}:
+        assert queue.invalidate(identity, "fresh-review", "pull_request_review", "submitted") is (source == "native")
+    elif source == "unsupported":
+        queue.invalidate(identity, "poll-31", "poller", "observed")
+    elif source == "other-target":
+        queue.invalidate(EntityIdentity(PRODUCT, "pr", 32), "review-32", "pull_request_review", "submitted")
+    else:
+        queue.invalidate(identity)
+    wait = queue.defer(claim, EXTERNAL_MERGE_APPROVAL_WAIT, 400.0)
+    assert (wait.generation, wait.retry_not_before) == (1 if source in {"duplicate", "other-target"} else 2, 101.0 if source == "native" else 400.0)
+
+
+@pytest.mark.parametrize("source", ["native", "operator", "ci", "duplicate", "unchanged"])
+def test_processing_recheck_survives_shared_queue_connections_without_schema_change(tmp_path, monkeypatch, source):
+    clock = [1800000000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    env = Scenario(tmp_path, monkeypatch, sibling_head="c" * 40)
+    env.native.prs[31].update(merged=True, merge_commit_sha="b" * 40)
+    producer = DurableInvalidationQueue(tmp_path / "queue.db")
+    schema = producer._connection.execute("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+    if source == "duplicate":
+        assert producer.invalidate(env.identity, "review-31", "pull_request_review", "submitted")
+    env.strict_transport(monkeypatch)
+    original_wire = httpx.HTTPTransport.handle_request
+    delivery_errors = []
+
+    def wire(transport, request):
+        response = original_wire(transport, request)
+        if env.native.reads == [31] * 3:
+            # Commit on another queue connection while the real consumer's
+            # final authoritative read is still processing its old generation.
+            if source in {"native", "duplicate"}:
+                assert producer.invalidate(env.identity, "review-31", "pull_request_review", "submitted") is (source == "native")
+            elif source == "operator":
+                receipt, duplicate = producer.accept_management_reevaluation(
+                    operation_id="explicit-31", repository=PRODUCT, channel="test", target=env.identity, requested_process_run_id="old", requested_deployment_generation="one", accepting_process_run_id="new", accepting_deployment_generation="one"
+                )
+                assert receipt.target_number == 31 and not duplicate
+            elif source == "ci":
+                try:
+                    assert producer.accept_ci_delivery(CIWebhookDelivery(PRODUCT, "ci-31", "workflow_run", "completed", (31,), HEAD))
+                    clock[0] += 2
+                    assert producer.promote_due_ci(PRODUCT) == 1
+                except Exception as exc:
+                    delivery_errors.append(exc)
+                    raise
+            else:
+                assert producer.invalidate(env.identity)
+        return response
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", wire)
+    env.consume()
+    assert delivery_errors == []
+    assert env.native.reads == [31] * 3
+    fresh = source in {"native", "operator", "ci"}
+    wait = producer.get_deferred(env.identity)
+    assert (wait.generation, wait.reason, wait.retry_not_before) == (1 if source == "duplicate" else 2, EXTERNAL_MERGE_APPROVAL_WAIT, clock[0] + (1 if fresh else 300))
+    assert env.watches() == [(31, 1), (32, 1)]
+    assert env.engine.invalidations.pending_count(PRODUCT) == 1
+    env.unchanged_work()
+    # Restart before the wake, then prove the fresh marker is consumed exactly
+    # once: the new unchanged read restores the ordinary passive 300s deadline.
+    env.engine = env.restart()
+    assert env.engine.invalidations.claim(PRODUCT) is None
+    clock[0] = wait.retry_not_before
+    env.consume()
+    assert env.native.reads == [31] * 6
+    assert env.engine.invalidations.get_deferred(env.identity).retry_not_before == clock[0] + 300
+    assert producer._connection.execute("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").fetchall() == schema
+    env.unchanged_work()
+
+
+@pytest.mark.parametrize("reason", ["request_in_flight", "operational_processing_failure"])
+def test_processing_native_recheck_keeps_independent_retry_metadata(tmp_path, monkeypatch, reason):
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    identity = EntityIdentity(PRODUCT, "pr", 31)
+    queue.invalidate(identity)
+    claim = queue.claim(PRODUCT)
+    assert queue.begin_processing(claim)
+    # An independent controller guard may be retained while work is active.
+    with queue._connection:
+        queue._connection.execute("UPDATE entity_invalidations SET retry_not_before=500, deferral_reason=?, deferral_api_origin='https://api.github.com'", (reason,))
+    before = queue.get_deferred(identity)
+    producer = DurableInvalidationQueue(path)
+    producer.invalidate(identity, "new-review", "pull_request_review", "submitted")
+    observed = queue.get_deferred(identity)
+    assert (observed.reason, observed.retry_not_before, observed.api_origin) == (before.reason, before.retry_not_before, before.api_origin)
+    assert queue.defer(claim, reason, 160.0, "https://api.github.com").retry_not_before == 500.0
+    assert producer.claim(PRODUCT) is None
+
+
+def test_processing_recheck_does_not_shorten_other_pending_outcome(tmp_path, monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 100.0)
     queue = DurableInvalidationQueue(tmp_path / "queue.db")
     identity = EntityIdentity(PRODUCT, "pr", 31)
     queue.invalidate(identity)
     claim = queue.claim(PRODUCT)
     assert queue.begin_processing(claim)
-    if fresh:
-        queue.invalidate(identity, "fresh-review", "pull_request_review", "submitted")
-    else:
-        queue.invalidate(identity)
-    wait = queue.defer(claim, EXTERNAL_MERGE_APPROVAL_WAIT, 400.0)
-    assert (wait.generation, wait.retry_not_before) == (2, 101.0 if fresh else 400.0)
+    queue.invalidate(identity, "review-31", "pull_request_review", "submitted")
+    wait = queue.defer(claim, "Awaiting attributable product integration", 160.0)
+    assert (wait.generation, wait.retry_not_before, wait.reason) == (2, 160.0, "Awaiting attributable product integration")
+
+
+def test_restart_before_passive_deferral_rereads_then_consumes_old_wake(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    identity = EntityIdentity(PRODUCT, "pr", 31)
+    queue.invalidate(identity)
+    old_claim = queue.claim(PRODUCT)
+    assert queue.begin_processing(old_claim)
+    producer = DurableInvalidationQueue(path)
+    assert producer.invalidate(identity, "review-31", "pull_request_review", "submitted")
+    recovered = DurableInvalidationQueue(path)
+    assert recovered.recover(PRODUCT) == [identity]
+    fresh_claim = recovered.claim(PRODUCT)
+    assert fresh_claim.generation == 2 and recovered.begin_processing(fresh_claim)
+    # A restarted consumer now reads current evidence; the old native signal
+    # must not shorten another passive wait after that fresh processing pass.
+    wait = recovered.defer(fresh_claim, EXTERNAL_MERGE_APPROVAL_WAIT, 400.0)
+    assert wait.retry_not_before == 400.0
+    with pytest.raises(RuntimeError, match="claim is no longer current"):
+        queue.defer(old_claim, EXTERNAL_MERGE_APPROVAL_WAIT, 400.0)
+    assert producer.get_deferred(identity) == wait
 
 
 @pytest.mark.parametrize("control", ["running", "unknown", "stale-target"])

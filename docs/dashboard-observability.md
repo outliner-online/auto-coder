@@ -5802,6 +5802,18 @@ existing retained-approval safety controls.
 `tests/test_specification_product_merge.py::test_durable_consumer_reevaluates_later_attributable_approval`
 also drives the ordinary worker after restart with a genuinely captured open-PR
 approval becoming available, retaining the existing attributable-delivery oracle.
+The shared-version correction preserves the pinned queue SQL schema by retaining
+the in-flight wake marker in existing deferral state. No trace origin, outcome,
+provider route or dashboard schema changes: the marker is scheduling evidence,
+never an approval or delivery result. The unmodified
+`tests/test_issue_dispatch_shared_version_store.py::test_native_queue_footprint_remains_readable_and_writable_by_old_version`
+compares the actual old/current `sqlite_master` tables and exercises old writes.
+`test_processing_recheck_survives_shared_queue_connections_without_schema_change`
+in `tests/test_closed_product_invalidation.py` drives native/operator/CI arrival
+during the real strict-transport worker, cross-connection persistence, restart,
+one-use wake consumption, duplicate and ordinary-hint controls without execution
+or settlement. Independent future retry metadata and other pending outcomes
+retain their existing deadlines.
 
 ### Bounded registered-family routing observations (#3192)
 

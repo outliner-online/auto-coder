@@ -150,6 +150,13 @@ delivery batch) or an authorized management recheck releases only this passive
 wait for its target. Duplicate deliveries and unchanged watch promotions do not.
 An event arriving during reconciliation retains a prompt follow-up generation.
 Independent operational retry guards and stabilization bounds still apply.
+Intake writes the wake marker into the existing deferral-reason field while
+processing; the shared queue's tables, columns and SQL schema remain identical to the pinned
+former version. It replaces neither an independent future retry reason nor its
+deadline. A new processing pass consumes the marker before reading current
+evidence, so it cannot release another unchanged passive wait. The accepted
+native/operator intake transaction owns the marker; generic generation advances,
+duplicate deliveries and unrelated targets cannot manufacture a fresh recheck.
 Unknown/in-flight delivery, holds, unavailable or mismatched native evidence,
 actual retained approvals and sibling PRs keep their ordinary behavior.
 
