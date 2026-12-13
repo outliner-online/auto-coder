@@ -40,6 +40,8 @@ from .decomposition_validation_lifecycle import (
 from .dependency_observation_cache import DEPENDENCY_OBSERVATION_TTL, DependencyObservationCache
 from .deployment_channel import repository_dispatch_authority
 from .entity_invalidation import (
+    EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS,
+    EXTERNAL_MERGE_APPROVAL_WAIT,
     PROCESSING_FAILURE_BACKOFF_SECONDS,
     ClaimedInvalidation,
     CompletionOutcome,
@@ -4848,7 +4850,12 @@ class AutomationEngine:
                             terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
                             if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
                                 if invalidation_claim is not None:
-                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
+                                    from .specification_product_merge import ProductMergePendingCause
+
+                                    missing_approval = merge_outcome.pending_cause is ProductMergePendingCause.MISSING_RETAINED_APPROVAL
+                                    reason = EXTERNAL_MERGE_APPROVAL_WAIT if missing_approval else "Awaiting attributable product integration"
+                                    retry_seconds = EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS if missing_approval else 60
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, reason, time.time() + retry_seconds, "pr-merge-reconciliation")
                                     deferral_committed = True
                                 continue
                             # This state came from the validated HTTP snapshot above.

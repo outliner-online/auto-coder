@@ -5781,6 +5781,28 @@ external merge without attribution, evidence hold, reopened/newer generation,
 and persistence failure. The successful closure test also checks the completed
 stage's projected facts and absence of a merge-delivery completion.
 
+Issue #3209 changes only the passive retry deadline for the policy's typed
+missing-retained-approval result on an exact externally merged product PR. The
+production `_reconcile_closed_product_merge_outcome` emission remains
+`pr.merge-delivery` / `Outcome.DEFERRED` with the existing status and reason;
+the generic dashboard evidence rows continue to show pending integration, never
+completion. No new outcome, origin, provider route or event schema is introduced.
+The 300-second deadline is durable scheduling state, not delivery evidence.
+The early-return recorder remains legacy/unscoped when no enclosing execution
+exists; this cadence change does not introduce target-scoped trace coverage.
+`test_external_merge_passive_reads_are_bounded_across_restart` in
+`tests/test_closed_product_invalidation.py` drives that actual emission, asserts
+deferred projected rows and no non-delivery retirement or completed delivery,
+and counts physical authenticated strict reads across unchanged wakes/restart.
+`test_fresh_recheck_releases_only_external_approval_wait` verifies fresh native
+and explicit recheck recovery and independent peer retirement. Run
+`bash scripts/test.sh --ci-tests-only tests/test_closed_product_invalidation.py
+tests/test_specification_product_merge.py` for these production-boundary and
+existing retained-approval safety controls.
+`tests/test_specification_product_merge.py::test_durable_consumer_reevaluates_later_attributable_approval`
+also drives the ordinary worker after restart with a genuinely captured open-PR
+approval becoming available, retaining the existing attributable-delivery oracle.
+
 ### Bounded registered-family routing observations (#3192)
 
 Topology observation reuse changes internal read volume, not processing origins,

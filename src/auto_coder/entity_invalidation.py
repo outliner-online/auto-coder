@@ -20,6 +20,8 @@ ISSUE_STABILIZATION_SECONDS = 60
 PROCESSING_FAILURE_BACKOFF_SECONDS = 60
 CI_RECONCILIATION_SECONDS = 300
 CI_CORRELATION_INTERVAL_SECONDS = 300
+EXTERNAL_MERGE_APPROVAL_WAIT = "Awaiting retained open-PR approval"
+EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS = 300
 
 
 def issue_stabilization_deadline(created_at: str) -> Optional[float]:
@@ -334,6 +336,8 @@ class DurableInvalidationQueue:
             self._connection.execute("ALTER TABLE entity_invalidations ADD COLUMN deferral_reason TEXT")
         if "deferral_api_origin" not in invalidation_columns:
             self._connection.execute("ALTER TABLE entity_invalidations ADD COLUMN deferral_api_origin TEXT")
+        if "product_approval_recheck" not in invalidation_columns:
+            self._connection.execute("ALTER TABLE entity_invalidations ADD COLUMN product_approval_recheck INTEGER NOT NULL DEFAULT 0")
         if "capacity_waiting" not in invalidation_columns:
             self._connection.execute("ALTER TABLE entity_invalidations ADD COLUMN capacity_waiting INTEGER NOT NULL DEFAULT 0")
         ci_delivery_columns = {row[1] for row in self._connection.execute("PRAGMA table_info(ci_webhook_deliveries)")}
@@ -565,10 +569,25 @@ class DurableInvalidationQueue:
                  generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END""",
             (identity.repository, identity.entity_type, identity.number),
         )
+        self._release_passive_product_wait(identity)
         if row is None:
             return InvalidationDisposition.NEW_PENDING, 1
         disposition = InvalidationDisposition.FOLLOWUP_REQUIRED if row[0] == "processing" else InvalidationDisposition.COALESCED
         return disposition, int(row[1]) + (1 if row[0] == "processing" else 0)
+
+    def _release_passive_product_wait(self, identity: EntityIdentity) -> None:
+        """Inside an intake transaction, revoke only the unchanged approval wait."""
+        if identity.entity_type == "pr":
+            self._connection.execute(
+                """UPDATE entity_invalidations
+                   SET product_approval_recheck = CASE WHEN state = 'processing' THEN 1 ELSE product_approval_recheck END,
+                       retry_not_before = CASE WHEN deferral_reason = ? THEN NULL ELSE retry_not_before END,
+                       deferral_api_origin = CASE WHEN deferral_reason = ? THEN NULL ELSE deferral_api_origin END,
+                       deferral_reason = CASE WHEN deferral_reason = ? THEN NULL ELSE deferral_reason END
+                   WHERE repository = ? AND entity_type = 'pr' AND entity_number = ?
+                   """,
+                (EXTERNAL_MERGE_APPROVAL_WAIT, EXTERNAL_MERGE_APPROVAL_WAIT, EXTERNAL_MERGE_APPROVAL_WAIT, identity.repository, identity.number),
+            )
 
     def accept_ci_delivery(self, delivery: CIWebhookDelivery, now: Optional[float] = None) -> bool:
         """Atomically retain a CI delivery and advance its durable observation scopes."""
@@ -937,6 +956,8 @@ class DurableInvalidationQueue:
                         "UPDATE ci_provisional_wakes SET applied = 1 WHERE repository = ? AND delivery_id = ? AND pr_number = ?",
                         (repository, delivery_id, number),
                     )
+                if target_rows:
+                    self._release_passive_product_wait(EntityIdentity(repository, "pr", number))
                 self._connection.execute(
                     """INSERT INTO entity_invalidations(repository, entity_type, entity_number, generation, state)
                        VALUES (?, 'pr', ?, 1, 'dirty')
@@ -1087,6 +1108,8 @@ class DurableInvalidationQueue:
                 disposition = InvalidationDisposition.FOLLOWUP_REQUIRED
             else:
                 disposition = InvalidationDisposition.COALESCED
+            if event_type in {"pull_request", "pull_request_review", "pull_request_review_comment", "pull_request_review_thread", "issue_comment"}:
+                self._release_passive_product_wait(identity)
             return InvalidationTransition(True, disposition)
 
     def issue_change_revision(self, identity: EntityIdentity) -> int:
@@ -1149,7 +1172,7 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             cursor = self._connection.execute(
-                """UPDATE entity_invalidations SET state = 'processing'
+                """UPDATE entity_invalidations SET state = 'processing', product_approval_recheck = 0
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?
                      AND state = 'queued' AND claimed_generation = ?""",
                 (identity.repository, identity.entity_type, identity.number, claim.generation),
@@ -1261,14 +1284,18 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             row = self._connection.execute(
-                """SELECT generation, not_before, retry_not_before FROM entity_invalidations
+                """SELECT generation, not_before, retry_not_before, product_approval_recheck FROM entity_invalidations
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?
                      AND state = 'processing' AND claimed_generation = ?""",
                 (identity.repository, identity.entity_type, identity.number, claim.generation),
             ).fetchone()
             if row is None:
                 raise RuntimeError("invalidation deferral claim is no longer current")
-            generation, stabilization, retained_retry = row
+            generation, stabilization, retained_retry, fresh_product_recheck = row
+            if reason == EXTERNAL_MERGE_APPROVAL_WAIT and fresh_product_recheck:
+                # A notification during the read requires a normal follow-up;
+                # the older observation cannot impose a new passive wait.
+                supplied = 0.0
             deadline = max(
                 handled_at + 1.0,
                 supplied,
