@@ -272,8 +272,13 @@ class IssueLocalJobAdapter:
                 reset_local_llm_start_callback(notification_token)
                 reset_command_execution_cwd(token)
 
+        # The runner thread does not inherit the dispatcher's repository context.
+        # Keep the manager and client on the same repository as the selected alias.
+        from .llm_backend_config import active_repo_context
+
         try:
-            checkpoint = producer.execute(claim, source, run, checkpoint_result=False)
+            with active_repo_context(job.repository):
+                checkpoint = producer.execute(claim, source, run, checkpoint_result=False)
         except IssueJobCannotFix:
             return LocalJobExecutionResult(InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
         return LocalJobExecutionResult(InvocationOutcome.COMPLETED, checkpoint.result_reference)

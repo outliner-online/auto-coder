@@ -809,6 +809,16 @@ Run `bash scripts/test.sh tests/test_issue_dispatch.py tests/test_cloud_backend.
 for this admission contract; the existing dashboard suites remain the
 production-to-view oracle for adapter trace emissions.
 
+Issue #3205 reuses the ordinary synchronous job route for `codex-exec-cloud`.
+The model runs remotely while the controller waits for the CLI, so
+`issue.dispatch.selection` reports `candidate_pool=local` and the selected
+alias alongside `backend_type=codex-exec-cloud`. Durable acceptance uses
+`issue.dispatch.local-job`. The existing `llm.local-execution` events show
+the alias, invocation and phase in the mounted detail view. The legacy
+`codex-cloud` branch keeps its asynchronous stages. Run
+`bash scripts/test.sh tests/test_codex_exec_cloud_routing.py tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
+to exercise the dispatch and detail-view boundaries.
+
 Issue #2285 refines that same admission gate: an issue-level `cloud.csv`
 binding with no matching CloudRun for the requesting attempt is now first
 resolved against every other attempt's durable `REMOTE_ACCEPTED` handoff
