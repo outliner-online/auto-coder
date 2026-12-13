@@ -5761,3 +5761,24 @@ fact schema, durable retry, provider route or completion meaning is introduced.
 The final worker and readiness-writer checks remain fresh. The bounded command
 above includes these regressions; the mounted intake and final-worker controls
 continue to cover the unchanged renderer.
+
+The follow-up at draft #3195 head `0376ff4dbe58ab27a8d273e60bd7f4f775446b3e`
+separates the current family decision's exact comparison evidence from cache
+reuse eligibility. Ordinary reconciliation now preserves an independently
+verified sibling when another projection read is unavailable, while a concrete
+Objective/version mismatch still prevents all positive rows and wakes even if
+a prior receipt failure cleared reuse. This restores intended queue outcomes;
+it does not add a trace event, processing origin, provider route, persistence
+format or completion claim. The decision snapshot is ephemeral and never used
+at dispatch/adoption/merge/write authorization. Native request errors propagate
+with their original classification and retry metadata.
+
+`test_reconciliation_keeps_decision_evidence_after_member_failure` in
+`tests/test_managed_family_routing_observation.py` covers both composed failures
+and controls through the real reconciler and real durable stores. It asserts
+exact generations, queue contents, readiness intents, wakes and fresh-gate
+contradictions, using explicit inline thread offloads rather than claiming
+executor-handoff coverage. The typed-error regression in that file verifies
+exception identity and retained sibling progress. The existing mounted intake
+and final-worker regressions still check the unchanged trace/view contract.
+The bounded command above includes the new cases.

@@ -356,3 +356,12 @@ the graph. They assert zero positive publications and the root's unchanged
 DEFERRED tracking-intake event. Scope isolation and valid-graph member-local
 unavailability remain separately covered. There is no trace schema, origin or
 completion-semantics change; mounted intake/final-worker controls remain valid.
+
+Ordinary family reconciliation retains its decision's exact native comparison
+basis after member-local failure invalidates reuse. Its composed regressions in
+`tests/test_managed_family_routing_observation.py` verify unaffected sibling
+progress, zero false-ready rows/wakes after observed drift, exact generations and
+local readiness intents. These deterministic offload fixtures exercise production
+state transitions, not OS thread handoff. Typed request errors keep their identity
+and metadata. The existing mounted intake/final-worker checks remain the view
+oracle: no event schema, origin, provider route or completion meaning changes.

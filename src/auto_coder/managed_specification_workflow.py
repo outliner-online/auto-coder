@@ -108,10 +108,12 @@ class ManagedSpecificationWorkflow:
 
 def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str, *, routing_pass: FamilyRoutingPass | None = None, failure: FamilyAdmission | None = None) -> bool:
     """Reconcile child execution rows and identify tracking parents ready for a settlement check."""
+    from .automation_engine import _reconciliation_request_error
     from .issue_stage_routing import IMPLEMENTATION_STAGE, REVIEW_STAGE, implementation_classification
     from .logger_config import get_logger
-    from .managed_family_admission import family_gates
+    from .managed_family_admission import family_routing_decision
     from .managed_readiness_projection import ManagedReadinessProjection
+    from .util.github_request_outcome import GitHubRequestError
 
     repository = plan.pair.implementation.canonical_name
     if routing_repository.casefold() != repository.casefold():
@@ -122,9 +124,12 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
         routing.remove_departed_family_children(routing_repository, plan.root.issue, plan.member_numbers)
     if failure is not None and failure.failure_member is None:
         gates = dict.fromkeys(plan.member_numbers, failure)
+        decision = None
     else:
-        gates = family_gates(engine.github, plan, routing_pass=routing_pass, member_failure=failure)
+        decision = family_routing_decision(engine.github, plan, routing_pass=routing_pass, member_failure=failure)
+        gates = decision.gates
     projections = []
+    request_failure: Exception | None = None
     for number in plan.member_numbers:
         routing.remove(routing_repository, REVIEW_STAGE, number)
         gate = gates[number]
@@ -133,11 +138,20 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
             continue
         try:
             snapshot = engine.github.get_issue_dispatch_snapshot_strict(repository, number)
-        except Exception:
+        except Exception as exc:
             if routing_pass is not None:
                 routing_pass.invalidate()
-            raise
-        if routing_pass is not None and not routing_pass.observe_issue(repository, number, snapshot, plan=plan):
+            routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
+            if isinstance(exc, GitHubRequestError) or _reconciliation_request_error(exc) is not None:
+                # Preserve native cooldown/transport handling without discarding
+                # siblings already positively checked against this decision.
+                request_failure = exc
+                break
+            get_logger(__name__).warning("Managed family member projection {}#{} remains deferred: {}", repository, number, redact_string(str(exc)))
+            continue
+        if decision is None or not decision.matches_issue(repository, number, snapshot):
+            if routing_pass is not None:
+                routing_pass.observe_issue(repository, number, snapshot, plan=plan)
             # Every gate in this projection depended on the revoked graph.
             # Withdraw preexisting rows too, including earlier members, and
             # publish neither staged eligibility nor presentation intents.
@@ -156,4 +170,6 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
             engine._wake_pending_work()
         except Exception as exc:
             get_logger(__name__).warning("Optional readiness intent persistence failed for {}#{}: {}", repository, number, redact_string(str(exc)))
+    if request_failure is not None:
+        raise request_failure
     return plan.tracking and all(gates[n].status == "terminal" for n in plan.member_numbers)

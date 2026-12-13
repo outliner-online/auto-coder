@@ -403,3 +403,23 @@ unavailability with a freshly valid graph still preserves independent siblings.
 and late Objective drift through registered routing and the ordinary long-lived
 lane pump, both with and without existing sibling rows; valid later evidence
 still restores the intended rows. No product effects occur during projection.
+
+A family decision retains its exact successful topology snapshot separately from
+the bounded reuse cache. An unavailable member receipt or projection read clears
+reuse for later callbacks, but cannot erase the current decision's comparison
+basis. Missing evidence is never agreement. Projection excludes an unavailable
+member and still publishes independently checked siblings; an observed native
+contradiction instead withdraws the entire affected projection. Neither failure
+results nor this local comparison basis enter final effect authorization. Native
+request errors retain their original exception and cooldown/transport metadata;
+already checked unaffected siblings can be queued before the error propagates.
+
+`test_reconciliation_keeps_decision_evidence_after_member_failure` enters the real
+ordinary whole-family reconciler with empty durable lanes and adopted siblings.
+It checks projection-only unavailability, receipt unavailability followed by
+Objective drift, healthy controls, exact adopted generations, native read counts,
+readiness intents and wakes. Its thread offloads are explicitly executed inline
+for deterministic state-transition evidence; this does not prove OS executor
+handoff. `test_projection_request_failure_keeps_checked_sibling_and_original_error`
+checks unchanged native admission, throttle and transport errors. The earlier
+registered/lane drift and exact sibling-preservation regressions remain required.

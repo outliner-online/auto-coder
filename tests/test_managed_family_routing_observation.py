@@ -580,3 +580,124 @@ def test_projection_revocation_does_not_consume_another_familys_observation(tmp_
     assert engine._route_registered_issue(product, 20, routing_pass=routing_pass).plan_id == other_plan.plan_id
     assert (fresh_reads[20], fresh_reads[21]) == (2, 2)
     assert s.sends == []
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.parametrize(
+    "failure_read,drift,expected",
+    [(0, False, (11, 12)), (1, False, (11,)), (2, False, (11,)), (0, True, ()), (1, True, ()), (2, True, ())],
+    ids=["healthy", "receipt-unavailable", "projection-unavailable", "healthy-drift", "receipt-unavailable-drift", "projection-unavailable-drift"],
+)
+def test_reconciliation_keeps_decision_evidence_after_member_failure(tmp_path, monkeypatch, failure_read, drift, expected):
+    import socket
+
+    from tests.test_managed_family_admission import PRODUCT as product
+    from tests.test_managed_family_admission import Scenario
+
+    def no_external_effect(*args, **kwargs):
+        pytest.fail("External effects are forbidden in the reconciliation fixture")
+
+    monkeypatch.setattr(socket.socket, "connect", no_external_effect)
+    monkeypatch.setattr(socket, "create_connection", no_external_effect)
+    s = Scenario(tmp_path, monkeypatch)
+    s.adopt((11, 12))
+    authoritative = {n: s.gate(n) for n in (11, 12)}
+    assert all(gate.eligible for gate in authoritative.values())
+    engine = AutomationEngine(s.github, AutomationConfig(repo_name=product))
+    monkeypatch.setattr(engine, "_process_single_candidate", no_external_effect)
+    api = s.github.api_for
+
+    def read_only(repo, **options):
+        assert options.get("required_permissions", {}) in ({}, {"contents": "read"})
+        return api(repo, **options)
+
+    monkeypatch.setattr(s.github, "api_for", read_only)
+    assert engine.issue_stage_routing.pending(product, "implementation") == ()
+    wakes = []
+    monkeypatch.setattr(engine, "_wake_pending_work", lambda: wakes.append("wake"))
+    fetch = s.github.get_issue_dispatch_snapshot_strict
+    reads = Counter()
+
+    def native(repo, number, *, fresh=False):
+        reads[number, fresh] += 1
+        if not fresh:
+            if number == 12 and reads[number, fresh] == failure_read:
+                raise RuntimeError("Isolated member 12 read unavailable")
+            if drift and number == 11 and reads[number, fresh] == 2:
+                s.github.issues[11]["body"] = "## Objective\nChanged after the stable decision observation."
+                s.github.issues[11]["updated_at"] = "2026-12-13T12:30:21Z"
+        return fetch(repo, number, fresh=fresh)
+
+    monkeypatch.setattr(s.github, "get_issue_dispatch_snapshot_strict", native)
+
+    async def inline_offload(call, *args, **kwargs):
+        return call(*args, **kwargs)
+
+    # Exercise the production reconciler deterministically; OS executor handoff
+    # is a separate local runner limitation, not this test's correctness oracle.
+    monkeypatch.setattr(asyncio, "to_thread", inline_offload)
+    routed = asyncio.run(engine._reconcile_managed_families(product))
+    rows = engine.issue_stage_routing.pending(product, "implementation")
+    print("composed reconciliation:", failure_read, drift, "rows", tuple(row.target_number for row in rows), "wakes", len(wakes), "reads", dict(reads))
+    assert tuple(row.target_number for row in rows) == expected
+    assert len(wakes) == len(expected)
+    assert routed == set(s.plan.member_numbers)
+    assert {row.target_number: row.generation for row in rows} == {n: authoritative[n].generation for n in expected}
+    assert engine.issue_stage_routing.pending(product, "review") == ()
+    assert {n: reads[n, True] for n in (10, 11, 12, 13)} == {n: 2 for n in (10, 11, 12, 13)}
+    assert s.sends == []
+    with s.work._transaction() as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='managed_readiness_projections'").fetchone()
+        intents = tuple(row[0] for row in db.execute("SELECT issue FROM managed_readiness_projections ORDER BY issue")) if exists else ()
+    assert intents == expected
+    if drift:
+        # The observed contradiction must be consumed here, before an effect fence.
+        assert reads[11, False] == 2
+        assert s.gate(11).status == s.gate(12).status == "blocked"
+    else:
+        assert s.gate(11).eligible
+        # Remove the injected unavailable read before independently authorizing 12.
+        monkeypatch.setattr(s.github, "get_issue_dispatch_snapshot_strict", fetch)
+        assert s.gate(12).eligible
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.parametrize("kind", ["admission", "throttle", "transport"])
+def test_projection_request_failure_keeps_checked_sibling_and_original_error(tmp_path, monkeypatch, kind):
+    from auto_coder.util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubRequestError
+    from tests.test_managed_family_admission import PRODUCT as product
+    from tests.test_managed_family_admission import Scenario
+    from tests.test_pending_work_resumption import _admission_deferral, _github_error
+
+    s = Scenario(tmp_path, monkeypatch)
+    s.adopt((11, 12))
+    engine = AutomationEngine(s.github, AutomationConfig(repo_name=product))
+    expected = s.gate(11)
+    assert expected.eligible
+    if kind == "admission":
+        failure = _admission_deferral()
+    elif kind == "throttle":
+        failure = _github_error(GitHubApiOutcome.PRIMARY_THROTTLED, retry_after=90)
+    else:
+        failure = _github_error(GitHubApiOutcome.TRANSPORT_FAILURE, delivery=DeliveryCertainty.INDETERMINATE)
+    reads = Counter()
+    fetch = s.github.get_issue_dispatch_snapshot_strict
+    wakes = []
+    monkeypatch.setattr(engine, "_wake_pending_work", lambda: wakes.append(1))
+    monkeypatch.setattr(engine, "_process_single_candidate", lambda *a, **k: pytest.fail("No provider dispatch is allowed"))
+
+    def native(repo, number, *, fresh=False):
+        if not fresh:
+            reads[number] += 1
+            if number == 12 and reads[number] == 2:
+                raise failure
+        return fetch(repo, number, fresh=fresh)
+
+    monkeypatch.setattr(s.github, "get_issue_dispatch_snapshot_strict", native)
+    with pytest.raises(GitHubRequestError) as caught:
+        engine._route_registered_issue(product, 10)
+    assert caught.value is failure
+    (row,) = engine.issue_stage_routing.pending(product, "implementation")
+    assert (row.target_number, row.generation) == (11, expected.generation)
+    assert wakes == [1] and reads == Counter({11: 2, 12: 2})
+    assert s.sends == []

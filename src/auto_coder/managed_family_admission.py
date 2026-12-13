@@ -45,6 +45,33 @@ class _RoutingObservation:
     issues: tuple[_Issue, ...]
 
 
+def _matches_issue(issues: tuple[_Issue, ...], repository: str, number: int, snapshot: dict[str, Any]) -> bool:
+    seen = next((issue for issue in issues if issue.number == number), None)
+    if seen is None:
+        return False
+    try:
+        return _link(repository, snapshot) == (number, seen.native_id) and "pull_request" not in snapshot and (snapshot.get("body"), snapshot.get("updated_at"), snapshot.get("title"), snapshot.get("state")) == (seen.body, seen.updated_at, seen.title, seen.state)
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class FamilyRoutingDecision:
+    """Exact successful topology for this decision, independent of reuse eligibility.
+
+    A member's unavailable receipt can revoke cross-decision reuse without
+    erasing the comparison basis for the other members in this projection.
+    Failure gates are local results, never cached authority for later decisions.
+    """
+
+    plan: FamilyPlan
+    issues: tuple[_Issue, ...]
+    gates: dict[int, FamilyAdmission]
+
+    def matches_issue(self, repository: str, number: int, snapshot: dict[str, Any]) -> bool:
+        return repository.casefold() == self.plan.pair.implementation.canonical_name.casefold() and _matches_issue(self.issues, repository, number, snapshot)
+
+
 class FamilyRoutingPass:
     """Bound topology reuse to read-only routing, never final authorization.
 
@@ -71,43 +98,34 @@ class FamilyRoutingPass:
     def observe_issue(self, repository: str, number: int, snapshot: dict[str, Any], *, plan: FamilyPlan | None = None) -> bool:
         """A newly supplied strict snapshot can revoke, never refresh, evidence."""
         unchanged = True
+        observed = False
         for observed_plan, observation in tuple(self._observations.items()):
             if plan is not None and observed_plan != plan:
                 continue
             if observed_plan.pair.implementation.canonical_name.casefold() != repository.casefold():
                 continue
-            seen = next((issue for issue in observation.issues if issue.number == number), None)
-            if seen is None:
-                # An incoming child is not evidence of unchanged membership.
+            observed = True
+            if not _matches_issue(observation.issues, repository, number, snapshot):
                 self._observations.pop(observed_plan, None)
                 unchanged = False
-                continue
-            try:
-                same = _link(repository, snapshot) == (number, seen.native_id) and "pull_request" not in snapshot and (snapshot.get("body"), snapshot.get("updated_at"), snapshot.get("title"), snapshot.get("state")) == (seen.body, seen.updated_at, seen.title, seen.state)
-            except Exception:
-                same = False
-            if not same:
-                self._observations.pop(observed_plan, None)
-                unchanged = False
-        return unchanged
+        return unchanged and (plan is None or observed)
 
     def _fence(self, plan: FamilyPlan) -> tuple[int, ...]:
         repository = plan.pair.implementation.canonical_name
         return tuple(self._revision(repository, member.issue) for member in (plan.root, *plan.children))
 
-    def verify(self, github: Any, store: ManagedFamilyStore, plan: FamilyPlan) -> None:
+    def verify(self, github: Any, store: ManagedFamilyStore, plan: FamilyPlan) -> tuple[_Issue, ...]:
         store.require_current(plan)
         try:
             before = self._fence(plan)
         except Exception:
             self._observations.clear()
-            ManagedFamilyAuthority(github, store=store).verify(plan)
-            return
+            return ManagedFamilyAuthority(github, store=store).verify(plan)
         bounded = self.current
         previous = self._observations.pop(plan, None)
         if bounded and previous is not None and previous.client is github and previous.fence == before:
             self._observations[plan] = previous
-            return
+            return previous.issues
         # Failed or partial verification is never retained. A changed fence
         # revokes the previous observation even when the replacement read fails.
         issues = ManagedFamilyAuthority(github, store=store).verify(plan)
@@ -115,7 +133,7 @@ class FamilyRoutingPass:
             after = self._fence(plan)
         except Exception:
             self._observations.clear()
-            return
+            return issues
         if before != after:
             raise FamilyDeferred("The family changed during routing observation")
         if self._expires is None:
@@ -124,6 +142,7 @@ class FamilyRoutingPass:
             self._expires = self._clock() + 5.0
         if bounded and self.current:
             self._observations[plan] = _RoutingObservation(github, after, issues)
+        return issues
 
 
 def _failure(exc: Exception, plan_id: str = "", *, member: int | None = None) -> FamilyAdmission:
@@ -236,18 +255,22 @@ class _FamilyReceipts:
 
 
 def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> dict[int, FamilyAdmission]:
+    return family_routing_decision(github, plan, store=store, routing_pass=routing_pass, member_failure=member_failure).gates
+
+
+def family_routing_decision(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> FamilyRoutingDecision:
     numbers = (plan.root.issue, *(child.issue for child in plan.children if child.issue != plan.root.issue))
     try:
         store = store or ManagedFamilyStore()
         if routing_pass is None:
-            ManagedFamilyAuthority(github, store=store).verify(plan)
+            issues = ManagedFamilyAuthority(github, store=store).verify(plan)
         else:
-            routing_pass.verify(github, store, plan)
+            issues = routing_pass.verify(github, store, plan)
         receipts = _FamilyReceipts(store.work, plan)
     except Exception as exc:
         if routing_pass is not None:
             routing_pass.invalidate()
-        return dict.fromkeys(numbers, _failure(exc, plan.plan_id))
+        return FamilyRoutingDecision(plan, (), dict.fromkeys(numbers, _failure(exc, plan.plan_id)))
     gates = {}
     for number in numbers:
         if member_failure is not None and member_failure.failure_member == number:
@@ -261,7 +284,7 @@ def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | N
             if routing_pass is not None:
                 routing_pass.invalidate()
             gates[number] = _failure(exc, plan.plan_id, member=number)
-    return gates
+    return FamilyRoutingDecision(plan, issues, gates)
 
 
 def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
