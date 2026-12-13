@@ -753,10 +753,12 @@ def _process_issue_codex_cloud_mode(
 
         try:
             recorded_attempt = increment_attempt(repo_name, issue_number, attempt_number=attempt)
+            if recorded_attempt != attempt:
+                raise ValueError(f"comment helper returned {recorded_attempt!r} instead of allocated attempt {attempt}")
         except Exception as exc:
-            return [f"Deferred Codex Cloud task for issue #{issue_number}: retry attempt projection is indeterminate: {exc}"]
-        if recorded_attempt != attempt:
-            return [f"Deferred Codex Cloud task for issue #{issue_number}: retry attempt projection did not retain allocated attempt {attempt}"]
+            # The journal owns this number; the comment is only a progress
+            # projection. Its failure cannot grant or revoke dispatch authority.
+            logger.warning(f"Codex Cloud retry {retry_authority.request_id} for {repo_name}#{issue_number}: attempt comment display is unconfirmed: {exc}; continuing with durable attempt {attempt}")
     elif manual_retry:
         # Preserve all earlier runs; a human request authorizes a new attempt.
         runs = cloud_run_repo.list_for_issue(issue_number)

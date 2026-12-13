@@ -29,6 +29,26 @@ exposes the complete identity, outcome, receipt, diagnostic, and tracking
 state without treating any of those states as proof of implementation
 completion.
 
+For the managed explicit legacy Codex Cloud Issue retry, this durable numeric
+allocation supplies dispatch, `issue-<number>-attempt-<N>-codex-cloud` branch
+identity, and result attribution. The `Auto-Coder Attempt: N` GitHub comment is
+only a best-effort progress display. A comment-writer initialization error,
+failed or uncertain write, or mismatched helper confirmation logs an unconfirmed
+display warning with the request, Issue, and allocated number, then continues
+the otherwise eligible submission with that same number. It does not infer a
+successful comment or require display repair. Replay consumes the existing
+claim or receipt without repeating provider work; a later authorized request
+allocates above retained numbers even when GitHub displays none.
+
+Required current native Issue and adopted-contract reads, durable allocation,
+retry authority and ownership checks remain gates. Unknown provider effects
+still suppress resubmission, and definite pre-send refusal keeps the existing
+fallback policy. This exception does not affect initial dispatch, other retry
+routes, or the separate official codex-exec-cloud adapter, and does not migrate
+or replay historical Issues. Run `bash scripts/test.sh --ci-tests-only
+tests/test_managed_codex_retry_attempt_projection.py` for isolated ordinary
+managed composition coverage with benign provider and native GitHub boundaries.
+
 The journal intentionally rejects credential-shaped route configuration. It
 is consumed at the local, Jules, Claude Routine, and Codex Cloud creation
 boundaries. Ordinary and high-score cloud selectors preserve the exact
