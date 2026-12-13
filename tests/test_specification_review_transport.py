@@ -142,10 +142,17 @@ async def test_registered_family_delivers_complete_evidence_over_real_stdin(tmp_
     assert data["findings"] == [prior_finding]
     assert data["owner_selection"] is None
     assert data["product_files"]["jobs.py"] == (env.product_root / "jobs.py").read_text()
-    for item in data["original_submitted_issues"]:
-        native = env.native.issues[item["issue_number"]]
-        assert (item["title"], item["body"], item["native_issue_id"]) == (native["title"], native["body"], native["id"])
-        assert item["source_identity"] == env.plan.member(item["issue_number"]).source_identity
+    assert data["original_submitted_issues"] == [
+        {
+            "repository": PRODUCT,
+            "issue_number": n,
+            "native_issue_id": env.native.issues[n]["id"],
+            "source_identity": f"managed-family-submission:family-submission:issue-id={env.native.issues[n]['id']}:updated-at={env.native.issues[n]['updated_at']}",
+            "title": env.native.issues[n]["title"],
+            "body": env.native.issues[n]["body"],
+        }
+        for n in (17, 19)
+    ]
     assert data["members"] == [{"issue_number": n, "objective": env.plan.member(n).objective, "source_identity": env.plan.member(n).source_identity} for n in (17, 19)]
     family = data["family"]
     assert family["selected"] == [17, 19]
