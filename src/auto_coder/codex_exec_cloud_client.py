@@ -8,12 +8,14 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 from .codex_exec_cloud_edits import apply_cloud_edit
 from .exceptions import LocalWriterSettlementError
 from .git_info import parse_github_repo_from_url
 from .llm_backend_config import get_llm_config
 from .llm_client_base import LLMClientBase
+from .local_session_continuation import LocalContinuationError
 from .logger_config import get_logger
 from .prompt_loader import render_prompt
 from .security_utils import redact_string
@@ -96,11 +98,23 @@ def _project_environment(binding: LocalWorkspaceBinding) -> dict[str, str]:
     }
 
 
+@dataclass(frozen=True)
+class CloudSession:
+    """Accepted remote state belonging to one controller-owned private root."""
+
+    invocation_id: str
+    workspace: Path
+    base: str
+    tree: str
+    has_edit_result: bool = False
+
+
 class CodexExecCloudClient(LLMClientBase):
-    """Run a fresh hosted turn per invocation, never a legacy Cloud task."""
+    """Run fresh hosted turns or explicitly continue a retained Cloud thread."""
 
     supports_non_argv_prompt = True
     supports_supervised_local_turn = True
+    supports_retained_local_continuation = True
 
     def __init__(self, backend_name: str = "codex-exec-cloud", use_noedit_options: bool = False) -> None:
         super().__init__()
@@ -110,9 +124,29 @@ class CodexExecCloudClient(LLMClientBase):
         self.model_name = config.model if config else None
         self.environment_id = config.environment_id if config else None
         self.timeout = (config.timeout if config else None) or 1800
+        self._sessions: dict[str, CloudSession] = {}
 
     def _run_llm_cli(self, prompt: str, is_noedit: bool = False) -> str:
         self.clear_last_session_id()
+        # Released roots cannot authorize reuse. Preserve other retained threads
+        # across fresh calls, including ones with a pending lifecycle decision.
+        self._sessions = {key: state for key, state in self._sessions.items() if state.workspace.is_dir()}
+        return self._execute_turn(prompt, is_noedit=is_noedit)
+
+    def continue_session(self, session_id: str, prompt: str, is_noedit: bool = False) -> str:
+        self.clear_last_session_id()
+        state = self._sessions.get(session_id)
+        binding = get_current_local_workspace()
+        if state is None or binding is None:
+            raise LocalContinuationError("Codex Cloud continuation requires its retained controller-owned workspace")
+        if state.invocation_id != binding.invocation_id or state.workspace != binding.workspace or state.base != binding.initial_commit:
+            raise LocalContinuationError("Codex Cloud session does not match the retained workspace")
+        # A failed submission may already have changed the remote thread. Do
+        # not reuse its last accepted tree or automatically submit another turn.
+        del self._sessions[session_id]
+        return self._execute_turn(prompt, is_noedit=is_noedit, session_id=session_id, state=state)
+
+    def _execute_turn(self, prompt: str, *, is_noedit: bool, session_id: str | None = None, state: CloudSession | None = None) -> str:
         noedit = self.use_noedit_options or is_noedit
         binding = get_current_local_workspace()
         if not noedit and binding is None:
@@ -123,28 +157,48 @@ class CodexExecCloudClient(LLMClientBase):
         cmd = shlex.split(os.environ.get("AUTOCODER_CODEX_CLI") or "codex")
         cmd.extend(["exec", "--cloud", "--json"])
         overrides = {}
-        if self.environment_id:
-            cmd.extend(["--env", self.environment_id])
-        elif binding:
-            overrides = _project_environment(binding)
-        if self.model_name:
-            cmd.extend(["--model", self.model_name])
+        if session_id is not None:
+            cmd.extend(["resume", session_id])
+        else:
+            if self.environment_id:
+                cmd.extend(["--env", self.environment_id])
+            elif binding:
+                overrides = _project_environment(binding)
+            if self.model_name:
+                cmd.extend(["--model", self.model_name])
         cmd.append("-")
+        mode = "noedit" if noedit else "edit"
+        base = state.base if state else binding.initial_commit if binding else ""
+        continuing_result = session_id is not None and (noedit or (state is not None and state.has_edit_result))
         payload = render_prompt(
-            "codex_exec_cloud.noedit" if noedit else "codex_exec_cloud.edit",
+            f"codex_exec_cloud.{mode}_resume" if continuing_result else f"codex_exec_cloud.{mode}",
             include_header=False,
             task_prompt=prompt,
-            base=binding.initial_commit if binding else "",
+            base=base,
         )
         result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides)
         turn = _completed_turn(result)
-        logger.info("Completed codex exec --cloud thread {}", turn.thread_id)
+        if session_id is not None and turn.thread_id != session_id:
+            raise LocalContinuationError("Codex Cloud resumed a different thread")
+        if session_id is None and turn.thread_id in self._sessions:
+            raise LocalContinuationError("Fresh Codex Cloud thread collides with a retained session")
         answer = turn.message
+        accepted_tree = state.tree if state else base
+        has_edit_result = state.has_edit_result if state else False
         if not noedit:
             assert binding is not None
-            answer = apply_cloud_edit(binding.workspace, binding.initial_commit, turn.message)
+            edit = apply_cloud_edit(binding.workspace, base, turn.message, previous_tree=state.tree if state else None)
+            answer, accepted_tree = edit.summary, edit.tree
+            has_edit_result = has_edit_result or answer != "CANNOT_FIX"
+        if binding is not None:
+            self._sessions[turn.thread_id] = CloudSession(binding.invocation_id, binding.workspace, base, accepted_tree, has_edit_result)
         self._last_session_id = turn.thread_id
+        logger.info("Completed codex exec --cloud {}thread {}", "resumed " if session_id else "", turn.thread_id)
         return answer
+
+    def close(self) -> None:
+        self._sessions.clear()
+        self.clear_last_session_id()
 
     def get_last_session_id(self) -> str | None:
         return self._last_session_id

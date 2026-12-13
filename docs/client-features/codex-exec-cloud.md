@@ -1,8 +1,9 @@
 # Running Codex Cloud with `codex-exec-cloud`
 
 Select `codex-exec-cloud` in the ordinary backend pool for hosted work that
-returns to Auto-Coder's checkout. This backend runs one fresh
-`codex exec --cloud --json -` process per request. It waits for the result.
+returns to Auto-Coder's checkout. Ordinary requests run a fresh
+`codex exec --cloud --json -` process. Explicit continuation runs
+`codex exec --cloud --json resume <thread-id> -`. Both wait for the result.
 Auto-Coder owns review, commits and PR publication.
 
 ## Setup
@@ -52,8 +53,8 @@ option lists and multiple attempts are rejected.
 The CLI receives the prompt on stdin. A successful exit, a thread identity,
 a completed turn and a final assistant message are required. Intermediate
 messages, command output and a thread ID alone cannot complete a job. The
-thread ID is diagnostic. A later invocation starts fresh, including after
-a failed or interrupted call. A local timeout does not establish remote
+thread ID identifies the accepted Cloud session. Ordinary invocations still
+start fresh, including after a failed or interrupted call. A local timeout does not establish remote
 cancellation. Inspect the Cloud thread before manually retrying uncertain work.
 
 A Cloud checkout does not include uncommitted local files. For edits,
@@ -73,5 +74,50 @@ unpublished files, configure a separate `[backend_for_noedit]` pool.
 
 The dashboard records the synchronous job and CLI invocation under the
 local execution stages, with the resolved type `codex-exec-cloud`. The
-hosted service performs the model work. There is no legacy CloudRun task
-to poll, resume or apply.
+hosted service performs the model work. The legacy CloudRun task polling and
+apply commands are not used.
+
+## Explicit continuation
+
+The existing controller session API can continue a successfully completed
+thread while its exact private workspace remains retained by the same
+manager:
+
+```python
+manager.run_prompt("Implement the requested change.")
+session_id = manager.get_last_session_id()
+if session_id is None:
+    raise RuntimeError("No completed Cloud session is available")
+manager.authorize_retained_local_session_reuse(session_id)
+manager.continue_session(session_id, "Extend the implementation with this follow-up.")
+```
+
+Each continuation needs a new one-use lifecycle authorization. The manager
+checks the provider identity, private workspace identity, completed predecessor
+and unchanged caller checkpoint before sending input. Session IDs read from
+disk, another manager, a released workspace or a changed caller checkout do
+not authorize reuse. Restart recovery is not supported by this API. A
+retained thread can survive an unrelated fresh call when its reuse decision
+has already been issued.
+
+Cloud resume inherits the thread's saved environment and model. The adapter
+therefore omits `--env`, `--model` and project-discovery overrides for resumed
+turns. It checks that the completed response has the requested thread ID.
+The new prompt is carried on stdin and gets the same completion and handoff
+checks as a fresh turn. Resume submits a new turn; it is not a reconnect or
+result-recovery operation. A failed or uncertain continuation invalidates the
+adapter's reusable state and never falls back to a fresh task or resends it.
+
+For editable continuation, the agent returns a cumulative patch against the
+thread's original source commit. Auto-Coder reconstructs the desired Git
+tree and compares it with the last accepted tree, importing only their
+difference. Earlier edits and additions are not applied twice. An unchanged
+cumulative result is a successful no-op; an empty cumulative patch restores
+the original base. `CANNOT_FIX` preserves the previous accepted files. Touched
+files must still match the previous accepted state; unrelated caller changes
+remain untouched, and handoff preserves the caller's HEAD and index.
+
+Use `is_noedit=True` on `continue_session` for a read-only follow-up. It
+returns the answer without importing a patch or changing the last accepted
+edit tree. No-edit and editable turns can alternate under the same retained
+session checks. Dedicated sandboxed-review eligibility remains unchanged.

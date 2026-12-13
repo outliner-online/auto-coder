@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,8 +12,9 @@ import pytest
 from auto_coder.codex_exec_cloud_client import CodexExecCloudClient
 from auto_coder.exceptions import LocalWriterSettlementError
 from auto_coder.llm_backend_config import LLMBackendConfiguration
+from auto_coder.local_session_continuation import LocalContinuationError
 from auto_coder.utils import CommandResult
-from auto_coder.worktree_utils import WorkspaceHandoffError, isolated_local_llm_worktree
+from auto_coder.worktree_utils import WorkspaceHandoffError, bind_retained_local_workspace, get_current_local_workspace, isolated_local_llm_worktree
 from tests.test_codex_exec_cloud_edits import _git, _patch, _response, repo  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
@@ -152,3 +154,87 @@ def test_noedit_names_the_bound_revision_and_has_no_patch_channel(client, repo):
         request = run.call_args.kwargs["stdin_text"]
         assert base in request and "read task" in request and "<<<PATCH>>>" not in request
     assert not _git(repo, "status", "--porcelain")
+
+
+def test_explicit_resume_uses_saved_cloud_settings_and_stdin(client, repo):  # noqa: F811
+    prompt = "Continue the existing thread.\n" + "あ$" * 10000
+    with (
+        isolated_local_llm_worktree(repo, is_noedit=True),
+        patch(
+            "auto_coder.codex_exec_cloud_client.CommandExecutor.run_command",
+            side_effect=[_result(THREAD, _message("first"), DONE), _result(THREAD, _message("continued"), DONE)],
+        ) as run,
+    ):
+        assert client._run_llm_cli("first", is_noedit=True) == "first"
+        assert client.continue_session("thread-1", prompt, is_noedit=True) == "continued"
+        assert client.get_last_session_id() == "thread-1"
+        assert run.call_count == 2
+        fresh, resumed = run.call_args_list
+        assert "--env" in fresh.args[0] and "--model" in fresh.args[0]
+        assert resumed.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "resume", "thread-1", "-"]
+        assert resumed.kwargs["env_overrides"] == {}
+        assert resumed.kwargs["timeout"] == 88
+        assert prompt in resumed.kwargs["stdin_text"]
+        assert "read-only request" in resumed.kwargs["stdin_text"]
+        assert "<<<PATCH>>>" not in resumed.kwargs["stdin_text"]
+
+
+def test_diagnostic_thread_without_retained_workspace_cannot_resume(client):
+    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", return_value=_result(THREAD, _message("answer"), DONE)) as run:
+        assert client._run_llm_cli("read", is_noedit=True) == "answer"
+        with pytest.raises(LocalContinuationError, match="retained"):
+            client.continue_session("thread-1", "continue", is_noedit=True)
+        assert run.call_count == 1
+        assert client.get_last_session_id() is None
+
+
+@pytest.mark.parametrize("changed", ["invocation", "workspace", "base"])
+def test_adapter_rejects_changed_retained_binding_before_provider(client, repo, changed):  # noqa: F811
+    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", return_value=_result(THREAD, _message("answer"), DONE)) as run:
+        with isolated_local_llm_worktree(repo, is_noedit=True):
+            assert client._run_llm_cli("read", is_noedit=True) == "answer"
+            binding = get_current_local_workspace()
+            assert binding is not None
+            binding.ownership.retain_session()
+        try:
+            if changed == "invocation":
+                stale = replace(binding, invocation_id="different-generation")
+            elif changed == "workspace":
+                stale = replace(binding, workspace=repo)
+            else:
+                stale = replace(binding, initial_commit="f" * 40)
+            with bind_retained_local_workspace(stale, is_noedit=True):
+                with pytest.raises(LocalContinuationError, match="does not match"):
+                    client.continue_session("thread-1", "continue", is_noedit=True)
+            assert run.call_count == 1
+            assert client.get_last_session_id() is None
+        finally:
+            binding.ownership.release_session()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _result(dict(THREAD, thread_id="other-thread"), _message("wrong thread"), DONE),
+        _result(THREAD, _message("incomplete")),
+        CommandResult(False, "", "resume rejected", 1, direct_process_complete=True),
+        CommandResult(False, "", "timeout", -1, direct_process_complete=False),
+    ],
+    ids=["wrong-thread", "incomplete", "nonzero", "unsettled"],
+)
+def test_failed_resume_consumes_session_without_automatic_retransmission(client, repo, failure):  # noqa: F811
+    with (
+        isolated_local_llm_worktree(repo, is_noedit=True),
+        patch(
+            "auto_coder.codex_exec_cloud_client.CommandExecutor.run_command",
+            side_effect=[_result(THREAD, _message("first"), DONE), failure],
+        ) as run,
+    ):
+        assert client._run_llm_cli("first", is_noedit=True) == "first"
+        with pytest.raises(RuntimeError):
+            client.continue_session("thread-1", "continue", is_noedit=True)
+        assert client.get_last_session_id() is None
+        with pytest.raises(LocalContinuationError, match="retained"):
+            client.continue_session("thread-1", "retry", is_noedit=True)
+        assert run.call_count == 2
+        assert run.call_args.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "resume", "thread-1", "-"]
