@@ -2333,6 +2333,41 @@ feature:
         }
     ]
 
+codex_exec_cloud:
+  edit: |-
+    Execute this task in a fresh Cloud workspace. Auto-Coder owns the local
+    checkout and all publication. Do not push, commit, open a PR, or mutate
+    GitHub. The caller's uncommitted files are unavailable in Cloud. Work
+    against exactly $base. Verify that the repository has this commit before
+    editing. If HEAD differs, use an isolated copy of that commit. If the
+    base cannot be obtained or the task cannot be completed, return only
+    CANNOT_FIX.
+
+    $task_prompt
+
+    Cloud transport instructions for the final answer take precedence over
+    the task's output formatting only. The controller forwards just the
+    summary line to the caller. Include the actual complete Git patch from
+    $base in your final answer. Use git diff --binary for tracked edits
+    and git diff --no-index -- /dev/null PATH for new files. Preserve every
+    diff line including leading spaces. Do not use Markdown fences, ellipses,
+    prose outside the envelope or empty patches. Return exactly this format,
+    replacing the summary and patch placeholders:
+    BASE_COMMIT: $base
+    ACTION_SUMMARY: one line describing the completed task
+    <<<PATCH>>>
+    complete raw diff starting with diff --git
+    <<<END_PATCH>>>
+
+  noedit: |-
+    This is a read-only request. Do not edit files or perform any publication
+    or GitHub mutation. Return only the requested answer, without a patch.
+    The Cloud checkout does not include local uncommitted changes.
+    $if(base)For repository evidence use commit $base. If that revision
+    is unavailable, report the limitation instead of assuming that the
+    default checkout matches it.$endif
+    $task_prompt
+
 codex_cloud:
   initial_issue_implementation: |-
     CODEX CLOUD MANAGED-WORK INTAKE TASK

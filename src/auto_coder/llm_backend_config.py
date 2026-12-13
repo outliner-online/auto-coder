@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 # and must never be injected as defaults.
 REQUIRED_OPTIONS_BY_BACKEND = {
     "codex": [],
+    "codex-exec-cloud": [],
     "claude": ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
     "antigravity": ["--dangerously-skip-permissions"],
     "auggie": ["--print"],
@@ -625,6 +626,12 @@ class LLMBackendConfiguration:
         # Helper to parse a backend config dict
         def parse_backend_config(name: str, config_data: dict) -> BackendConfig:
             # Set explicit flags based on whether options were actually specified in config
+            # Built-in names select their own factory. Do not let the ordinary
+            # provider route disagree with it during migration to exec --cloud.
+            declared_type = config_data.get("backend_type") or name
+            if name != declared_type and "codex-exec-cloud" in (name, declared_type) and (name in REQUIRED_OPTIONS_BY_BACKEND or name in TASK_ONLY_BACKEND_TYPES):
+                raise ValueError(f"Built-in backend '{name}' cannot select backend_type '{declared_type}'. Configure a separate alias instead.")
+
             options_explicitly_set = "options" in config_data
             options_for_noedit_explicitly_set = "options_for_noedit" in config_data
 
@@ -1476,6 +1483,10 @@ class LLMBackendConfiguration:
             return self.backend_pr_adversarial_validation
         if self.backend_strong_pr_adversarial_validation and self.backend_strong_pr_adversarial_validation.name == backend_name:
             return self.backend_strong_pr_adversarial_validation
+        # Resolve explicit selection without adding a metered cloud provider to
+        # the implicit pool returned by get_active_backends().
+        if backend_name == "codex-exec-cloud":
+            return BackendConfig(name=backend_name)
         return None
 
     def get_active_backends(self) -> List[str]:
