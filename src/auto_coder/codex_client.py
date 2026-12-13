@@ -30,6 +30,8 @@ class CodexClient(LLMClientBase):
 
     supports_supervised_local_turn = True
 
+    supports_non_argv_prompt = True
+
     def __init__(
         self,
         backend_name: Optional[str] = None,
