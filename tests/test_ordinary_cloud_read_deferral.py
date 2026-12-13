@@ -98,14 +98,14 @@ class DispatchScenario:
 
         monkeypatch.setattr(issue_processor, "revalidate_issue_provider", provider_read)
 
-    def dispatch(self):
+    def dispatch(self, retry_authority=None):
         self.slots = ImplementationSlotRepository(PRODUCT, 2)
         self.checks = 0
         self.phase = "ordinary-admission"
         # Every pass constructs new guards, journals and role stores in production.
         with get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
             self.execution_id = execution.scope.execution_id
-            return issue_processor._dispatch_issue_candidates(PRODUCT, {"number": 17, "title": "Synthetic managed issue", "labels": []}, self.config, self.env.github, ["codex-cloud"], implementation_slots=self.slots)
+            return issue_processor._dispatch_issue_candidates(PRODUCT, {"number": 17, "title": "Synthetic managed issue", "labels": []}, self.config, self.env.github, ["codex-cloud"], implementation_slots=self.slots, retry_authority=retry_authority)
 
     def retained(self):
         return IssueDispatchGuard().inspect(self.identity, import_legacy=False)

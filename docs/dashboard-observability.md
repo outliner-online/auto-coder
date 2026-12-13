@@ -2092,6 +2092,18 @@ Run those two tests plus `tests/test_codex_cloud_pair_recovery.py` for determini
 coverage of the existing dashboard contract and no-send recovery. See
 [workflow role bindings](client-features/workflow-pr-role-bindings.md).
 
+Managed explicit legacy Codex Cloud retry attempt comments are best-effort
+display. An unconfirmed comment now logs a warning and permits an otherwise
+authorized dispatch using the journal's allocated number. The existing
+`issue.dispatch.codex-cloud` producer still reports the actual accepted,
+unknown, failed or deferred provider result; a failed comment supplies no
+acceptance or ownership evidence. No trace schema, processing origin, provider
+route, or dashboard rendering changes. The runnable
+`tests/test_managed_codex_retry_attempt_projection.py` asserts accepted production
+trace emission after a failed comment, exact durable attribution and replay,
+and no sends through required admission/allocation/ownership failures. See
+[durable retry handoffs](client-features/durable-explicit-retry-dispatch-handoffs.md).
+
 ## Production-origin coverage inventory
 
 CI correlation supersession is covered by
