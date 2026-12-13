@@ -2335,7 +2335,7 @@ feature:
 
 codex_exec_cloud:
   edit: |-
-    Execute this task in a fresh Cloud workspace. Auto-Coder owns the local
+    Execute this task in a Cloud workspace. Auto-Coder owns the local
     checkout and all publication. Do not push, commit, open a PR, or mutate
     GitHub. The caller's uncommitted files are unavailable in Cloud. Work
     against exactly $base. Verify that the repository has this commit before
@@ -2367,6 +2367,44 @@ codex_exec_cloud:
     is unavailable, report the limitation instead of assuming that the
     default checkout matches it.$endif
     $task_prompt
+
+  edit_resume: |-
+    Continue this Cloud thread in the workspace used by the earlier turn.
+    Preserve previously accepted edits unless this task changes or reverts
+    them. The original source commit remains $base. Do not reset the
+    workspace to that commit or discard earlier changes. If the earlier
+    workspace or the original base cannot be recovered, return only CANNOT_FIX.
+    Auto-Coder owns the local checkout and all publication. Do not push,
+    commit, open a PR, or mutate GitHub. Local uncommitted files outside
+    this thread's previous results are unavailable in Cloud.
+
+    $task_prompt
+
+    Cloud transport instructions for the final answer take precedence over
+    the task's output formatting only. Return the complete cumulative Git
+    patch from $base, including all earlier edits that should remain. The
+    controller derives and imports only the change since the last accepted
+    result. Use git diff --binary for tracked files and
+    git diff --no-index -- /dev/null PATH for new files. Preserve every diff
+    line including leading spaces. A cumulative patch identical to the
+    previous result is valid. An empty patch means all earlier edits are
+    reverted to the original base; leave no content between the delimiters.
+    Do not use Markdown fences, ellipses, or prose outside the envelope.
+    Return exactly:
+    BASE_COMMIT: $base
+    ACTION_SUMMARY: one line describing the completed task
+    <<<PATCH>>>
+    complete cumulative raw diff, or no content when reverting all edits
+    <<<END_PATCH>>>
+
+  noedit_resume: |-
+    Continue this Cloud thread with a read-only request. Preserve the current
+    workspace, including this thread's earlier edits. Do not edit files or
+    perform any publication or GitHub mutation. Return only the requested
+    answer, without a patch. The original source commit is $base; local
+    unpublished changes outside this thread are unavailable in Cloud.
+    $task_prompt
+
 
 codex_cloud:
   initial_issue_implementation: |-
