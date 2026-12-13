@@ -655,7 +655,7 @@ async def test_new_ready_review_cannot_merge_after_change_during_route_read(tmp_
     def intervene(repo, number):
         result = routes(repo, number)
         if env.planning.reviewer.history:
-            injected.append((repo, number))
+            injected.append((repo, number, env.planning.reviewer.history[0][3]))
             if change == "removed-edge":
                 # Keep every Issue and its updated_at unchanged.
                 env.github.dependencies[17] = (19,)
@@ -677,8 +677,8 @@ async def test_new_ready_review_cannot_merge_after_change_during_route_read(tmp_
 
     monkeypatch.setattr(env.planning, "get_pr_merge_routes_strict", intervene)
     await env.engine._advance_registered_specification_merges(PRODUCT)
-    assert injected == [(SPEC, 61)]
-    assert "Specification candidate review (ready)." in env.planning.reviewer.history[0][3]
+    [(repo, number, published_body)] = injected
+    assert (repo, number) == (SPEC, 61) and "Specification candidate review (ready)." in published_body
     assert not env.sends and git(env.s, "rev-parse", "planned") == env.spec_base
     work = WorkStateStore()
     assert all(work.work(PRODUCT, n).adopted is None for n in members)
