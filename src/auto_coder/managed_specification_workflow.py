@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from .automation_config import AutomationConfig
 from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
+from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .security_utils import redact_string
 from .specification_merge_runtime import specification_candidates_for_pair
 from .specification_repository import ResolvedSpecificationPair, resolve_configuration_ownership_conflict, resolve_specification_pair
@@ -105,7 +106,7 @@ class ManagedSpecificationWorkflow:
         return FamilySubmission(plan.plan_id, plan.root.issue, tuple(results))
 
 
-def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str) -> bool:
+def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str, *, routing_pass: FamilyRoutingPass | None = None, failure: FamilyAdmission | None = None) -> bool:
     """Reconcile child execution rows and identify tracking parents ready for a settlement check."""
     from .issue_stage_routing import IMPLEMENTATION_STAGE, REVIEW_STAGE, implementation_classification
     from .logger_config import get_logger
@@ -119,17 +120,36 @@ def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_rep
     if plan.tracking:
         routing.remove_target(routing_repository, plan.root.issue)
         routing.remove_departed_family_children(routing_repository, plan.root.issue, plan.member_numbers)
-    gates = family_gates(engine.github, plan)
+    if failure is not None and failure.failure_member is None:
+        gates = dict.fromkeys(plan.member_numbers, failure)
+    else:
+        gates = family_gates(engine.github, plan, routing_pass=routing_pass, member_failure=failure)
+    projections = []
     for number in plan.member_numbers:
         routing.remove(routing_repository, REVIEW_STAGE, number)
         gate = gates[number]
         if not gate.eligible:
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
-        snapshot = engine.github.get_issue_dispatch_snapshot_strict(repository, number)
+        try:
+            snapshot = engine.github.get_issue_dispatch_snapshot_strict(repository, number)
+        except Exception:
+            if routing_pass is not None:
+                routing_pass.invalidate()
+            raise
+        if routing_pass is not None and not routing_pass.observe_issue(repository, number, snapshot, plan=plan):
+            # Every gate in this projection depended on the revoked graph.
+            # Withdraw preexisting rows too, including earlier members, and
+            # publish neither staged eligibility nor presentation intents.
+            for member in plan.member_numbers:
+                routing.remove(routing_repository, REVIEW_STAGE, member)
+                routing.remove(routing_repository, IMPLEMENTATION_STAGE, member)
+            return False
         if snapshot.get("id") != plan.member(number).native_id or snapshot.get("state") != "open":
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
+        projections.append((number, gate, snapshot))
+    for number, gate, snapshot in projections:
         routing.reconcile(implementation_classification(routing_repository, number, gate.generation, engine._issue_refill_priority(snapshot), True, (), family_parent_number=plan.root.issue if plan.tracking else None))
         try:
             ManagedReadinessProjection(engine.github).schedule(plan, number, gate)
