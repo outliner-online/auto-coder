@@ -17,8 +17,22 @@ independent review receive the same complete submitted title and Markdown body
 for each selected member, labeled with repository, Issue number, native ID, and
 submission identity. The saved input survives restarts and later edits.
 Incomplete or mismatched evidence defers with a member or plan diagnostic.
-A rendered prompt over the 96 KiB transport budget defers with its operation and
-member numbers. The controller sends the evidence intact when it fits.
+Draft, repair, and injected prompt runners retain the 96 KiB argv safety bound.
+Registered independent review resolves the configured read-only reviewer normally.
+Complete review evidence above that bound can use the actual client's non-argv
+transport: Codex, Claude and OpenCode supply stdin followed by EOF; Muse supplies
+protocol input. The manager checks the effective client capability on every
+backend attempt, including rotation after quota or timeout failures. An alias
+cannot grant capability, and an unsupported fallback defers before invocation
+rather than putting the large prompt in argv or choosing a different route.
+Reviewer selection, dedicated configuration precedence and capability exclusions
+remain authoritative. No evidence is shortened to fit.
+
+Unavailable reviewers and delivery failures defer with a transport diagnostic;
+they cannot write a ready receipt. Delivery alone never approves a candidate:
+strict response parsing, checked product citations, exact family/head binding,
+current-observation checks and the independent verdict still control readiness
+and adoption.
 
 Review compares the exact head with the complete original Issue, including
 material constraints, exclusions, and acceptance conditions outside Requirements.
@@ -139,3 +153,35 @@ before existing validation and publication. It adds no processing origin,
 provider route, durable resumption path, outcome or structured trace field;
 the existing candidate service still owns decisions and publication guards.
 No production trace or dashboard projection change is required.
+
+
+## Large registered review transport regression (#3193)
+
+`tests/test_specification_review_transport.py` exercises the registered family
+producer, actual backend manager, Codex client and CommandExecutor with local Git
+histories and an inert byte-recording CLI receiver. Network connections are
+disabled. The receiver never computes a review; it returns a response supplied
+independently by the test. The equality oracle compares received evidence to
+original Issue snapshots and committed current/sibling artifacts, including
+multibyte text, literal mentions and late content. It covers legacy pre-invocation
+false deferral, above/below-bound delivery, broken delivery, unsupported effective
+transport (including quota rotation), missing siblings and wrong-head responses.
+Run the focused checks with:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_specification_review_transport.py tests/test_backend_prompt_transport_budget.py tests/test_specification_candidate_assessment.py tests/test_specification_candidates.py tests/test_specification_candidate_family.py tests/test_codex_stdin_transport.py -q
+```
+
+The registered receiver cases use the production filesystem policy and require
+the existing Linux supervisor facilities (including ptrace). An unavailable
+child policy must defer before receiver invocation. A restricted outer sandbox
+cannot establish successful delivery; do not replace that policy with a passing
+test double or count its deferred outcome as an independent ready verdict.
+
+Observability assessment: this removes an argv-only rejection before the existing
+registered review invocation, without adding a provider route, processing origin,
+structured event, durable resumption path or result type. Existing `deferred` and
+`ready` outcomes retain their owners and exact-revision gates. This transport
+capability check requires no production trace or dashboard projection change.
+The regression above verifies the producer-to-receiver boundary; it does not
+claim live provider approval, deployment, or production adoption.

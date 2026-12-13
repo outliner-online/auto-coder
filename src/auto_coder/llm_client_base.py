@@ -12,6 +12,10 @@ class LLMClientBase(ABC):
     All LLM clients must implement the _run_llm_cli method and MCP configuration methods.
     """
 
+    # Opt in only when the effective execution path carries the payload outside
+    # argv (stdin, a private file, or protocol input).
+    supports_non_argv_prompt = False
+
     def __init__(self) -> None:
         """Initialize the LLM client base.
 

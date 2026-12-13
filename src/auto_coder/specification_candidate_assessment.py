@@ -23,14 +23,18 @@ from .specification_product_source import ProductSourceUnavailable, prepare_prod
 from .util.gh_cache import GitHubClient
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
-# Keep the entire prompt below the Linux single-argument limit even on
-# review routes that transport their task via argv instead of stdin.
+# Conservative argv bound for authoring and unproven injected runners.
+# Registered review applies it after selecting the effective client transport.
 _CANDIDATE_PROMPT_MAX_BYTES = 96 * 1024
 
 
 def submitted_text_exceeds_prompt_budget(texts: tuple[tuple[str, str], ...]) -> bool:
     """A lower bound for the inline evidence, independent of the checkout and future drafts."""
     return sum(len(title.encode("utf-8")) + len(body.encode("utf-8")) for title, body in texts) > _CANDIDATE_PROMPT_MAX_BYTES
+
+
+class CandidateTransportUnavailable(ValueError):
+    """The configured reviewer could not receive the complete candidate input."""
 
 
 class CandidateInputTooLarge(ValueError):
@@ -303,14 +307,21 @@ def _parse_assessment(response: str, operation: str, intents: tuple[CandidateInt
     return CandidateAssessment("written", documents=written)
 
 
-def _model_response(prompt: str) -> str:
+def _model_response(prompt: str, *, prompt_argv_max_bytes: int | None = None) -> str:
     from .backend_manager import run_llm_prompt
     from .cli_helpers import create_adversarial_validation_backend_manager
 
     manager = create_adversarial_validation_backend_manager(validation_kind="issue")
     if manager is None:
+        if prompt_argv_max_bytes is not None:
+            raise CandidateTransportUnavailable("No read-only specification backend is available")
         raise RuntimeError("No read-only specification backend is available")
-    return run_llm_prompt(prompt, backend_manager=manager, is_noedit=True)
+    if prompt_argv_max_bytes is None:
+        return run_llm_prompt(prompt, backend_manager=manager, is_noedit=True)
+    try:
+        return run_llm_prompt(prompt, backend_manager=manager, is_noedit=True, prompt_argv_max_bytes=prompt_argv_max_bytes)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise CandidateTransportUnavailable(f"Complete specification candidate review transport unavailable: {exc}") from exc
 
 
 def evaluate_candidate(
@@ -397,11 +408,14 @@ def evaluate_candidate(
         # preserves the decoded Issue bytes across those transports.
         evidence = json.dumps(data, ensure_ascii=False, sort_keys=True).replace("@", r"\u0040")
         prompt = render_prompt("specification_candidate.assess", evidence=evidence)
-        if len(prompt.encode("utf-8")) > _CANDIDATE_PROMPT_MAX_BYTES:
+        if len(prompt.encode("utf-8")) > _CANDIDATE_PROMPT_MAX_BYTES and (operation != "review" or prompt_runner is not None):
             raise CandidateInputTooLarge(f"Complete specification candidate {operation} prompt exceeds the {_CANDIDATE_PROMPT_MAX_BYTES}-byte transport budget for Issues {sorted(members)}")
         token = bind_command_execution_cwd(str(checkout))
         try:
-            response = (prompt_runner or _model_response)(prompt)
+            if operation == "review" and prompt_runner is None:
+                response = _model_response(prompt, prompt_argv_max_bytes=_CANDIDATE_PROMPT_MAX_BYTES)
+            else:
+                response = (prompt_runner or _model_response)(prompt)
         finally:
             reset_command_execution_cwd(token)
         return _parse_assessment(response, operation, intents, documents, previous_documents or {}, checkout, source_revision, family, candidate_head)
