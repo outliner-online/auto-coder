@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Callable, Literal
 from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore
 from .objective_evidence import ObjectiveAnchorStore, SubmittedIssueText, extract_objective
 from .planning_pr_observer import PlanningPrObservation
-from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, evaluate_candidate
+from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, CandidateTransportUnavailable, evaluate_candidate
 from .specification_candidate_checks import CandidateFeedback, candidate_feedback
 from .specification_candidate_family import CandidateFamilyEvidence, family_evidence, selected_original_issues
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher
@@ -489,7 +489,7 @@ class SpecificationCandidateService:
         else:
             try:
                 result = await asyncio.to_thread(self._evaluate, "review", review, review.invalid_contracts + feedback.blockers + feedback.comments, selected)
-            except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
+            except (CandidateInputTooLarge, CandidateTransportUnavailable, ProductSourceUnavailable) as exc:
                 return CandidateResult("deferred", str(exc), review.binding, ticket)
             except ValueError as exc:
                 if not work.family:

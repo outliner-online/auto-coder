@@ -5758,3 +5758,96 @@ restart, active sibling preservation, unresolved native attempts, evidence failu
 external merge without attribution, evidence hold, reopened/newer generation,
 and persistence failure. The successful closure test also checks the completed
 stage's projected facts and absence of a merge-delivery completion.
+
+### Bounded registered-family routing observations (#3192)
+
+Topology observation reuse changes internal read volume, not processing origins,
+admission authority, durable resumption, provider selection or event schemas.
+`AutomationEngine.observe_managed_issue` still emits `issue.specification-intake`
+for each member decision with the same `admission`, `reason` and `plan_id` facts.
+Waiting remains DEFERRED; neither queue projection nor a reused observation
+claims implementation completion. Final workers still emit their own fresh
+sibling-dependency and tracking-parent decisions. No new trace kind or dashboard
+renderer is needed.
+
+`tests/test_managed_family_routing_observation.py::test_reused_observation_preserves_intake_trace_and_mounted_detail`
+drives all five real registered routes with shared evidence, asserts each exact
+waiting stage and mounts each Issue detail through the existing renderer.
+The same file counts adapter reads through ordinary routing, reconciliation and
+the implementation-lane pump, and exercises fresh worker rejection followed by
+valid adoption/prerequisite progress. This provides production-to-view evidence
+for preserving the intake contract; it does not establish HTTP transport savings.
+The existing final-worker mounted regressions continue to cover the independent
+authority stages.
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_managed_family_routing_observation.py tests/test_dashboard_observability.py::test_managed_family_wait_reaches_mounted_detail
+```
+
+The #3192 member-receipt correction distinguishes a member's failed eligibility
+read from a failed family topology verification. The production-route regression
+`test_member_receipt_failure_preserves_independent_eligible_sibling` asserts the
+same DEFERRED `issue.specification-intake` facts for the failed child and mounts
+its detail, while preserving the independent sibling's exact eligible lane row.
+Its topology failure/drift controls still remove sibling eligibility. Failure
+scope is internal routing metadata, not a new event fact or schema. Typed native
+cooldowns still follow the existing classification and durable pending-work
+path; no provider or external effect is authorized by sibling queue projection.
+The bounded command above includes these cases.
+
+The projection-drift correction stages native eligibility snapshots before any
+positive lane or presentation publication. A mismatched Objective/revision now
+withdraws the affected family's rows, including earlier members; it cannot leave
+a later stale gate queued. The production registered/lane regressions
+`test_projection_drift_revokes_all_family_rows_before_publication` assert zero
+positive publications or intents during drift, ordinary recovery, and the root's
+existing DEFERRED tracking-intake event. They also retain the prior member-local
+unavailability control. `test_projection_revocation_does_not_consume_another_familys_observation`
+checks scoped revocation without another family's native recheck. This is an
+internal projection-order correction: no new processing origin, event kind,
+fact schema, durable retry, provider route or completion meaning is introduced.
+The final worker and readiness-writer checks remain fresh. The bounded command
+above includes these regressions; the mounted intake and final-worker controls
+continue to cover the unchanged renderer.
+
+The follow-up at draft #3195 head `0376ff4dbe58ab27a8d273e60bd7f4f775446b3e`
+separates the current family decision's exact comparison evidence from cache
+reuse eligibility. Ordinary reconciliation now preserves an independently
+verified sibling when another projection read is unavailable, while a concrete
+Objective/version mismatch still prevents all positive rows and wakes even if
+a prior receipt failure cleared reuse. This restores intended queue outcomes;
+it does not add a trace event, processing origin, provider route, persistence
+format or completion claim. The decision snapshot is ephemeral and never used
+at dispatch/adoption/merge/write authorization. Native request errors propagate
+with their original classification and retry metadata.
+
+`test_reconciliation_keeps_decision_evidence_after_member_failure` in
+`tests/test_managed_family_routing_observation.py` covers both composed failures
+and controls through the real reconciler and real durable stores. It asserts
+exact generations, queue contents, readiness intents, wakes and fresh-gate
+contradictions, using explicit inline thread offloads rather than claiming
+executor-handoff coverage. The typed-error regression in that file verifies
+exception identity and retained sibling progress. The existing mounted intake
+and final-worker regressions still check the unchanged trace/view contract.
+The bounded command above includes the new cases.
+
+The revision-boundary correction at draft #3195 head
+`a1366a7b990e981e13e933ef9441e99c31206778` carries the verified member-delivery
+revision tuple alongside the exact native observation. Local positive projection
+rechecks that tuple and the accepted plan after snapshot staging. A known
+relationship-only invalidation therefore withholds readiness rows/intents and
+wakes even when Issue text/version snapshots still match. It leaves the actual
+durable invalidation and any later generation available for normal processing.
+No new processing origin, provider route, trace event/fact, durable state schema
+or completion meaning is introduced. Initial intake traces and the existing
+mounted renderer remain unchanged; this is a local revocation check over the
+existing delivery journal, not a new authorization receipt or product effect.
+
+`test_reconciliation_rechecks_member_revisions_before_positive_publication` in
+`tests/test_managed_family_routing_observation.py` drives the ordinary reconciler,
+real queue/journal and follow-up claims with early/late signals. It checks rows,
+intents, wakes, unchanged native Issue fields, retryable deferral and later exact
+adopted generations. An unchanged control and the original member-failure/drift
+cases retain their previous outcomes. The bounded command above includes the
+regression; the existing intake and final-worker mounted controls still exercise
+the unchanged view contract. Deterministic offloads do not prove OS scheduling.
