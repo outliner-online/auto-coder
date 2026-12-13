@@ -447,7 +447,7 @@ class InvocationProcessSupervisor:
         stdout_chunks = _OutputCapture(request.max_output_bytes)
         stderr_chunks = _OutputCapture(request.max_output_bytes)
         readers = [
-            self._start_reader(process.stdout, stdout_chunks, request.stdout_observer),
+            self._start_reader(process.stdout, stdout_chunks) if request.stdout_observer is None else self._start_reader(process.stdout, stdout_chunks, observer=request.stdout_observer),
             self._start_reader(process.stderr, stderr_chunks),
         ]
         input_writer = self._start_writer(process.stdin, (request.prompt or "").encode("utf-8"))
