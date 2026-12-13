@@ -3381,7 +3381,7 @@ class AutomationEngine:
         """Acknowledge only the exact revision accepted by its role consumer."""
         return self._planning_pr_role_consumer(observation.implementation_repository).acknowledge(observation)
 
-    async def _reconcile_registered_planning_prs(self, repo_name: str) -> None:
+    async def _reconcile_registered_planning_prs(self, repo_name: str, *, binding_id: str | None = None) -> None:
         """Refresh registered planning PRs without admitting planning candidates."""
         role_handoffs = PlanningPrRoleHandoffStore(repo_name)
         role_consumer = self._planning_pr_role_consumer(repo_name, role_handoffs)
@@ -3396,11 +3396,13 @@ class AutomationEngine:
             # from an earlier pass as current while the registered set is
             # unavailable.
             if self.planning_pr_observation_consumer is None:
-                role_consumer.refresh(())
+                role_consumer.refresh((), binding_id=binding_id)
             logger.opt(exception=True).warning("Could not enumerate registered planning PRs for {}: {}", repo_name, exc)
             return
         authoritative: list[PlanningPrObservation] = []
         for binding in bindings:
+            if binding_id is not None and binding.binding_id != binding_id:
+                continue
             try:
                 planning = await asyncio.to_thread(workflow_repository_client, self.github, binding.repository)
                 observer = PlanningPrObserver(planning, observations, self.planning_pr_observation_consumer or role_handoffs.accept)
@@ -3416,7 +3418,7 @@ class AutomationEngine:
                     exc,
                 )
         if self.planning_pr_observation_consumer is None:
-            role_consumer.refresh(tuple(authoritative))
+            role_consumer.refresh(tuple(authoritative), binding_id=binding_id)
 
     async def _discover_changed_submissions(self, repository: str) -> None:
         from .managed_issue_intake import ManagedIssueIntake
@@ -3473,6 +3475,7 @@ class AutomationEngine:
     async def _advance_registered_specification_merges(self, repo_name: str) -> None:
         """Drive confirmed S roles outside refresh, which is also used by the final authorizer."""
         from .specification_adoption import SpecificationAdoptionService
+        from .specification_candidates import PublishedPass
         from .specification_merge import SpecificationMergeService
         from .specification_merge_runtime import specification_candidates_for_pair
         from .specification_work_state import WorkStateStore
@@ -3484,22 +3487,30 @@ class AutomationEngine:
                 if registered is None or registered.pair.implementation.canonical_name.casefold() != repo_name.casefold():
                     continue
                 candidates = await asyncio.to_thread(specification_candidates_for_pair, self.github, registered.pair)
+                published = None
                 if registered.state not in {"adopted", "withdrawn", "rejected"} and observation.state == "open" and await asyncio.to_thread(work.possible_spec_merge, observation.binding_id) is None:
                     from .managed_family import ManagedFamilyStore
 
                     if await asyncio.to_thread(ManagedFamilyStore(work).for_issue, repo_name, registered.binding.members[0]):
-                        assessment = await candidates.assess(self, observation)
-                        if assessment.status != "ready" or assessment.ticket is None:
+                        assessment = await candidates.assess_for_merge(self, observation)
+                        if isinstance(assessment, PublishedPass):
+                            published = assessment
+                        elif assessment.status != "ready" or assessment.ticket is None:
                             logger.info("Specification review for {}#{} is {}: {}", observation.repository, observation.pr_number, assessment.status, assessment.detail)
                             continue
-                        # Publishing the review can create a new native observation of the same HEAD.
-                        ticket = assessment.ticket.identity
-                        fresh = next((seen for seen in self.current_planning_pr_observations(repo_name, "specification") if (seen.binding_id, seen.head_sha, seen.revision, seen.delivery_id) == (ticket.binding_id, ticket.head_sha, ticket.observation_revision, ticket.delivery_id)), None)
-                        if fresh is None:
-                            continue
-                        observation = fresh
                 service = SpecificationMergeService(SpecificationAdoptionService(candidates, work))
-                result = await service.advance(self, observation)
+                if published is None:
+                    result = await service.advance(self, observation)
+                else:
+                    result = await service.advance(self, observation, published=published)
+                    if result.status == "adopted":
+                        # Only acknowledge the exact occurrence authorized inside the sender.
+                        settled = await asyncio.to_thread(work.specification, observation.binding_id)
+                        if settled and settled.ticket:
+                            ticket = settled.ticket.identity
+                            observation = next(
+                                (seen for seen in self.current_planning_pr_observations(repo_name, "specification") if (seen.binding_id, seen.head_sha, seen.revision, seen.delivery_id) == (ticket.binding_id, ticket.head_sha, ticket.observation_revision, ticket.delivery_id)), observation
+                            )
                 if result.status in {"adopted", "withdrawn", "rejected"}:
                     self.acknowledge_planning_pr_observation(observation)
                     if result.status == "adopted" and registered.state != "adopted":

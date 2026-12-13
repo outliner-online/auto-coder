@@ -66,6 +66,16 @@ links and deferred GitHub merge routes block the request. The merge names the
 reviewed head and holds every member against withdrawal while delivery is
 uncertain.
 
+For a new managed ready review, the controller verifies the family immediately
+before publishing and reads each native relationship once more inside the
+reserved merge attempt. That final read must agree with the earlier observation.
+It checks that selected Issues are open, reloads sibling specifications and
+confirms the exact reviewer, review ID, text, commit, feedback and checks on
+the registered PR. It does not poll unrelated planning PRs during this step.
+The same read supplies the approved file digests and the passing ticket.
+A changed or unavailable input stops the send. The pre-publication evidence
+lasts only for this call and cannot authorize a later attempt.
+
 If the controller stops between reserving a native attempt and acquiring the
 group's permission to send, recovery records that the original attempt can no
 longer acquire permission. A fresh attempt can then make the request. An
