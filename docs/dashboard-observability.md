@@ -2011,6 +2011,14 @@ emit `issue.dispatch.codex-cloud` / `DEFERRED`, with reason
 `phase=fenced-revalidation`, and the effective Unix `retry_at`. The guard retains
 the structured wait across restart; early reevaluation never sends. These facts
 describe a pre-submission deferral, not accepted Cloud work or an operator retry.
+Guard persistence uses additive, exact-incarnation side evidence without altering
+the deployed handoff row schema. This storage correction is observability-neutral:
+qualified waits still expose the same deferred result, phase and effective
+deadline; accepted/unknown or changed rows still suppress replacement. It adds
+no trace stage, processing origin, outcome or dashboard field. The exact old/new
+store round trips in `tests/test_issue_dispatch_shared_version_store.py` verify
+that behavior, while the ordinary worker/refill trace regressions below retain
+the production-to-view checks.
 Failed exact settlement, generic errors and lost submission responses retain
 unknown delivery and do not emit this proof-bearing deferred event.
 The Issue service also emits the existing `issue.implementation-not-started`

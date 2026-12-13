@@ -33,6 +33,27 @@ provider admission and ownership. Only then may it reserve a new execution
 incarnation for the same logical attempt; earlier accepted or unresolved delivery
 is never released. Changed adoption during the wait cannot retarget that attempt.
 No explicit retry authority, PR follow-up or other-provider behavior changes.
+The original thirteen-column `issue_dispatch_handoffs` schema stays unchanged.
+Typed read evidence is additive side storage keyed to the exact repository,
+Issue, attempt and incarnation, and bound to a snapshot of its suppressing
+`deferred` guard row. Publication of that evidence, guard finalization and exact
+cleanup are transactional. An older controller can still admit unrelated work
+and reads an unfinished wait as suppressing ownership, even after its deadline.
+If an old writer changes the guard row, its previous side evidence cannot
+authorize release; missing or mismatched evidence retains suppression. Current
+normal admission alone can consume unchanged qualified evidence when due.
+No historical accepted/unresolved receipt is rewritten and no release procedure
+or incompatible table alteration is introduced.
+
+`tests/test_issue_dispatch_shared_version_store.py` loads the exact deployed
+`9b9dce266e35f139ceb37c67b1a8cf2fe687db96` guard from local Git objects and
+checks old→new→old admission and new→old→new unfinished waits in isolated stores.
+It also checks old-writer changes, atomic side-write/cleanup failure and ordinary
+adopted-contract resumption at both read sites. The native invalidation schema
+is unchanged and its free-form reason remains readable by that old queue.
+Slot accounting and publication roles continue using their existing settled and
+withdrawn records; they add no persistent fields or enum values.
+
 `IssueImplementationService` records the existing semantic
 `implementation_not_started` receipt only from this durable result, preserving
 the owned-start history while allowing normal re-evaluation. It retains the

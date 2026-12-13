@@ -283,7 +283,7 @@ def test_unsettleable_execution_stays_suppressing(tmp_path, monkeypatch, failure
             monkeypatch.setattr(WorkflowPrBindingRepository, "retire", refuse_retire)
         elif failure == "dispatch-write":
             with IssueDispatchGuard()._connect() as db:
-                db.execute("CREATE TRIGGER refuse_deferral BEFORE UPDATE ON issue_dispatch_handoffs WHEN NEW.read_deferral IS NOT NULL BEGIN SELECT RAISE(FAIL, 'isolated dispatch write failure'); END")
+                db.execute("CREATE TRIGGER refuse_deferral BEFORE INSERT ON issue_dispatch_read_deferrals BEGIN SELECT RAISE(FAIL, 'isolated dispatch write failure'); END")
         elif failure == "published-role":
             ledger = WorkflowPrBindingRepository(PRODUCT)
             role = ledger.get_active(17, WorkflowPrPurpose.IMPLEMENTATION).binding
