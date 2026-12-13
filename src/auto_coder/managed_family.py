@@ -673,17 +673,19 @@ class ManagedFamilyAuthority:
         except Exception as exc:
             raise FamilyDeferred(f"Submitted family evidence is unavailable: {exc}") from exc
 
-    def verify(self, plan: FamilyPlan) -> None:
+    def verify(self, plan: FamilyPlan) -> tuple[_Issue, ...]:
         """Re-observe native roles, direct relations, fixed Objectives and the current accepted revision."""
         try:
             self.store.require_current(plan)
             repo = plan.pair.implementation.canonical_name
             self._pair(repo, plan.pair)
             self._pairs(plan.pair, plan.member_numbers, plan.request_id, required=True)
-            members = self._members(repo, self._stable_issues(repo, plan.root.issue), capture_request=None)
+            issues = self._stable_issues(repo, plan.root.issue)
+            members = self._members(repo, issues, capture_request=None)
             if members != tuple(replace(member, submission=None) for member in (plan.root, *plan.children)):
                 raise FamilyBlocked("Native membership, fixed Objectives or direct prerequisites differ from the submitted family")
             self.store.require_current(plan)
+            return issues
         except (FamilyBlocked, FamilyDeferred):
             raise
         except (ObjectiveEvidenceConflict, WorkConflict) as exc:

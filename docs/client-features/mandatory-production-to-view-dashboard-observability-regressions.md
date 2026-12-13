@@ -328,3 +328,50 @@ control asserts the existing `issue.specification-intake` facts from the real
 controller. The mounted Bot and owner-wait controls continue to cover the same
 generic detail renderer. Only observation coalescing and negative-refresh trust
 change; no origin, stage schema, provider routing or completion meaning changes.
+
+Registered-family routing coalesces native topology observations within one bounded
+read-only pass. It retains one `issue.specification-intake` emission per member,
+with unchanged waiting admission, reason and plan facts. The production-route
+regression `test_reused_observation_preserves_intake_trace_and_mounted_detail` in
+`tests/test_managed_family_routing_observation.py` checks all five member events
+and mounted details while independently asserting 48 strict adapter calls. Final
+worker authority and its sibling-dependency/tracking-parent stages stay fresh.
+No processing origin, provider route, durable retry, schema or completion meaning
+changes; the measured adapter comparison and bounded command are recorded in
+`docs/dashboard-observability.md` and the family-submission fragment.
+
+A member-specific receipt failure in that routing pass keeps the child's intake
+stage DEFERRED while independently eligible siblings retain their exact lane
+rows. `test_member_receipt_failure_preserves_independent_eligible_sibling` drives
+the real registered route, checks the exact facts and mounted failed-child
+detail, and contrasts fresh topology failure/drift that still removes the family
+rows. Failure scope stays internal; event schemas, cooldown custody and final
+fresh authorization are unchanged.
+
+Family projection now stages all eligible native snapshots before publishing any
+positive row or presentation intent. The registered/lane drift regressions in
+`tests/test_managed_family_routing_observation.py` reject the entire affected
+projection and withdraw preexisting rows when an early or late snapshot revokes
+the graph. They assert zero positive publications and the root's unchanged
+DEFERRED tracking-intake event. Scope isolation and valid-graph member-local
+unavailability remain separately covered. There is no trace schema, origin or
+completion-semantics change; mounted intake/final-worker controls remain valid.
+
+Ordinary family reconciliation retains its decision's exact native comparison
+basis after member-local failure invalidates reuse. Its composed regressions in
+`tests/test_managed_family_routing_observation.py` verify unaffected sibling
+progress, zero false-ready rows/wakes after observed drift, exact generations and
+local readiness intents. These deterministic offload fixtures exercise production
+state transitions, not OS thread handoff. Typed request errors keep their identity
+and metadata. The existing mounted intake/final-worker checks remain the view
+oracle: no event schema, origin, provider route or completion meaning changes.
+
+A family decision also retains its verified native-delivery revision boundary
+through local positive publication. The real reconciler regression
+`test_reconciliation_rechecks_member_revisions_before_positive_publication`
+rejects early/late relationship-only revocation despite unchanged Issue fields,
+checks zero readiness rows/intents/wakes, and follows the real durable claim to
+a later valid generation. The unchanged control and prior composed failures
+remain covered. This reuses the delivery journal without a new trace schema,
+origin or completion claim; existing mounted intake/final-worker regressions
+remain the view controls. Its inline offloads are explicitly deterministic.

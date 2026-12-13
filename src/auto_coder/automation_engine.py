@@ -136,7 +136,7 @@ from .local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobRecord, Loca
 from .local_job_runner import LocalJobRunner
 from .logger_config import get_logger
 from .managed_family import FamilyDeferred
-from .managed_family_admission import FamilyAdmission
+from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .merge_operation_scheduler import get_merge_operation_scheduler
 from .merge_operation_state import MergeOperation
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
@@ -3451,9 +3451,10 @@ class AutomationEngine:
         except Exception as exc:
             logger.warning("Managed family enumeration for {} remains pending: {}", repo_name, exc)
             return routed_members
+        routing_pass = self._family_routing_pass()
         for plan in plans:
             try:
-                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name)
+                terminal_family = await asyncio.to_thread(route_managed_family, self, plan, repo_name, routing_pass=routing_pass)
                 routed_members.update(plan.member_numbers)
                 if terminal_family:
                     await asyncio.to_thread(complete_managed_family, self.github, repo_name, plan.root.issue)
@@ -3874,7 +3875,7 @@ class AutomationEngine:
 
         return ManagedIssueIntake().activate(repository)
 
-    def observe_managed_issue(self, repository: str, number: int, observation: Optional[dict[str, Any]] = None, *, fresh_invalidation: bool = False) -> FamilyAdmission:
+    def observe_managed_issue(self, repository: str, number: int, observation: Optional[dict[str, Any]] = None, *, fresh_invalidation: bool = False, routing_pass: Optional[FamilyRoutingPass] = None) -> FamilyAdmission:
         """Route normal Issue-origin work using attributed native intent and adopted specification evidence."""
         from .managed_issue_intake import ManagedIssueIntake
         from .managed_specification_workflow import ManagedSpecificationWorkflow
@@ -3891,7 +3892,7 @@ class AutomationEngine:
                 # replace native admission when its fence cannot be read.
                 invalidation_revision = None
             with repository_dispatch_authority(repository):
-                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed, observation=observation, invalidation_revision=invalidation_revision, fresh_invalidation=fresh_invalidation)
+                admission = intake.observe(workflow, repository, number, self._is_issue_author_allowed, observation=observation, invalidation_revision=invalidation_revision, fresh_invalidation=fresh_invalidation, routing_pass=routing_pass)
         if admission.failure is not None:
             native_deferral = _reconciliation_admission_deferral(admission.failure)
             if native_deferral:
@@ -3900,15 +3901,26 @@ class AutomationEngine:
         _record_issue_stage_result(number, "issue.specification-intake", f"issue#{number} specification intake", result, {"admission": admission.status, "reason": admission.reason, "plan_id": admission.plan_id})
         return admission
 
-    def _route_registered_issue(self, repo_name: str, number: int) -> FamilyAdmission:
+    def _family_routing_pass(self) -> FamilyRoutingPass:
+        def revision(repository: str, number: int) -> int:
+            names = {repository, repository.casefold()}
+            configured = self.config.repo_name
+            if configured and configured.casefold() == repository.casefold():
+                names.add(configured)
+            return sum(self.invalidations.issue_change_revision(EntityIdentity(name, "issue", number)) for name in names)
+
+        return FamilyRoutingPass(revision)
+
+    def _route_registered_issue(self, repo_name: str, number: int, *, routing_pass: Optional[FamilyRoutingPass] = None) -> FamilyAdmission:
         from .managed_family import ManagedFamilyStore
         from .managed_specification_workflow import route_managed_family
 
-        outcome = self.observe_managed_issue(repo_name, number)
+        routing_pass = routing_pass if routing_pass is not None and routing_pass.current else self._family_routing_pass()
+        outcome = self.observe_managed_issue(repo_name, number, routing_pass=routing_pass)
         if outcome.plan_id:
             plan = ManagedFamilyStore().for_issue(repo_name, number)
             if plan is not None:
-                route_managed_family(self, plan, repo_name)
+                route_managed_family(self, plan, repo_name, routing_pass=routing_pass, failure=outcome if outcome.failure is not None else None)
         return outcome
 
     def _route_standalone_issue(self, repo_name: str, issue: Dict[str, Any]) -> None:
@@ -3938,9 +3950,11 @@ class AutomationEngine:
         if ManagedFamilyStore().for_issue(repo_name, issue_number) is not None:
             self.issue_stage_routing.remove_target(repo_name, issue_number)
 
-    def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any]) -> None:
+    def _route_issue_stages_authoritatively(self, repo_name: str, issue_number: int, snapshot: Dict[str, Any], *, routing_pass: Optional[FamilyRoutingPass] = None) -> None:
         with self._issue_routing_lock(repo_name, issue_number):
-            outcome = self._route_registered_issue(repo_name, issue_number)
+            if routing_pass is not None:
+                routing_pass.observe_issue(repo_name, issue_number, snapshot)
+            outcome = self._route_registered_issue(repo_name, issue_number, routing_pass=routing_pass)
             # Closed candidates do not reach the ordinary processing retry path.
             if snapshot.get("state") == "closed" and outcome.plan_id and outcome.retryable and outcome.failure is not None:
                 raise outcome.failure
@@ -3953,19 +3967,23 @@ class AutomationEngine:
         self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot)
         return True
 
-    def _refresh_issue_stage_routing(self, repo_name: str, issue_number: int) -> None:
+    def _refresh_issue_stage_routing(self, repo_name: str, issue_number: int, *, routing_pass: Optional[FamilyRoutingPass] = None) -> None:
         """Reclassify after processing from a new strict GitHub snapshot."""
         with self._issue_routing_lock(repo_name, issue_number):
             try:
                 snapshot = self.github.get_issue_dispatch_snapshot_strict(repo_name, issue_number)
-            except httpx.HTTPStatusError as error:
-                if error.response.status_code == 404:
+            except Exception as error:
+                if routing_pass is not None:
+                    routing_pass.invalidate()
+                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404:
                     self.issue_stage_routing.remove_target(repo_name, issue_number)
                     return
                 raise
             if not isinstance(snapshot, dict) or snapshot.get("number") != issue_number or "pull_request" in snapshot:
+                if routing_pass is not None:
+                    routing_pass.invalidate()
                 raise ParentOperationalError(f"cannot refresh Issue #{issue_number} routing from ambiguous authority")
-            self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot)
+            self._route_issue_stages_authoritatively(repo_name, issue_number, snapshot, routing_pass=routing_pass)
 
     def _create_and_prepare_closed_issue_candidate(self, repo_name: str, issue_number: int) -> tuple[Optional[Candidate], bool]:
         """Bind a worker's strict closed read to all closure/family effects."""
@@ -4008,9 +4026,10 @@ class AutomationEngine:
         """
         worker = IssueImplementationWorker(self.issue_stage_routing)
         outcomes: list[ImplementationLaneOutcome] = []
+        routing_pass = self._family_routing_pass()
 
         def refresh(item: PendingLaneItem) -> Optional[PendingLaneItem]:
-            self._refresh_issue_stage_routing(repo_name, item.target_number)
+            self._refresh_issue_stage_routing(repo_name, item.target_number, routing_pass=routing_pass)
             return self.issue_stage_routing.get(repo_name, IMPLEMENTATION_STAGE, item.target_number)
 
         def dispatch(item: PendingLaneItem) -> str:
