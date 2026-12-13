@@ -14,9 +14,64 @@ acceptance, local completion, and indeterminate entry stop candidate selection.
 Remote acceptance still comes from the provider observer, matching cloud
 binding, or matching accepted Codex run rather than action text.
 
-This extraction does not change difficult/high-score routing, synchronous
+## Ordinary Codex Cloud read deferrals
+
+For a fresh ordinary managed Codex Cloud attempt, an exact typed retryable
+GitHub read refusal during provider-entry or final fenced contract revalidation
+can carry the effect owner's structured proof that submission was never entered.
+Presentation strings and absent journals never establish that proof. The fenced
+site must first settle its newly registered operation as definitely not delivered
+and retire its exact unpublished product role under the existing owner lock.
+Stale ownership or any failed settlement retains suppressing unknown state.
+
+The dispatch guard retains the Issue, adopted revision, logical attempt,
+execution incarnation, phase, reason and retry deadline durably. This disposition
+ends the candidate sequence without fallback or an immediate retry. Before the
+deadline even healthy reads cannot admit another send. Afterward normal Issue
+processing must recheck the original adoption, repository pair, current contract,
+provider admission and ownership. Only then may it reserve a new execution
+incarnation for the same logical attempt; earlier accepted or unresolved delivery
+is never released. Changed adoption during the wait cannot retarget that attempt.
+No explicit retry authority, PR follow-up or other-provider behavior changes.
+`IssueImplementationService` records the existing semantic
+`implementation_not_started` receipt only from this durable result, preserving
+the owned-start history while allowing normal re-evaluation. It retains the
+slot and its accounting rather than releasing unrelated owner work. The engine
+also carries the recorded deadline in its existing `retry_not_before` field.
+The durable invalidation worker consumes this typed result explicitly, retaining
+`issue_provider_read_deferred` at the effective deadline rather than applying its
+generic operational-failure backoff. Later queue retry or stabilization bounds
+still take precedence. A failed wait write stops the worker with its processing
+claim retained and the error visible; it cannot acknowledge or release that claim.
+
+Capacity refill and an already-running pending Issue evaluation transfer this
+same execution's wait to the existing native invalidation queue. Only a confirmed
+durable handoff completes the old pending-evaluation effects. This is provider
+read-wait custody, not specification-intake authority. Refill skips the waiting
+target before another strict snapshot read. New notifications, restart and an
+older in-flight completion cannot erase the retained retry deadline. Due work
+uses the ordinary invalidation scheduler and all current Issue gates.
+The ordinary evaluation entry and implementation lane also consult this native
+wait before spending authority reads. Explicit retry and continuation authority
+retain their existing separate handling.
+
+`tests/test_ordinary_cloud_read_deferral.py` drives `_dispatch_issue_candidates`
+with a real adopted Git artifact and isolated durable stores. It reopens those
+stores across early and eligible passes, counts actual fake-transport entries,
+and covers lost responses, string-only refusals, stale ownership, failed writes,
+already published roles and changed adoption.
+`tests/test_ordinary_cloud_read_wait_worker.py` additionally drives native
+invalidation, worker persistence, scheduler due selection and healthy resumption
+for both sites. It checks later orthogonal bounds, unknown-delivery controls,
+failed wake writes, refill/pending-work custody and older-completion races.
+
+The original extraction does not change difficult/high-score routing, synchronous
 legacy dispatch, ordinary quota ordering, prompt construction, notifications,
 or trace event fields and stages. It is therefore observability-neutral: the
 same production selection and local-job events are emitted at the same effect
 boundaries, so the dashboard production-to-view contract and its documented
 trace scenarios are unchanged.
+
+The read-deferral correction adds a deferred `issue.dispatch.codex-cloud` result
+with `phase`, `reason` and `retry_at` facts. See the runnable production trace
+contract in [dashboard observability](../dashboard-observability.md).

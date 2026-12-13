@@ -1,0 +1,325 @@
+"""Ordinary managed dispatch, real durable stores, and an isolated provider boundary."""
+
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+
+import pytest
+
+from auto_coder import issue_dispatch, issue_processor
+from auto_coder.automation_config import AutomationConfig, Candidate, ExplicitTargetOutcome
+from auto_coder.automation_engine import AutomationEngine
+from auto_coder.cloud_run import CloudRunRepository
+from auto_coder.codex_cloud_client import CodexSubmissionOutcome, CodexSubmissionResult
+from auto_coder.codex_work_accounting import CodexWorkAccounting, CodexWorkPhase
+from auto_coder.execution_trace import Outcome, get_trace_collector
+from auto_coder.github_request_governor import GitHubRequestDeferred
+from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+from auto_coder.issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
+from auto_coder.llm_backend_config import LLMBackendConfiguration
+from auto_coder.specification_repository import SpecificationPairStore
+from auto_coder.util.github_request_outcome import GitHubRequestContext
+from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.test_managed_implementation_contract import DOCUMENT, PAIR, PRODUCT, Scenario
+
+pytestmark = [pytest.mark.usefixtures("_use_real_commands"), pytest.mark.real_specification_repository_admission]
+
+
+@dataclass
+class Provider:
+    environment_id: str = "isolated-environment"
+    calls: list[tuple[str, str]] = field(default_factory=list)
+    lost: bool = False
+    raises: bool = False
+    typed_after_send: bool = False
+
+    def submit_task(self, prompt, *, repo_name, base_branch, title):
+        self.calls.append((repo_name, base_branch))
+        assert "REQ-002: Record the late requirement completely." in prompt
+        if self.typed_after_send:
+            raise GitHubRequestDeferred(GitHubRequestContext("after-send", "read-attempt", "provider", "https://api.github.com", "GET", "read", "/issues/{number}", PRODUCT), "rate_limit_cooldown", 2000000120.0)
+        if self.raises:
+            raise OSError("response lost after submission")
+        if self.lost:
+            return CodexSubmissionResult(CodexSubmissionOutcome.INDETERMINATE, diagnostic="response lost after submission")
+        return CodexSubmissionResult(CodexSubmissionOutcome.ACCEPTED, task_id="task-isolated", task_url="https://example.invalid/task-isolated")
+
+
+class DispatchScenario:
+    def __init__(self, tmp_path, monkeypatch):
+        self.env = Scenario(tmp_path, runtime=True)
+        self.clock = 2000000000.0
+        self.deadline = self.clock + 120
+        self.site = ""
+        self.failure = "typed"
+        self.before_refusal = lambda: None
+        self.provider = Provider()
+        self.identity = IssueAttemptIdentity(*PRODUCT.split("/"), 17, "0")
+        self.slots = ImplementationSlotRepository(PRODUCT, 2)
+        self.owner = ImplementationOwner("issue", 17)
+        self.config = AutomationConfig()
+        SpecificationPairStore().bind(17, "0", PAIR)
+        self.env.github.get_repository = lambda repository: {"full_name": repository, "id": PAIR.implementation.repository_id}
+        self.env.github.get_item_type_strict = lambda *_: "issue"
+        self.env.github.get_issue = lambda _repo, number: dict(self.env.github.family.issues[number])
+        self.env.github.get_issue_details = lambda issue: dict(issue)
+        self.env.github.get_open_pull_requests = lambda *_: []
+        self.env.github.get_connected_prs = lambda *_a, **_k: []
+        monkeypatch.setattr("auto_coder.codex_usage_checker.get_codex_weekly_usage", lambda **_: None)
+        self.comments = []
+        self.env.github.add_comment_to_issue = lambda *args: self.comments.append(args)
+        self.env.github.get_issue_comments = lambda *_: [{"body": args[2]} for args in self.comments]
+        monkeypatch.setattr("auto_coder.util.gh_cache.GitHubClient.get_instance", lambda **_: self.env.github)
+        configuration = LLMBackendConfiguration.load_from_dict({"backend": {"order": ["codex-cloud"]}, "backends": {"codex-cloud": {"backend_type": "codex-cloud"}}})
+        self.configuration = configuration
+        monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_: configuration)
+        monkeypatch.setattr("auto_coder.codex_cloud_client.CodexCloudClient", lambda **_: self.provider)
+        monkeypatch.setattr(issue_dispatch, "time", SimpleNamespace(time=lambda: self.clock))
+        strict = self.env.github.family.get_issue_dispatch_snapshot_strict
+
+        def issue_read(*args, **kwargs):
+            if self.site == self.phase:
+                self.before_refusal()
+                refusal = GitHubRequestDeferred(GitHubRequestContext("contract-read", "read-attempt", "contract", "https://api.github.com", "GET", "read", "/issues/{number}", PRODUCT), "rate_limit_cooldown", self.deadline)
+                if self.failure == "string":
+                    raise RuntimeError(str(refusal))
+                raise refusal
+            return strict(*args, **kwargs)
+
+        monkeypatch.setattr(self.env.github.family, "get_issue_dispatch_snapshot_strict", issue_read)
+        revalidate = issue_processor.revalidate_issue_provider
+
+        def provider_read(*args, **kwargs):
+            self.phase = "provider-entry" if self.checks == 0 else "fenced-revalidation"
+            self.checks += 1
+            try:
+                return revalidate(*args, **kwargs)
+            finally:
+                self.phase = "ordinary-admission"
+
+        monkeypatch.setattr(issue_processor, "revalidate_issue_provider", provider_read)
+
+    def dispatch(self):
+        self.slots = ImplementationSlotRepository(PRODUCT, 2)
+        self.checks = 0
+        self.phase = "ordinary-admission"
+        # Every pass constructs new guards, journals and role stores in production.
+        with get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
+            self.execution_id = execution.scope.execution_id
+            return issue_processor._dispatch_issue_candidates(PRODUCT, {"number": 17, "title": "Synthetic managed issue", "labels": []}, self.config, self.env.github, ["codex-cloud"], implementation_slots=self.slots)
+
+    def retained(self):
+        return IssueDispatchGuard().inspect(self.identity, import_legacy=False)
+
+    def operations(self):
+        incarnation = self.slots.owner_incarnation(self.owner)
+        return CodexWorkAccounting(self.slots).snapshot(self.owner, incarnation).operations
+
+    def engine_dispatch(self):
+        self.checks = 0
+        self.phase = "ordinary-admission"
+        self.slots = ImplementationSlotRepository(PRODUCT, 2)
+        engine = AutomationEngine(self.env.github, self.config)
+        engine.implementation_slots = self.slots
+        self.routing = engine.issue_stage_routing
+        with get_trace_collector().start_execution(PRODUCT, "issue", 17, origin="worker") as execution:
+            self.execution_id = execution.scope.execution_id
+            return engine._process_single_candidate_unified(PRODUCT, Candidate("issue", dict(self.env.github.family.issues[17]), 0), self.config, origin="worker")
+
+
+@pytest.mark.parametrize("site", ["provider-entry", "fenced-revalidation"])
+def test_normal_engine_reopens_semantic_ownership_after_unsent_read(tmp_path, monkeypatch, site):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.site = site
+    first = s.engine_dispatch()
+    assert first.dispatch_result is not None, first
+    assert first.dispatch_result.outcome is DispatchOutcome.DEFERRED, first
+    assert first.cloud_submission_not_started is True
+    assert first.retry_not_before == s.deadline
+    assert s.provider.calls == []
+    generation = s.slots.implementation_generation(s.owner)
+    assert s.routing.is_implementation_owned(PRODUCT, 17, generation)
+    assert s.routing.implementation_not_started(PRODUCT, 17, generation)
+    if site == "fenced-revalidation":
+        assert s.operations()[0].phase is CodexWorkPhase.SETTLED
+    s.site, s.clock = "", s.deadline - 1
+    early = s.engine_dispatch()
+    assert early.dispatch_result is not None, early
+    assert early.dispatch_result.read_deferral == first.dispatch_result.read_deferral
+    assert s.provider.calls == []
+    assert s.routing.implementation_not_started(PRODUCT, 17, generation)
+    s.clock = s.deadline
+    final = s.engine_dispatch()
+    assert final.dispatch_result is not None, final
+    assert final.dispatch_result.outcome is DispatchOutcome.REMOTE_ACCEPTED, final
+    assert s.provider.calls == [(PRODUCT, "main")]
+    assert not s.routing.implementation_not_started(PRODUCT, 17, generation)
+    assert s.engine_dispatch().dispatch_result.provider_reference == final.dispatch_result.provider_reference
+    assert s.provider.calls == [(PRODUCT, "main")]
+
+
+@pytest.mark.parametrize("failure", ["lost-response", "provider-entry", "fenced-revalidation"])
+def test_normal_engine_never_reopens_unknown_delivery(tmp_path, monkeypatch, failure):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.provider.lost = failure == "lost-response"
+    if not s.provider.lost:
+        s.site, s.failure = failure, "string"
+    first = s.engine_dispatch()
+    assert first.dispatch_result.outcome is DispatchOutcome.INDETERMINATE
+    assert first.cloud_submission_not_started is False
+    generation = s.slots.implementation_generation(s.owner)
+    assert not s.routing.implementation_not_started(PRODUCT, 17, generation)
+    expected_calls = [(PRODUCT, "main")] if s.provider.lost else []
+    s.site, s.clock = "", s.deadline + 1
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.SKIPPED
+    assert s.provider.calls == expected_calls
+    assert s.retained().outcome is DispatchOutcome.INDETERMINATE
+
+
+def test_normal_reentry_rechecks_provider_admission_and_active_execution(tmp_path, monkeypatch):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.site = "fenced-revalidation"
+    first = s.engine_dispatch()
+    assert first.dispatch_result.read_deferral is not None
+    generation = s.slots.implementation_generation(s.owner)
+    s.site, s.clock = "", s.deadline
+    execution = s.slots.start_execution(s.owner, generation=generation)
+    assert execution is not None
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert s.provider.calls == []
+    assert s.retained().read_deferral == first.dispatch_result.read_deferral
+    s.slots.finish_execution(s.owner, execution)
+    s.configuration.backends["codex-cloud"].enabled = False
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert s.provider.calls == []
+    assert s.retained().read_deferral == first.dispatch_result.read_deferral
+    s.configuration.backends["codex-cloud"].enabled = True
+    final = s.engine_dispatch()
+    assert final.dispatch_result.outcome is DispatchOutcome.REMOTE_ACCEPTED
+    assert s.provider.calls == [(PRODUCT, "main")]
+    assert not s.routing.implementation_not_started(PRODUCT, 17, generation)
+    assert s.engine_dispatch().dispatch_result.provider_reference == final.dispatch_result.provider_reference
+    assert s.provider.calls == [(PRODUCT, "main")]
+
+
+@pytest.mark.parametrize("site", ["provider-entry", "fenced-revalidation"])
+def test_typed_read_wait_reopens_then_sends_once_through_ordinary_admission(tmp_path, monkeypatch, site):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.site = site
+    first = s.dispatch().result
+    retained = s.retained()
+    assert first.outcome is retained.outcome is DispatchOutcome.DEFERRED
+    assert retained.read_deferral == first.read_deferral
+    assert (retained.read_deferral.adoption_id, retained.read_deferral.attempt, retained.read_deferral.incarnation, retained.read_deferral.phase, retained.read_deferral.retry_at) == (s.env.adoption.adoption_id, "0", first.claim_incarnation, site, s.deadline)
+    assert s.provider.calls == s.comments == []
+    assert CloudRunRepository(PRODUCT).list_for_issue(17) == []
+    if site == "fenced-revalidation":
+        (operation,) = s.operations()
+        assert operation.phase is CodexWorkPhase.SETTLED
+        assert operation.definite_non_delivery and not operation.accepted
+        assert WorkflowPrBindingRepository(PRODUCT).get_active(17, WorkflowPrPurpose.IMPLEMENTATION).disposition is WorkflowBindingDisposition.NOT_FOUND
+    events = get_trace_collector().get_snapshot(repository=PRODUCT, item_type="issue", item_number=17).events
+    (event,) = [event for event in events if event.execution_id == s.execution_id and event.stage_id == "issue.dispatch.codex-cloud"]
+    assert event.outcome == Outcome.DEFERRED.value
+    assert event.facts["phase"] == site and event.facts["retry_at"] == s.deadline
+    s.site = ""
+    s.clock = s.deadline - 0.01
+    assert s.dispatch().result.read_deferral == retained.read_deferral
+    assert s.checks == 0 and s.provider.calls == []
+    s.clock = s.deadline
+    sent = s.dispatch().result
+    assert sent.outcome is DispatchOutcome.REMOTE_ACCEPTED
+    assert sent.identity == first.identity and sent.claim_incarnation != first.claim_incarnation
+    assert s.provider.calls == [(PRODUCT, "main")]
+    run = CloudRunRepository(PRODUCT).get(17, 0)
+    assert (run.attempt, run.adoption_id, run.implementation_incarnation, run.submission_outcome) == (0, s.env.adoption.adoption_id, sent.claim_incarnation, "accepted")
+    assert s.dispatch().result.outcome is DispatchOutcome.REMOTE_ACCEPTED
+    assert s.provider.calls == [(PRODUCT, "main")]
+
+
+@pytest.mark.parametrize("response", ["unknown", "exception", "typed-after-send"])
+def test_lost_response_and_missing_journal_never_authorize_replacement(tmp_path, monkeypatch, response):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.provider.lost = True
+    s.provider.raises = response == "exception"
+    s.provider.typed_after_send = response == "typed-after-send"
+    assert s.dispatch().result.outcome is DispatchOutcome.INDETERMINATE
+    assert CloudRunRepository(PRODUCT).get(17, 0).submission_outcome == "indeterminate"
+    assert s.retained().read_deferral is None
+    s.provider.lost = False
+    assert s.dispatch().result.outcome is DispatchOutcome.INDETERMINATE
+    assert s.provider.calls == [(PRODUCT, "main")]
+
+
+@pytest.mark.parametrize("site", ["provider-entry", "fenced-revalidation"])
+def test_presentation_text_and_missing_receipt_do_not_prove_non_submission(tmp_path, monkeypatch, site):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.site, s.failure = site, "string"
+    assert s.dispatch().result.outcome is DispatchOutcome.INDETERMINATE
+    assert CloudRunRepository(PRODUCT).list_for_issue(17) == []
+    assert s.retained().read_deferral is None
+    s.site, s.clock = "", s.deadline + 1
+    assert s.dispatch().result.outcome is DispatchOutcome.INDETERMINATE
+    assert s.provider.calls == []
+
+
+@pytest.mark.parametrize("failure", ["accounting-write", "publication-write", "dispatch-write", "stale-slot", "stale-dispatch", "published-role"])
+def test_unsettleable_execution_stays_suppressing(tmp_path, monkeypatch, failure):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.site = "fenced-revalidation"
+    other = ImplementationOwner("issue", 19)
+    assert s.slots.reserve(other)
+    other_before = next(item for item in s.slots.snapshot().owners if item.owner == other)
+    original_retire = WorkflowPrBindingRepository.retire
+
+    def refuse_retire(self, *args, **kwargs):
+        if self.repository == PRODUCT:
+            return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic="isolated failed write")
+        return original_retire(self, *args, **kwargs)
+
+    def break_settlement():
+        if failure == "accounting-write":
+            monkeypatch.setattr(s.slots, "_write", lambda *_: (_ for _ in ()).throw(OSError("isolated write failure")))
+        elif failure == "publication-write":
+            monkeypatch.setattr(WorkflowPrBindingRepository, "retire", refuse_retire)
+        elif failure == "dispatch-write":
+            with IssueDispatchGuard()._connect() as db:
+                db.execute("CREATE TRIGGER refuse_deferral BEFORE UPDATE ON issue_dispatch_handoffs WHEN NEW.read_deferral IS NOT NULL BEGIN SELECT RAISE(FAIL, 'isolated dispatch write failure'); END")
+        elif failure == "published-role":
+            ledger = WorkflowPrBindingRepository(PRODUCT)
+            role = ledger.get_active(17, WorkflowPrPurpose.IMPLEMENTATION).binding
+            assert ledger.confirm(role.binding_id, 31, repository=PRODUCT, target_branch="main", head_repository=PRODUCT, head_ref=role.head_ref).disposition is WorkflowBindingDisposition.CONFIRMED
+        elif failure == "stale-slot":
+            # Simulate a concurrent owner replacement at the durable boundary.
+            with s.slots._state_lock():
+                owners = s.slots._read()
+                owners[s.owner.key]["incarnation"] = "another-owner"
+                s.slots._write(owners)
+        else:
+            with IssueDispatchGuard()._connect() as db:
+                db.execute("UPDATE issue_dispatch_handoffs SET incarnation='another-execution' WHERE issue_number=17")
+
+    s.before_refusal = break_settlement
+    first = s.dispatch().result
+    assert first.outcome is (DispatchOutcome.DEFERRED if failure in {"stale-dispatch", "dispatch-write"} else DispatchOutcome.INDETERMINATE)
+    assert s.retained().read_deferral is None
+    if failure == "stale-dispatch":
+        assert s.retained().claim_incarnation == "another-execution"
+    s.site, s.clock = "", s.deadline + 1
+    assert s.dispatch().result.outcome is (DispatchOutcome.DEFERRED if failure == "stale-dispatch" else DispatchOutcome.INDETERMINATE)
+    assert s.provider.calls == []
+    assert next(item for item in s.slots.snapshot().owners if item.owner == other) == other_before
+    if failure == "published-role":
+        retained_role = WorkflowPrBindingRepository(PRODUCT).get_active(17, WorkflowPrPurpose.IMPLEMENTATION).binding
+        assert (retained_role.state, retained_role.pr_number) == ("confirmed", 31)
+
+
+def test_adopted_revision_change_during_wait_cannot_retarget_the_attempt(tmp_path, monkeypatch):
+    s = DispatchScenario(tmp_path, monkeypatch)
+    s.site = "fenced-revalidation"
+    first = s.engine_dispatch().dispatch_result
+    s.env.artifact(DOCUMENT.replace("Retain the accepted input.", "Retain a different input."))
+    s.env.adopt("replacement", 71)
+    s.site, s.clock = "", s.deadline + 1
+    assert s.engine_dispatch().target_outcome is ExplicitTargetOutcome.DEFERRED
+    assert s.retained().read_deferral == first.read_deferral
+    assert s.provider.calls == []

@@ -2005,6 +2005,46 @@ event schema, entity execution or dashboard projection is introduced.
 
 ## Codex quota transport
 
+Ordinary managed Codex Cloud Issue read cooldowns proven to precede submission
+emit `issue.dispatch.codex-cloud` / `DEFERRED`, with reason
+`github read deferred before submission`, `phase=provider-entry` or
+`phase=fenced-revalidation`, and the effective Unix `retry_at`. The guard retains
+the structured wait across restart; early reevaluation never sends. These facts
+describe a pre-submission deferral, not accepted Cloud work or an operator retry.
+Failed exact settlement, generic errors and lost submission responses retain
+unknown delivery and do not emit this proof-bearing deferred event.
+The Issue service also emits the existing `issue.implementation-not-started`
+receipt with `provider_started=false`, preserving semantic start history and
+the slot's accounting. It does not emit a slot-release claim for this wait.
+After the actual queue write, `issue.dispatch.read-wait` records a deferred
+scheduling execution with origin `issue-provider-read-wait`, reason
+`issue_provider_read_deferred`, phase, effective `retry_at`, logical attempt,
+execution incarnation and `effect=scheduling-only`. The effective deadline
+includes any stricter native queue bound. This event is neither specification
+intake nor provider acceptance. The original processing error stays visible in
+the worker's deferred diagnostic. A failed worker wait write instead emits
+`worker.failure-backoff` / `FAILED` with `retry_state_persistence_failed`, stops
+the worker and retains its claim; no successful scheduling event is emitted.
+Refill/pending-work handoff failures retain their existing intervention barrier
+and unfinished pending effects. `tests/test_ordinary_cloud_read_wait_worker.py`
+drives both production sites through native invalidation, worker, reopened
+stores and scheduler selection, reads the committed scheduling facts, and checks
+failed persistence and generic/lost-response negative controls. This uses the
+existing generic stage/fact rendering; no dashboard schema or global cadence
+changes.
+`tests/test_ordinary_cloud_read_deferral.py::test_typed_read_wait_reopens_then_sends_once_through_ordinary_admission`
+drives both production sites and reads the execution-scoped stage facts before
+checking the early wait and subsequent single accepted send. The same module's
+negative cases exercise the real guard and stores for failed settlement and
+unresolved delivery. Existing stage rendering displays the deferred outcome and
+facts without a dashboard schema change; the queue scheduling origin is
+documented separately above.
+`test_normal_engine_reopens_semantic_ownership_after_unsent_read` in the same
+module enters through the full ordinary engine on each pass and verifies the
+durable semantic non-start receipt is consumed only by an admitted send;
+`test_normal_reentry_rechecks_provider_admission_and_active_execution` checks
+that current provider and active-owner gates still refuse replacement.
+
 Codex quota reads use the app-server account API. This transport change does not
 introduce a new processing origin, provider dispatch, durable resumption path, or
 trace schema: quota retrieval still feeds the existing eligible, insufficient, and

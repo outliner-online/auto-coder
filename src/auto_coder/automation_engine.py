@@ -44,6 +44,7 @@ from .entity_invalidation import (
     ClaimedInvalidation,
     CompletionOutcome,
     CompletionTransition,
+    DeferredInvalidation,
     DurableInvalidationQueue,
     EntityIdentity,
     InvalidationDisposition,
@@ -693,6 +694,10 @@ class _IssueProcessingStageHandler:
                 ISSUE_PROCESSING_STAGE,
             )
             return StageOutcome()
+        if engine._future_issue_provider_read_wait(self._repo_name, issue_number) is not None:
+            # Ordinary native invalidation custody already owns the next full
+            # evaluation. Do not spend another authority read on this wake.
+            return StageOutcome(completed_effects=obligation.unfinished_effects)
         try:
             fresh_issue = engine.github.get_issue_dispatch_snapshot_strict(self._repo_name, issue_number)
         except GitHubRequestError as exc:
@@ -715,6 +720,9 @@ class _IssueProcessingStageHandler:
         except Exception as exc:
             logger.opt(exception=True).warning("Issue pending-work evaluation failed repository={} issue={}", self._repo_name, issue_number)
             return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error=str(exc))
+        if result.dispatch_result is not None and result.dispatch_result.read_deferral is not None:
+            engine._retain_issue_provider_read_wait(result, obligation.not_before)
+            return StageOutcome(completed_effects=obligation.unfinished_effects)
         if result.target_outcome is ExplicitTargetOutcome.DEFERRED or result.error:
             if result.error:
                 logger.warning(
@@ -4032,6 +4040,8 @@ class AutomationEngine:
         for item in self.issue_stage_routing.pending(repo_name, IMPLEMENTATION_STAGE):
             if self.is_draining or len(outcomes) >= max_items:
                 break
+            if self._future_issue_provider_read_wait(repo_name, item.target_number) is not None:
+                continue
             if managed_members is not None:
                 if item.target_number not in managed_members or self._refill_admission_paused(repo_name, item.target_number) or self._future_issue_admission_deferral(repo_name, item.target_number) is not None:
                     continue
@@ -4315,7 +4325,7 @@ class AutomationEngine:
                 candidates: List[Candidate] = []
                 open_issue_snapshots: List[Dict[str, Any]] = []
                 for observed in entities.issues:
-                    if self._future_issue_admission_deferral(repo_name, observed.number) is not None:
+                    if self._future_issue_admission_deferral(repo_name, observed.number) is not None or self._future_issue_provider_read_wait(repo_name, observed.number) is not None:
                         blocked_issue_numbers.add(observed.number)
                         continue
                     try:
@@ -4396,6 +4406,14 @@ class AutomationEngine:
                     self._record_candidate_refill_exception(repo_name, candidate.issue_number, exc)
                     # A target-scoped fault must not prevent an independent
                     # candidate from using remaining capacity in this pass.
+                    continue
+                if result.dispatch_result is not None and result.dispatch_result.read_deferral is not None:
+                    try:
+                        await asyncio.to_thread(self._retain_issue_provider_read_wait, result)
+                    except PendingWorkPersistenceError as exc:
+                        self._record_candidate_refill_exception(repo_name, candidate.issue_number, exc)
+                    # The exact target wake now belongs to the ordinary native
+                    # queue, not the repository's generic refill cadence.
                     continue
                 retry_required = retry_required or result.refill_retry_required
             return not retry_required
@@ -4635,6 +4653,19 @@ class AutomationEngine:
                         if not await asyncio.to_thread(self.invalidations.begin_processing, invalidation_claim):
                             continue
                         if candidate.type == "issue":
+                            provider_wait = await asyncio.to_thread(self._future_issue_provider_read_wait, repo_name, int(item_number))
+                            if provider_wait is not None:
+                                decision_completed = False
+                                try:
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, provider_wait.reason, provider_wait.retry_not_before)
+                                except Exception:
+                                    stop_after_persistence_failure = True
+                                    self._record_worker_failure_backoff(invalidation_claim, Outcome.FAILED, None)
+                                    raise
+                                deferral_committed = True
+                                if self._invalidation_wake_event is not None:
+                                    self._invalidation_wake_event.set()
+                                continue
                             pending_admission = await asyncio.to_thread(
                                 self._future_issue_admission_deferral,
                                 repo_name,
@@ -4853,7 +4884,20 @@ class AutomationEngine:
                         )
                         definitive_refusal_reason = result.error
                     decision_completed = (not bool(result.error) or result.blocked_cacheable or result.definitive_parent_refusal) and not (candidate.urgent_admission and result.capacity_deferred)
-                    if invalidation_claim is not None and candidate.type == "issue" and result.refill_retry_required and result.retry_not_before is not None:
+                    read_wait = result.dispatch_result.read_deferral if result.dispatch_result is not None else None
+                    if invalidation_claim is not None and candidate.type == "issue" and read_wait is not None:
+                        decision_completed = False
+                        try:
+                            retained = await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "issue_provider_read_deferred", max(read_wait.retry_at, result.retry_not_before or 0))
+                        except Exception as persistence_error:
+                            stop_after_persistence_failure = True
+                            self._record_worker_failure_backoff(invalidation_claim, Outcome.FAILED, None)
+                            raise RuntimeError("Issue provider read-wait persistence failed") from persistence_error
+                        deferral_committed = True
+                        self._record_issue_provider_read_wait(result, retained.retry_not_before)
+                        if self._invalidation_wake_event is not None:
+                            self._invalidation_wake_event.set()
+                    elif invalidation_claim is not None and candidate.type == "issue" and result.refill_retry_required and result.retry_not_before is not None:
                         await asyncio.to_thread(self.invalidations.defer, invalidation_claim, result.target_reason or "Specification intake awaits native evidence", result.retry_not_before, "specification-intake")
                         decision_completed = False
                         deferral_committed = True
@@ -6316,6 +6360,19 @@ class AutomationEngine:
                 )
             cache_issue = candidate.type == "issue" and isinstance(item_number, int) and not isinstance(item_number, bool) and not continue_execution and not retry
             if cache_issue:
+                provider_wait = self._future_issue_provider_read_wait(repo_name, cast(int, item_number))
+                if provider_wait is not None:
+                    reason = f"Deferred Issue provider read wait for {repo_name}#{item_number}; retry_at={provider_wait.retry_not_before}"
+                    return CandidateProcessingResult(
+                        type="issue",
+                        number=cast(int, item_number),
+                        title=candidate.data.get("title"),
+                        error=reason,
+                        target_outcome=ExplicitTargetOutcome.DEFERRED,
+                        target_reason=reason,
+                        actions=[reason],
+                        retry_not_before=provider_wait.retry_not_before,
+                    )
                 retained = self._future_issue_admission_deferral(repo_name, cast(int, item_number))
                 if retained is not None:
                     reason = f"Deferred evaluation for {repo_name} issue #{item_number}: " f"stage={ISSUE_PROCESSING_STAGE}; reason={retained.reason.value}; " f"retry_at={retained.not_before}"
@@ -7394,7 +7451,10 @@ class AutomationEngine:
                         result.target_outcome = ExplicitTargetOutcome.DEFERRED
                         result.target_reason = result.dispatch_result.diagnostic
                         result.error = result.dispatch_result.diagnostic
-                        result.cloud_submission_not_started = result.dispatch_result.outcome is DispatchOutcome.DEFERRED and result.dispatch_result.tracking_complete and not result.dispatch_result.claim_incarnation
+                        read_deferral = result.dispatch_result.read_deferral
+                        result.cloud_submission_not_started = result.dispatch_result.outcome is DispatchOutcome.DEFERRED and result.dispatch_result.tracking_complete and (read_deferral is not None or not result.dispatch_result.claim_incarnation)
+                        if read_deferral is not None:
+                            result.retry_not_before = max(result.retry_not_before or 0, read_deferral.retry_at)
                         if not result.actions and result.dispatch_result.diagnostic:
                             result.actions = [result.dispatch_result.diagnostic]
                         return result
@@ -7872,6 +7932,56 @@ class AutomationEngine:
             if obligation.identity.entity == entity and obligation.identity.stage == ISSUE_PROCESSING_STAGE and _is_issue_reconciliation_wait(obligation) and obligation.not_before > now and not is_current_pending_work_claim(obligation):
                 return obligation
         return None
+
+    def _future_issue_provider_read_wait(self, repo_name: str, issue_number: int) -> DeferredInvalidation | None:
+        retained = self.invalidations.get_deferred(EntityIdentity(repo_name, "issue", issue_number))
+        return retained if retained is not None and retained.reason == "issue_provider_read_deferred" and retained.retry_not_before > time.time() else None
+
+    def _retain_issue_provider_read_wait(self, result: CandidateProcessingResult, deadline_floor: float = 0) -> None:
+        """Hand a non-worker dispatch wait to the existing native queue."""
+        from .issue_dispatch import DispatchOutcome
+
+        dispatch = result.dispatch_result
+        if dispatch is None or dispatch.read_deferral is None:
+            raise ValueError("A structured Issue provider read wait is required")
+        evidence = dispatch.read_deferral
+        if (
+            dispatch.outcome is not DispatchOutcome.DEFERRED
+            or not dispatch.tracking_complete
+            or dispatch.provider != "codex-cloud"
+            or (dispatch.identity.full_repository_name, dispatch.identity.issue_number, dispatch.identity.implementation_attempt_id, dispatch.claim_incarnation) != (evidence.repository, evidence.issue_number, evidence.attempt, evidence.incarnation)
+        ):
+            raise ValueError("The read wait does not identify this exact unsent dispatch")
+        try:
+            retained = self.invalidations.retain_issue_dispatch_wait(evidence, max(deadline_floor, evidence.retry_at, result.retry_not_before or 0))
+        except Exception as exc:
+            error = PendingWorkPersistenceError("Could not retain Issue provider read-wait custody")
+            self._record_refill_fault(evidence.repository, None, "issue_provider_read_wait_persistence", error, "intervention_required")
+            raise error from exc
+        self._record_issue_provider_read_wait(result, retained.retry_not_before)
+        if self._loop is not None and self._invalidation_wake_event is not None:
+            self._loop.call_soon_threadsafe(self._invalidation_wake_event.set)
+
+    @staticmethod
+    def _record_issue_provider_read_wait(result: CandidateProcessingResult, deadline: float) -> None:
+        dispatch = result.dispatch_result
+        if dispatch is None or dispatch.read_deferral is None:
+            return
+        evidence = dispatch.read_deferral
+        logger.warning("Retained Issue provider read wait repository={} issue={} phase={} retry_at={} error={}", evidence.repository, evidence.issue_number, evidence.phase, deadline, result.error)
+        try:
+            collector = get_trace_collector()
+            with collector.start_execution(evidence.repository, "issue", evidence.issue_number, origin="issue-provider-read-wait", stage_id="issue.dispatch.read-wait") as handle:
+                _record_issue_stage_result(
+                    evidence.issue_number,
+                    "issue.dispatch.read-wait",
+                    f"issue#{evidence.issue_number} provider read wait",
+                    Outcome.DEFERRED,
+                    {"reason": "issue_provider_read_deferred", "phase": evidence.phase, "retry_at": deadline, "effect": "scheduling-only", "attempt": evidence.attempt, "incarnation": evidence.incarnation},
+                )
+                handle.set_outcome(Outcome.DEFERRED)
+        except Exception:
+            logger.opt(exception=True).debug("Issue read-wait diagnostic failed; preserving durable custody")
 
     def _pending_work_refusal(self, repo_name: str) -> Optional[str]:
         """Return a refusal message unless ``repo_name``'s pending-work storage is READY.
