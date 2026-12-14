@@ -1002,6 +1002,10 @@ class BackendManager(LLMBackendManagerBase):
                             else contextlib.nullcontext()
                         )
                         with boundary_ctx as local_boundary, bind_interaction_id(interaction_id):
+                            if backend_type.lower() == "codex-exec-cloud":
+                                from .pr_correction_job import revalidate_recovered_correction_provider_entry
+
+                                revalidate_recovered_correction_provider_entry()
                             supervised_ctx: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
                             if local_boundary is not None and getattr(cli, "supports_supervised_local_turn", False) is True:
                                 supervised_ctx = bind_supervised_command_execution(self._local_supervisor_factory(), local_boundary)

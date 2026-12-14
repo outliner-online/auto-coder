@@ -3001,6 +3001,26 @@ and exactly one PR read. Run
 
 ## Explicit-local unresolved-review routing observability
 
+The separately authenticated recovered synchronous route (issue #3219) uses the
+same production `pr.repair-delegation` stage. Accepted durable correction work
+emits `route_disposition=RECOVERED_SYNCHRONOUS`, `local_phase=pending` and
+`Outcome.DEFERRED`; this is neither a provider-task receipt nor published code.
+The existing generic dashboard detail projection preserves the route facts.
+Fresh ordinary evaluation of an identified synchronous publication with lost
+recovery permission emits `UNAVAILABLE` and a failed repair-delegation outcome;
+competing exact-PR provider ownership emits `CONFLICT`. Neither is a legacy
+linked-Issue handoff. The same regression records the actual examined head and
+unresolved-review phase after valid native ingress and passing CI, and verifies
+zero provider initialization, transport, correction offers or source replays on
+duplicate/restarted evaluation. Provider-only PR controls retain their old lane.
+`tests/test_recovered_synchronous_review_correction.py` drives public ordinary PR
+processing after exact manual recovery, asserts this real emission, then drives
+the scoped durable runner through controlled Cloud command output and native Git
+publication. Restart, indeterminate results and fresh authority rejection retain
+the existing correction states. See
+[Recovered synchronous correction](client-features/recovered-synchronous-review-correction.md)
+for the boundary and the independent runtime coverage limits.
+
 Issue #2298 reuses the existing `pr.repair-delegation` stage for explicit-local
 review correction. Its facts now include the machine-readable
 `route_disposition`: `LOCAL_REQUIRED`, `CONFLICT`, and `UNAVAILABLE` are emitted

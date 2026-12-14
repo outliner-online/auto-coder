@@ -47,6 +47,9 @@ class LocalReviewRepairRequest:
     expected_push_url: str = ""
     review_correction_basis_json: str = ""
     adopted_specification_id: str = ""
+    recovered_origin: str = ""
+    base_ref: str = ""
+    base_sha: str = ""
 
     @property
     def attempt_id(self) -> str:
