@@ -71,6 +71,31 @@ reports it as inapplicable to native Codex publication. A closing reference and
 older accepted task intent cannot turn this recovered local result into a new
 provider attribution or cause a synthetic task link to be written.
 
+Each recovered-origin invocation bounds its repeated managed-family checks to one
+private synchronous validation phase. Two native topology scans establish the
+initial stable snapshot; identical nested checks reuse only that topology while
+rereading local plan, member eligibility, adoption and ownership. Reuse requires
+the same client, repository/Issue, submitted plan, authority namespaces, native
+read generation and all members' durable delivery revisions. The fixed interval
+is 30 seconds after initial verification and includes the closing verification;
+it never renews on reuse. Before returning origin, an independent native graph
+scan must exactly match the initial snapshot, member eligibility is reread, and
+the current local receipts, assignment and exact native PR head/base are checked
+again. Changed, expired, incomplete or unavailable evidence supplies no origin.
+
+This phase accepts no supplied snapshot or authorization flag. It does not cross
+provenance invocations: attribution, task projection, another ingress and effect
+revalidation each retain independent proof. The ordinary five-second read-only
+family routing pass remains unchanged. Immutable adopted Git objects use the
+existing per-client/adoption verified-artifact scope only within that invocation.
+No state, result, operator receipt or provider evidence is rewritten by reuse.
+`tests/test_recovered_pr_family_validation.py` measures the public PR processor
+through its real CI/review routing gate using a six-node submitted family and a
+controlled primary-quota oracle. It counts strict controller Issue adapters and
+HTTP GETs independently and reports other native authority namespaces separately.
+Run it with `bash scripts/test.sh --ci-tests-only
+tests/test_recovered_pr_family_validation.py`.
+
 Later normal correction heads do not change the original receipt or claim its
 original result. They can be recognized as `operator-recovery-continuation` only
 for that same current managed PR assignment, with fresh native Git comparison

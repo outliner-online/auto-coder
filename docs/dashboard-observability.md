@@ -3752,6 +3752,21 @@ tests/test_issue_publication_recovery_ingress.py
 tests/test_retired_jules_pr_noninterference.py
 tests/test_retired_competition_fence_regression.py`.
 
+Recovered-origin family coalescing is trace-neutral: it changes repeated reads
+inside one provenance proof, with independent closing native validation, but
+creates no origin, outcome or provider/review completion event. The unchanged
+`pr.speculative-jules-authority` stage still emits the actual deferred reason
+on quota exhaustion, stale evidence or retired ownership. The public processor
+regression `tests/test_recovered_pr_family_validation.py` drives real automatic
+finalization, operator CLI recovery, reopened stores and ordinary processing to
+the actual CI/review-routing gate (controlled pending CI). Its 300-GET primary
+quota control reproduces the old deferred stage and verifies the revised route
+reaches that next gate without a model, branch push or PR-create effect. The
+existing mounted-detail regression above remains the production-to-view oracle;
+there is no schema or renderer change. Run `bash scripts/test.sh --ci-tests-only
+tests/test_recovered_pr_family_validation.py
+tests/test_issue_publication_recovery_ingress.py`.
+
 The command-owned `issue.local-completion` execution binds finalization events
 to the requested Issue and reports its terminal outcome after the runner returns.
 CLI JSON response extraction changes no provider-entry event or schema: a

@@ -14,6 +14,14 @@ deferral reaches the mounted PR detail, while a corroborated settled recovery
 permits ordinary evaluation without inventing a provider or review-completion
 event. Historical retired-Jules ownership remains a negative fence.
 
+Recovered-origin topology reuse is internal to one proof and leaves those trace
+origins and outcomes unchanged. `tests/test_recovered_pr_family_validation.py`
+adds native request accounting at the public PR processor: a six-node family,
+reopened operator receipts and controlled quota reach the real CI/review routing
+gate, while the old independent-read control emits the existing quota deferral.
+Changed authority and historical retired ownership retain their fences. See the
+same dashboard inventory for the bounded command and precise stage limitation.
+
 Management-only Issue guidance backend selection retains the private correction
 receipts and existing backend execution diagnostics. It creates no ordinary
 Issue/PR dashboard job or completion event, including during suspended Release

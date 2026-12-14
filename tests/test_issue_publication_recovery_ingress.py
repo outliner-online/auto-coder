@@ -274,12 +274,10 @@ def test_continued_heads_require_native_lineage_and_current_assignment(publicati
     assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
 
 
-def test_confirmed_retired_jules_association_still_fences_settled_recovery(publication_ingress):
+def install_retired_jules_binding(fixture):
     from auto_coder.jules_candidate_observation import CandidateObservation, EvidenceStatus, PullRequestIdentity, VerifiedPullRequest
     from auto_coder.jules_competition_ledger import CandidateBindingObservation, SpeculativeGenerationBundle
 
-    fixture = publication_ingress
-    recover_via_cli(fixture)
     ledger = JulesCompetitionLedger()
     created = ledger.create_generation("owner/repo", 41, "historical-generation", 0, SpeculativeGenerationBundle(candidate_ids=("historical",), issue_oracle_snapshot="original", issue_oracle_fingerprint="original", source_branch="main"))
     generation = created.generation_id
@@ -294,6 +292,12 @@ def test_confirmed_retired_jules_association_still_fences_settled_recovery(publi
     bound = ledger.record_candidate_binding("owner/repo", 41, generation, "historical", "historical-bind", accepted.snapshot.epoch, CandidateBindingObservation("owner/repo", 91, fixture.case.request.expected_head, fixture.case.request.expected_parent))
     ledger.retire_candidate("owner/repo", 41, generation, "historical", "historical-retire", bound.snapshot.epoch, "Previously retired provider ownership")
     configure_speculative_jules_lifecycle(None)
+
+
+def test_confirmed_retired_jules_association_still_fences_settled_recovery(publication_ingress):
+    fixture = publication_ingress
+    recover_via_cli(fixture)
+    install_retired_jules_binding(fixture)
     decision, pr = ingress(fixture)
     assert not decision.allow_ordinary_processing
     assert decision.classification is ArtifactClassification.RETIRED

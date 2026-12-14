@@ -228,50 +228,73 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
     admission = contracts.dispatch_guard.inspect(IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt), import_legacy=False)
     if admission is None or admission.provider.casefold() not in OrdinaryIssueAdapterComposition._LOCAL_TYPES or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
         raise ValueError("Manual publication has no matching local implementation admission")
-    contract = current_job_contract(github, record)
-    current = contracts.resolve_pr(repository, number, require_managed=True)
-    if current is None or current.adoption != contract.adoption or current.binding != role:
-        raise ValueError("Manual publication no longer owns the current managed assignment")
-    provider = CodexPrAttributionRepository(repository).get(number)
-    if provider.disposition is not AttributionDisposition.UNRESOLVED:
-        raise ValueError("Manual publication conflicts with provider provenance evidence")
+    from .managed_implementation_contract import reuse_verified_implementation_artifacts
+    from .recovered_family_validation import recovered_publication_family_phase
 
-    def native_head() -> str:
-        native = github.get_issue_publication_pr_strict(repository, record.work_branch, number)
-        base, head = native.get("base"), native.get("head")
-        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
-            raise ValueError("Manual publication native PR identity is unavailable")
-        base_repo, head_repo = base.get("repo"), head.get("repo")
+    with recovered_publication_family_phase(github, repository, record.target_number), reuse_verified_implementation_artifacts():
+        contract = current_job_contract(github, record)
+        current = contracts.resolve_pr(repository, number, require_managed=True)
+        if current is None or current.adoption != contract.adoption or current.binding != role:
+            raise ValueError("Manual publication no longer owns the current managed assignment")
+        provider = CodexPrAttributionRepository(repository).get(number)
+        if provider.disposition is not AttributionDisposition.UNRESOLVED:
+            raise ValueError("Manual publication conflicts with provider provenance evidence")
+
+        def native_head() -> tuple[str, object]:
+            native = github.get_issue_publication_pr_strict(repository, record.work_branch, number)
+            base, head = native.get("base"), native.get("head")
+            if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+                raise ValueError("Manual publication native PR identity is unavailable")
+            base_repo, head_repo = base.get("repo"), head.get("repo")
+            if (
+                not isinstance(base_repo, Mapping)
+                or not isinstance(head_repo, Mapping)
+                or (native.get("number"), native.get("state"), base_repo.get("full_name"), base.get("ref"), head_repo.get("full_name"), head.get("ref")) != (number, "open", repository, record.implementation_target_branch, repository, record.work_branch)
+            ):
+                raise ValueError("Manual publication native PR coordinates changed")
+            sha = head.get("sha")
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise ValueError("Manual publication native PR head is unavailable")
+            return sha, base.get("sha")
+
+        observed = native_head()
+        supplied_head, supplied_base = pr.get("head"), pr.get("base")
+        if not isinstance(supplied_head, Mapping) or not isinstance(supplied_base, Mapping):
+            raise ValueError("Manual publication ingress coordinates are unavailable")
+        supplied_head_repo, supplied_base_repo = supplied_head.get("repo"), supplied_base.get("repo")
         if (
-            not isinstance(base_repo, Mapping)
-            or not isinstance(head_repo, Mapping)
-            or (native.get("number"), native.get("state"), base_repo.get("full_name"), base.get("ref"), head_repo.get("full_name"), head.get("ref")) != (number, "open", repository, record.implementation_target_branch, repository, record.work_branch)
+            not isinstance(supplied_head_repo, Mapping)
+            or not isinstance(supplied_base_repo, Mapping)
+            or (pr.get("state"), supplied_base_repo.get("full_name"), supplied_base.get("ref"), supplied_head_repo.get("full_name"), supplied_head.get("ref"), supplied_head.get("sha")) != ("open", repository, record.implementation_target_branch, repository, record.work_branch, observed[0])
         ):
-            raise ValueError("Manual publication native PR coordinates changed")
-        sha = head.get("sha")
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-            raise ValueError("Manual publication native PR head is unavailable")
-        return sha
-
-    observed = native_head()
-    supplied_head, supplied_base = pr.get("head"), pr.get("base")
-    if not isinstance(supplied_head, Mapping) or not isinstance(supplied_base, Mapping):
-        raise ValueError("Manual publication ingress coordinates are unavailable")
-    supplied_head_repo, supplied_base_repo = supplied_head.get("repo"), supplied_base.get("repo")
-    if (
-        not isinstance(supplied_head_repo, Mapping)
-        or not isinstance(supplied_base_repo, Mapping)
-        or (pr.get("state"), supplied_base_repo.get("full_name"), supplied_base.get("ref"), supplied_head_repo.get("full_name"), supplied_head.get("ref"), supplied_head.get("sha")) != ("open", repository, record.implementation_target_branch, repository, record.work_branch, observed)
-    ):
-        raise ValueError("Manual publication ingress observation is stale")
-    origin = "operator-recovery"
-    if observed != request.expected_head:
-        github.require_pr_publication_descendant_strict(repository, request.expected_head, observed)
-        origin = "operator-recovery-continuation"
-    if current_job_contract(github, record) != contract or contracts.resolve_pr(repository, number, require_managed=True) != current:
-        raise ValueError("Manual publication managed assignment changed during validation")
+            raise ValueError("Manual publication ingress observation is stale")
+        if supplied_base.get("sha") != observed[1]:
+            raise ValueError("Manual publication ingress base observation is stale")
+        origin = "operator-recovery"
+        if observed[0] != request.expected_head:
+            github.require_pr_publication_descendant_strict(repository, request.expected_head, observed[0])
+            origin = "operator-recovery-continuation"
+        if current_job_contract(github, record) != contract or contracts.resolve_pr(repository, number, require_managed=True) != current:
+            raise ValueError("Manual publication managed assignment changed during validation")
     if slots.owner_incarnation(owner) != record.owner_incarnation or slots.implementation_generation(owner) != record.owner_generation:
         raise ValueError("Manual publication owner changed during validation")
+    snapshot = slots.snapshot()
+    if not isinstance(snapshot, ImplementationSlotSnapshot) or not any(item.owner == owner and number in item.implementation_prs for item in snapshot.owners):
+        raise ValueError("Manual publication owner association changed during validation")
+    # The closing native family scan is an independent observation. Recheck
+    # local authority after it, before exposing any non-Jules provenance.
+    state = contracts.work.work(repository, record.target_number)
+    identity = IssueAttemptIdentity(organization, name, record.target_number, record.upstream_attempt)
+    if (
+        state.terminal
+        or state.adopted != contract.adoption
+        or contracts.dispatch_guard.inspect(identity, import_legacy=False) != admission
+        or store.get(record.job_id) != record
+        or contracts.work.implementation_attempt_adoption(repository, record.target_number, record.upstream_attempt, record.upstream_incarnation) != contract.adoption.adoption_id
+    ):
+        raise ValueError("Manual publication authority changed during closing validation")
+    if CodexPrAttributionRepository(repository).get(number).disposition is not AttributionDisposition.UNRESOLVED:
+        raise ValueError("Manual publication provider provenance changed during validation")
     validate_publication_receipts(store, record, number)
     if native_head() != observed or ledger.get_by_pr(number).binding != role or store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") != receipt or store.get_execution_result_artifact(record.job_id, record.execution_incarnation) != artifact:
         raise ValueError("Manual publication identity changed during provenance validation")
