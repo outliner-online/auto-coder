@@ -136,3 +136,32 @@ refresh restores existing watch history through the normal reopening path.
 
 Successful PR-local retirement emits `pr.closed-nondelivery` as `COMPLETED` with
 `work_settled=false`; it is not a successful merge-delivery event.
+
+For an exact, authoritatively closed and merged product PR whose only missing
+evidence is the retained complete open-PR approval, the policy returns the typed
+`MISSING_RETAINED_APPROVAL` pending cause. This requires a valid full native
+`merge_commit_sha`; missing, null or malformed revisions retain the ordinary
+60-second pending retry. The ordinary invalidation worker keeps
+the work and its PR watches pending and persists a 300-second passive retry.
+Unchanged background hints and process restart preserve that deadline; the old
+60-second wake performs no strict PR reads. No approval absence is cached as a
+delivery decision. A newly accepted relevant native PR event (including a due CI
+delivery batch) or an authorized management recheck releases only this passive
+wait for its target. Duplicate deliveries and unchanged watch promotions do not.
+An event arriving during reconciliation retains a prompt follow-up generation.
+Independent operational retry guards and stabilization bounds still apply.
+Intake writes the wake marker into the existing deferral-reason field while
+processing; the shared queue's tables, columns and SQL schema remain identical to the pinned
+former version. It replaces neither an independent future retry reason nor its
+deadline. A new processing pass consumes the marker before reading current
+evidence, so it cannot release another unchanged passive wait. The accepted
+native/operator intake transaction owns the marker; generic generation advances,
+duplicate deliveries and unrelated targets cannot manufacture a fresh recheck.
+Unknown/in-flight delivery, holds, unavailable or mismatched native evidence,
+actual retained approvals and sibling PRs keep their ordinary behavior.
+
+`tests/test_closed_product_invalidation.py` exercises the production consumer,
+real SQLite restart, controlled clock, authenticated strict HTTP transport counts,
+fresh evidence, explicit rechecks and independent peer behavior. Missing approval
+never settles work, retires ambiguous state, writes native state or dispatches a
+provider; actionable open PRs still require the ordinary independent approval.
