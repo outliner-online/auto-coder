@@ -18,7 +18,9 @@ from auto_coder.worktree_utils import WorkspaceHandoffError, bind_retained_local
 from tests.test_codex_exec_cloud_edits import _git, _patch, _response, repo  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
-THREAD = {"type": "thread.started", "thread_id": "thread-1"}
+THREAD_ID = "11111111-1111-4111-8111-111111111111"
+SECOND_THREAD_ID = "22222222-2222-4222-8222-222222222222"
+THREAD = {"type": "thread.started", "thread_id": THREAD_ID}
 START = {"type": "turn.started"}
 DONE = {"type": "turn.completed"}
 
@@ -28,7 +30,18 @@ def _message(text):
 
 
 def _result(*events):
-    return CommandResult(True, "\n".join(json.dumps(event) for event in events), "diagnostic", 0, writer_settled=False, direct_process_complete=True)
+    return CommandResult(True, "".join(json.dumps(event) + "\n" for event in events), "diagnostic", 0, writer_settled=False, direct_process_complete=True)
+
+
+def _stream_results(*results):
+    responses = iter(results)
+
+    def run(*args, **kwargs):
+        result = next(responses)
+        kwargs["stdout_observer"](result.stdout.encode("utf-8"))
+        return result
+
+    return run
 
 
 @pytest.fixture
@@ -47,15 +60,15 @@ def test_noedit_uses_cloud_stdin_and_last_answer_never_resumes(client):
     client.use_noedit_options = True
     with patch(
         "auto_coder.codex_exec_cloud_client.CommandExecutor.run_command",
-        side_effect=[
+        side_effect=_stream_results(
             _result(THREAD, START, _message("partial"), warning, tool, _message("answer"), DONE),
-            _result(dict(THREAD, thread_id="thread-2"), _message("second"), DONE),
-        ],
+            _result(dict(THREAD, thread_id=SECOND_THREAD_ID), _message("second"), DONE),
+        ),
     ) as run:
         assert client._run_llm_cli(payload) == "answer"
-        assert client.get_last_session_id() == "thread-1"
+        assert client.get_last_session_id() == THREAD_ID
         assert client._run_llm_cli("again") == "second"
-        assert client.get_last_session_id() == "thread-2"
+        assert client.get_last_session_id() == SECOND_THREAD_ID
     assert run.call_count == 2
     for call in run.call_args_list:
         assert call.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "--env", "asenvcfg_example", "--model", "example", "-"]
@@ -84,7 +97,7 @@ def test_noedit_uses_cloud_stdin_and_last_answer_never_resumes(client):
     ],
 )
 def test_unconfirmed_response_cannot_reuse_previous_thread(client, result):
-    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", side_effect=[_result(THREAD, _message("first"), DONE), result]) as run:
+    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", side_effect=_stream_results(_result(THREAD, _message("first"), DONE), result)) as run:
         assert client._run_llm_cli("a", is_noedit=True) == "first"
         with pytest.raises(RuntimeError):
             client._run_llm_cli("b", is_noedit=True)
@@ -122,7 +135,7 @@ def test_edit_uses_original_github_project_and_delivers_only_summary(client, rep
     reply = _response(base, _patch(repo))
     with isolated_local_llm_worktree(repo) as directory:
         workspace = Path(directory)
-        with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", return_value=_result(THREAD, START, _message(reply), DONE)) as run:
+        with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", side_effect=_stream_results(_result(THREAD, START, _message(reply), DONE))) as run:
             assert client._run_llm_cli("edit task") == "ACTION_SUMMARY: Apply cloud edit"
         assert run.call_args.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "-"]
         submitted = run.call_args.kwargs["stdin_text"]
@@ -136,7 +149,7 @@ def test_edit_uses_original_github_project_and_delivers_only_summary(client, rep
 
 
 def test_edit_rejects_missing_project_or_summary_only(client, repo):  # noqa: F811
-    with isolated_local_llm_worktree(repo), patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", return_value=_result(THREAD, _message("ACTION_SUMMARY: done"), DONE)) as run:
+    with isolated_local_llm_worktree(repo), patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", side_effect=_stream_results(_result(THREAD, _message("ACTION_SUMMARY: done"), DONE))) as run:
         with pytest.raises(ValueError, match="GitHub origin"):
             CodexExecCloudClient()._run_llm_cli("edit")
         run.assert_not_called()
@@ -149,7 +162,7 @@ def test_edit_rejects_missing_project_or_summary_only(client, repo):  # noqa: F8
 
 def test_noedit_names_the_bound_revision_and_has_no_patch_channel(client, repo):  # noqa: F811
     base = _git(repo, "rev-parse", "HEAD").strip()
-    with isolated_local_llm_worktree(repo, is_noedit=True), patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", return_value=_result(THREAD, _message("read"), DONE)) as run:
+    with isolated_local_llm_worktree(repo, is_noedit=True), patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", side_effect=_stream_results(_result(THREAD, _message("read"), DONE))) as run:
         assert client._run_llm_cli("read task", is_noedit=True) == "read"
         request = run.call_args.kwargs["stdin_text"]
         assert base in request and "read task" in request and "<<<PATCH>>>" not in request
@@ -162,16 +175,16 @@ def test_explicit_resume_uses_saved_cloud_settings_and_stdin(client, repo):  # n
         isolated_local_llm_worktree(repo, is_noedit=True),
         patch(
             "auto_coder.codex_exec_cloud_client.CommandExecutor.run_command",
-            side_effect=[_result(THREAD, _message("first"), DONE), _result(THREAD, _message("continued"), DONE)],
+            side_effect=_stream_results(_result(THREAD, _message("first"), DONE), _result(THREAD, _message("continued"), DONE)),
         ) as run,
     ):
         assert client._run_llm_cli("first", is_noedit=True) == "first"
-        assert client.continue_session("thread-1", prompt, is_noedit=True) == "continued"
-        assert client.get_last_session_id() == "thread-1"
+        assert client.continue_session(THREAD_ID, prompt, is_noedit=True) == "continued"
+        assert client.get_last_session_id() == THREAD_ID
         assert run.call_count == 2
         fresh, resumed = run.call_args_list
         assert "--env" in fresh.args[0] and "--model" in fresh.args[0]
-        assert resumed.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "resume", "thread-1", "-"]
+        assert resumed.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]
         assert resumed.kwargs["env_overrides"] == {}
         assert resumed.kwargs["timeout"] == 88
         assert prompt in resumed.kwargs["stdin_text"]
@@ -180,17 +193,17 @@ def test_explicit_resume_uses_saved_cloud_settings_and_stdin(client, repo):  # n
 
 
 def test_diagnostic_thread_without_retained_workspace_cannot_resume(client):
-    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", return_value=_result(THREAD, _message("answer"), DONE)) as run:
+    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", side_effect=_stream_results(_result(THREAD, _message("answer"), DONE))) as run:
         assert client._run_llm_cli("read", is_noedit=True) == "answer"
         with pytest.raises(LocalContinuationError, match="retained"):
-            client.continue_session("thread-1", "continue", is_noedit=True)
+            client.continue_session(THREAD_ID, "continue", is_noedit=True)
         assert run.call_count == 1
         assert client.get_last_session_id() is None
 
 
 @pytest.mark.parametrize("changed", ["invocation", "workspace", "base"])
 def test_adapter_rejects_changed_retained_binding_before_provider(client, repo, changed):  # noqa: F811
-    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", return_value=_result(THREAD, _message("answer"), DONE)) as run:
+    with patch("auto_coder.codex_exec_cloud_client.CommandExecutor.run_command", side_effect=_stream_results(_result(THREAD, _message("answer"), DONE))) as run:
         with isolated_local_llm_worktree(repo, is_noedit=True):
             assert client._run_llm_cli("read", is_noedit=True) == "answer"
             binding = get_current_local_workspace()
@@ -205,7 +218,7 @@ def test_adapter_rejects_changed_retained_binding_before_provider(client, repo, 
                 stale = replace(binding, initial_commit="f" * 40)
             with bind_retained_local_workspace(stale, is_noedit=True):
                 with pytest.raises(LocalContinuationError, match="does not match"):
-                    client.continue_session("thread-1", "continue", is_noedit=True)
+                    client.continue_session(THREAD_ID, "continue", is_noedit=True)
             assert run.call_count == 1
             assert client.get_last_session_id() is None
         finally:
@@ -227,14 +240,14 @@ def test_failed_resume_consumes_session_without_automatic_retransmission(client,
         isolated_local_llm_worktree(repo, is_noedit=True),
         patch(
             "auto_coder.codex_exec_cloud_client.CommandExecutor.run_command",
-            side_effect=[_result(THREAD, _message("first"), DONE), failure],
+            side_effect=_stream_results(_result(THREAD, _message("first"), DONE), failure),
         ) as run,
     ):
         assert client._run_llm_cli("first", is_noedit=True) == "first"
         with pytest.raises(RuntimeError):
-            client.continue_session("thread-1", "continue", is_noedit=True)
+            client.continue_session(THREAD_ID, "continue", is_noedit=True)
         assert client.get_last_session_id() is None
         with pytest.raises(LocalContinuationError, match="retained"):
-            client.continue_session("thread-1", "retry", is_noedit=True)
+            client.continue_session(THREAD_ID, "retry", is_noedit=True)
         assert run.call_count == 2
-        assert run.call_args.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "resume", "thread-1", "-"]
+        assert run.call_args.args[0] == ["/bin/other codex", "exec", "--cloud", "--json", "resume", THREAD_ID, "-"]

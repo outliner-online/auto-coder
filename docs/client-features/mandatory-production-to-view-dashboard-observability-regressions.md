@@ -375,3 +375,13 @@ a later valid generation. The unchanged control and prior composed failures
 remain covered. This reuses the delivery journal without a new trace schema,
 origin or completion claim; existing mounted intake/final-worker regressions
 remain the view controls. Its inline offloads are explicitly deterministic.
+
+Codex exec Cloud early thread receipts (#3215) are controller diagnostics,
+separate from the dashboard's existing `llm.local-execution` outcome. An observed
+UUID proves thread creation/attachment only, so neither that receipt nor its
+absence changes stage success or admission. Existing trace emissions and view
+projection need no schema change. The real subprocess and durable readback
+regressions are in `tests/test_codex_exec_cloud_progress.py`; routing remains
+covered by `tests/test_codex_exec_cloud_routing.py`. See the
+[Cloud CLI documentation](codex-exec-cloud.md#early-thread-receipts) for reader
+ownership, conclusions and host prerequisites.

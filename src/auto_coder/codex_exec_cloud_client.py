@@ -6,17 +6,22 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from .codex_exec_cloud_edits import apply_cloud_edit
+from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, CloudStartObserver, CloudStartReceipt
 from .exceptions import LocalWriterSettlementError
 from .git_info import parse_github_repo_from_url
 from .llm_backend_config import get_llm_config
 from .llm_client_base import LLMClientBase
+from .local_execution_boundary import get_current_local_execution_boundary
 from .local_session_continuation import LocalContinuationError
 from .logger_config import get_logger
+from .muse_background_observation import current_muse_job_observation
 from .prompt_loader import render_prompt
 from .security_utils import redact_string
 from .utils import CommandExecutor, CommandResult
@@ -125,9 +130,15 @@ class CodexExecCloudClient(LLMClientBase):
         self.environment_id = config.environment_id if config else None
         self.timeout = (config.timeout if config else None) or 1800
         self._sessions: dict[str, CloudSession] = {}
+        self._progress: tuple[CloudProgressStore, str] | None = None
+
+    def get_cloud_start_receipt(self) -> CloudStartReceipt | None:
+        """Diagnostic evidence only; durable readers can reopen the same store."""
+        return self._progress[0].read(self._progress[1]) if self._progress else None
 
     def _run_llm_cli(self, prompt: str, is_noedit: bool = False) -> str:
         self.clear_last_session_id()
+        self._progress = None
         # Released roots cannot authorize reuse. Preserve other retained threads
         # across fresh calls, including ones with a pending lifecycle decision.
         self._sessions = {key: state for key, state in self._sessions.items() if state.workspace.is_dir()}
@@ -135,6 +146,7 @@ class CodexExecCloudClient(LLMClientBase):
 
     def continue_session(self, session_id: str, prompt: str, is_noedit: bool = False) -> str:
         self.clear_last_session_id()
+        self._progress = None
         state = self._sessions.get(session_id)
         binding = get_current_local_workspace()
         if state is None or binding is None:
@@ -147,6 +159,7 @@ class CodexExecCloudClient(LLMClientBase):
         return self._execute_turn(prompt, is_noedit=is_noedit, session_id=session_id, state=state)
 
     def _execute_turn(self, prompt: str, *, is_noedit: bool, session_id: str | None = None, state: CloudSession | None = None) -> str:
+        self._progress = None
         noedit = self.use_noedit_options or is_noedit
         binding = get_current_local_workspace()
         if not noedit and binding is None:
@@ -176,10 +189,39 @@ class CodexExecCloudClient(LLMClientBase):
             task_prompt=prompt,
             base=base,
         )
-        result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides)
-        turn = _completed_turn(result)
-        if session_id is not None and turn.thread_id != session_id:
-            raise LocalContinuationError("Codex Cloud resumed a different thread")
+        boundary = get_current_local_execution_boundary()
+        managed = current_muse_job_observation()
+        store = CloudProgressStore.for_job_store(managed.store) if managed else CloudProgressStore()
+        identity = CloudInvocationIdentity(
+            execution_id=boundary.turn_id if boundary else uuid4().hex,
+            invocation_id=binding.invocation_id if binding else uuid4().hex,
+            workspace=str(binding.workspace) if binding else "",
+            job_id=managed.job.job_id if managed else "",
+            repository=managed.job.repository if managed else "",
+            target_number=managed.job.target_number if managed else 0,
+            execution_incarnation=managed.job.execution_incarnation if managed else "",
+            executor_token=managed.executor_token if managed else "",
+            requested_thread=session_id or "",
+        )
+        observer = CloudStartObserver(store, identity)
+        self._progress = store, identity.execution_id
+        result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides, stdout_observer=observer)
+        try:
+            receipt = self.get_cloud_start_receipt()
+        except (OSError, sqlite3.Error):
+            receipt = None
+        if receipt is None or observer.error:
+            receipt = CloudStartReceipt(identity, status="unavailable")
+        logger.info("Codex Cloud start observation for execution {}: {}", identity.execution_id, receipt.conclusion())
+        try:
+            turn = _completed_turn(result)
+            if session_id is not None and turn.thread_id != session_id:
+                raise LocalContinuationError("Codex Cloud resumed a different thread")
+            if observer.error or observer.invalid or receipt.identity != identity or receipt.status != "observed" or receipt.thread_id != turn.thread_id:
+                raise RuntimeError("Codex Cloud start evidence could not be validated or persisted")
+        except RuntimeError as exc:
+            exc.args = (f"{exc}; {receipt.conclusion()}",)
+            raise
         if session_id is None and turn.thread_id in self._sessions:
             raise LocalContinuationError("Fresh Codex Cloud thread collides with a retained session")
         answer = turn.message

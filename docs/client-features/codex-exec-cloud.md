@@ -121,3 +121,52 @@ Use `is_noedit=True` on `continue_session` for a read-only follow-up. It
 returns the answer without importing a patch or changing the last accepted
 edit tree. No-edit and editable turns can alternate under the same retained
 session checks. Dedicated sandboxed-review eligibility remains unchanged.
+
+## Early thread receipts
+
+A complete `thread.started` JSONL line on the actual CLI stdout is observed
+while the child is still running. A canonical nonzero UUID is durably recorded
+in the additive `codex_cloud_starts` table in the controller's local-job database
+(`~/.auto-coder/local_jobs.sqlite3`, or the managed job's configured store).
+The protected controller writes this state; the provider's writable runtime
+and checkout do not own it. No prompt, transcript or authentication data is
+stored in the receipt, and protocol output is not streamed to normal logs.
+
+`CodexExecCloudClient.get_cloud_start_receipt()` returns diagnostic evidence
+for its most recent submitted call. For restart readback, open
+`CloudProgressStore(database_path).read(execution_id)` from
+`auto_coder.codex_exec_cloud_progress`. The typed receipt includes its exact
+execution ID, workspace invocation ID and workspace path. Managed receipts also
+carry job ID, repository, target number, execution incarnation and controller
+owner. A resumed turn gets a new execution ID even when its workspace invocation
+and thread UUID remain the same. Reusing an execution ID refuses a new writer;
+a mismatched identity or stale managed owner cannot change another receipt.
+This readback does not restore a provider session or authorize continuation.
+
+`observed` means only **thread created or attached**. It does not prove
+TurnStart, input acceptance, edits, completion, delivery or publication. A
+failure retains that receipt and its original failure class. `unobserved` means
+no complete UUID event was received; the server may still have created a
+thread. Malformed JSON, duplicate keys, invalid UUIDs, a start after unrelated
+events, duplicate/conflicting starts and a resume UUID disagreement are rejected
+(`invalid`); an unterminated line alone remains `unobserved`. Conflicting
+identities withdraw the UUID from usable diagnostic evidence. Receipt write
+errors also refuse successful acceptance. A completed response must have a
+durable `observed` receipt for its exact invocation and completed UUID before
+session acceptance or patch import. Buffered stdout alone cannot satisfy that
+gate, including when the output reader has not finished persisting the event.
+These records never update the
+accepted session, continuation authorization or runtime outcome.
+
+Offline regression entry points (no hosted tasks or service restart):
+
+```sh
+bash scripts/test.sh tests/test_codex_exec_cloud_progress.py tests/test_codex_exec_cloud_client.py tests/test_codex_exec_cloud_continuation.py
+```
+
+The managed tests use the real BackendManager, CommandExecutor and production
+supervisor. A fixture CLI flushes the UUID and waits for release; a separate
+interpreter reconstructs the durable reader before releasing the child to fail.
+They require a non-root worker host that permits the production Landlock/ptrace
+child setup. The standalone transport and byte-reader tests separately exercise
+receipt framing, durability and timeout without claiming supervisor enforcement.

@@ -5873,3 +5873,16 @@ adopted generations. An unchanged control and the original member-failure/drift
 cases retain their previous outcomes. The bounded command above includes the
 regression; the existing intake and final-worker mounted controls still exercise
 the unchanged view contract. Deterministic offloads do not prove OS scheduling.
+
+Issue #3215 adds diagnostic `codex-exec-cloud` start receipts in the protected
+local-job database, independently of `llm.local-execution` runtime results.
+A UUID means only thread created/attached; absent or rejected UUID evidence
+leaves remote creation unknown. The client emits only this bounded conclusion
+and execution ID in its diagnostic log and failure text. It does not emit a
+completed stage or alter dispatch, admission, delivery, publication or
+continuation authority. Existing production trace stages, schemas and mounted
+view projections therefore stay unchanged; a start receipt must not be counted
+as a successful execution in the dashboard. Run
+`bash scripts/test.sh tests/test_codex_exec_cloud_progress.py tests/test_codex_exec_cloud_routing.py`
+for the receipt producer/readback and existing routing gates. See
+[Cloud CLI receipts](client-features/codex-exec-cloud.md#early-thread-receipts).
