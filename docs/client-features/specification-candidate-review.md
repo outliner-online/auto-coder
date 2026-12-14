@@ -1,5 +1,12 @@
 # Reviewing a change specification in its dedicated repository
 
+Authoring and review follow the [shared external-read policy](../prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md#5c-bound-external-reads-by-the-decision).
+The canonical preflight and `specification_candidate.assess` prompt require a
+per-read decision map and runnable call/side-effect and independent-work oracles.
+Missing material API-efficiency rules belong in specification review, within
+fixed intent and the existing repair/owner-decision paths. The policy examples
+are future regression targets, not runtime guarantees.
+
 For work with a recorded implementation/specification repository pair, the
 candidate service can open or resume a specification PR in the designated
 specification branch. A specification contains the fixed Issue Objective, numbered

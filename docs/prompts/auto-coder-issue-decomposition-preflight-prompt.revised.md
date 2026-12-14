@@ -257,6 +257,56 @@ When Requirements both reverse a local action and preserve another actor's accep
 
 Put the selected semantics in Requirements and derive tests from them. If materially different user-visible policies remain possible and the user has not selected or delegated that choice, present the alternatives and ask before publishing a policy as authoritative. If completing these tables reveals independent correctness boundaries, revisit decomposition instead of continuously enlarging one Issue.
 
+### 5c. Bound external reads by the decision
+
+External reads must be scoped to evidence that can still change the pending
+decision. Avoid repository-wide reconciliation and irrelevant API calls; shared
+quota and independently eligible work continuing are acceptance dimensions even
+when the target outcome is correct. Preserve necessary current-authority checks
+immediately before a write, authorization and merge/review gates. This policy
+applies to external services generally, not only GitHub.
+
+- **Author:** map each material read to its target scope, decision it can change,
+  authoritative evidence producer, ordering, justified call/page bound and early
+  exit, and the effect of unavailable or stale evidence. Put required observable
+  limits and isolation in explicit Requirements. Define runnable acceptance and
+  regression oracles at the production boundary counting actual API calls,
+  pagination and side effects, and proving independently eligible work continues.
+- **Specification reviewer:** check that map and its oracles against fixed intent
+  and the submitted contract. Identify a missing API-efficiency rule as an
+  Issue/specification defect with a concrete quota or work-blocking consequence;
+  use the existing clarification/repair/owner-decision path, not a new classifier
+  or an invented implementation obligation.
+- **PR reviewer:** trace concrete native reads and pagination from the production
+  entry point; identify which can still change the decision. Derive and check a
+  meaningful path-specific bound or zero-read assertion. Exercise a common
+  short-circuit and a stale/unavailable response or concurrent relevant change;
+  count calls/effects and independently eligible work. Record observed evidence
+  and limitations, not speculation. Apply existing finding and material
+  test-oracle-gap criteria only to explicit applicable requirements; report a
+  missing policy separately as a specification gap. No global numeric budget or
+  blanket permission to skip a necessary last-write check follows from this policy.
+
+Owner-confirmed policy/regression examples below describe desired future work,
+not behavior claimed to be live or instructions to change runtime now:
+
+- **Managed-specification adoption (future #3224 work):** no startup or background
+  all-family dependency sweep. A webhook invalidates affected known work. Reread
+  only the candidate's current authoritative evidence
+  immediately before adopting, including after a missed webhook; a change
+  reevaluates only that adoption and unavailable evidence defers that one only.
+  Preserve atomic grouping, existing independent worker/ownership/initial-identity
+  recovery and verified product dependency gates. Do not assume webhook-only
+  recovery of missed initial events or weaken final guards. Oracles count zero
+  unrelated-family reads, targeted final reads and continued independent work
+  with missed events, unavailable evidence and a concurrent relevant change.
+- **Cancellation recovery:** a current, exact-head, exact-latest-attempt workflow
+  already `completed`/`success` needs zero job inventory pages and zero rerun
+  requests. Use the already-fetched exact run summary when sufficient. Count both
+  at the native API boundary; also exercise a stale summary or a concurrent
+  head/attempt change. Retain final verification and existing authorization before
+  an actual eligible non-success retry, and prove unrelated jobs can continue.
+
 ### 6. Build the dependency graph before creating Issues
 
 Auto-Coder's implementation ordering is controlled through explicit sibling dependency declarations. Parent relationships define the family; Issue numbers and creation order do not imply implementation precedence.
