@@ -2921,7 +2921,15 @@ class AutomationEngine:
                 origin=origin,
                 label=f"issue job {result.job_id} publication finalization",
                 outcome=outcome,
-                facts={"job_id": result.job_id, "disposition": result.disposition, "pr_number": result.pr_number, "diagnostic": result.diagnostic, "owner_restored": owner_restored, "verification_id": result.verification_id},
+                facts={
+                    "job_id": result.job_id,
+                    "disposition": result.disposition,
+                    "pr_number": result.pr_number,
+                    "diagnostic": result.diagnostic,
+                    "owner_restored": owner_restored,
+                    "verification_id": result.verification_id,
+                    "pending_reason": result.pending_reason.value if result.pending_reason else "",
+                },
             )
 
         runtime = IssueJobRuntime(

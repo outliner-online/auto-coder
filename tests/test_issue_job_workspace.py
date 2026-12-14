@@ -47,6 +47,7 @@ def claim(
     specification_repository: str = "",
     specification_branch: str = "",
     admitted_issue=None,
+    backend_name: str = "codex",
 ):
     attempt = attempt or f"attempt-{target}"
     pair_identity = ""
@@ -63,7 +64,7 @@ def claim(
         "owner/repo",
         target,
         attempt,
-        "codex",
+        backend_name,
         f"prompt-{target}",
         specification_repository=specification_repository,
         specification_branch=specification_branch,
@@ -72,7 +73,7 @@ def claim(
     )
     identity = IssueAttemptIdentity("owner", "repo", target, attempt)
     guard = IssueDispatchGuard() if admitted_issue else IssueDispatchGuard(store.path.with_name(f"dispatch-{target}-{attempt}.sqlite3"))
-    dispatch = guard.reserve(identity, CandidateHandoff("codex", "local"))
+    dispatch = guard.reserve(identity, CandidateHandoff(backend_name, backend_name))
     assert dispatch.admitted
     if admitted_issue:
         from auto_coder.managed_implementation_contract import ManagedImplementationContracts
