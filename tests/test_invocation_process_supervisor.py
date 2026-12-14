@@ -201,10 +201,18 @@ def test_large_output_is_drained_while_provider_runs(tmp_path: Path) -> None:
         )
     )
 
-    assert result.outcome is InvocationOutcome.SUCCEEDED
-    assert result.writer_state is WriterState.POSITIVELY_STOPPED
-    assert result.stdout == "o" * size
-    assert result.stderr == "e" * size
+    succeeded = result.outcome is InvocationOutcome.SUCCEEDED
+    positively_stopped = result.writer_state is WriterState.POSITIVELY_STOPPED
+    stdout_matches = result.stdout == "o" * size
+    stderr_matches = result.stderr == "e" * size
+    diagnostic = f"outcome={result.outcome.value}, stdout_length={len(result.stdout)}, stderr_length={len(result.stderr)}"
+    # Keep assertion introspection (including --showlocals) away from captured output.
+    del result
+
+    assert succeeded, diagnostic
+    assert positively_stopped, diagnostic
+    assert stdout_matches, diagnostic
+    assert stderr_matches, diagnostic
 
 
 def test_large_unread_prompt_does_not_block_cancellation(tmp_path: Path, _use_real_sleep, sparse_thread_switches) -> None:
