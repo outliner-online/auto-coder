@@ -128,6 +128,9 @@ class CheckObservation:
     # A GitHub deadline annotation joined to the current native job/attempt.
     job_timeout_seconds: int | None = None
     timeout_job_id: int | None = None
+    # Retrieval-only provenance; never changes gate/repair identity or evidence
+    # equivalence (which also compares repr). Not named-test execution proof.
+    retrieval_execution: WorkflowExecutionIdentity | None = field(default=None, compare=False, repr=False)
 
 
 CIObservationFact: TypeAlias = WorkflowObservation | CheckObservation
