@@ -1,5 +1,27 @@
 # Mandatory production-to-view dashboard observability regressions
 
+Exact manual Issue publication recovery and automatic remote-head deferral retain
+`issue.local-publication-finalization`. The generic detail view projects actual
+completed/deferred outcomes; association never implies review, CI or merge
+completion. `tests/test_issue_publication_recovery.py` joins the authenticated
+operator CLI and automatic runtime emissions to the mounted Issue detail view,
+with permission-refusal and remote-head-conflict negative controls and independent
+zero-effect assertions. The new `pending_reason` and explicit `manual_recovery`
+facts and runnable bounded command are recorded in `docs/dashboard-observability.md`.
+Ordinary ingress is separately exercised by
+`tests/test_issue_publication_recovery_ingress.py`: its authentic pre-association
+deferral reaches the mounted PR detail, while a corroborated settled recovery
+permits ordinary evaluation without inventing a provider or review-completion
+event. Historical retired-Jules ownership remains a negative fence.
+
+Recovered-origin topology reuse is internal to one proof and leaves those trace
+origins and outcomes unchanged. `tests/test_recovered_pr_family_validation.py`
+adds native request accounting at the public PR processor: a six-node family,
+reopened operator receipts and controlled quota reach the real CI/review routing
+gate, while the old independent-read control emits the existing quota deferral.
+Changed authority and historical retired ownership retain their fences. See the
+same dashboard inventory for the bounded command and precise stage limitation.
+
 Management-only Issue guidance backend selection retains the private correction
 receipts and existing backend execution diagnostics. It creates no ordinary
 Issue/PR dashboard job or completion event, including during suspended Release

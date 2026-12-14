@@ -2236,6 +2236,63 @@ class GitHubClient:
                 return None
             page += 1
 
+    def issue_publication_operator_strict(self, repo_name: str) -> str:
+        """Authenticate a personal operator with current repository push permission.
+
+        Installation credentials are controller authority, not an operator grant.
+        No cached identity or permission can authorize manual adoption.
+        """
+        if self._auth_provider is not None:
+            raise ValueError("Manual publication recovery requires personal operator authentication")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        user = api.users.get_authenticated()
+        repository = api.repos.get(owner, repo)
+        login = user.get("login")
+        permissions = repository.get("permissions")
+        if not isinstance(login, str) or not login or user.get("type") != "User" or repository.get("full_name") != repo_name or not isinstance(permissions, Mapping) or permissions.get("push") is not True:
+            raise ValueError("Authenticated operator lacks current repository push permission")
+        return login
+
+    def get_issue_publication_pr_strict(self, repo_name: str, branch_name: str, pr_number: int) -> Mapping[str, object]:
+        """Read exactly one open native PR for recovery, rejecting ambiguity."""
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        matches = []
+        page = 1
+        while True:
+            prs = api.pulls.list(owner, repo, state="open", head=f"{owner}:{branch_name}", per_page=100, page=page)
+            matches.extend(prs)
+            if len(prs) < 100:
+                break
+            page += 1
+        if len(matches) != 1 or matches[0].get("number") != pr_number:
+            raise ValueError("Recovery requires one unambiguous existing open PR")
+        return self.get_pr_details(api.pulls.get(owner, repo, pr_number))
+
+    def require_pr_publication_descendant_strict(self, repo_name: str, original: str, head: str) -> None:
+        """Prove a continued managed PR head without relabeling its publication."""
+        if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (original, head)):
+            raise ValueError("Publication lineage requires exact native commits")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+        comparison = api.repos.compare_commits(owner, repo, f"{original}...{head}")
+        base, merge_base, commits = comparison.get("base_commit"), comparison.get("merge_base_commit"), comparison.get("commits")
+        if (
+            comparison.get("status") != "ahead"
+            or comparison.get("behind_by") != 0
+            or type(comparison.get("ahead_by")) is not int
+            or comparison["ahead_by"] <= 0
+            or not isinstance(base, Mapping)
+            or base.get("sha") != original
+            or not isinstance(merge_base, Mapping)
+            or merge_base.get("sha") != original
+            or not isinstance(commits, list)
+            or not commits
+            or commits[-1].get("sha") != head
+        ):
+            raise ValueError("Current head has no verified native lineage from the recovered publication")
+
     def find_pr_by_head_branch_strict(self, repo_name: str, branch_name: str) -> Optional[Dict[str, Any]]:
         """Find an open or closed head-branch PR, propagating lookup failures."""
         if self._auth_provider is None:

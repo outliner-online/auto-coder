@@ -3741,6 +3741,17 @@ def _record_non_jules_pr_attribution(repo_name: str, pr_data: Dict[str, Any], gi
     pr_data.pop("_verified_codex_pr_origin", None)
     pr_data.pop("_verified_non_jules_pr_origin", None)
     try:
+        from .issue_publication_recovery import resolve_recovered_publication_origin
+
+        recovered_origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client)
+        if recovered_origin:
+            pr_data["_verified_non_jules_pr_origin"] = recovered_origin
+            return None
+    except Exception as exc:
+        # A retained recovery is independent operator authority, never native
+        # Codex publication proof or permission to erase historical Jules data.
+        return AttributionResult(AttributionDisposition.UNAVAILABLE, boundary=f"Manual publication provenance unavailable: {exc}", managed_revalidation=True)
+    try:
         from .cloud_run import CloudRunRepository
         from .codex_pr_attribution import CodexPrAttributionRepository, resolve_codex_pr_origin
 
@@ -11021,6 +11032,11 @@ def _link_codex_cloud_pr_to_issue(
         authoritative = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
         if not isinstance(authoritative, dict) or authoritative.get("number") != pr_number or not isinstance(authoritative.get("body"), (str, type(None))):
             return CodexTaskProjectionResult("unavailable", "Codex task projection unavailable: authoritative PR body is malformed")
+
+        from .issue_publication_recovery import resolve_recovered_publication_origin
+
+        if resolve_recovered_publication_origin(repo_name, authoritative, github_client):
+            return CodexTaskProjectionResult("not_applicable", "Operator-recovered local publication is not native Codex task publication")
 
         from .cloud_run import CloudRunRepository
 

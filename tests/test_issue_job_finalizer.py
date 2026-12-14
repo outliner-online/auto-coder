@@ -87,6 +87,7 @@ def _completed_job(
     tracked_ignored: bool = False,
     change: bool = True,
     specification_pair: bool = True,
+    backend_name: str = "codex",
 ):
     source, head = repository(tmp_path)
     if tracked_ignored:
@@ -116,6 +117,7 @@ def _completed_job(
         specification_repository="owner/spec" if specification_pair else "",
         specification_branch="planning" if specification_pair else "",
         admitted_issue=admitted,
+        backend_name=backend_name,
     )
     if specification_pair:
         SpecificationPairStore().bind(
@@ -140,6 +142,7 @@ def _completed_job(
             (workspace / ".auto-coder" / "runtime.txt").write_text("ignored runtime output\n")
         return "ACTION_SUMMARY: implemented exact result"
 
+    assert store.mark_provider_entered(acquired)
     checkpoint = IssueJobWorkspaceProducer(store, tmp_path / "workspaces", slots).execute(acquired, IssueJobSource("owner/repo", source, "main", f"issue-{number}"), edit)
     return source, remote, store, slots, checkpoint
 

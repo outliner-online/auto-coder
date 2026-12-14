@@ -3718,6 +3718,55 @@ tests/test_local_job_runner.py` to verify actual private-clone edits, confirmed
 local Git push, exact-job isolation, single invocation, command waiting, and
 finalization trace origins/outcomes including refusal and publication failure.
 
+Exact manual Issue publication recovery uses the existing
+`issue.local-publication-finalization` stage. Automatic remote-head conflicts
+emit DEFERRED with `pending_reason=remote_head_conflict`, preserving original
+publication checkpoints. The authenticated `pr-safety recover-issue-publication`
+entry scopes the event to the retained Issue under `explicit-single-target`,
+with `manual_recovery=true`, the actual disposition and PR number, a diagnostic,
+and `pending_reason=recovery_unavailable` for failed evidence validation.
+COMPLETED means publication ownership was associated, never review, CI or merge
+completion. No new provider execution event is emitted. The generic detail view
+needs no renderer changes. `tests/test_issue_publication_recovery.py` drives
+production CLI and automatic runtime emissions through the mounted detail view,
+asserting completed/deferred outcomes and independently checking zero push,
+PR-create and model calls for recovery. Its real Git and controlled native REST
+fixtures also cover restart before/after the separate operator receipt and a
+last-moment head change before association. Run `bash scripts/test.sh
+--ci-tests-only tests/test_issue_publication_recovery.py
+tests/test_issue_job_finalizer.py tests/test_git_commit.py`.
+
+Ordinary ingress now corroborates the settled operator receipt independently of
+product-role discovery. It emits no provider creation, publication or review
+completion claim. Missing/stale/conflicting recovery authority retains DEFERRED
+at `pr.speculative-jules-authority`, with the actual classifier/provenance reason;
+valid recovery lets normal subsequent PR stages decide their own outcomes.
+`tests/test_issue_publication_recovery_ingress.py::test_cli_settled_recovery_reaches_real_empty_history_ingress`
+drives automatic deferral, the production operator CLI, persisted/reopened stores,
+the production provenance resolver and actual empty-history classifier. Its
+pre-association stage reaches the mounted PR detail; successful ingress adds no
+false gate completion. The same file tests stale/missing/supplied-only evidence,
+confirmed historical retired ownership and native continuation-head validation.
+Run `bash scripts/test.sh --ci-tests-only
+tests/test_issue_publication_recovery_ingress.py
+tests/test_retired_jules_pr_noninterference.py
+tests/test_retired_competition_fence_regression.py`.
+
+Recovered-origin family coalescing is trace-neutral: it changes repeated reads
+inside one provenance proof, with independent closing native validation, but
+creates no origin, outcome or provider/review completion event. The unchanged
+`pr.speculative-jules-authority` stage still emits the actual deferred reason
+on quota exhaustion, stale evidence or retired ownership. The public processor
+regression `tests/test_recovered_pr_family_validation.py` drives real automatic
+finalization, operator CLI recovery, reopened stores and ordinary processing to
+the actual CI/review-routing gate (controlled pending CI). Its 300-GET primary
+quota control reproduces the old deferred stage and verifies the revised route
+reaches that next gate without a model, branch push or PR-create effect. The
+existing mounted-detail regression above remains the production-to-view oracle;
+there is no schema or renderer change. Run `bash scripts/test.sh --ci-tests-only
+tests/test_recovered_pr_family_validation.py
+tests/test_issue_publication_recovery_ingress.py`.
+
 The command-owned `issue.local-completion` execution binds finalization events
 to the requested Issue and reports its terminal outcome after the runner returns.
 CLI JSON response extraction changes no provider-entry event or schema: a

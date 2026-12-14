@@ -28,6 +28,10 @@ repository cannot create a second active binding for the same work.
 An otherwise matching PR found before the attempt has durable create evidence
 is not claimed; visible coordinates and Issue text alone cannot attribute a
 pre-existing contributor PR to the controller's publication attempt.
+The explicit authenticated operator exception for one exact retained completed
+Issue result is documented in [Exact manual Issue publication recovery](exact-manual-issue-publication-recovery.md).
+It records separate operator authority and never fabricates provider creation
+evidence or broadens automatic attribution.
 The production publisher reports whether it observed a candidate before send,
 received an accepted-create receipt, or lost the outcome after dispatch. The
 controller persists the resulting provider disposition separately from its
