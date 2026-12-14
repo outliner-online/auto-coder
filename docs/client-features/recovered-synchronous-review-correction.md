@@ -24,6 +24,13 @@ owned provider PRs without that contradictory local publication retain their
 existing lane. This classification neither authorizes a correction nor replaces
 the canonical current-head/base, owner, adoption and result verification.
 
+Route revalidation retains the selected executable disposition. If independent
+observations disagree between recovered-synchronous and explicit-local repair,
+that evaluation returns `CONFLICT` before allowance admission, backend selection
+or job offer. It cannot adopt the other route's general backend. A later
+independent evaluation remains eligible when its fresh observations agree on
+either route; existing unavailable/conflicting observations remain failures.
+
 The existing durable PR correction job captures the recovery origin and exact
 base alongside eligible feedback and head. It selects only the original
 configured backend, with automatic session resume disabled. It never resends the

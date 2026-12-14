@@ -3013,6 +3013,13 @@ linked-Issue handoff. The same regression records the actual examined head and
 unresolved-review phase after valid native ingress and passing CI, and verifies
 zero provider initialization, transport, correction offers or source replays on
 duplicate/restarted evaluation. Provider-only PR controls retain their old lane.
+Disagreement between selected recovered-synchronous and fresh explicit-local
+observations (or the reverse) also emits `CONFLICT` / failed repair delegation
+without allowance admission or job offer. The deterministic public-processing
+regression injects only native routing observations, preserves the real selector,
+and verifies that a later stable evaluation can still use either executable
+route. This uses the existing stage and generic projection; no origin or schema
+is added.
 `tests/test_recovered_synchronous_review_correction.py` drives public ordinary PR
 processing after exact manual recovery, asserts this real emission, then drives
 the scoped durable runner through controlled Cloud command output and native Git

@@ -502,3 +502,70 @@ def test_fresh_ordinary_repair_cannot_fall_back_to_historical_source_issue(recov
     if proof == "competing_owner":
         expected_bindings["91"] = CloudTaskBinding("claude-routine", "competing-pr-owner")
     assert manager.read_bindings_strict() == expected_bindings
+
+
+@pytest.mark.parametrize("recovery_case", ["codex-exec-cloud"], indirect=True)
+@pytest.mark.parametrize("initial", ["recovered", "explicit-local"])
+@pytest.mark.parametrize("fresh", ["recovered", "explicit-local"])
+def test_ordinary_route_revalidation_cannot_switch_executable_disposition(recovered, monkeypatch, initial, fresh):
+    """Inject independent native observations, never a successful route decision."""
+    from auto_coder import local_review_repair, pr_correction_job
+
+    fixture = recovered
+    native_reader = fixture.native.get_pull_request_routing_metadata_strict
+    recovery = native_reader("owner/repo", 91)
+    declared_local = replace(recovery, body="<!-- auto-coder:local-llm -->")
+    metadata = {"recovered": recovery, "explicit-local": declared_local}
+    observations = [metadata[initial], metadata[fresh]]
+    seen = []
+    counts = Counter()
+    selected_backends = []
+    original_allowance = local_review_repair.admit_local_repair_allowance
+    original_offer = pr_correction_job.offer_pr_correction_job
+
+    def read(*_args):
+        current = observations[min(len(seen), len(observations) - 1)]
+        seen.append(current)
+        return current
+
+    def allowance(*args, **kwargs):
+        counts["allowance"] += 1
+        return original_allowance(*args, **kwargs)
+
+    def offer(request, backend, **kwargs):
+        counts["offer"] += 1
+        selected_backends.append(backend)
+        return original_offer(request, backend, **kwargs)
+
+    def general_backend(*_args):
+        counts["general_backend"] += 1
+        return ["codex"]
+
+    monkeypatch.setattr(fixture.native, "get_pull_request_routing_metadata_strict", read)
+    monkeypatch.setattr(local_review_repair, "admit_local_repair_allowance", allowance)
+    monkeypatch.setattr(pr_correction_job, "offer_pr_correction_job", offer)
+    monkeypatch.setattr(local_review_repair, "select_local_review_repair_candidates", general_backend)
+    result = ordinary(fixture)
+    assert seen[:2] == [metadata[initial], metadata[fresh]]
+    if initial != fresh:
+        (repair,) = [event for event in fixture.events if event.stage_id == "pr.repair-delegation" and (event.facts or {}).get("effect") == "review-thread-repair"]
+        assert repair.facts["route_disposition"] == "CONFLICT", (counts, result.actions_taken)
+        assert repair.outcome == "failed"
+        assert counts == Counter()
+        assert selected_backends == []
+        assert fixture.store.discover_unsettled() == ()
+        with pytest.raises(RepairAllowanceUninitializedError):
+            RepairAllowanceLedger().get_snapshot("https://api.github.com", "owner/repo", 91, require_retained_state=False)
+        # A new evaluation can select either lane when its fresh observations
+        # agree; the failed authorization must not disable that lane globally.
+        observations[:] = [metadata[fresh], metadata[fresh]]
+        seen.clear()
+        fixture.store = LocalJobStore()
+        result = ordinary(fixture)
+    assert any("durable job" in action for action in result.actions_taken)
+    assert counts == Counter(allowance=1, offer=1, **({"general_backend": 1} if fresh == "explicit-local" else {}))
+    expected_backend = "codex" if fresh == "explicit-local" else "codex-exec-cloud"
+    assert selected_backends == [expected_backend]
+    (job,) = [job for job in fixture.store.discover_unsettled() if job.kind is LocalJobKind.PR_REVIEW_CORRECTION]
+    assert job.backend_name == expected_backend
+    assert bool(PRCorrectionJobAdapter._request(job).recovered_origin) is (fresh == "recovered")

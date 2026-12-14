@@ -11954,7 +11954,7 @@ def _revalidate_local_review_repair_route(decision: ReviewRepairRouteDecision, r
     changed_reason = "authoritative recovered correction target or provenance changed after route selection" if decision.recovered_origin else "authoritative PR target or local declaration changed after route selection"
     current = _select_review_repair_route(repo_name, pr_data, github_client)
     if current.disposition is not decision.disposition:
-        if current.disposition is ReviewRepairRouteDisposition.CLOUD:
+        if current.synchronous or current.disposition is ReviewRepairRouteDisposition.CLOUD:
             return ReviewRepairRouteDecision(
                 ReviewRepairRouteDisposition.CONFLICT,
                 changed_reason,
