@@ -11,10 +11,11 @@ import json
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from .durable_repair_allowance import GenerationLifecycleState, RepairAllowanceLedger
 from .issue_dispatch import DispatchOutcome, IssueAttemptIdentity, IssueDispatchGuard
@@ -323,7 +324,7 @@ class LocalJobStore:
 
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = path or default_local_job_db_path()
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS local_jobs (
                 job_id TEXT PRIMARY KEY, kind TEXT NOT NULL, repository TEXT NOT NULL,
                 target_number INTEGER NOT NULL, upstream_attempt TEXT NOT NULL,
@@ -470,7 +471,7 @@ class LocalJobStore:
         if job.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or not marker:
             return None
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     "INSERT OR IGNORE INTO local_start_notifications " "(job_id, repository, issue_number, backend_name, model_name, marker, state, diagnostic, updated_at) " "VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)",
@@ -487,7 +488,7 @@ class LocalJobStore:
     def claim_start_notification(self, job_id: str) -> Optional[LocalStartNotification]:
         """Atomically claim a notification that is authoritatively safe to POST."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 cursor = connection.execute(
                     "UPDATE local_start_notifications SET state=?, diagnostic='', updated_at=? " "WHERE job_id=? AND state IN (?, ?)",
@@ -501,7 +502,7 @@ class LocalJobStore:
 
     def set_start_notification_state(self, job_id: str, expected: StartNotificationState, state: StartNotificationState, diagnostic: str = "") -> bool:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_start_notifications SET state=?, diagnostic=?, updated_at=? WHERE job_id=? AND state=?",
                     (state.value, diagnostic[:1000], time.time(), job_id, expected.value),
@@ -513,7 +514,7 @@ class LocalJobStore:
     def claim_start_notification_readback(self, job_id: str) -> bool:
         """Reserve a durable read slot before I/O, including across controller restarts."""
         now = time.time()
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             cursor = connection.execute(
                 "UPDATE local_start_notifications SET reconcile_after=? " "WHERE job_id=? AND state=? AND reconcile_after<=?",
                 (now + START_NOTIFICATION_RECONCILE_INTERVAL_SECONDS, job_id, StartNotificationState.INDETERMINATE.value, now),
@@ -522,7 +523,7 @@ class LocalJobStore:
 
     def defer_start_notification_readback(self, job_id: str, retry_at: float = 0.0) -> None:
         """Pace missing/unavailable evidence without changing delivery knowledge."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             connection.execute(
                 "UPDATE local_start_notifications SET reconcile_after=MAX(reconcile_after, ?) " "WHERE job_id=? AND state=?",
                 (max(time.time() + START_NOTIFICATION_RECONCILE_INTERVAL_SECONDS, retry_at), job_id, StartNotificationState.INDETERMINATE.value),
@@ -531,7 +532,7 @@ class LocalJobStore:
     def recoverable_start_notifications(self) -> tuple[LocalStartNotification, ...]:
         """Return notifications needing safe send or exact-marker reconciliation."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 rows = connection.execute(
                     "SELECT * FROM local_start_notifications WHERE state IN (?, ?) " "OR (state=? AND reconcile_after<=?) ORDER BY updated_at",
                     (StartNotificationState.PENDING.value, StartNotificationState.DEFINITELY_UNSENT.value, StartNotificationState.INDETERMINATE.value, time.time()),
@@ -542,19 +543,34 @@ class LocalJobStore:
 
     def get_start_notification(self, job_id: str) -> Optional[LocalStartNotification]:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute("SELECT * FROM local_start_notifications WHERE job_id=?", (job_id,)).fetchone()
             return self._start_notification(row) if row is not None else None
         except (OSError, sqlite3.Error, ValueError):
             return None
 
     def _connect(self) -> sqlite3.Connection:
+        """Open a raw connection whose lifetime belongs to the explicit caller."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA busy_timeout=30000")
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA busy_timeout=30000")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
+    @contextmanager
+    def _operation_connection(self) -> Iterator[sqlite3.Connection]:
+        """Exit the transaction before closing this operation's owned connection."""
+        connection = self._connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     @staticmethod
     def _record(row: sqlite3.Row) -> LocalJobRecord:
@@ -650,7 +666,7 @@ class LocalJobStore:
         if ownership is None or ownership.outcome is not DispatchOutcome.INDETERMINATE or not ownership.claim_incarnation or ownership.backend_name != offer.backend_name:
             return None
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 self._attach(connection, guard.database_path, "upstream")
                 connection.execute("BEGIN IMMEDIATE")
                 existing = self._existing(connection, offer, ownership.claim_incarnation)
@@ -707,7 +723,7 @@ class LocalJobStore:
             return None
         upstream_incarnation = f"{repair.incarnation}:{generation.generation_id}"
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 self._attach(connection, repair_store.path, "repair")
                 self._attach(connection, allowance_ledger.database_path, "allowance")
                 connection.execute("BEGIN IMMEDIATE")
@@ -792,7 +808,7 @@ class LocalJobStore:
             return None
         try:
             repair_store = repair_store or LocalReviewRepairStore(local_review_repair_db_path(offer.repository))
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 self._attach(connection, repair_store.path, "review_repair")
                 self._pr_repair_cas_checkpoint()
                 connection.execute("BEGIN IMMEDIATE")
@@ -877,7 +893,7 @@ class LocalJobStore:
 
     def get(self, job_id: str) -> Optional[LocalJobRecord]:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute("SELECT * FROM local_jobs WHERE job_id=?", (job_id,)).fetchone()
             return self._record(row) if row is not None else None
         except (OSError, sqlite3.Error, ValueError):
@@ -886,7 +902,7 @@ class LocalJobStore:
     def get_pr_repair_claim(self, job_id: str) -> Optional[RetainedPRRepairClaim]:
         """Read the exact admitted PR H/B authority; legacy incomplete rows fail closed."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute("SELECT * FROM local_pr_repair_claims WHERE job_id=?", (job_id,)).fetchone()
             if row is None or not all(str(row[name]) for name in ("head_repository", "head_ref", "head_sha", "base_repository", "base_ref", "base_identity")):
                 return None
@@ -918,7 +934,7 @@ class LocalJobStore:
     def discover_unsettled_strict(self) -> tuple[LocalJobRecord, ...]:
         """Return unsettled jobs or prove that authoritative enumeration failed."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 rows = connection.execute("SELECT * FROM local_jobs WHERE state<>? ORDER BY created_at", (LocalJobState.SETTLED.value,)).fetchall()
             return tuple(self._record(row) for row in rows)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -926,7 +942,7 @@ class LocalJobStore:
 
     def settled_no_change_handoffs(self, repository: str) -> tuple[LocalJobRecord, ...]:
         """Find pre-handoff managed no-change results, including reclaimed workspaces."""
-        with self._connect() as db:
+        with self._operation_connection() as db:
             rows = db.execute(
                 """SELECT j.* FROM local_jobs j
                 WHERE j.repository=? AND j.kind='issue_implementation' AND j.state='settled'
@@ -940,7 +956,7 @@ class LocalJobStore:
 
     def acknowledge_settled_no_change(self, record: LocalJobRecord, identity: str) -> bool:
         """Checkpoint reconciliation of an already settled, exact historical job."""
-        with self._connect() as db:
+        with self._operation_connection() as db:
             result = db.execute(
                 """INSERT INTO local_job_effects
                 SELECT job_id,execution_incarnation,'no_change_order','completed',?,? FROM local_jobs
@@ -955,7 +971,7 @@ class LocalJobStore:
 
     def retained_execution_ids(self, repository: str) -> frozenset[str]:
         """Read durable execution responsibility strictly for slot reclamation."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             rows = connection.execute(
                 "SELECT implementation_execution_id FROM local_jobs WHERE repository=? AND state<>? AND implementation_execution_id<>''",
                 (repository, LocalJobState.SETTLED.value),
@@ -965,7 +981,7 @@ class LocalJobStore:
     def pr_repair_for_execution(self, repository: str, pr_number: int, execution_id: str) -> Optional[LocalJobRecord]:
         """Strictly find the unsettled PR repair owning an implementation execution."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 rows = connection.execute(
                     "SELECT * FROM local_jobs WHERE repository=? AND target_number=? AND kind IN (?, ?) AND state<>? AND implementation_execution_id=?",
                     (repository, pr_number, LocalJobKind.PR_CI_FAILURE.value, LocalJobKind.PR_MERGE_CONFLICT.value, LocalJobState.SETTLED.value, execution_id),
@@ -979,7 +995,7 @@ class LocalJobStore:
     def unsettled_pr_repair(self, repository: str, pr_number: int) -> Optional[LocalJobRecord]:
         """Strictly find the single retained edit claim for one PR."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 rows = connection.execute(
                     "SELECT * FROM local_jobs WHERE repository=? AND target_number=? AND kind IN (?, ?) AND state<>?",
                     (repository, pr_number, LocalJobKind.PR_CI_FAILURE.value, LocalJobKind.PR_MERGE_CONFLICT.value, LocalJobState.SETTLED.value),
@@ -993,7 +1009,7 @@ class LocalJobStore:
     def pr_repair_for_attempt(self, repository: str, pr_number: int, kind: LocalJobKind, upstream_attempt: str) -> Optional[LocalJobRecord]:
         """Strictly find the PR repair envelope retained for one operation identity."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute(
                     "SELECT * FROM local_jobs WHERE kind=? AND repository=? AND target_number=? AND upstream_attempt=?",
                     (kind.value, repository, pr_number, upstream_attempt),
@@ -1006,7 +1022,7 @@ class LocalJobStore:
         """Retire a superseded pending repair without claiming provider completion."""
         if record.kind not in {LocalJobKind.PR_CI_FAILURE, LocalJobKind.PR_MERGE_CONFLICT}:
             return False
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             changed = connection.execute(
                 "UPDATE local_jobs SET state=?, diagnostic=?, updated_at=? "
                 "WHERE job_id=? AND repository=? AND implementation_execution_id=? "
@@ -1028,7 +1044,7 @@ class LocalJobStore:
         This method performs no lifecycle transitions.
         """
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 rows = connection.execute(
                     "SELECT * FROM local_jobs WHERE repository=? AND target_number=? AND kind=? ORDER BY created_at, job_id",
                     (repository, issue_number, LocalJobKind.ISSUE_IMPLEMENTATION.value),
@@ -1058,7 +1074,7 @@ class LocalJobStore:
     def claim(self, job_id: str, runner_owner: str = "") -> Optional[LocalJobClaim]:
         incarnation = str(uuid.uuid4())
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 cursor = connection.execute(
                     "UPDATE local_jobs SET state=?, execution_incarnation=?, runner_owner=?, updated_at=? WHERE job_id=? AND state=? AND execution_incarnation='' AND provider_entered=0",
@@ -1083,7 +1099,7 @@ class LocalJobStore:
         if not claim.acquired:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_jobs SET provider_entered=1, updated_at=? WHERE job_id=? AND state=? " "AND execution_incarnation=? AND provider_entered=0",
                     (time.time(), claim.record.job_id, LocalJobState.RUNNING.value, claim.record.execution_incarnation),
@@ -1097,7 +1113,7 @@ class LocalJobStore:
         if not claim.acquired:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_jobs SET diagnostic=?, updated_at=? WHERE job_id=? AND state=? AND execution_incarnation=?",
                     (diagnostic, time.time(), claim.record.job_id, LocalJobState.RUNNING.value, claim.record.execution_incarnation),
@@ -1118,7 +1134,7 @@ class LocalJobStore:
 
     def _release_unentered(self, record: LocalJobRecord, diagnostic: str, *, dead_owner: bool) -> bool:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute("SELECT * FROM local_jobs WHERE job_id=?", (record.job_id,)).fetchone()
                 if row is None:
@@ -1154,7 +1170,7 @@ class LocalJobStore:
         if record.state is not LocalJobState.RESULT_RECORDED or record.invocation_outcome is None or not record.result_reference:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 artifact = connection.execute(
                     "SELECT 1 FROM local_job_results WHERE artifact_id=? AND job_id=? AND execution_incarnation=? AND outcome=?",
@@ -1192,7 +1208,7 @@ class LocalJobStore:
         if record.state is not LocalJobState.RUNNING or not record.provider_entered or not record.execution_incarnation:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 artifact = connection.execute(
                     "SELECT artifact_id, outcome, output FROM local_job_results WHERE job_id=? AND execution_incarnation=?",
@@ -1238,7 +1254,7 @@ class LocalJobStore:
             return None
         artifact_id = hashlib.sha256(json.dumps([claim.record.job_id, claim.record.execution_incarnation, outcome.value, output], separators=(",", ":")).encode()).hexdigest()
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 current = connection.execute(
                     "SELECT 1 FROM local_jobs j WHERE job_id=? AND state=? AND execution_incarnation=? " "AND NOT EXISTS (SELECT 1 FROM local_job_continuations c WHERE c.job_id=j.job_id " "AND (c.execution_incarnation<>j.execution_incarnation OR c.executor_token<>? " "OR (?=1 AND c.state<>?)))",
@@ -1290,7 +1306,7 @@ class LocalJobStore:
             incarnation_identity = workspace_path.parent.stat(follow_symlinks=False)
             if workspace_path.is_symlink() or workspace_path.parent.is_symlink() or not workspace_path.is_dir():
                 return False
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 cursor = connection.execute(
                     "UPDATE local_jobs SET workspace_path=?, source_commit=?, source_ref=?, work_branch=?, "
@@ -1326,7 +1342,7 @@ class LocalJobStore:
         return self.get_workspace_ownership_anchor(record.job_id, record.execution_incarnation, str(Path(record.workspace_path).parent))
 
     def workspace_reconstruction_source(self, record: LocalJobRecord) -> str:
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             row = connection.execute(
                 "SELECT source_repository FROM local_job_workspace_ownership WHERE job_id=? AND execution_incarnation=? AND workspace_root=? AND version=1",
                 (record.job_id, record.execution_incarnation, str(Path(record.workspace_path).parent)),
@@ -1334,7 +1350,7 @@ class LocalJobStore:
         return str(row[0]) if row else ""
 
     def workspace_has_pending_effects(self, record: LocalJobRecord) -> bool:
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             row = connection.execute(
                 "SELECT 1 FROM local_job_effects WHERE job_id=? AND execution_incarnation=? AND state IN ('pending', 'indeterminate') LIMIT 1",
                 (record.job_id, record.execution_incarnation),
@@ -1342,7 +1358,7 @@ class LocalJobStore:
         return row is not None
 
     def get_workspace_ownership_anchor(self, job_id: str, incarnation: str, root: str) -> str:
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             row = connection.execute(
                 "SELECT anchor FROM local_job_workspace_ownership WHERE job_id=? AND execution_incarnation=? AND workspace_root=? AND version=1",
                 (job_id, incarnation, root),
@@ -1352,7 +1368,7 @@ class LocalJobStore:
     def get_result_artifact(self, artifact_id: str) -> Optional[LocalJobResultArtifact]:
         """Reconstruct one durable output artifact for downstream processing."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute(
                     "SELECT artifact_id, job_id, execution_incarnation, outcome, output " "FROM local_job_results WHERE artifact_id=?",
                     (artifact_id,),
@@ -1372,7 +1388,7 @@ class LocalJobStore:
     def get_execution_result_artifact(self, job_id: str, execution_incarnation: str) -> Optional[LocalJobResultArtifact]:
         """Read one exact execution artifact, distinguishing absence from read failure."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute(
                     "SELECT artifact_id, job_id, execution_incarnation, outcome, output " "FROM local_job_results WHERE job_id=? AND execution_incarnation=?",
                     (job_id, execution_incarnation),
@@ -1409,7 +1425,7 @@ class LocalJobStore:
         if not claim.acquired or not result_reference:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 evidence = connection.execute(
                     "SELECT 1 FROM local_job_results r JOIN local_jobs j ON j.job_id=r.job_id "
@@ -1451,7 +1467,7 @@ class LocalJobStore:
 
     def mark_downstream_pending(self, claim: LocalJobClaim, *, executor_token: str = "") -> bool:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_jobs AS j SET state=?, updated_at=? WHERE job_id=? AND state=? "
                     "AND execution_incarnation=? AND NOT EXISTS (SELECT 1 FROM local_job_continuations c "
@@ -1482,7 +1498,7 @@ class LocalJobStore:
         if record.state is not LocalJobState.RESULT_RECORDED or record.invocation_outcome not in {InvocationOutcome.FAILED, InvocationOutcome.INTERRUPTED} or continuation.job_id != record.job_id or continuation.execution_incarnation != record.execution_incarnation:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_job_continuations AS c SET state=?, updated_at=? "
                     "WHERE job_id=? AND execution_incarnation=? AND executor_token=? AND writer_owner=? AND state<>? "
@@ -1512,7 +1528,7 @@ class LocalJobStore:
         if not claim.acquired or not name or state not in {"pending", "completed", "indeterminate", "failed", "skipped"}:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 current = connection.execute(
                     "SELECT 1 FROM local_jobs WHERE job_id=? AND execution_incarnation=? " "AND state IN (?, ?)",
@@ -1544,7 +1560,7 @@ class LocalJobStore:
 
     def get_effect(self, job_id: str, execution_incarnation: str, name: str) -> Optional[LocalJobEffect]:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute(
                     "SELECT job_id, execution_incarnation, name, state, evidence FROM local_job_effects " "WHERE job_id=? AND execution_incarnation=? AND name=?",
                     (job_id, execution_incarnation, name),
@@ -1556,7 +1572,7 @@ class LocalJobStore:
     def get_effect_strict(self, job_id: str, execution_incarnation: str, name: str) -> Optional[LocalJobEffect]:
         """Read an effect while distinguishing confirmed absence from failure."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute(
                     "SELECT job_id, execution_incarnation, name, state, evidence FROM local_job_effects " "WHERE job_id=? AND execution_incarnation=? AND name=?",
                     (job_id, execution_incarnation, name),
@@ -1574,7 +1590,7 @@ class LocalJobStore:
         if not claim.acquired or not name:
             raise RuntimeError("invalid effect intent claim")
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 current = connection.execute(
                     "SELECT 1 FROM local_jobs WHERE job_id=? AND execution_incarnation=? AND state IN (?, ?)",
@@ -1635,7 +1651,7 @@ class LocalJobStore:
 
     def discover_settled_with_workspaces(self) -> tuple[LocalJobRecord, ...]:
         """Enumerate settled jobs which still have a durable workspace binding."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM local_jobs WHERE state=? AND workspace_path<>'' ORDER BY created_at",
                 (LocalJobState.SETTLED.value,),
@@ -1644,7 +1660,7 @@ class LocalJobStore:
 
     def discover_unentered_workspace_reclamations(self) -> tuple[WorkspaceReclamationRecord, ...]:
         """Retain pre-entry disposal obligations across retries and restarts."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM local_job_workspace_reclamations WHERE disposition='unentered' AND phase<>? ORDER BY first_release_at",
                 (WorkspaceReclamationPhase.DELETED.value,),
@@ -1652,7 +1668,7 @@ class LocalJobStore:
         return tuple(self._reclamation(row) for row in rows)
 
     def get_workspace_reclamation(self, job_id: str, execution_incarnation: str) -> Optional[WorkspaceReclamationRecord]:
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             row = connection.execute(
                 "SELECT * FROM local_job_workspace_reclamations WHERE job_id=? AND execution_incarnation=?",
                 (job_id, execution_incarnation),
@@ -1661,7 +1677,7 @@ class LocalJobStore:
 
     def release_workspace(self, record: WorkspaceReclamationRecord) -> WorkspaceReclamationRecord:
         """Persist the first positive release without resetting its retention clock."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "INSERT OR IGNORE INTO local_job_workspace_reclamations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1683,7 +1699,7 @@ class LocalJobStore:
         target: WorkspaceReclamationPhase,
         diagnostic: str = "",
     ) -> bool:
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             cursor = connection.execute(
                 "UPDATE local_job_workspace_reclamations SET phase=?, diagnostic=?, updated_at=? " "WHERE job_id=? AND execution_incarnation=? AND phase=? AND workspace_root=? AND device=? AND inode=?",
                 (target.value, diagnostic[:1000], time.time(), record.job_id, record.execution_incarnation, expected.value, record.workspace_root, record.device, record.inode),
@@ -1721,7 +1737,7 @@ class LocalJobStore:
         if not claim.acquired or not provider_session or not executor_token:
             return None
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 job = connection.execute(
                     "SELECT state, execution_incarnation, workspace_path FROM local_jobs WHERE job_id=?",
@@ -1744,7 +1760,7 @@ class LocalJobStore:
 
     def bind_continuation_writer(self, job_id: str, executor_token: str, workspace: Path, writer_owner: str, *, deadline_at: Optional[float] = None) -> bool:
         """Retain the actual provider root and process lifetime for explicit resumption."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             cursor = connection.execute(
                 "UPDATE local_job_continuations SET provider_workspace=?, writer_owner=?, deadline_at=COALESCE(?, deadline_at) WHERE job_id=? AND executor_token=? "
                 "AND NOT EXISTS (SELECT 1 FROM local_jobs j WHERE j.job_id=local_job_continuations.job_id "
@@ -1760,7 +1776,7 @@ class LocalJobStore:
         """Fence one operator continuation without changing the attempt or workspace."""
         if job.state not in {LocalJobState.RUNNING, LocalJobState.PAUSED}:
             return False
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 "UPDATE local_jobs SET runner_owner=?, state=?, diagnostic='', updated_at=? WHERE job_id=? AND execution_incarnation=? AND runner_owner=? AND state=? AND provider_entered=1 AND result_reference='' "
@@ -1787,7 +1803,7 @@ class LocalJobStore:
         if not request_id or job.kind is not LocalJobKind.ISSUE_IMPLEMENTATION or job.state not in {LocalJobState.RUNNING, LocalJobState.PAUSED} or continuation.job_id != job.job_id or continuation.execution_incarnation != job.execution_incarnation:
             return False
         reason = f"Superseded by explicit implementation retry request {request_id}; previous runner and writers stopped"
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 "UPDATE local_jobs SET state=?, diagnostic=?, updated_at=? "
@@ -1835,7 +1851,7 @@ class LocalJobStore:
 
     def pause_continuation(self, job: LocalJobRecord, executor_token: str, reason: str) -> bool:
         """Retain an unfinished invocation for an explicit same-session turn."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 "UPDATE local_jobs SET state=?, diagnostic=?, updated_at=? WHERE job_id=? AND execution_incarnation=? AND state=? AND result_reference='' "
@@ -1856,7 +1872,7 @@ class LocalJobStore:
 
     def get_continuation(self, job_id: str) -> Optional[LocalJobContinuation]:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute("SELECT * FROM local_job_continuations WHERE job_id=?", (job_id,)).fetchone()
             return self._continuation(row) if row is not None else None
         except (OSError, sqlite3.Error, ValueError):
@@ -1865,7 +1881,7 @@ class LocalJobStore:
     def persist_continuation_observation(self, job_id: str, executor_token: str, payload: str) -> bool:
         """Persist provider-specific normalized evidence under the executor fence."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_job_continuations AS c SET observation_json=?, updated_at=? " "WHERE job_id=? AND executor_token=? AND EXISTS (SELECT 1 FROM local_jobs j WHERE j.job_id=c.job_id " "AND j.execution_incarnation=c.execution_incarnation AND j.state=?)",
                     (payload, time.time(), job_id, executor_token, LocalJobState.RUNNING.value),
@@ -1876,7 +1892,7 @@ class LocalJobStore:
 
     def get_continuation_observation(self, job_id: str) -> str:
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 row = connection.execute("SELECT observation_json FROM local_job_continuations WHERE job_id=?", (job_id,)).fetchone()
             return str(row["observation_json"]) if row is not None else ""
         except (OSError, sqlite3.Error):
@@ -1885,7 +1901,7 @@ class LocalJobStore:
     def discover_pending_continuations(self) -> tuple[LocalJobContinuation, ...]:
         """Discover continuation work independently of ordinary intake eligibility."""
         terminal = (ContinuationState.FINAL_CONFIRMED.value, ContinuationState.INTERRUPTED.value, ContinuationState.FAILED.value)
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             rows = connection.execute("SELECT * FROM local_job_continuations WHERE state NOT IN (?, ?, ?) ORDER BY updated_at", terminal).fetchall()
         return tuple(self._continuation(row) for row in rows)
 
@@ -1902,7 +1918,7 @@ class LocalJobStore:
         if target is ContinuationState.FINAL_CONFIRMED:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_job_continuations AS c SET state=?, provider_position=CASE WHEN ?='' THEN provider_position ELSE ? END, updated_at=? "
                     "WHERE job_id=? AND executor_token=? AND state=? AND EXISTS (SELECT 1 FROM local_jobs j WHERE j.job_id=c.job_id "
@@ -1923,7 +1939,7 @@ class LocalJobStore:
         """Explicitly replace recovery ownership; elapsed time grants no authority."""
         if not expected_executor_token or not new_executor_token or expected_executor_token == new_executor_token:
             return False
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             cursor = connection.execute(
                 "UPDATE local_job_continuations AS c SET executor_token=?, state=?, updated_at=? "
                 "WHERE job_id=? AND executor_token=? AND state NOT IN (?, ?, ?) "
@@ -1949,7 +1965,7 @@ class LocalJobStore:
         if not reason:
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     "UPDATE local_job_continuations AS c SET state=?, reconciliation_reason=?, updated_at=? "
                     "WHERE job_id=? AND executor_token=? AND state NOT IN (?, ?, ?) "
@@ -1986,7 +2002,7 @@ class LocalJobStore:
         if not task_id or lifecycle not in {"running", "terminal"} or (lifecycle == "terminal" and not terminal_outcome):
             return None
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 continuation = connection.execute(
                     "SELECT c.frontier FROM local_job_continuations c JOIN local_jobs j ON j.job_id=c.job_id " "AND j.execution_incarnation=c.execution_incarnation WHERE c.job_id=? AND c.executor_token=? AND j.state=?",
@@ -2047,7 +2063,7 @@ class LocalJobStore:
     def record_candidate_output(self, job_id: str, executor_token: str, frontier: int, output: str) -> bool:
         if not output:
             return False
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             cursor = connection.execute(
                 "UPDATE local_job_continuations AS c SET candidate_frontier=?, candidate_output=?, updated_at=? "
                 "WHERE job_id=? AND executor_token=? AND frontier=? AND state NOT IN (?, ?, ?) "
@@ -2060,7 +2076,7 @@ class LocalJobStore:
     def confirm_final_output(self, job_id: str, executor_token: str, frontier: int) -> bool:
         """Confirm only output validated against the still-current settled frontier."""
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 unresolved = connection.execute("SELECT 1 FROM local_continuation_tasks WHERE job_id=? AND lifecycle!='terminal' LIMIT 1", (job_id,)).fetchone()
                 if unresolved is not None:
@@ -2080,7 +2096,7 @@ class LocalJobStore:
 
     def unresolved_continuation_tasks(self, job_id: str) -> tuple[ContinuationTask, ...]:
         """Read pending evidence without interpreting a missing live inventory."""
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             rows = connection.execute("SELECT * FROM local_continuation_tasks WHERE job_id=? AND lifecycle!='terminal' ORDER BY task_id", (job_id,)).fetchall()
         return tuple(ContinuationTask(job_id, str(row["task_id"]), str(row["lifecycle"]), str(row["terminal_outcome"]), str(row["result_reference"]), str(row["provider_position"]), int(row["sequence"])) for row in rows)
 
@@ -2088,7 +2104,7 @@ class LocalJobStore:
         """Atomically reconcile proven predecessor terminals and their later result."""
         if not output or not terminals or any(task.job_id != job_id or task.lifecycle != "terminal" or not task.terminal_outcome or not task.provider_position for task in terminals):
             return False
-        with self._connect() as connection:
+        with self._operation_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             current = connection.execute(
                 "SELECT 1 FROM local_job_continuations c JOIN local_jobs j ON j.job_id=c.job_id AND j.execution_incarnation=c.execution_incarnation "
@@ -2127,7 +2143,7 @@ class LocalJobStore:
         payload_identity = hashlib.sha256(payload.encode()).hexdigest()
         intent_id = hashlib.sha256(json.dumps([job_id, causal_frontier, command_kind, payload_identity], separators=(",", ":")).encode()).hexdigest()
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 continuation = connection.execute(
                     "SELECT c.provider_session, c.frontier FROM local_job_continuations c " "JOIN local_jobs j ON j.job_id=c.job_id AND j.execution_incarnation=c.execution_incarnation " "WHERE c.job_id=? AND c.executor_token=? AND j.state=?",
@@ -2167,7 +2183,7 @@ class LocalJobStore:
         if target not in allowed.get(expected, set()):
             return False
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 intent = connection.execute(
                     "SELECT i.job_id, i.causal_frontier FROM local_continuation_intents i "
@@ -2209,7 +2225,7 @@ class LocalJobStore:
     ) -> bool:
         assignments = "state=?, updated_at=?" + (f", {extra_sql}" if extra_sql else "")
         try:
-            with self._connect() as connection:
+            with self._operation_connection() as connection:
                 cursor = connection.execute(
                     f"UPDATE local_jobs SET {assignments} WHERE job_id=? AND state=? AND execution_incarnation=?",  # nosec B608: fixed internal fragments
                     (target.value, time.time(), *extra_values, claim.record.job_id, expected.value, claim.record.execution_incarnation),
