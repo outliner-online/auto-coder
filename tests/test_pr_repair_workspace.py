@@ -4,7 +4,9 @@ import hashlib
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -96,6 +98,149 @@ def admitted_conflict(store: LocalJobStore, tmp_path: Path, head: str, base: str
     claim = store.claim(offer.job_id, "process:999999:gone")
     assert claim is not None and claim.acquired
     return claim
+
+
+def _worker_umask() -> str:
+    return next(line for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("Umask:"))
+
+
+def _umask_workspace_regression(tmp_path: Path, mask: int, scenario: str) -> None:
+    """Run real Git and the retained-result consumer in an isolated worker."""
+    from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer
+    from auto_coder.workspace_ownership import verify_ownership
+
+    before = _worker_umask()
+    assert int(before.split()[1], 8) == mask
+    repo, _head, base = repository(tmp_path)
+    tool = repo / "tool.sh"
+    tool.write_text("#!/bin/sh\necho authorized\n")
+    tool.chmod(0o755)
+    (repo / "tool-link").symlink_to("tool.sh")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "regular executable and symlink fixtures")
+    git(repo, "push", "origin", "feature")
+    head = git(repo, "rev-parse", "HEAD")
+    raw = tmp_path / "raw-checkout"
+    git(tmp_path, "clone", "--branch", "feature", str(tmp_path / "origin.git"), str(raw))
+    assert git(raw, "status", "--porcelain") == ""
+    assert stat.S_IMODE((raw / "feature.txt").stat().st_mode) == (0o666 & ~mask)
+    assert stat.S_IMODE((raw / "tool.sh").stat().st_mode) == (0o777 & ~mask)
+    live = (repo / "feature.txt").stat().st_mode
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    claim = admitted(store, tmp_path, head, base)
+
+    def alter(workspace: Path, difference: str) -> None:
+        if difference == "content":
+            (workspace / "feature.txt").write_text("unauthorized\n")
+        elif difference == "executable":
+            (workspace / "tool.sh").chmod(0o644)
+        elif difference == "symlink":
+            (workspace / "tool-link").unlink()
+            (workspace / "tool-link").symlink_to("base.txt")
+        elif difference == "permission":
+            (workspace / "feature.txt").chmod(0o600)
+        else:
+            raise AssertionError(difference)
+
+    class SourceDifferenceProducer(PRRepairWorkspaceProducer):
+        @staticmethod
+        def _files(root):
+            # Change the actual filesystem after Git's clean-tree check, so the
+            # immutable identity comparison itself must detect the difference.
+            alter(root, scenario.removeprefix("source-"))
+            return PRRepairWorkspaceProducer._files(root)
+
+    class UnprotectedProducer(PRRepairWorkspaceProducer):
+        def _prepare_repository(self, claim, repository, workspace, authority, ownership_anchor):
+            if scenario == "private-protection":
+                workspace.parent.chmod(0o755)
+            else:
+                ownership_anchor = ""
+            return super()._prepare_repository(claim, repository, workspace, authority, ownership_anchor)
+
+    producer_type = SourceDifferenceProducer if scenario.startswith("source-") else UnprotectedProducer if scenario.startswith("private-") else PRRepairWorkspaceProducer
+    producer = producer_type(store, tmp_path / "workspaces")
+    if scenario.startswith("private-"):
+        with pytest.raises(PRRepairWorkspaceError, match="requires a producer-owned private directory"):
+            producer.prepare(claim, PRRepairSource(repo))
+        bound = store.get(claim.record.job_id)
+        assert bound is not None and not bound.workspace_path and not bound.provider_entered
+        assert _worker_umask() == before
+        return
+    if scenario.startswith("source-"):
+        with pytest.raises(PRRepairWorkspaceError, match="does not match retained H tree"):
+            producer.prepare(claim, PRRepairSource(repo))
+        assert not Path(store.get(claim.record.job_id).workspace_path).exists()
+        assert _worker_umask() == before
+        return
+
+    prepared = producer.prepare(claim, PRRepairSource(repo))
+    bound = store.get(claim.record.job_id)
+    assert bound is not None and bound.workspace_path == str(prepared.workspace)
+    assert bound.source_commit == head
+    assert bound.source_ref == f"feature@{head};main@{base}"
+    assert not bound.provider_entered
+    protection = prepared.workspace.parent.stat()
+    assert stat.S_IMODE(protection.st_mode) == 0o700
+    assert protection.st_uid == os.geteuid()
+    assert verify_ownership(prepared.workspace.parent, store.workspace_ownership_anchor(bound), bound.job_id, bound.execution_incarnation)
+    assert git(prepared.workspace, "rev-parse", "HEAD") == head
+    assert git(prepared.workspace, "status", "--porcelain") == ""
+    identities = dict(prepared.source_files)
+    assert identities["feature.txt"].mode == 0o644
+    assert identities["tool.sh"].mode == 0o755
+    assert identities["tool-link"].symlink
+    (prepared.workspace / "feature.txt").write_text("legitimate repair\n")
+    manifest = producer.capture_result(claim, prepared, InvocationOutcome.COMPLETED, "ACTION_SUMMARY: repaired")
+    assert [name for name, _identity in manifest.changed_files] == ["feature.txt"]
+    assert manifest.head_sha == head and manifest.base_sha == base
+    artifact = store.persist_result_artifact(claim, InvocationOutcome.COMPLETED, manifest.to_json(), executor_token="runner")
+    assert artifact is not None
+    assert store.record_result(claim, InvocationOutcome.COMPLETED, artifact.artifact_id, executor_token="runner")
+    reopened = LocalJobStore(store.path)
+    verified = PRRepairWorkspaceProducer(reopened).revalidate_result(reopened.get(bound.job_id), artifact)
+    assert verified.manifest == manifest
+    assert verified.artifact_id == artifact.artifact_id
+    observed = []
+
+    def stop_before_publication(repository, number):
+        observed.append((repository, number))
+        raise RuntimeError("verified result reached publication observation")
+
+    def unexpected_wake(*args):
+        raise AssertionError("publication is forbidden")
+
+    consumer = PRRepairJobFinalizer(reopened, stop_before_publication, unexpected_wake)
+    with pytest.raises(RuntimeError, match="verified result reached publication observation"):
+        consumer._finalize_locked(bound.job_id)
+    assert observed == [("owner/repo", 7)]
+    if scenario.startswith("result-"):
+        alter(prepared.workspace, scenario.removeprefix("result-"))
+        with pytest.raises(PRRepairWorkspaceError, match="retained result files were altered"):
+            consumer._finalize_locked(bound.job_id)
+        assert len(observed) == 1
+    after = prepared.workspace.parent.stat()
+    assert (after.st_mode, after.st_uid, after.st_dev, after.st_ino) == (protection.st_mode, protection.st_uid, protection.st_dev, protection.st_ino)
+    assert (repo / "feature.txt").stat().st_mode == live
+    assert _worker_umask() == before
+    assert not reopened.get(bound.job_id).provider_entered
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o077], ids=["0022", "0077"])
+@pytest.mark.parametrize("scenario", ["success", "private-protection", "private-ownership", "source-content", "source-executable", "source-symlink", "source-permission", "result-content", "result-executable", "result-symlink", "result-permission"])
+def test_private_checkout_umask_and_retained_integrity(tmp_path: Path, mask: int, scenario: str) -> None:
+    before = _worker_umask()
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run(
+        [sys.executable, "-c", "import runpy,sys; from pathlib import Path; runpy.run_path(sys.argv[1])['_umask_workspace_regression'](Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4])", __file__, str(tmp_path), str(mask), scenario],
+        env=env,
+        umask=mask,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _worker_umask() == before
 
 
 @pytest.mark.parametrize("outcome", [InvocationOutcome.FAILED, InvocationOutcome.INTERRUPTED])
