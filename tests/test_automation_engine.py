@@ -1350,16 +1350,18 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
             }
         ]
 
-    def test_process_single_propagates_adversarial_validation_execution_failure(self, mock_github_client, tmp_path):
+    @pytest.fixture
+    def crashing_validation(self, mock_github_client, tmp_path, monkeypatch):
         """A validator crash must reach the completion boundary as a failure."""
         from auto_coder.editable_review import ReviewWorkspaceSnapshot
         from auto_coder.pr_processor import AdversarialValidationEligibility, ClaimedReviewThreadGateState, CodexReviewState
 
+        monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "dirty.db"))
         config = AutomationConfig()
         config.AUTO_MERGE = True
         config.ENABLE_ADVERSARIAL_VALIDATION = True
         engine = AutomationEngine(mock_github_client, config=config)
-        pr_data = {"number": 92, "title": "PR", "body": "Fixes #99\n<!-- auto-coder:local -->", "labels": [], "head": {"ref": "feature-test", "sha": "abc123"}, "mergeable": True}
+        pr_data = {"number": 92, "title": "PR", "body": "Fixes #99\n<!-- auto-coder:local -->", "labels": [], "head": {"ref": "feature-test", "sha": "a" * 40}, "mergeable": True}
         candidate = Candidate(type="pr", data=pr_data, priority=1)
         open_result = Mock(closed=False)
         label_context = MagicMock()
@@ -1382,25 +1384,137 @@ BlockingRepository(Path(__import__("sys").argv[1]), Path(__import__("sys").argv[
                 return_value=AdversarialValidationEligibility(issue_numbers=(99,)),
             ),
             patch("auto_coder.pr_processor._get_codex_review_state", return_value=CodexReviewState()),
-            patch("auto_coder.pr_processor._get_published_adversarial_validation_status", return_value=(None, None)),
+            patch("auto_coder.pr_processor._get_published_adversarial_validation_status", return_value=(None, None)),  # No reusable saved result.
             patch("auto_coder.pr_processor.isolated_pr_head_worktree") as worktree,
             patch(
                 "auto_coder.pr_processor.capture_review_workspace",
-                return_value=ReviewWorkspaceSnapshot(tmp_path, "abc123", ()),
+                return_value=ReviewWorkspaceSnapshot(tmp_path, "a" * 40, ()),
             ) as capture,
-            patch("auto_coder.pr_processor.run_adversarial_validation", side_effect=RuntimeError("validator subprocess crashed")) as validator,
-            patch("auto_coder.pr_processor.publish_adversarial_review", return_value=Mock(success=True, event="submitted")),
+            patch("auto_coder.pr_processor._two_tier_gate_inputs", return_value=None),
         ):
             # This propagation test supplies its synthetic workspace at both admission boundaries.
             worktree.return_value.__enter__.return_value = str(tmp_path)
+            yield engine, capture, pr_data
+
+    def test_process_single_propagates_adversarial_validation_execution_failure(self, crashing_validation, tmp_path):
+        engine, capture, _ = crashing_validation
+        with (
+            patch("auto_coder.pr_processor.run_adversarial_validation", side_effect=RuntimeError("validator subprocess crashed")) as validator,
+            patch("auto_coder.pr_processor.publish_adversarial_review", return_value=Mock(success=True, event="submitted")),
+        ):
             result = engine.process_single("owner/repo", "pr", 92)
 
-        capture.assert_called_once_with(str(tmp_path), "abc123")
+        capture.assert_called_once_with(str(tmp_path), "a" * 40)
         validator.assert_called_once()
         assert validator.call_args.kwargs["execution_cwd"] == str(tmp_path)
         assert result["errors"] == ["Error processing pr #92: validator subprocess crashed"]
         assert result["prs_processed"][0]["outcome"] == "failed"
         assert any("ERROR: Adversarial validation failed for PR #92" in action for action in result["prs_processed"][0]["actions_taken"])
+
+    @pytest.mark.parametrize("early", [True, False], ids=["webhook-first", "response-first"])
+    def test_error_review_echo(self, crashing_validation, early):
+        from auto_coder.adversarial_validator import AdversarialValidationContext
+        from auto_coder.entity_invalidation import EntityIdentity, GitHubDeliveryMetadata
+        from auto_coder.github_app_reviewer import GitHubAppReviewer, ReviewerAppConfig, ReviewerAppIdentity
+        from auto_coder.webhook_server import create_app
+        from tests.objective_submission_fakes import post_webhook
+
+        engine, _, pr = crashing_validation
+        repo = "owner/repo"
+        app = create_app(engine, repo, github_secret="fixture")
+        identity = ReviewerAppIdentity("reviewer[bot]", 123)
+        deliveries = []
+
+        def send(payload, delivery):
+            assert post_webhook(app, payload, delivery, "fixture", "pull_request_review").status_code == 200
+
+        def request(method, path, token, json=None):
+            if method == "GET":
+                return httpx.Response(200, json=[] if "/comments" in path else pr)
+            assert path == "/repos/owner/repo/pulls/92/reviews"
+            assert json["event"] == "COMMENT"
+            actor = {"login": identity.login, "type": "Bot"}
+            review = {"id": 100 + len(deliveries), "body": json["body"], "commit_id": json["commit_id"], "state": "commented", "user": actor}
+            payload = {"repository": {"full_name": repo}, "action": "submitted", "pull_request": pr, "review": review, "sender": actor}
+            deliveries.append(payload)
+            if early and len(deliveries) <= 2:
+                send(payload, f"early-{review['id']}")
+            return httpx.Response(201, json=review)
+
+        async def drain():
+            worker = asyncio.create_task(engine._worker_loop(repo, 0))
+            try:
+                await asyncio.wait_for(engine.queue.join(), timeout=5)
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+        with (
+            patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=AdversarialValidationContext(repo_name=repo, pr_number=92, issue_context="Requirement", pr_diff="+change")),
+            patch("auto_coder.adversarial_validator.assert_review_workspace_unchanged"),
+            patch("auto_coder.adversarial_validator.CommandExecutor") as commands,
+            patch("auto_coder.cli_helpers.resolve_adversarial_validation_availability", return_value=SimpleNamespace(backend_manager=MagicMock())),
+            patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=RuntimeError("persistent model failure")) as validator,
+            patch("auto_coder.github_app_reviewer.load_reviewer_app_config", return_value=ReviewerAppConfig(app_id="123")),
+            patch.object(GitHubAppReviewer, "_installation_token", return_value="fixture"),
+            patch.object(GitHubAppReviewer, "get_identity", return_value=identity),
+            patch.object(GitHubAppReviewer, "_request", side_effect=request),
+        ):
+            commands.run_command.return_value = SimpleNamespace(stdout=pr["head"]["sha"], success=True)
+            result = engine.process_single(repo, "pr", 92)
+            assert result["errors"] == ["Error processing pr #92: persistent model failure"]
+            if not early:
+                send(deliveries[0], "early-100")
+            assert len(deliveries) == 1
+            assert "adversarial validation: ERROR" in deliveries[0]["review"]["body"]
+            if not engine.queue.empty():
+                asyncio.run(drain())
+            assert validator.call_count == 1
+            assert engine.invalidations.pending_count(repo) == 0
+            previous = engine
+            engine = AutomationEngine(previous.github, config=previous.config)
+            engine._create_candidate_from_single = previous._create_candidate_from_single
+            engine._check_and_handle_closed_branch = previous._check_and_handle_closed_branch
+            engine.invalidations.recover(repo)
+            app = create_app(engine, repo, github_secret="fixture")
+            for delivery in ("early-100", "repeat", "again"):
+                send(deliveries[0], delivery)
+            assert engine.queue.empty()
+            assert validator.call_count == 1
+            original = deliveries[0]
+            review = original["review"]
+            other = {"login": "other[bot]", "type": "Bot"}
+            external = dict(original, review=dict(review, user=other), sender=other)
+            send(external, "external")
+            asyncio.run(drain())
+            assert validator.call_count == len(deliveries) == 2
+            assert engine.queue.empty()
+            target = EntityIdentity(repo, "pr", 92)
+            before = engine.invalidations.get_deferred(target)
+            assert before is not None and before.reason == "operational_processing_failure"
+            send(deliveries[1], "second-error")
+            assert engine.invalidations.get_delivery_metadata(repo, "second-error") == []
+            assert engine.invalidations.get_deferred(target) == before
+            assert post_webhook(app, original, "bad", "wrong", "pull_request_review").status_code == 403
+            assert engine.invalidations.get_delivery_metadata(repo, "bad") == []
+
+            # A copied error heading, review ID or bot login alone is insufficient.
+            for delivery, payload in (
+                ("approval", dict(original, review=dict(review, state="approved"))),
+                ("changed-body", dict(original, review=dict(review, body=review["body"] + " extra"))),
+                ("changed-id", dict(original, review=dict(review, id=999))),
+                ("different-sender", dict(original, sender=other)),
+                ("missing-author", dict(original, review=dict(review, user=None))),
+                ("new-head", dict(original, pull_request=dict(pr, head={"sha": "b" * 40}))),
+                ("edited", dict(original, action="edited")),
+                ("dismissed", dict(original, action="dismissed")),
+                ("human", dict(original, review=dict(review, user={"login": "reviewer", "type": "User"}))),
+            ):
+                send(payload, delivery)
+                assert engine.invalidations.get_delivery_metadata(repo, delivery) == [GitHubDeliveryMetadata(delivery, target, "pull_request_review", payload["action"])]
+            app = create_app(engine, repo)
+            send(original, "unsigned-route")
+            assert engine.invalidations.get_delivery_metadata(repo, "unsigned-route") == [GitHubDeliveryMetadata("unsigned-route", target, "pull_request_review", "submitted")]
 
     @pytest.mark.parametrize("origin", ["explicit", "worker"])
     @pytest.mark.parametrize("saved_source", ["native-review", "legacy-comment"])
