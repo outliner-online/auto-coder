@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
@@ -38,7 +39,7 @@ from .canonical_pr_blocker_ledger import (
     StaleLedgerRevisionError,
 )
 from .logger_config import get_logger
-from .pr_review_cycle import FIXED, INVALID, OPEN, PUBLICATION_ACKNOWLEDGED, RETIRED, Finding, PrReviewCycleRepository, PrReviewCycleSnapshot, StrongAuditRound
+from .pr_review_cycle import FIXED, INVALID, OPEN, PUBLICATION_ACKNOWLEDGED, RETIRED, Finding, PrReviewCycleRepository, PrReviewCycleSnapshot, StaleTransitionError, StrongAuditRound
 from .pr_review_effects import AcceptedReviewPayload
 from .reviewer_session_registry import TestOracleGap
 from .util.github_request_outcome import normalize_api_origin
@@ -552,30 +553,36 @@ class AcceptedFindingBridge:
             wanted = BlockerDisposition.VERIFIED_CORRECTION if finding.status == FIXED else BlockerDisposition.AUTHORIZED_INVALIDATION
             if blocker.disposition == wanted:
                 continue
-            if blocker.disposition in closed_dispositions and not self._certifies_local_invalidation(target, source, record, finding, blocker):
+            superseding = blocker.disposition in closed_dispositions
+            if superseding and not self._certifies_local_invalidation(target, source, record, finding, blocker):
                 diagnostics.append(BridgeDiagnostic("cross_store_disagreement", identity, f"ledger records {blocker.disposition.value} but accepted lifecycle is {finding.status}"))
                 continue
             self._checkpoint("before_association_commit")
             try:
-                snapshot = self.ledger.record_transition(
-                    target.api_origin,
-                    target.repository,
-                    target.pr_number,
-                    operation_id=f"accepted-finding-close:{_short_hash(identity, finding.status)}",
-                    expected_ledger_revision=snapshot.ledger_revision,
-                    blocker_id=blocker.blocker_id,
-                    target_disposition=wanted,
-                    evidence=finding.disposition_evidence,
-                    transition_reason=f"Accepted Strong lifecycle state {finding.status}",
-                    reviewed_head_sha=finding.disposition_head_sha,
-                    reviewed_base_sha=record.base_sha,
-                    review_attempt_id=record.round_id,
-                    requirement_manifest_revision=record.contract_identity,
-                    review_observation_identity=identity,
-                )
+                with self.cycle.guard_projection(target.pr_number, source.transition_version) if superseding else nullcontext():
+                    snapshot = self.ledger.record_transition(
+                        target.api_origin,
+                        target.repository,
+                        target.pr_number,
+                        operation_id=f"accepted-finding-close:{_short_hash(identity, finding.status)}",
+                        expected_ledger_revision=snapshot.ledger_revision,
+                        blocker_id=blocker.blocker_id,
+                        target_disposition=wanted,
+                        evidence=finding.disposition_evidence,
+                        transition_reason=f"Accepted Strong lifecycle state {finding.status}",
+                        reviewed_head_sha=finding.disposition_head_sha,
+                        reviewed_base_sha=record.base_sha,
+                        review_attempt_id=record.round_id,
+                        requirement_manifest_revision=record.contract_identity,
+                        review_observation_identity=identity,
+                    )
+            except StaleTransitionError as exc:
+                raise _Contended(str(exc)) from exc
             except StaleLedgerRevisionError:
                 raise
-            except BlockerLedgerError as exc:
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                if not superseding and not isinstance(exc, BlockerLedgerError):
+                    raise
                 diagnostics.append(BridgeDiagnostic("association_write_failed", identity, str(exc)))
         return self._ledger_snapshot(target)
 

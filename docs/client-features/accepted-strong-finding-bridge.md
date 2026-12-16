@@ -71,8 +71,11 @@ round, epoch, finding set and target, the unique source and original scope,
 and the local closure operation in the PR ledger journal. The verification
 must precede certification and match the exact head and base. The bridge
 appends one AUTHORIZED_INVALIDATION with the owner's evidence, preserving
-the original verification, blocker and aliases across retries. A proposal,
-missing provenance or other conflicting terminal evidence leaves projection
+the original verification, blocker and aliases across retries. The cycle owner
+checks its revision under the store lock and holds that lock through the local
+ledger commit. A competing PASS on a changed head, base or contract that
+supersedes the certification first forces projection to reread both stores.
+A proposal, missing provenance or other conflicting terminal evidence leaves projection
 incomplete. Publication, thread resolution, CI and final merge checks still
 run independently.
 

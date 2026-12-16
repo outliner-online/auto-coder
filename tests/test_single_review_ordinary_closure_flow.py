@@ -23,7 +23,7 @@ from auto_coder.pr_processor import _record_pr_stage
 from auto_coder.pr_review_cycle import PrReviewCycleRepository
 from auto_coder.review_feedback_marker import REVIEW_ADDRESSED_MARKER
 from auto_coder.util.gh_cache import ReviewThreadComment
-from tests.test_accepted_finding_bridge import REPO, Env, env  # noqa: F401  (env is a shared fixture)
+from tests.test_accepted_finding_bridge import REPO, Env, _commit, env  # noqa: F401  (env is a shared fixture)
 from tests.test_effective_decision_pr_flow import flow_env  # noqa: F401  (shared fixture)
 from tests.test_effective_decision_pr_flow import (
     ClosureScript,
@@ -1025,13 +1025,9 @@ def test_missing_original_discussion_binding_recovers_only_from_independent_curr
         flow.merge.assert_not_called()
 
 
-@pytest.mark.parametrize("authority", ["current", "wrong_head", "unrelated", "missing_base"])
-def test_local_correction_before_invalid(flow_env: Env, monkeypatch: pytest.MonkeyPatch, authority: str) -> None:
-    from auto_coder.util.github_action import GitHubActionsStatusResult
-
+def _local_correction_before_invalid(flow_env: Env, monkeypatch: pytest.MonkeyPatch, authority: str):
     flow = _repaired_flow(flow_env, monkeypatch, 7341, resolve_on_approve=True)
     flow.auto_status = True  # GitHub returns the published review on restart.
-    flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
     script = ClosureScript(status="INVALID")
     with patch.object(OrdinaryClosureEvidence, "apply", side_effect=SimulatedCrash), pytest.raises(SimulatedCrash):
         flow.run(closure=script)
@@ -1060,6 +1056,15 @@ def test_local_correction_before_invalid(flow_env: Env, monkeypatch: pytest.Monk
     assert [d.code for d in flow_env.bridge().project(target).diagnostics] == ["cross_store_disagreement"]
     assert local.disposition is BlockerDisposition.VERIFIED_CORRECTION
     assert local.transitions[-1].evidence == "Independent local correction proof"
+    return flow, calls, target, local
+
+
+@pytest.mark.parametrize("authority", ["current", "wrong_head", "unrelated", "missing_base"])
+def test_local_correction_before_invalid(flow_env: Env, monkeypatch: pytest.MonkeyPatch, authority: str) -> None:
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+
+    flow, calls, target, local = _local_correction_before_invalid(flow_env, monkeypatch, authority)
+    flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
     _reconstruct_flow_stores(flow)
     real_apply = OrdinaryClosureEvidence.apply
     stale_checks = []
@@ -1100,3 +1105,183 @@ def test_local_correction_before_invalid(flow_env: Env, monkeypatch: pytest.Monk
     assert flow.env.bridge().project(target).complete
     assert flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0].transitions == result.transitions
     assert flow.reviews == reviews and flow.model_calls == calls and flow.merge.call_count == 0
+
+
+@pytest.mark.parametrize("held", ["publication", "thread", "ci", "admission", "none"])
+def test_reconciled_invalid_merge_gates(flow_env: Env, monkeypatch: pytest.MonkeyPatch, held: str) -> None:
+    import httpx
+
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+
+    flow, calls, target, local = _local_correction_before_invalid(flow_env, monkeypatch, "current")
+    real_apply = OrdinaryClosureEvidence.apply
+
+    def stop_after_certification(self, *args, **kwargs):
+        real_apply(self, *args, **kwargs)
+        raise SimulatedCrash()
+
+    _reconstruct_flow_stores(flow)
+    with patch.object(OrdinaryClosureEvidence, "apply", stop_after_certification), pytest.raises(SimulatedCrash):
+        flow.run(closure=ClosureScript(status="INVALID"))
+    _reconstruct_flow_stores(flow)
+    cycle = flow.env.cycle.snapshot(flow.pr)
+    assert cycle.accepted_closure and cycle.accepted_closure.head_sha == flow.h2
+    assert [(f.finding_id, f.status) for f in cycle.findings] == [("finding-a", "INVALID")]
+    assert flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers == (local,)
+    assert flow.merge.call_count == 0
+
+    assert flow.router is not None
+    request = flow.router.request
+    failed_posts = []
+
+    def unavailable(method, url, **kwargs):
+        payload = kwargs.get("json") or {}
+        if method == "POST" and "Ordinary closure evidence" in payload.get("body", ""):
+            failed_posts.append(payload["commit_id"])
+            raise httpx.ConnectError("closure publication unavailable")
+        return request(method, url, **kwargs)
+
+    checks = []
+    ci = flow._ci_results()
+
+    def observe(*args, **kwargs):
+        result = ci(*args, **kwargs)
+        checks.append(result.success)
+        # Change only the final readback, after semantic completion and publication.
+        if len(checks) == 2:
+            if held == "thread":
+                flow.resolve_on_approve = False
+                flow.thread_resolved = False
+            if held == "admission":
+                flow.current_base = "a" * 40
+        return result
+
+    with monkeypatch.context() as boundary:
+        if held == "publication":
+            boundary.setattr(flow.router, "request", unavailable)
+        if held == "ci":
+            boundary.setattr(flow, "post_ci", GitHubActionsStatusResult(success=False, in_progress=True, ids=[2]))
+        boundary.setattr(flow, "_ci_results", lambda: observe)
+        actions = flow.run(closure=ClosureScript(status="INVALID"), thread_gate_enabled=True, public_origin=True)
+    after = flow.env.cycle.snapshot(flow.pr)
+    blocker = flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0]
+    assert blocker.disposition is BlockerDisposition.AUTHORIZED_INVALIDATION, (cycle.accepted_closure, blocker.transitions[-1], actions)
+    assert failed_posts == ([flow.h2] if held == "publication" else [])
+    assert checks == ([True] if held == "publication" else [True, held != "ci"]), checks
+    assert after.accepted_closure and after.accepted_closure.closure_id == cycle.accepted_closure.closure_id
+    assert (after.completion is None) == (held == "publication")
+    assert after.accepted_closure.publication_status == ("PENDING" if held == "publication" else "ACKNOWLEDGED"), actions
+    assert flow.threads()[0].is_resolved == (held != "thread"), actions
+    assert flow.merge.call_count == int(held == "none"), actions
+    assert flow.model_calls == calls
+    assert blocker.blocker_id == local.blocker_id and blocker.aliases == local.aliases
+    assert blocker.transitions[:-1] == local.transitions
+    assert blocker.transitions[-1].from_disposition is BlockerDisposition.VERIFIED_CORRECTION
+    assert blocker.transitions[-1].evidence == cycle.findings[0].disposition_evidence
+    reasons = {
+        "publication": "publication uncertain",
+        "thread": "unresolved review threads remain at the merge boundary",
+        "ci": "post-validation CI refresh checks are pending",
+        "admission": "required strong-audit phase COMPLETE is not complete",
+        "none": "Successfully merged",
+    }
+    assert any(reasons[held] in action for action in actions), actions
+    assert len([r for r in flow.reviews if "Ordinary closure evidence" in r["body"]]) == int(held != "publication")
+    if held != "none":
+        # Release just the failed external condition and resume the same closure.
+        if held == "admission":
+            flow.current_base = target.base_sha
+        if held == "thread":
+            flow.thread_resolved = True
+            flow.resolve_on_approve = True
+        _reconstruct_flow_stores(flow)
+        resumed = flow.run(closure=ClosureScript(status="INVALID"), thread_gate_enabled=True, public_origin=True)
+        assert flow.merge.call_count == 1, resumed
+    assert flow.merge.call_args.kwargs["expected_head_sha"] == flow.h2
+    assert flow.model_calls == calls
+    assert flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers == (blocker,)
+    assert len([r for r in flow.reviews if "Ordinary closure evidence" in r["body"]]) == 1
+    assert [r["event"] for r in flow.reviews].count("APPROVE") == 1
+
+
+def test_newer_ordinary_pass_supersedes_invalidation_before_ledger_commit(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overlap retained recovery with a forced changed-target renewal in another controller."""
+    import multiprocessing
+
+    from auto_coder.pr_processor import _ClosureTargetObserver
+
+    flow, calls, target, local = _local_correction_before_invalid(flow_env, monkeypatch, "current")
+    successor = _commit(flow.env.worktree, "successor")
+    new_base = "d" * 40
+    ctx = multiprocessing.get_context("fork")
+    observed, ready, release, committed = [ctx.Event() for _ in range(4)]
+
+    def forced_renewal():
+        # Separate process so the two controller fixtures share only durable stores.
+        assert observed.wait(30)
+        _reconstruct_flow_stores(flow)
+        _repair_to(flow, "successor")
+        flow.current_base = new_base
+        initial = flow.pr_data
+        flow.pr_data = lambda: {**initial(), "base": {"ref": "main", "sha": new_base}}
+        gate = flow.gate_inputs.gate
+        original = gate.ordinary_pass
+
+        def pause_at_pass(*args, **kwargs):
+            ready.set()
+            assert release.wait(30)
+            original(*args, **kwargs)
+            committed.set()
+            raise SimulatedCrash()
+
+        gate.ordinary_pass = pause_at_pass
+        flow.model_responses = [ADDRESSED]
+        with pytest.raises(SimulatedCrash):
+            flow.run(closure=ClosureScript(), force=True, public_origin=True)
+
+    observe_target = _ClosureTargetObserver.__call__
+
+    def advance_after_observation(self):
+        result = observe_target(self)
+        if self._source and not observed.is_set():
+            flow.live_head = flow.router.head_sha = successor
+            flow.current_base = new_base
+            observed.set()
+            assert ready.wait(30)
+        return result
+
+    superseded = []
+
+    def checkpoint(point):
+        if point != "before_association_commit" or release.is_set():
+            return
+        closure = flow.env.cycle.snapshot(flow.pr).accepted_closure
+        if closure:
+            superseded.append(closure.closure_id)
+            release.set()
+            assert committed.wait(30)
+            assert flow.env.cycle.snapshot(flow.pr).accepted_closure is None
+
+    worker = ctx.Process(target=forced_renewal)
+    worker.start()
+    try:
+        monkeypatch.setattr(_ClosureTargetObserver, "__call__", advance_after_observation)
+        monkeypatch.setattr(flow.env, "bridge", lambda: Env.bridge(flow.env, checkpoint))
+        flow.run(closure=ClosureScript(status="INVALID"), public_origin=True)
+    finally:
+        release.set()
+        worker.join(35)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+    assert worker.exitcode == 0 and committed.is_set()
+    restored = flow.env.reconstructed()
+    state = restored.cycle.snapshot(flow.pr)
+    assert state.accepted_closure is None and (state.ordinary_pass_head_sha, state.ordinary_pass_base_sha) == (successor, new_base)
+    assert [c.head_sha for c in state.closures] == [flow.h2]
+    assert superseded == [state.closures[0].closure_id]
+    assert [f.status for f in state.findings] == ["INVALID"]
+    assert flow.merge.call_count == 0 and flow.model_calls == calls
+    blocker = restored.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0]
+    assert blocker.disposition is BlockerDisposition.VERIFIED_CORRECTION
+    assert blocker.transitions == local.transitions
