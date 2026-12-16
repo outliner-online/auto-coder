@@ -1023,3 +1023,80 @@ def test_missing_original_discussion_binding_recovers_only_from_independent_curr
         assert flow.client.resolve_review_thread.call_count == resolve_calls
         assert status_before_reconciliation == after[0]["status"] == "UNCERTAIN"
         flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("authority", ["current", "wrong_head", "unrelated", "missing_base"])
+def test_local_correction_before_invalid(flow_env: Env, monkeypatch: pytest.MonkeyPatch, authority: str) -> None:
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+
+    flow = _repaired_flow(flow_env, monkeypatch, 7341, resolve_on_approve=True)
+    flow.auto_status = True  # GitHub returns the published review on restart.
+    flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
+    script = ClosureScript(status="INVALID")
+    with patch.object(OrdinaryClosureEvidence, "apply", side_effect=SimulatedCrash), pytest.raises(SimulatedCrash):
+        flow.run(closure=script)
+    calls = flow.model_calls
+    target = flow_env.target(flow.pr, head=flow.h2)
+    snapshot = flow_env.ledger.get_snapshot(target.api_origin, REPO, flow.pr)
+    (blocker,) = snapshot.blockers
+    assert blocker.get_root_comment_ids()
+    head = flow_env.head if authority == "wrong_head" else flow.h2
+    attempt = "earlier-local-review"
+    local = flow_env.ledger.record_transition(
+        target.api_origin,
+        REPO,
+        flow.pr,
+        operation_id="other" if authority == "unrelated" else f"closure_{blocker.blocker_id}_{head[:8]}_{attempt}",
+        expected_ledger_revision=snapshot.ledger_revision,
+        blocker_id=blocker.blocker_id,
+        target_disposition=BlockerDisposition.VERIFIED_CORRECTION,
+        evidence="Independent local correction proof",
+        reviewed_head_sha=head,
+        reviewed_base_sha="" if authority == "missing_base" else target.base_sha,
+        review_attempt_id=attempt,
+        review_observation_identity=f"closure_{blocker.blocker_id}",
+    ).blockers[0]
+    assert flow_env.cycle.snapshot(flow.pr).accepted_closure is None
+    assert [d.code for d in flow_env.bridge().project(target).diagnostics] == ["cross_store_disagreement"]
+    assert local.disposition is BlockerDisposition.VERIFIED_CORRECTION
+    assert local.transitions[-1].evidence == "Independent local correction proof"
+    _reconstruct_flow_stores(flow)
+    real_apply = OrdinaryClosureEvidence.apply
+    stale_checks = []
+
+    def check_stale_target(self, *args, **kwargs):
+        outcome = real_apply(self, *args, **kwargs)
+        if not stale_checks and flow.env.cycle.snapshot(flow.pr).accepted_closure:
+            stale = flow.env.reconstructed().bridge().project(flow.env.target(flow.pr, head=flow.h2, policy_identity="foreign"))
+            stale_checks.append([d.code for d in stale.diagnostics])
+        return outcome
+
+    with patch.object(OrdinaryClosureEvidence, "apply", check_stale_target):
+        actions = flow.run(closure=ClosureScript(status="INVALID"))
+    assert stale_checks == [["cross_store_disagreement", "contract_or_policy_reconciliation_required"]]
+    cycle = flow.env.cycle.snapshot(flow.pr)
+    assert cycle.accepted_closure and cycle.findings[0].status == "INVALID", actions
+    assert flow.merge.call_count == 0
+    after = flow.env.bridge().project(target)
+    result = flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0]
+    if authority != "current":
+        assert [d.code for d in after.diagnostics] == ["cross_store_disagreement"]
+        assert result.transitions[: len(local.transitions)] == local.transitions
+        assert result.disposition is BlockerDisposition.VERIFIED_CORRECTION
+        assert all(t.to_disposition is not BlockerDisposition.AUTHORIZED_INVALIDATION for t in result.transitions)
+        return
+    assert after.complete, after.diagnostics
+    assert cycle.accepted_closure.publication_status == "ACKNOWLEDGED"
+    assert flow.threads()[0].is_resolved
+    assert result.blocker_id == local.blocker_id and result.aliases == local.aliases
+    assert result.transitions[:-1] == local.transitions
+    assert result.transitions[-1].to_disposition is BlockerDisposition.AUTHORIZED_INVALIDATION
+    assert result.transitions[-1].evidence == cycle.findings[0].disposition_evidence
+    assert any("post-validation CI" in action for action in actions), actions
+    reviews = list(flow.reviews)
+    assert len([r for r in reviews if "Ordinary closure evidence" in r["body"]]) == 1
+    _reconstruct_flow_stores(flow)
+    flow.run(closure=ClosureScript(status="INVALID"))
+    assert flow.env.bridge().project(target).complete
+    assert flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0].transitions == result.transitions
+    assert flow.reviews == reviews and flow.model_calls == calls and flow.merge.call_count == 0
