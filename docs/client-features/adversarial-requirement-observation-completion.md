@@ -2,6 +2,27 @@
 
 Ordinary adversarial PR validation may produce observation-sized evidence for only part of an Issue requirement. After the existing dynamic-check and known test-oracle-gap paths finish, the controller selects up to eight unfinished, distinguishable observations for one focused verification pass. The request names the qualified requirement, exact remaining question, canonical boundary, current target, and available evidence.
 
+An initial INCONCLUSIVE with scoped evidence gaps is provisional. Before
+publication the ordinary coordinator offers one bounded batch to the admitted
+reviewer. A local provider without a retained workspace uses the existing fresh
+focused transport with the original context. The batch reuses the current CI
+packet. It does not rerun CI, reopen the whole review or delay actionable findings.
+
+A shared requirement ID does not establish that a scoped check answered a
+decision-critical question. Each distinct uncovered question receives its own
+observation in the same bounded queue. An omitted answer remains open.
+A previously deferred, undispatched observation can still continue with its
+admitted reviewer without granting a non-provisional hold approval authority.
+
+The coordinator replaces UNVERIFIED coverage only when the accepted answers
+establish every current sibling without conflict. A demonstrated violation
+needs the reachable behavior, expected correction, counterexample and an
+attributable changed-file location to become an ordinary finding. The focused
+reviewer's top-level verdict has no authority. Changed-file accounting,
+accepted findings, independent review and merge checks still apply. Only the
+final ordinary decision is published. Saved same-head decisions retain their
+existing reuse rules.
+
 Terminal observations and equivalent attempts actually dispatched against the same evidence and method are not scheduled again; retention alone does not count as an attempt. Because selection is a bounded batch rather than a restart at the first open requirement, an undispatched ninth item remains eligible on continuation and a repeatedly unresolved item does not displace later eligible observations. One check may support multiple selected observations, but each conclusion is admitted only against its own selected boundary.
 
 The focused response is accepted only while the repository, PR head, base, validation snapshot, Requirement manifest, and review workspace remain current. Unselected or boundary-changing results, recursive execution requests, findings, gaps, and thread effects are rejected. Duplicate evidence is merged idempotently, conflicting current evidence remains visible for adjudication, and the native whole-PR verdict and correction eligibility remain owned by the ordinary coordinator.

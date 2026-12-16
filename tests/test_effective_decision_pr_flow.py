@@ -2687,9 +2687,13 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
         with ci_read_phase("established caller phase") if caller_scoped else contextlib.nullcontext():
             flow.run(public_origin=True, thread_gate_enabled=False, on_review=at_reviewer)
 
-    assert flow.model_calls == 1
+    assert flow.model_calls == 2
     prompt = flow.review_prompts[0]
     payload = _payload(prompt)
+    (followup,) = flow.continuation_prompts
+    assert "Selected observation work (the complete allowed scope)" in followup
+    focused_packet = followup.split("Current authoritative CI execution evidence: ", 1)[1]
+    assert json.JSONDecoder().raw_decode(focused_packet)[0] == payload
     evidence = payload["job_execution_evidence"]
     assert (evidence["repository"], evidence["pr_number"], evidence["admitted_head_sha"]) == (REPO, flow.pr, flow.head)
     assert evidence["disposition"] == disposition
@@ -2722,7 +2726,7 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
     # The initial decision is the first observation. Only unscoped review
     # requests one fresh evidence read, which may be deferred before the wire.
     expected_observations = 1 if caller_scoped or condition == "deferred" else 2
-    assert reviewer_boundaries == [(caller_scoped, downloads, run_reads, expected_observations, False)]
+    assert reviewer_boundaries == [(caller_scoped, downloads, run_reads, expected_observations, False)] * 2
     assert len(observations) == expected_observations
     assert observation_calls == [(REPO, flow.pr, flow.head)] * (1 if caller_scoped else 2)
     assert len(native_reads) == expected_observations
@@ -2741,3 +2745,82 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
     assert retained is not None and retained.status == "INCONCLUSIVE"
     assert not any(review["event"] == "APPROVE" for review in flow.reviews)
     flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["ESTABLISHED", "VIOLATED", "PARTIAL", "changed_head", "save_only", "both"])
+def test_initial_hold_is_resolved_before_publication(flow_env: Env, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from auto_coder.ci_review_evidence import collect_ci_review_evidence
+
+    flow = make_flow(flow_env, monkeypatch, 9238, "cloud", saved_status=None, auto_status=True)
+    if outcome == "ESTABLISHED":
+        flow.real_review_managers = True
+        flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
+    requirement = "#2401/REQ-001"
+    initial = json.loads(ordinary_response("none", result="INCONCLUSIVE"))
+    initial.update(
+        summary="Restart behavior remains open.",
+        thread_dispositions=[],
+        requirement_coverage=[dict(requirement_id=requirement, status="UNVERIFIED", evidence="Save was verified.")],
+        decision_critical_evidence_gaps=[dict(requirement_id=requirement, evidence_needed="Does restart preserve accepted findings?", recovery_attempts=["Inspected save only."])],
+    )
+    scope = f"Authoritative requirement boundary for {requirement}"
+    entry = dict(requirement_id=requirement, requirement_text="Preserve accepted findings.", scope=scope, scope_anchor=scope, outcome="ESTABLISHED" if outcome == "changed_head" else outcome, evidence_source="src/state.py:40", evidence="Restart restores saved findings.")
+    if outcome == "VIOLATED":
+        entry.update(scope_description="Public restart calls load() with persisted findings.", expected_correction_outcome="Restart restores accepted findings.")
+        entry["evidence"] = "Public restart calls load() at src/state.py:40 with saved findings and returns an empty list."
+    if outcome == "PARTIAL":
+        entry.update(evidence="Only persistence confirmed.", remaining_question="Does restart restore?", targeted_verification_status="EXHAUSTED", targeted_verification_detail="Runner unavailable.")
+    answers = [entry]
+    if outcome in {"save_only", "both"}:
+        initial["requirement_coverage"][0]["evidence"] = "Save and restart remain open."
+        initial["decision_critical_evidence_gaps"][0]["evidence_needed"] = "Does restart restore?"
+        save = dict(entry, scope="save", scope_anchor="save", outcome="UNINSPECTED", remaining_question="Does save persist?", evidence="", evidence_source="")
+        initial["requirement_observations"] = [save]
+        answers = [dict(save, outcome="ESTABLISHED", remaining_question="", evidence="Save persists.", evidence_source="test_save")]
+        if outcome == "both":
+            answers.append(dict(entry, scope="Does restart restore?", scope_anchor="Does restart restore?", outcome="ESTABLISHED"))
+    focused = dict(result="PASS", summary="Scoped answer only", requirement_observations=answers, findings=[])
+    flow.model_responses = [json.dumps(initial), json.dumps(focused)]
+    published = []
+
+    def observe_dispatch():
+        published.append(len(flow.reviews))
+        if len(published) == 2 and outcome == "changed_head":
+            flow.live_head = "b" * 40
+
+    with patch("auto_coder.adversarial_validator.collect_ci_review_evidence", wraps=collect_ci_review_evidence) as collect:
+        actions = flow.run(on_review=observe_dispatch)
+    collect.assert_called_once()
+    assert published == [0, 0], actions
+    assert len(flow.review_prompts) + len(flow.continuation_prompts) == 2
+    prompt = (flow.review_prompts + flow.continuation_prompts)[-1]
+    policy = " ".join(prompt.split())
+    assert "path in scope_description" in policy
+    assert "expected_correction_outcome and the concrete counterexample and actual behavior in evidence" in policy
+    assert "Set evidence_source to the exact changed file and positive line number as repository-relative file:line" in policy
+    assert "Only the ordinary coordinator can admit a finding or authorize correction" in policy
+    batch = json.JSONDecoder().raw_decode(prompt.split("Selected observation work (the complete allowed scope):", 1)[1].lstrip())[0]
+    if outcome in {"save_only", "both"}:
+        assert [review["event"] for review in flow.reviews] == ["COMMENT" if outcome == "save_only" else "APPROVE"], actions
+        assert len({item["observation_id"] for item in batch}) == 2
+        assert [(item["scope"], item["remaining_question"]) for item in batch] == [("save", "Does save persist?"), ("Does restart restore?", "Does restart restore?")]
+        assert not flow.handoffs
+        return
+    (selected,) = batch
+    assert (selected["requirement_id"], selected["assessment_head_sha"], selected["assessment_base_sha"]) == (requirement, flow.head, flow_env.base)
+    assert selected["assessment_validation_snapshot"] and selected["assessment_requirement_manifest_identity"]
+    assert selected["evidence"] == "Save was verified."
+    assert selected["remaining_question"] == "Does restart preserve accepted findings?"
+    if outcome == "changed_head":
+        assert not flow.reviews and not flow.handoffs and not flow.merge.called, actions
+        return
+    expected = {"ESTABLISHED": "APPROVE", "VIOLATED": "REQUEST_CHANGES", "PARTIAL": "COMMENT"}[outcome]
+    assert [review["event"] for review in flow.reviews] == [expected], actions
+    assert flow.merge.call_count == 0
+    assert flow.handoffs == int(outcome == "VIOLATED"), "\n".join(actions)
+    if outcome == "VIOLATED":
+        assert "returns an empty list" in flow.handoff_text()
+        assert "Restart restores accepted findings." in flow.handoff_text()
+    if outcome != "ESTABLISHED":
+        flow.run()
+        assert (flow.model_calls, len(flow.reviews), flow.handoffs) == (2, 1, int(outcome == "VIOLATED"))

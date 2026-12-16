@@ -360,7 +360,6 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
     )
     manager = MagicMock()
     manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
-    manager._last_session_id = "session-a"
     focused_empty = json.dumps(
         {
             "result": "PASS",
@@ -379,6 +378,7 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
             "thread_dispositions": [],
         }
     )
+    manager._last_session_id = "session-a"
     manager.continue_session.return_value = focused_empty
 
     with (
@@ -400,14 +400,14 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
     assert outstanding.requirement_id == requirement.requirement_id
     assert outstanding.outcome == "UNINSPECTED"
     assert outstanding.targeted_verification_status == "DEFERRED"
-    assert not outstanding.targeted_verification_dispatched
-    assert "non-passing decision" in outstanding.targeted_verification_detail
+    assert outstanding.targeted_verification_dispatched
+    assert "no semantic result" in outstanding.targeted_verification_detail
     assert outstanding.targeted_verification_next_step
     explicit_open = next(item for item in result.requirement_observations if item.requirement_id == open_requirement.requirement_id)
     assert explicit_open.targeted_verification_status == "DEFERRED"
     assert next(item for item in result.requirement_coverage if item.requirement_id == open_requirement.requirement_id).status == "UNVERIFIED"
-    manager.continue_session.assert_not_called()
-    assert _unfinished_observation_targets(result.requirement_observations, result.reviewer_session_checkpoint.requirement_observations) == result.requirement_observations
+    manager.continue_session.assert_called_once()
+    assert _unfinished_observation_targets(result.requirement_observations, result.reviewer_session_checkpoint.requirement_observations) == []
 
     registry = ReviewerSessionRegistry(tmp_path / "reviewer-sessions.json")
     registry.save(result.reviewer_session_checkpoint)
@@ -475,6 +475,9 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
             "requirement_observations": focused_observations,
         }
     )
+    revised = json.loads(initial_response)
+    revised["requirement_coverage"][0]["evidence"] = "New restart trace available."
+    revised["requirement_observations"][0]["evidence"] = "New handoff trace available."
     continued_manager = MagicMock()
     continued_manager.get_current_backend_identity.return_value = ("focused", "codex", "strong")
     continued_manager._last_session_id = "session-b"
@@ -482,7 +485,7 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
     continued_manager.continue_session.return_value = focused_response
     with (
         patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
-        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=initial_response),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(revised)),
         patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=True),
     ):
         continued = run_adversarial_validation(
@@ -494,6 +497,8 @@ def test_ordinary_review_synthesizes_omitted_requirement_and_cannot_pass(tmp_pat
         )
 
     continued_manager.continue_session.assert_called_once()
+    assert continued.result == "PASS"
+    assert not continued.decision_critical_evidence_gaps
     assert {entry.outcome for entry in continued.requirement_observations} == {"ESTABLISHED"}
     assert all(entry.targeted_verification_dispatched for entry in continued.requirement_observations)
 
@@ -584,3 +589,90 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
         assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
         assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail
     manager.continue_session.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["timeout", "unavailable", "changed", "foreign", "duplicate", "exhausted", "partial", "file_gap", "conflict", "deferred"])
+def test_initial_hold_keeps_unresolved_evidence_and_rejects_stale_answers(tmp_path, case):
+    requirement = IssueRequirement("#3238/REQ-001", "Persist and restore accepted findings.")
+    context = AdversarialValidationContext(
+        repo_name="owner/repo",
+        pr_number=3238,
+        pr_title="Restore findings",
+        pr_diff="diff --git a/state.py b/state.py\n+restore()",
+        all_changed_files=["state.py"],
+        unverified_files=["state.py"] if case == "file_gap" else [],
+        issue_context=requirement.text,
+        issue_requirements=[requirement],
+        validation_snapshot="snapshot-a",
+        requirement_manifest_identity="" if case == "deferred" else "manifest-a",
+    )
+    rid = requirement.requirement_id
+    saved = dict(requirement_id=rid, requirement_text=requirement.text, scope="save", outcome="ESTABLISHED", evidence="Save passed.", evidence_source="test_save")
+    pending = dict(saved, scope="restore", outcome="PARTIAL", evidence="Read verified.", evidence_source="test_read", remaining_question="Is state restored?")
+    if case == "exhausted":
+        pending.update(targeted_verification_status="EXHAUSTED", targeted_verification_detail="No runtime available.")
+    initial = dict(
+        result="INCONCLUSIVE",
+        summary="Restore is open.",
+        requirement_coverage=[dict(requirement_id=rid, status="UNVERIFIED", evidence="Save passed.")],
+        decision_critical_evidence_gaps=[dict(requirement_id=rid, evidence_needed="Is state restored?", recovery_attempts=["Inspected read."])],
+        requirement_observations=[saved, pending],
+        findings=[],
+    )
+    answer = dict(pending, outcome="ESTABLISHED", remaining_question="", evidence="Restore passed.", evidence_source="test_restore")
+    if case == "foreign":
+        answer["assessment_base_sha"] = "other-base"
+    if case == "partial":
+        answer.update(outcome="PARTIAL", remaining_question="Is restore atomic?", evidence="Restore started.", targeted_verification_status="EXHAUSTED", targeted_verification_detail="Runtime limit reached.")
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("reviewer", "codex", "model")
+    manager._last_session_id = None if case == "unavailable" else "session"
+    manager.has_retained_local_session.return_value = True
+    focused = dict(result="PASS", summary="Focused", requirement_observations=[answer] * (2 if case == "duplicate" else 1), findings=[])
+    if case == "conflict":
+        focused.update(requirement_coverage=initial["requirement_coverage"], decision_critical_evidence_gaps=initial["decision_critical_evidence_gaps"])
+    manager.continue_session.return_value = json.dumps(focused)
+    if case == "timeout":
+        manager.continue_session.side_effect = TimeoutError("verification timed out")
+    registry = ReviewerSessionRegistry(tmp_path / "sessions.json")
+    pr = {"number": 3238, "head": {"sha": "head-a"}, "base": {"sha": "base-a"}}
+    with (
+        patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context),
+        patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(initial)) as ordinary,
+        patch("auto_coder.adversarial_validator.validation_snapshot_is_current", return_value=case != "changed"),
+    ):
+        result = run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=registry)
+        ordinary.assert_called_once()
+        if case == "deferred":
+            manager.continue_session.assert_not_called()
+            registry.save(result.reviewer_session_checkpoint)
+            manager.continue_session.side_effect = [json.dumps(initial), json.dumps(focused)]
+            continued = run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=registry)
+            assert manager.continue_session.call_count == 2
+            assert continued.result == "INCONCLUSIVE"
+            assert {item.scope: item.outcome for item in continued.requirement_observations} == {"save": "ESTABLISHED", "restore": "ESTABLISHED"}
+            return
+        if case == "timeout":
+            registry.save(result.reviewer_session_checkpoint)
+            manager.continue_session.side_effect = None
+            manager.continue_session.return_value = json.dumps(initial)
+            repeated = run_adversarial_validation("owner/repo", pr, AutomationConfig(), backend_manager=manager, session_registry=registry)
+            assert repeated.result == "INCONCLUSIVE"
+    assert manager.continue_session.call_count == (0 if case in {"unavailable", "exhausted"} else 2 if case == "timeout" else 1)
+    assert not result.is_pass and not result.findings
+    facts = {item.scope: item for item in result.requirement_observations}
+    assert facts["save"].outcome == "ESTABLISHED" and facts["save"].evidence == "Save passed."
+    assert "Read verified." in facts["restore"].evidence
+    if case == "conflict":
+        assert result.result == "INCONCLUSIVE"
+        assert result.requirement_coverage[0].status == "UNVERIFIED"
+        assert result.decision_critical_evidence_gaps[0].requirement_id == rid
+        assert "Restore passed." in facts["restore"].evidence
+    elif case == "file_gap":
+        assert result.diagnostic_category == "pass_with_unresolved_changed_file_evidence"
+    else:
+        assert result.result == "INCONCLUSIVE"
+        assert result.requirement_coverage[0].status == "UNVERIFIED"
+        assert facts["restore"].outcome == "PARTIAL"
+        assert facts["restore"].targeted_verification_detail
+        assert "Restore passed." not in facts["restore"].evidence
