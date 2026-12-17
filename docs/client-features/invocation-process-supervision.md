@@ -60,6 +60,11 @@ cancellation regression uses readiness and release files to keep the peer active
 until the cancelled invocation settles, then verifies that the peer completes
 successfully. It does not rely on observing a short, fixed-duration active state.
 
+The large-output drain regression still requires two MiB of exact content on
+each stream within its five-second timeout and positive writer settlement.
+Its assertions report only the outcome and received lengths, keeping captured
+payloads out of failure diagnostics, including when pytest shows local variables.
+
 The unread-prompt regression keeps a real child alive without reading stdin and
 proves that its pipe is full and its prompt writer remains blocked. It advances
 only the supervisor's execution clock, checks that the child is not stopped
