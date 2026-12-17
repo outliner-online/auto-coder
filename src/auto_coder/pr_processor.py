@@ -8674,13 +8674,16 @@ def _coordinate_pr_review(
                 # Retry the producing closure outside the publication lock.
                 # Its authority check acquires the same attempt fence.
                 pending_closure = False
+                closure_wait_reason = "Accepted finding settlement remains pending"
                 if isinstance(retained_reuse, ClosureEvidenceRecord):
                     closure_inputs = _two_tier_gate_inputs(github_client, repo_name, pr_data)
                     if closure_inputs is None:
                         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "Retained Strong closure authority is unavailable")
                         return actions
                     if closure_inputs.gate.state.snapshot(pr_number).pending_effect == "CLOSURE_PUBLICATION":
-                        _consume_pending_two_tier_publication(repo_name, pr_number, closure_inputs, _ClosureTargetObserver(github_client, repo_name, pr_number), github_client=github_client)
+                        published, publication_reason = _consume_pending_two_tier_publication(repo_name, pr_number, closure_inputs, _ClosureTargetObserver(github_client, repo_name, pr_number), github_client=github_client)
+                        if not published:
+                            closure_wait_reason += f": {publication_reason}"
                 if (isinstance(retained_reuse, ClosureEvidenceRecord) or (closure_outcome is not None and closure_outcome.accepted)) and closure_inputs is not None and closure_inputs.gate.state.snapshot(pr_number).pending_effect == "CLOSURE_PUBLICATION":
                     pending_closure = True
 
@@ -8992,7 +8995,7 @@ def _coordinate_pr_review(
                         return actions
 
                     if pending_closure and val_result.is_pass:
-                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "Accepted finding settlement remains pending")
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, closure_wait_reason)
                         return actions
 
                     recovery_for_publication: Optional[NativeRecoveryRecord] = None

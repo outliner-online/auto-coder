@@ -1,5 +1,9 @@
 # Dashboard LLM review history
 
+Focused requirement verification belongs to the current ordinary review
+attempt. The dashboard shows the coordinator's final outcome after that
+verification. A preliminary hold is not a second published decision or retry.
+
 Native environment recovery appears in the existing adversarial-validation
 Decision Log. A scheduled recheck shows its original deadline and attempt; a
 reserved or spent hold shows why automatic work cannot continue. A successful

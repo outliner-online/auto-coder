@@ -1166,6 +1166,9 @@ def test_reconciled_invalid_merge_gates(flow_env: Env, monkeypatch: pytest.Monke
     after = flow.env.cycle.snapshot(flow.pr)
     blocker = flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0]
     assert blocker.disposition is BlockerDisposition.AUTHORIZED_INVALIDATION, (cycle.accepted_closure, blocker.transitions[-1], actions)
+    if held == "publication":
+        assert all(review["event"] != "APPROVE" for review in flow.reviews)
+        assert any("waiting for reconciliation evidence" in action and "publication uncertain" in action for action in actions), actions
     assert failed_posts == ([flow.h2] if held == "publication" else [])
     assert checks == ([True] if held == "publication" else [True, held != "ci"]), checks
     assert after.accepted_closure and after.accepted_closure.closure_id == cycle.accepted_closure.closure_id
