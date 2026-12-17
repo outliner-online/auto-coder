@@ -23,7 +23,7 @@ from tests.test_codex_exec_cloud_progress import _bound_job
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
 
-def _assert_bootstrap(prompt, source, base, repository="owner/repo"):
+def _assert_bootstrap(prompt, source, base, repository="owner/repo", *, issue=False):
     assert "<<<PATCH>>>" not in prompt
     assert "Never inspect, read, use,\nedit or reconfigure the initial checkout or its origin" in prompt
     assert "Do not retry or use another route" in prompt
@@ -42,13 +42,17 @@ def _assert_bootstrap(prompt, source, base, repository="owner/repo"):
     assert fetch_url == f'test "$(git remote get-url --all origin)" = "{url}"'
     assert push_url == f'test "$(git remote get-url --push --all origin)" = "{url}"'
     assert shlex.split(fetch) == ["git", "fetch", "--no-tags", "--no-recurse-submodules", "origin", source]
-    assert fetched == f'test "$(git rev-parse FETCH_HEAD)" = "{base}"'
+    if issue:
+        assert fetched == f"git merge-base --is-ancestor {base} FETCH_HEAD"
+    else:
+        assert fetched == f'test "$(git rev-parse FETCH_HEAD)" = "{base}"'
     assert detach == f"git switch --detach {base}"
     assert head == f'test "$(git rev-parse HEAD)" = "{base}"'
     assert report == "pwd"
     assert "Use only that printed scratch path" in after
     ref = prompt.split("Reserved new ref: ")[1].splitlines()[0]
     assert [line for line in after.splitlines() if line.startswith("git push ")] == [f"git push --porcelain --no-follow-tags --force-with-lease={ref}: origin HEAD:{ref}"]
+    assert "An up-to-date result is not creation." in after
     return marker + setup
 
 
@@ -68,7 +72,8 @@ def test_rendered_setup_never_uses_initial_checkout(repo, tmp_path, initial, out
     _git(mirror, "update-ref", source, tip)
     expected = base if outcome == "changed" else tip
     repository = "outliner-online/outliner"
-    prompt = render_prompt("codex_exec_cloud.push", include_header=False, repository=repository, base=expected, source_ref=source, ref="refs/heads/auto-coder/staging/" + "a" * 64, task_prompt="git status")
+    check = render_prompt("codex_exec_cloud.exact_source", include_header=False, base=expected)
+    prompt = render_prompt("codex_exec_cloud.push", source_check=check, include_header=False, repository=repository, base=expected, source_ref=source, ref="refs/heads/auto-coder/staging/" + "a" * 64, task_prompt="git status")
     setup = _assert_bootstrap(prompt, source, expected, repository)
     assert prompt.index(setup) < prompt.index("git status")
     # Run only the rendered setup. Confine temporary files to the fixture,
@@ -173,7 +178,7 @@ def test_managed_delivery(client, repo, tmp_path, monkeypatch, case):  # noqa: F
             return _stream_results(_result(THREAD, _message("answer"), DONE))(*args, **kwargs)
         ref = re.search(r"Reserved new ref: (refs/heads/auto-coder/staging/[a-f0-9]{64})\n", prompt)[1]
         assert f"Exact source commit: {base}" in prompt
-        _assert_bootstrap(prompt, "refs/heads/main", base)
+        _assert_bootstrap(prompt, "refs/heads/main", base, issue=True)
         if case not in {"missing", "permission"}:
             _git(remote, "update-ref", ref + ("-other" if case == "wrong_ref" else ""), sha, "0" * 40)
         if case == "advanced":
@@ -258,7 +263,9 @@ def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa
             _git(harness.remote, "update-ref", ref, sha, "0" * 40)
             answer = f"PUSHED_COMMIT: {sha}\n{SUMMARY}"
         if case == "advanced":
-            _git(harness.remote, "update-ref", "refs/heads/feature", sha, harness.head)
+            newer = _git(harness.controller, "commit-tree", tree, "-p", harness.head, "-m", "independent advance").strip()
+            _git(harness.remote, "fetch", str(harness.controller), newer)
+            _git(harness.remote, "update-ref", "refs/heads/feature", newer, harness.head)
         return _stream_results(_result(THREAD, _message(answer), DONE))(*args, **kwargs)
 
     with isolated_local_llm_worktree(prepared.workspace) as directory, bind_muse_job_observation(harness.store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", side_effect=run) as cli:
@@ -280,7 +287,8 @@ def test_ci_bound_head_and_refusal(client, tmp_path, monkeypatch, case):  # noqa
         cli.assert_called_once()
 
 
-def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("advanced", [False, True])
+def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path, monkeypatch, advanced):  # noqa: F811
     from auto_coder.durable_repair_allowance import RepairAllowanceLedger
     from auto_coder.local_review_repair import LocalReviewRepairStore, admit_local_repair_allowance
     from auto_coder.muse_background_observation import current_muse_job_observation
@@ -301,12 +309,30 @@ def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path
     _git(remote, "update-ref", "refs/heads/repair", request.head_sha)
     _git(repo, "remote", "add", "origin", str(remote))
     monkeypatch.setattr("auto_coder.codex_exec_cloud_push._origin", lambda *_: str(remote))
-    cli = Mock(side_effect=_stream_results(_result(THREAD, _message("CANNOT_FIX"), DONE)))
+    refused = []
+
+    def dispatch(*args, **kwargs):
+        answer = "CANNOT_FIX"
+        if advanced:
+            ref = kwargs["stdin_text"].split("Reserved new ref: ")[1].splitlines()[0]
+            commit = ["-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit-tree", "HEAD^{tree}", "-p", request.head_sha]
+            staged = _git(remote, *commit, "-m", "review").strip()
+            tip = _git(remote, *commit, "-m", "independent advance").strip()
+            _git(remote, "update-ref", ref, staged, "0" * 40)
+            _git(remote, "update-ref", "refs/heads/repair", tip, request.head_sha)
+            answer = f"PUSHED_COMMIT: {staged}\n{SUMMARY}"
+        return _stream_results(_result(THREAD, _message(answer), DONE))(*args, **kwargs)
+
+    cli = Mock(side_effect=dispatch)
 
     def executor(current, worktree):
         observed.append((current_muse_job_observation(), worktree))
         with isolated_local_llm_worktree(worktree), patch.object(CommandExecutor, "run_command", cli):
-            return client._run_llm_cli(current.prompt)
+            try:
+                return client._run_llm_cli(current.prompt)
+            except WorkspaceHandoffError as exc:
+                refused.append(str(exc))
+                raise
 
     adapter = PRCorrectionJobAdapter(Mock(), lambda *_: executor, jobs)
     with (
@@ -316,6 +342,7 @@ def test_ordinary_review_binds_cloud_job_without_recovery(client, repo, tmp_path
     ):
         assert adapter.authorize_provider_entry(claim.record)
         adapter.invoke(claim.record)
+    assert refused == (["Cloud delivery remote refs changed or unavailable"] if advanced else [])
     ((context, path),) = observed
     assert context.job == jobs.get(job.job_id)
     assert (context.job.workspace_path, context.job.source_commit, context.job.source_ref, context.executor_token) == (path, request.head_sha, request.head_ref, "controller")
@@ -408,10 +435,10 @@ def test_issue_producer_supplies_exact_source_to_saved_environment(client, repo,
     cli.assert_called_once()
     command = cli.call_args.args[0]
     assert command[command.index("--env") + 1] == "asenvcfg_example"
-    _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/" + branch, base)
+    _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/" + branch, base, issue=True)
 
 
-@pytest.mark.parametrize("race", [False, True])
+@pytest.mark.parametrize("race", [None, "parent", "same_target"])
 def test_issue_test_only_push_reaches_controller_publication(client, repo, tmp_path, monkeypatch, race):  # noqa: F811
     """Exercise the rendered commands against a file-only remote, including the final work branch."""
     import hashlib
@@ -471,7 +498,7 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
         assert sentinel not in prompt
         assert sentinel not in repr(args)
         assert sentinel not in repr(kwargs["env_overrides"])
-        setup = _assert_bootstrap(prompt, "refs/heads/main", base)
+        setup = _assert_bootstrap(prompt, "refs/heads/main", base, issue=True)
         ref = prompt.split("Reserved new ref: ")[1].splitlines()[0]
         push = [line for line in prompt.splitlines() if line.startswith("git push ")]
         assert re.fullmatch(r"refs/heads/auto-coder/staging/[0-9a-f]{64}", ref)
@@ -485,14 +512,16 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
         _git(scratch, "add", path)
         _git(scratch, "commit", "-m", "test only")
         assert not _git(scratch, "ls-remote", "--refs", "origin", ref)
-        if race:
-            # A competing writer claims the absent destination at our parent.
+        if race == "same_target":
+            _git(remote, "fetch", "--no-tags", str(scratch), f"HEAD:{ref}")
+        elif race == "parent":
             _git(remote, "update-ref", ref, base, "0" * 40)
         result = subprocess.run(shlex.split(push[0]), cwd=scratch, capture_output=True, text=True, timeout=15)
         if race:
-            assert _git(remote, "rev-parse", ref).strip() == base
-            assert result.returncode != 0
-            assert [line.split("\t")[:2] for line in result.stdout.splitlines() if "\t" in line] == [["!", f"HEAD:{ref}"]]
+            same = race == "same_target"
+            assert _git(remote, "rev-parse", ref).strip() == (_git(scratch, "rev-parse", "HEAD").strip() if same else base)
+            assert (result.returncode == 0) == same
+            assert [line.split("\t")[:2] for line in result.stdout.splitlines() if "\t" in line] == [["=" if same else "!", f"HEAD:{ref}"]]
             assert not (remote / "writes").exists()
             return _stream_results(_result(THREAD, _message("CANNOT_FIX"), DONE))(*args, **kwargs)
         assert result.returncode == 0, result.stderr
@@ -594,7 +623,7 @@ def test_managed_push_requires_explicit_repository_environment(repo, tmp_path, m
             cli.assert_called_once()
             assert cli.call_args.args[0] == ["fixture-codex", "exec", "--cloud", "--json", "--env", "explicit", "-"]
             assert cli.call_args.kwargs["env_overrides"] == {}
-            _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/main", job.source_commit)
+            _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/main", job.source_commit, issue=True)
         else:
             with patch("auto_coder.codex_exec_cloud_client.CloudDelivery.prepare") as prepare, patch("auto_coder.codex_exec_cloud_client._project_environment") as infer:
                 with pytest.raises(ValueError, match="repository-specific environment_id"):
@@ -603,3 +632,206 @@ def test_managed_push_requires_explicit_repository_environment(repo, tmp_path, m
                 prepare.assert_not_called()
                 cli.assert_not_called()
                 assert configured.get_cloud_start_receipt() is None
+
+
+@pytest.mark.parametrize("case", ["unchanged", "fast_forward", "rewritten", "unavailable", "fetch_error", "moved"])
+def test_issue_checkout_after_dispatch(client, repo, tmp_path, monkeypatch, case):  # noqa: F811
+    from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+    from auto_coder.issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceProducer
+    from tests.test_issue_job_finalizer import _finalizer, _pr_snapshot, admitted_job
+    from tests.test_issue_job_workspace import claim
+
+    store = LocalJobStore(tmp_path / "jobs.sqlite3")
+    admitted = claim(store, 42, specification_repository="owner/spec", specification_branch="planning", admitted_issue=admitted_job("owner/repo", 42), backend_name="hosted")
+    slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
+    assert slots.reserve_new(ImplementationOwner("issue", 42))
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "clone", "--bare", str(repo), str(remote))
+    _git(repo, "remote", "add", "origin", str(remote))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+
+    def local_origin(root, repository):
+        assert repository == "owner/repo"
+        assert _git(root, "remote", "get-url", "origin").strip() == str(remote)
+        return str(remote)
+
+    monkeypatch.setattr("auto_coder.codex_exec_cloud_push._origin", local_origin)
+    source = "refs/heads/main"
+    url = "https://github.com/owner/repo.git"
+    identity = ["-c", "user.name=Fixture", "-c", "user.email=test@example.org"]
+    tree = subprocess.check_output(["git", "mktree"], cwd=remote, input=b"").decode().strip()
+    marker = tmp_path / "implemented"
+
+    def dispatch(*args, **kwargs):
+        prompt = kwargs["stdin_text"]
+        assert args[0][args[0].index("--env") + 1] == "asenvcfg_example"
+        setup = _assert_bootstrap(prompt, source, base, issue=True)
+        ref = re.search(r"Reserved new ref: (refs/heads/auto-coder/staging/[a-f0-9]{64})\n", prompt)[1]
+        push = [line for line in prompt.splitlines() if line.startswith("git push ")]
+        assert push == [f"git push --porcelain --no-follow-tags --force-with-lease={ref}: origin HEAD:{ref}"]
+        assert _git(remote, "rev-parse", source).strip() == base
+        tip = base
+        if case == "fetch_error":
+            _git(remote, "update-ref", "-d", source, base)
+        elif case != "unchanged":
+            parents = [] if case in {"rewritten", "unavailable"} else ["-p", base]
+            tip = _git(remote, *identity, "commit-tree", tree, *parents, "-m", "new source").strip()
+            _git(remote, "update-ref", source, tip, base)
+
+        # Seed an unrelated object only for the rewrite control. Object presence
+        # alone must never authorize checkout. Restrict all transport to files.
+        harness = """
+        mktemp() { command mktemp -d "$FIXTURE/cloud.XXXXXXXX"; }
+        git() {
+            if [ "$1" = fetch ]; then
+                if [ "$CASE" = rewritten ]; then
+                    command git fetch "$FIXTURE/remote.git" "$BASE"
+                fi
+                command git -c "url.$FIXTURE/remote.git.insteadOf=$URL" "$@"
+            else
+                command git "$@"
+            fi
+        }
+        """
+        env = dict(os.environ, LC_ALL="C", FIXTURE=str(tmp_path), URL=url, BASE=base, CASE=case, GIT_ALLOW_PROTOCOL="file")
+        if case == "moved":
+            setup += "\ngit switch --detach FETCH_HEAD"
+        oracle = """
+        test "$(cat .git/HEAD)" = "$BASE"
+        test "$(git rev-parse HEAD)" = "$BASE"
+        status=$(git status --porcelain)
+        test -z "$status"
+        test "$(cat tracked)" = before
+        touch "$FIXTURE/implemented"
+        """
+        result = subprocess.run(["bash", "-c", harness + setup + oracle], cwd=repo, env=env, capture_output=True, text=True, timeout=15)
+        (scratch,) = tmp_path.glob("cloud.*")
+        if case == "fetch_error":
+            assert "couldn't find remote ref" in result.stderr
+        else:
+            assert _git(scratch, "rev-parse", "FETCH_HEAD").strip() == tip
+        if case in {"rewritten", "unavailable"}:
+            present = subprocess.run(["git", "cat-file", "-e", base], cwd=scratch).returncode
+            assert present == (0 if case == "rewritten" else 1)
+        if case == "moved":
+            assert _git(scratch, "rev-parse", "HEAD").strip() == tip != base
+        message = "CANNOT_FIX"
+        if case in {"unchanged", "fast_forward"}:
+            assert result.returncode == 0 and marker.exists(), result.stderr
+            assert not _git(remote, "for-each-ref", ref)
+            (scratch / "tracked").write_text("implemented\n")
+            _git(scratch, *identity, "commit", "-am", "implement")
+            sent = subprocess.run(["git", "-c", f"url.{remote}.insteadOf={url}", *shlex.split(push[0])[1:]], cwd=scratch, env=env, check=True, capture_output=True, text=True)
+            assert [line.split("\t")[:2] for line in sent.stdout.splitlines() if "\t" in line] == [["*", f"HEAD:{ref}"]]
+            sha = _git(remote, "rev-parse", ref).strip()
+            assert _git(remote, "rev-list", "--parents", "-1", ref).strip() == f"{sha} {base}"
+            message = f"PUSHED_COMMIT: {sha}\n{SUMMARY}"
+        else:
+            assert result.returncode != 0 and not marker.exists()
+            assert not _git(remote, "for-each-ref", ref)
+        return _stream_results(_result(THREAD, _message(message), DONE))(*args, **kwargs)
+
+    cli = Mock(side_effect=dispatch)
+
+    def invoke(workspace, prompt):
+        assert store.mark_provider_entered(admitted)
+        job = store.get(admitted.record.job_id)
+        assert job.source_commit == base
+        _git(workspace, "config", "user.name", "Fixture")
+        _git(workspace, "config", "user.email", "test@example.org")
+        with isolated_local_llm_worktree(workspace), bind_muse_job_observation(store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", cli):
+            return client._run_llm_cli(prompt)
+
+    producer = IssueJobWorkspaceProducer(store, tmp_path / "jobs", slots)
+    origin = IssueJobSource("owner/repo", repo, "main", "issue-42")
+    if case not in {"unchanged", "fast_forward"}:
+        with pytest.raises(IssueJobCannotFix):
+            producer.execute(admitted, origin, invoke)
+        cli.assert_called_once()
+        assert not _git(remote, "for-each-ref", "refs/heads/issue-42")
+        return
+
+    checkpoint = producer.execute(admitted, origin, invoke)
+    cli.assert_called_once()
+    assert _git(checkpoint.workspace, "rev-parse", "HEAD").strip() == base
+    assert (checkpoint.workspace / "tracked").read_text() == "implemented\n"
+    current = _git(remote, "rev-parse", source).strip()
+    assert (current != base) == (case == "fast_forward")
+    created = []
+
+    def create(record, summary):
+        assert (record.source_commit, record.work_branch, record.implementation_target_branch) == (base, "issue-42", "main")
+        created.append(_pr_snapshot(93, record.work_branch, 42))
+
+    result = _finalizer(store, slots, lambda *_: created[0] if created else None, create).finalize(checkpoint.job_id)
+    assert result.disposition == "published", result.diagnostic
+    assert len(created) == 1
+    assert _git(remote, "rev-parse", source).strip() == current
+    assert _git(remote, "rev-parse", "issue-42^").strip() == base
+    assert _git(remote, "show", "issue-42:tracked") == "implemented\n"
+
+
+@pytest.mark.parametrize(
+    "case,error",
+    [
+        ("before_dispatch", "remote refs changed"),
+        ("rewrite", "failed Git merge-base"),
+        ("missing_source", "failed Git fetch"),
+        ("ancestry_error", "failed Git merge-base"),
+        ("source_race", "remote refs changed"),
+        ("staging_race", "remote refs changed"),
+        ("work_branch", "remote refs changed"),
+        ("already_merged", "source already contains"),
+    ],
+)
+def test_issue_delivery_rejects_conflicting_evidence(client, repo, tmp_path, monkeypatch, case, error):  # noqa: F811
+    from auto_coder import codex_exec_cloud_push
+
+    store, job, remote = _bound_job(repo, tmp_path, monkeypatch)
+    base = job.source_commit
+    source = "refs/heads/main"
+    identity = ["-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit-tree", "HEAD^{tree}"]
+    staged = _git(remote, *identity, "-p", base, "-m", "staged").strip()
+    parents = [] if case == "rewrite" else ["-p", staged if case == "already_merged" else base]
+    tip = _git(remote, *identity, *parents, "-m", "source").strip()
+    if case == "before_dispatch":
+        _git(remote, "update-ref", source, tip, base)
+
+    def dispatch(*args, **kwargs):
+        ref = kwargs["stdin_text"].split("Reserved new ref: ")[1].splitlines()[0]
+        _git(remote, "update-ref", ref, staged, "0" * 40)
+        if case == "missing_source":
+            _git(remote, "update-ref", "-d", source, base)
+        else:
+            _git(remote, "update-ref", source, tip, base)
+        if case == "work_branch":
+            _git(remote, "update-ref", "refs/heads/" + job.work_branch, base)
+        return _stream_results(_result(THREAD, _message(f"PUSHED_COMMIT: {staged}\n{SUMMARY}"), DONE))(*args, **kwargs)
+
+    git = codex_exec_cloud_push._git
+    fetches = []
+
+    def observe(root, *args):
+        if args[0] != "fetch":
+            return git(root, *args)
+        fetches.append(args)
+        assert args[-1].startswith(source + ":refs/auto-coder/")
+        result = git(root, *args)
+        if case == "source_race":
+            newer = _git(remote, *identity, "-p", tip, "-m", "later").strip()
+            _git(remote, "update-ref", source, newer, tip)
+        if case == "staging_race":
+            _git(remote, "update-ref", args[-2].split(":")[0], base, staged)
+        if case == "ancestry_error":
+            # Make the fetched commit unreadable to the real ancestry command.
+            _git(root, "update-ref", args[-1].split(":")[1], _git(root, "rev-parse", "HEAD:tracked").strip())
+        return result
+
+    monkeypatch.setattr(codex_exec_cloud_push, "_git", observe)
+    with isolated_local_llm_worktree(repo), bind_muse_job_observation(store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", side_effect=dispatch) as cli:
+        with pytest.raises(WorkspaceHandoffError, match=error):
+            client._run_llm_cli("implement")
+    assert cli.call_count == len(fetches) == (0 if case == "before_dispatch" else 1)
+    assert (repo / "tracked").read_text() == "before\n"
+    assert client.get_last_session_id() is None
