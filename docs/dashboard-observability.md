@@ -3970,6 +3970,26 @@ unavailable/incomplete reads and concurrent runner ownership; neither admits a
 replacement. `test_explicit_pending_reason_includes_preparation_failure` verifies
 that the explicit result preserves the runner's operational diagnostic.
 
+For ordinary CI supersession (#3246), the durable invalidation worker emits
+`pr.repair-delegation` with `admission_status=superseded`, `prior_state`,
+`prior_head`, `current_head`, the old job ID and `provider_started=false` after
+the matching release. The facts table distinguishes this deferred old job from
+the current head's review. If the runner refuses entry before retirement, the
+single successful retry reports `prior_state=pending` and the original job ID.
+The failed RUNNING comparison emits no supersession event.
+If provider entry wins, `pr.implementation-admission`
+defers without a supersession event. Release replay does not report another
+repair. Run `test_ordinary_webhook_races_workspace_entry` and
+`test_ordinary_ci_retirement_restart` in the recovery file below for the
+worker, SQLite checkpoint, slot and restart assertions.
+
+An unavailable CI release journal uses the existing pending startup
+reconciliation obligation. It emits no new supersession or publication event.
+`test_startup_retries_unavailable_ci_release_before_slot_reconciliation` in
+`tests/test_local_pr_repair_recovery.py` covers the retained obligation and
+exact release on recovery. For the separate, logged cleanup failure run
+`bash scripts/test.sh tests/test_local_job_workspace_cleanup.py::test_startup_reclamation_failure_does_not_block_reconciliation`.
+
 Workspace preparation fetches the admitted base SHA even if the remote base
 branch tip has advanced while strict PR metadata still advertises that SHA.
 This is observability-neutral: the retained job, execution, provider routing,
@@ -5829,6 +5849,40 @@ restart, active sibling preservation, unresolved native attempts, evidence failu
 external merge without attribution, evidence hold, reopened/newer generation,
 and persistence failure. The successful closure test also checks the completed
 stage's projected facts and absence of a merge-delivery completion.
+
+Issue #3209 changes only the passive retry deadline for the policy's typed
+missing-retained-approval result on an exact externally merged product PR. The
+production `_reconcile_closed_product_merge_outcome` emission remains
+`pr.merge-delivery` / `Outcome.DEFERRED` with the existing status and reason;
+the generic dashboard evidence rows continue to show pending integration, never
+completion. No new outcome, origin, provider route or event schema is introduced.
+The 300-second deadline is durable scheduling state, not delivery evidence.
+The early-return recorder remains legacy/unscoped when no enclosing execution
+exists; this cadence change does not introduce target-scoped trace coverage.
+`test_external_merge_passive_reads_are_bounded_across_restart` in
+`tests/test_closed_product_invalidation.py` drives that actual emission, asserts
+deferred projected rows and no non-delivery retirement or completed delivery,
+and counts physical authenticated strict reads across unchanged wakes/restart.
+`test_fresh_recheck_releases_only_external_approval_wait` verifies fresh native
+and explicit recheck recovery and independent peer retirement. Run
+`bash scripts/test.sh --ci-tests-only tests/test_closed_product_invalidation.py
+tests/test_specification_product_merge.py` for these production-boundary and
+existing retained-approval safety controls.
+`tests/test_specification_product_merge.py::test_durable_consumer_reevaluates_later_attributable_approval`
+also drives the ordinary worker after restart with a genuinely captured open-PR
+approval becoming available, retaining the existing attributable-delivery oracle.
+The shared-version correction preserves the pinned queue SQL schema by retaining
+the in-flight wake marker in existing deferral state. No trace origin, outcome,
+provider route or dashboard schema changes: the marker is scheduling evidence,
+never an approval or delivery result. The unmodified
+`tests/test_issue_dispatch_shared_version_store.py::test_native_queue_footprint_remains_readable_and_writable_by_old_version`
+compares the actual old/current `sqlite_master` tables and exercises old writes.
+`test_processing_recheck_survives_shared_queue_connections_without_schema_change`
+in `tests/test_closed_product_invalidation.py` drives native/operator/CI arrival
+during the real strict-transport worker, cross-connection persistence, restart,
+one-use wake consumption, duplicate and ordinary-hint controls without execution
+or settlement. Independent future retry metadata and other pending outcomes
+retain their existing deadlines.
 
 ### Bounded registered-family routing observations (#3192)
 

@@ -5,6 +5,8 @@ import math
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -20,6 +22,9 @@ ISSUE_STABILIZATION_SECONDS = 60
 PROCESSING_FAILURE_BACKOFF_SECONDS = 60
 CI_RECONCILIATION_SECONDS = 300
 CI_CORRELATION_INTERVAL_SECONDS = 300
+EXTERNAL_MERGE_APPROVAL_WAIT = "Awaiting retained open-PR approval"
+EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS = 300
+_PRODUCT_APPROVAL_RECHECK_REQUESTED = "Fresh evidence during product approval reconciliation"
 
 
 def issue_stabilization_deadline(created_at: str) -> Optional[float]:
@@ -565,10 +570,32 @@ class DurableInvalidationQueue:
                  generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END""",
             (identity.repository, identity.entity_type, identity.number),
         )
+        self._release_passive_product_wait(identity)
         if row is None:
             return InvalidationDisposition.NEW_PENDING, 1
         disposition = InvalidationDisposition.FOLLOWUP_REQUIRED if row[0] == "processing" else InvalidationDisposition.COALESCED
         return disposition, int(row[1]) + (1 if row[0] == "processing" else 0)
+
+    def _release_passive_product_wait(self, identity: EntityIdentity) -> None:
+        """Inside an intake transaction, revoke only the unchanged approval wait."""
+        if identity.entity_type == "pr":
+            # The existing reason field carries a one-evaluation wake marker;
+            # no shared-queue schema change or native evidence is manufactured.
+            # An independent future retry retains both its reason and deadline.
+            self._connection.execute(
+                """UPDATE entity_invalidations
+                   SET retry_not_before = CASE WHEN deferral_reason = ? THEN NULL ELSE retry_not_before END,
+                       deferral_api_origin = CASE WHEN deferral_reason = ? THEN NULL ELSE deferral_api_origin END,
+                       deferral_reason = CASE
+                           WHEN state = 'processing' AND
+                               (deferral_reason = ? OR retry_not_before IS NULL OR retry_not_before <= ?)
+                           THEN ?
+                           WHEN deferral_reason = ? THEN NULL
+                           ELSE deferral_reason END
+                   WHERE repository = ? AND entity_type = 'pr' AND entity_number = ?
+                   """,
+                (EXTERNAL_MERGE_APPROVAL_WAIT, EXTERNAL_MERGE_APPROVAL_WAIT, EXTERNAL_MERGE_APPROVAL_WAIT, time.time(), _PRODUCT_APPROVAL_RECHECK_REQUESTED, EXTERNAL_MERGE_APPROVAL_WAIT, identity.repository, identity.number),
+            )
 
     def accept_ci_delivery(self, delivery: CIWebhookDelivery, now: Optional[float] = None) -> bool:
         """Atomically retain a CI delivery and advance its durable observation scopes."""
@@ -937,6 +964,8 @@ class DurableInvalidationQueue:
                         "UPDATE ci_provisional_wakes SET applied = 1 WHERE repository = ? AND delivery_id = ? AND pr_number = ?",
                         (repository, delivery_id, number),
                     )
+                if target_rows:
+                    self._release_passive_product_wait(EntityIdentity(repository, "pr", number))
                 self._connection.execute(
                     """INSERT INTO entity_invalidations(repository, entity_type, entity_number, generation, state)
                        VALUES (?, 'pr', ?, 1, 'dirty')
@@ -1087,6 +1116,8 @@ class DurableInvalidationQueue:
                 disposition = InvalidationDisposition.FOLLOWUP_REQUIRED
             else:
                 disposition = InvalidationDisposition.COALESCED
+            if event_type in {"pull_request", "pull_request_review", "pull_request_review_comment", "pull_request_review_thread", "issue_comment"}:
+                self._release_passive_product_wait(identity)
             return InvalidationTransition(True, disposition)
 
     def issue_change_revision(self, identity: EntityIdentity) -> int:
@@ -1149,12 +1180,24 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             cursor = self._connection.execute(
-                """UPDATE entity_invalidations SET state = 'processing'
+                """UPDATE entity_invalidations SET state = 'processing',
+                       deferral_reason = CASE WHEN deferral_reason = ? THEN NULL ELSE deferral_reason END
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?
                      AND state = 'queued' AND claimed_generation = ?""",
-                (identity.repository, identity.entity_type, identity.number, claim.generation),
+                (_PRODUCT_APPROVAL_RECHECK_REQUESTED, identity.repository, identity.entity_type, identity.number, claim.generation),
             )
             return cursor.rowcount == 1
+
+    @contextmanager
+    def latest_processing_claim(self, claim: ClaimedInvalidation) -> Iterator[bool]:
+        """Fence newer deliveries across a short local decision, never a network read."""
+        identity = claim.identity
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            yield self._connection.execute(
+                "SELECT 1 FROM entity_invalidations WHERE repository=? AND entity_type=? AND entity_number=? " "AND state='processing' AND claimed_generation=? AND generation=?",
+                (identity.repository, identity.entity_type, identity.number, claim.generation, claim.generation),
+            ).fetchone() is not None
 
     def complete(self, claim: ClaimedInvalidation) -> bool:
         """Complete evaluated generation; return True when a later generation remains."""
@@ -1261,14 +1304,18 @@ class DurableInvalidationQueue:
         identity = claim.identity
         with self._lock, self._connection:
             row = self._connection.execute(
-                """SELECT generation, not_before, retry_not_before FROM entity_invalidations
+                """SELECT generation, not_before, retry_not_before, deferral_reason FROM entity_invalidations
                    WHERE repository = ? AND entity_type = ? AND entity_number = ?
                      AND state = 'processing' AND claimed_generation = ?""",
                 (identity.repository, identity.entity_type, identity.number, claim.generation),
             ).fetchone()
             if row is None:
                 raise RuntimeError("invalidation deferral claim is no longer current")
-            generation, stabilization, retained_retry = row
+            generation, stabilization, retained_retry, prior_reason = row
+            if reason == EXTERNAL_MERGE_APPROVAL_WAIT and prior_reason == _PRODUCT_APPROVAL_RECHECK_REQUESTED:
+                # A notification during the read requires a normal follow-up;
+                # the older observation cannot impose a new passive wait.
+                supplied = 0.0
             deadline = max(
                 handled_at + 1.0,
                 supplied,

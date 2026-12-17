@@ -179,10 +179,44 @@ def test_invalid_envelopes_never_return_partial_authoritative_input(corruption):
         decode_individual_evidence(encoded)
 
 
+# Exact additive paragraph approved in #3225; keep this independent of YAML.
+APPROVED_EXTERNAL_READ_POLICY = (
+    "For material external reads in the supplied contract, check target scope, decision relevance, evidence producer, "
+    "ordering/call-page bound/early exit, stale or unavailable response behavior, and runnable call/side-effect oracles "
+    "including independent work continuing under shared quota. Identify a missing API-efficiency rule with a concrete "
+    "material consequence as an Issue/specification defect under the existing categories and scope rules below. "
+    "This is semantic review of supplied evidence only; do not retrieve code or the shared policy to perform it."
+)
+
+
+def _assert_original_semantic_template_with_approved_policy(prompt):
+    assert prompt.count(APPROVED_EXTERNAL_READ_POLICY) == 1
+    # The addition follows the opening paragraph; no other bytes are exempted.
+    assert prompt.split("\n\n")[1] == APPROVED_EXTERNAL_READ_POLICY
+    legacy = prompt.replace(APPROVED_EXTERNAL_READ_POLICY + "\n\n", "", 1)
+    # Original pre-transport template, also verified at pre-policy a1bd6c03.
+    assert hashlib.sha256(legacy.encode()).hexdigest() == "60e7f4a89994f93b47597fa070001758fae757e21728139f5dd87d453d5e99cf"
+
+
 def test_original_semantic_template_is_preserved():
-    # Captured from main90 before adding this transport representation.
+    _assert_original_semantic_template_with_approved_policy(load_prompts()["issue"]["adversarial_specification_analysis"])
+
+
+@pytest.mark.parametrize("mutation", ["unrelated-edit", "duplicate-policy", "missing-policy", "altered-policy", "altered-legacy-intent"])
+def test_semantic_template_oracle_rejects_unapproved_changes(mutation):
     prompt = load_prompts()["issue"]["adversarial_specification_analysis"]
-    assert hashlib.sha256(prompt.encode()).hexdigest() == "60e7f4a89994f93b47597fa070001758fae757e21728139f5dd87d453d5e99cf"
+    if mutation == "unrelated-edit":
+        prompt += "\nAn unrelated instruction."
+    elif mutation == "duplicate-policy":
+        prompt += "\n\n" + APPROVED_EXTERNAL_READ_POLICY
+    elif mutation == "missing-policy":
+        prompt = prompt.replace(APPROVED_EXTERNAL_READ_POLICY + "\n\n", "", 1)
+    elif mutation == "altered-policy":
+        prompt = prompt.replace("do not retrieve code or the shared policy", "retrieve code or the shared policy", 1)
+    else:
+        prompt = prompt.replace("Do not invent author intent.", "Infer author intent.", 1)
+    with pytest.raises(AssertionError):
+        _assert_original_semantic_template_with_approved_policy(prompt)
 
 
 @pytest.mark.parametrize("template", ["individual_evidence_field_reference", "individual_evidence_envelope", "header"])
@@ -333,6 +367,7 @@ def test_complete_production_prompt_reconstructs_independent_large_family_fixtur
     captured = []
 
     def receiver(prompt):
+        assert prompt.count(APPROVED_EXTERNAL_READ_POLICY) == 1
         assert prompt.count(requirement) == 1, "Outgoing evidence repeats the same complete Requirement text"
         assert prompt_evidence(prompt) == expected
         captured.append(prompt)

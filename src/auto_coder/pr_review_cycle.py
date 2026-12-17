@@ -462,6 +462,21 @@ class PrReviewCycleRepository:
 
     # -- read-side helpers ----------------------------------------------
 
+    @contextmanager
+    def guard_projection(self, pr_number: int, expected_version: int) -> Iterator[None]:
+        """Keep a cycle revision current across a local ledger write.
+
+        Callers may already hold serialized_transition. Take only the store
+        lock shared by every cycle writer and never call back into the cycle
+        or perform remote work while holding it.
+        """
+        with self._locked():
+            state = self._read()["prs"].get(self._pr_key(pr_number))
+            if not isinstance(state, dict):
+                raise StaleTransitionError("Review cycle is no longer available")
+            self._check_version(state, expected_version)
+            yield
+
     def current_version(self, pr_number: int) -> int:
         with self._locked():
             state = self._read()

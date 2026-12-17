@@ -520,8 +520,7 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
         "requirement_observations": [
             {
                 "observation_id": _observation_identity(requirement.requirement_id, "production pass boundary"),
-                "requirement_id": requirement.requirement_id,
-                "requirement_text": requirement.text,
+                "requirement_id": "REQ-005",
                 "scope": "production pass boundary",
                 "scope_anchor": "production pass boundary",
                 "outcome": "PARTIAL",
@@ -542,7 +541,9 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
     if focused_outcome:
         focused_observations = [
             {
-                **payload["requirement_observations"][0],
+                "observation_id": payload["requirement_observations"][0]["observation_id"],
+                "requirement_id": "REQ-005",
+                "requirement_text": "Synthetic misquote",
                 "outcome": focused_outcome,
                 "evidence": "production pass boundary completed successfully",
                 "evidence_source": "focused production execution",
@@ -571,6 +572,8 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
     assert result.result == expected_result
     assert result.requirement_coverage[0].status == expected_coverage
     assert len(result.requirement_observations) == 1
+    assert result.requirement_observations[0].requirement_text == requirement.text
+    assert result.requirement_observations[0].scope == "production pass boundary"
     if focused_outcome:
         assert result.requirement_observations[0].outcome == focused_outcome
         assert result.requirement_observations[0].targeted_verification_dispatched
@@ -584,3 +587,32 @@ def test_explicit_open_observation_controls_pass_after_focused_result(focused_ou
         assert result.requirement_observations[0].targeted_verification_status == "DEFERRED"
         assert "no semantic result" in result.requirement_observations[0].targeted_verification_detail
     manager.continue_session.assert_called_once()
+
+
+@pytest.mark.parametrize("key,expected", [("REQ-003", "ERROR"), ("#5/REQ-003", "PASS"), ("#6/REQ-003", "PASS"), ("#7/REQ-003", "ERROR")])
+def test_observation_owner_is_resolved_in_full_manifest(tmp_path, key, expected):
+    requirements = [IssueRequirement("#5/REQ-003", "First obligation"), IssueRequirement("#6/REQ-003", "Second obligation")]
+    context = AdversarialValidationContext(
+        repo_name="owner/repo", pr_number=3040, pr_title="collision", pr_diff="diff", issue_context="linked issues", issue_requirements=requirements, requirement_manifest_mode="explicit-contract", validation_snapshot="snapshot", requirement_manifest_identity="manifest"
+    )
+    payload = {
+        "result": "PASS",
+        "summary": "checked",
+        "findings": [],
+        "requirement_coverage": [{"requirement_id": req.requirement_id, "status": "VERIFIED", "evidence": "checked sample.py"} for req in requirements],
+        "requirement_observations": [{"requirement_id": key, "requirement_text": "First obligation", "scope": "restart", "outcome": "ESTABLISHED", "evidence": "durable state restored", "evidence_source": "test_restart"}],
+    }
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("reviewer", "codex", "strong")
+    manager._last_session_id = "session"
+    registry = ReviewerSessionRegistry(tmp_path / "registry.json")
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=json.dumps(payload)):
+        result = run_adversarial_validation("owner/repo", {"number": 3040, "head": {"sha": "head"}, "base": {"sha": "base"}}, AutomationConfig(), backend_manager=manager, session_registry=registry)
+    assert result.result == expected
+    saved = ReviewerSessionRegistry(registry.path).sessions_for_pr("owner/repo", 3040)
+    rows = [item for session in saved for item in session.requirement_observations]
+    if expected == "ERROR":
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert (rows[0].requirement_id, rows[0].requirement_text, rows[0].observation_id) == (key, "First obligation" if key.startswith("#5/") else "Second obligation", _observation_identity(key, "restart"))
