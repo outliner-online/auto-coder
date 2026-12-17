@@ -283,3 +283,60 @@ def test_native_final_sender_rechecks_launcher_admission_and_uses_its_sha(reques
         assert disposition.outcome is PRProcessingOutcome.DEFERRED
         assert fixture.writes == []
         fixture.close_issues.assert_not_called()
+
+
+@pytest.mark.parametrize("cli_review", [REPOSITORY], indirect=True)
+@pytest.mark.parametrize("gate", ["open", "active", "pending", "disabled", "no_spec", "limit", "unpublished"])
+def test_development_cli_ordinary_review(cli_review, tmp_path, gate):
+    from auto_coder.github_app_reviewer import ReviewPublicationResult
+    from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
+    from auto_coder.issue_context import IssueOracleResolution
+    from tests.ci_observation_fakes import authoritative_ci_status
+
+    state = cli_review
+    state.data.update(html_url=URL, draft=False, merged=False)
+    state.data["base"]["repo"] = {"full_name": REPOSITORY}
+    state.github.get_pr_details.side_effect = lambda value: GitHubClient.get_pr_details(None, value)
+    state.merge.side_effect = None
+    state.merge.return_value = False
+    if gate == "limit":
+        state.engine_setup.append(lambda engine: setattr(engine.config, "MAX_ADVERSARIAL_VALIDATIONS", 0))
+    if gate == "disabled":
+        state.engine_setup.append(lambda engine: setattr(engine.config, "pr_adversarial_validation", False))
+    if gate == "no_spec":
+        state.data["body"] = "<!-- auto-coder:local-llm -->"
+        state.specifications.revisions[REPOSITORY, NUMBER] = IssueOracleResolution()
+    if gate == "unpublished":
+        state.publisher.return_value = ReviewPublicationResult(False, "", "Publication unavailable", definitely_not_sent=True)
+    slots = ImplementationSlotRepository(REPOSITORY, 2, tmp_path / "slots.json")
+    owner = ImplementationOwner("pr", NUMBER)
+    if gate == "active":
+        execution = slots.start_execution(owner)
+        assert execution
+    if gate == "pending":
+        state.ci.side_effect = authoritative_ci_status(success=False, in_progress=True, ids=[1])
+    result = tmp_path / "result.json"
+    with patch("auto_coder.automation_engine.AutomationEngine._get_implementation_slots", return_value=slots):
+        invocation = CliRunner().invoke(process_issues, OPTIONS + ["--result-file", str(result)])
+    assert invocation.exit_code == 0, (invocation.output, invocation.exception)
+    outcome = json.loads(result.read_text())
+    assert outcome["target_outcome"] == "deferred", outcome
+    assert (outcome["repository"], outcome["target_number"], outcome["target_type"]) == (REPOSITORY, NUMBER, "pr")
+    if gate == "open":
+        assert state.runner.call_count == 1, outcome
+        assert state.publisher.call_count == 1, outcome
+        assert state.publisher.call_args.args[:3] == (REPOSITORY, NUMBER, HEAD)
+        assert state.merge.call_count == 1, outcome
+        assert state.merge.call_args.kwargs["expected_head_sha"] == HEAD
+    elif gate == "unpublished":
+        state.runner.assert_called_once()
+        state.publisher.assert_called_once()
+        state.merge.assert_not_called()
+    else:
+        state.runner.assert_not_called()
+        state.publisher.assert_not_called()
+        state.merge.assert_not_called()
+        if gate in {"disabled", "no_spec", "limit"}:
+            assert any("requires a verified ordinary review" in action for action in outcome["target_actions"]), outcome
+        if gate == "active":
+            assert slots.active_execution_ids(owner) == (execution,)

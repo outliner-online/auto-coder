@@ -7661,6 +7661,7 @@ def _coordinate_pr_review(
     native_recovery_worktree: Optional[str] = None
     native_recovery_snapshot: Optional[ReviewWorkspaceSnapshot] = None
     fresh_ordinary_result = False
+    ordinary_review_verified = False
     if adversarial_validation_enabled and adversarial_validation_applicable:
         # Bind any ordinary result to the opening in which its authority is
         # produced.  Capturing this after publication would allow a same-head
@@ -7781,7 +7782,7 @@ def _coordinate_pr_review(
                     return actions
 
                 actions.append(f"Skipped adversarial validation for PR #{pr_number}: reached maximum adversarial review limit ({max_adv_reviews})")
-                logger.info(f"PR #{pr_number} reached maximum adversarial review limit ({adv_review_count}/{max_adv_reviews}); proceeding to merge")
+                logger.info(f"PR #{pr_number} reached maximum adversarial review limit ({adv_review_count}/{max_adv_reviews})")
                 if saved_status == "PASS_WITH_SPECIFICATION_GAPS":
                     actions.append(f"Automatic merge disabled for PR #{pr_number}: unresolved specification gaps require human policy review")
                     _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"reason": "unresolved specification gaps", "saved_status": saved_status})
@@ -9129,6 +9130,13 @@ def _coordinate_pr_review(
                 actions.append(f"Adversarial validation passed for PR #{pr_number}: {val_result.summary}")
                 _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"examined_head": head_sha, "result": val_result.result, "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value, **verification_trace_facts(val_result)})
                 actions.disposition = ReviewDisposition.REVIEW_VERIFIED
+
+            # Both native publication and verified same-head reuse converge here.
+            ordinary_review_verified = True
+
+    if config.development_pr_admission is not None and not ordinary_review_verified:
+        _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, "Development auto-merge requires a verified ordinary review of the admitted head")
+        return actions
 
     # An ordinary PASS is convergence, not merge authority, when the
     # optional strong tier applies. Persist it before entering the final
