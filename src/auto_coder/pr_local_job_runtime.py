@@ -62,13 +62,16 @@ def build_pr_local_job_adapters(
     from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
     from .local_ci_repair_job import LocalCIRepairJobPorts, build_local_ci_repair_job_adapter
     from .pr_processor import (
+        _has_local_implementation_origin,
         _has_retired_provider_bot_origin,
         _is_codex_or_claude_pr,
         _is_dependabot_pr,
+        _is_dependency_bot_login,
         _is_local_llm_pr,
         build_durable_ci_correction,
     )
     from .pr_repair_guard import check_pr_repair_exhaustion
+    from .utils import get_pr_author_login
 
     def explicit_local_checkout(job: Any) -> bool:
         try:
@@ -76,6 +79,22 @@ def build_pr_local_job_adapters(
         except (TypeError, ValueError):
             return False
         return isinstance(payload, dict) and payload.get("explicit_local_checkout") is True
+
+    def ci_route(job: Any, metadata: dict[str, Any]) -> bool:
+        if not assess_pr_automation(github_client, job.repository, job.target_number).allowed:
+            return False
+        if explicit_local_checkout(job) or _is_local_llm_pr(metadata):
+            return True
+        # Only a local bot rejected on author identity can benefit from a lookup.
+        login = (get_pr_author_login(metadata) or "").lower()
+        if not login.endswith("[bot]") or _is_dependency_bot_login(login):
+            return False
+        if not _has_local_implementation_origin(metadata) or _has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata):
+            return False
+        identity = github_client.get_authenticated_controller_identity(job.repository)
+        if identity is None or not identity.login or identity.account_id is None:
+            return False
+        return _is_local_llm_pr(metadata, identity)
 
     def conflict_route(_job: object, metadata: dict[str, Any]) -> bool:
         return not (_has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata) or _is_dependabot_pr(metadata))
@@ -114,7 +133,7 @@ def build_pr_local_job_adapters(
         source=lambda _job: PRRepairSource(repository_path or Path.cwd()),
         github_client=lambda _job: github_client,
         authority=lambda client, repository, number, head: current_ci_failure_authority(client, repository, number, head, recovery_policies=getattr(config, "CI_CANCELLATION_RECOVERY", ())),
-        local_route=lambda job, metadata: assess_pr_automation(github_client, job.repository, job.target_number).allowed and (explicit_local_checkout(job) or _is_local_llm_pr(metadata)),
+        local_route=ci_route,
         correction=lambda job, prepared: build_durable_ci_correction(job, prepared, github_client, config),
     )
     return {

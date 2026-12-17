@@ -44,3 +44,11 @@ The production runner reconstructs CI repairs from the complete immutable offer,
 A settled envelope for the same head/base/failure evidence is never replayed as a contradictory offer. An ordinary evaluation reports a `deferred` admission naming the settled job, its outcome and diagnostic, and that a new head or `--only <PR> --force` is needed to retry. An explicit `--only <PR> --force` run admits a successor envelope with a deterministic, distinct operation identity (the evidence incarnation is unchanged), and repeated forced runs after further settled attempts receive further distinct identities. Current routing, CI, allowance, and competing-owner gates still apply to the successor. Coverage is in `tests/test_local_pr_repair_job.py`.
 
 Standalone explicit PR processing immediately drives only its accepted job through the production local runner composition. It may wait for that exact job, but it never drains unrelated retained work. Successful H2 publication durably records a repository-scoped PR invalidation before acknowledging the wake, and the handoff remains deferred until fresh PR validation establishes the post-publication outcome.
+
+Before CI provider entry, the runner checks the retained failure generation,
+specification, open head/base target and automation guard.
+Explicit checkout and ordinary local PRs already accepted by the classifier
+need no identity lookup. Only a potential controller bot with local origin
+requires the repository's authenticated identity from the existing GitHub
+client. Missing identity, a failed lookup or a login or account ID mismatch
+leaves that job unentered. Dependency services remain excluded.
