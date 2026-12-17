@@ -33,7 +33,7 @@ from auto_coder.github_ci_observer import ci_observation_merge_authority, ci_rea
 from auto_coder.util.gh_cache import GitHubClient, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment, get_ghapi_client
 from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsStatusResult, _check_github_actions_status, _get_github_actions_logs, check_github_actions_and_exit_if_in_progress, get_detailed_checks_from_history, is_ci_observation_recovered
 
-from .accepted_finding_bridge import AMBIGUOUS, BINDING_CURRENT, AcceptedFindingBridge, AcceptedFindingProjection, AcceptedFindingRecord, OrdinaryDisposition, ProjectionTarget, source_identity_for
+from .accepted_finding_bridge import AMBIGUOUS, ASSOCIATED, BINDING_CURRENT, AcceptedFindingBridge, AcceptedFindingProjection, AcceptedFindingRecord, OrdinaryDisposition, ProjectionTarget, source_identity_for
 from .adversarial_validation_attempts import AdversarialValidationAttempt, AdversarialValidationAttemptRepository
 from .adversarial_validation_scheduler import AdversarialValidationScheduler
 from .adversarial_validator import (
@@ -798,7 +798,9 @@ def _assert_ordinary_discussion_current(github_client: Any, repo_name: str, pr_n
         raise ValueError("duplicate review-thread identity")
     for item in addressed:
         current = by_id.get(item.thread_id)
-        if current is None or not item.discussion_evidence_digest:
+        if current is None:
+            raise ValueError("Retained review thread is unavailable")
+        if not item.discussion_evidence_digest:
             raise _OrdinaryDiscussionChanged("discussion-freshness: retained closure discussion is missing or changed")
         if not isinstance(current.is_resolved, bool) or not current.comments or current.comments_truncated:
             raise ValueError("review-thread observation is incomplete")
@@ -1103,7 +1105,10 @@ def _resume_retained_closure(repo_name: str, pr_number: int, head_sha: str, inpu
                     bound = _closure_discussion_binding(repo_name, pr_number, inputs, view.record)
                     _assert_ordinary_discussion_current(github_client, repo_name, pr_number, bound)
                 except _OrdinaryDiscussionChanged as exc:
-                    return RetainedClosureResumption(revalidate=True, discussion_changed=True, retained_record=view.record, reason=str(exc))
+                    # A later published PASS can be the first source of these
+                    # thread identities. The immutable closure may have none.
+                    selected = tuple(item.thread_id for item in bound.thread_dispositions if item.status == "ADDRESSED")
+                    return RetainedClosureResumption(revalidate=True, discussion_changed=True, retained_record=view.record, revalidate_thread_ids=selected, reason=str(exc))
                 except Exception as exc:
                     return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=f"retained closure discussion could not be confirmed: {exc}")
     if unavailable:
@@ -1733,6 +1738,10 @@ def _repair_strong_findings_before_validation(
 TWO_TIER_REVIEW_DESTINATION = "github-reviewer-app:threads-v1"
 
 
+def _strong_finding_marker(publication_identity: str, finding_id: str) -> str:
+    return f"<!-- auto-coder-two-tier-finding:v1:{publication_identity}:{hashlib.sha256(finding_id.encode()).hexdigest()} -->"
+
+
 def _render_two_tier_finding(finding: Finding) -> str:
     sections = []
     sections.append(
@@ -1787,7 +1796,7 @@ class _GitHubReviewEffectTransport:
         self.comments = (
             tuple(
                 ExactReviewComment(
-                    body=f"<!-- auto-coder-two-tier-finding:v1:{payload.identity}:{hashlib.sha256(finding.finding_id.encode()).hexdigest()} -->\n" + _render_two_tier_finding(finding),
+                    body=_strong_finding_marker(payload.identity, finding.finding_id) + "\n" + _render_two_tier_finding(finding),
                     evidence=finding.evidence,
                 )
                 for finding in payload.findings
@@ -1855,13 +1864,6 @@ class _GitHubClosureThreadTransport:
         self.authorize = authorize
         self.new_effect_authorizer = new_effect_authorizer or (lambda: True)
 
-    def _invalidate_retained_discussion_authority(self) -> None:
-        try:
-            _invalidate_retained_discussion_authority(self.payload.repository, self.payload.pr_number, (self.thread.id,))
-        except DecisionRetentionError:
-            # A missing or concurrently superseded record grants no reusable authority.
-            pass
-
     def _receipt_key(self, root_id: int) -> str:
         key_material = json.dumps(
             [self.payload.repository.casefold(), self.payload.pr_number, self.thread.id, root_id, self.payload.target_head, self.payload.base_sha, self.payload.contract_identity, self.finding.finding_id, self.payload.finding_set_revision],
@@ -1869,37 +1871,56 @@ class _GitHubClosureThreadTransport:
         )
         return hashlib.sha256(key_material.encode()).hexdigest()
 
+    def _discussion_refusal(self) -> Optional[EffectAttempt]:
+        """Only a complete observation can establish missing or stale proof."""
+        try:
+            if self._discussion_is_current():
+                return None
+            changed = False
+        except _OrdinaryDiscussionChanged:
+            changed = True
+        except Exception as exc:
+            return EffectAttempt(UNCERTAIN, reason=f"Review-thread discussion authority unavailable: {exc}")
+        try:
+            if changed:
+                _invalidate_retained_discussion_authority(self.payload.repository, self.payload.pr_number, (self.thread.id,))
+            else:
+                # An omitted root does not disprove its siblings' retained evidence.
+                _retain_pending_discussion_revalidation(self.payload.repository, self.payload.pr_number, (self.thread.id,))
+        except DecisionRetentionError as exc:
+            return EffectAttempt(UNCERTAIN, reason=str(exc))
+        return EffectAttempt(UNCERTAIN, reason="Validated review-thread discussion is missing or changed")
+
     def _discussion_is_current(self) -> bool:
         expected = dict(self.payload.discussion_evidence).get(self.thread.id, "")
         threads = self.client.get_pr_review_threads_strict(self.payload.repository, self.payload.pr_number)
         matches = [thread for thread in threads if thread.id == self.thread.id]
-        if len(matches) != 1:
+        if len(matches) != 1 or not isinstance(matches[0].is_resolved, bool):
+            raise ValueError("Exact finding discussion is unavailable")
+        login = controller_author_set_for_client(self.client, self.payload.repository)
+        actual = substantive_discussion_digest(matches[0], login)
+        if expected and actual == expected:
+            return True
+        # Keep the immutable publication/effect identity. A later, actually
+        # retained independent decision may refresh the dependency binding,
+        # but a bare PASS or a newly computed digest cannot do so.
+        metadata = _strict_pull_request_target(self.client, self.payload.repository, self.payload.pr_number)
+        inputs = _two_tier_gate_inputs(self.client, self.payload.repository, metadata)
+        if inputs is None or (inputs.head_sha, inputs.base_sha, inputs.contract.identity, inputs.policy.identity) != (self.payload.target_head, self.payload.base_sha, self.payload.contract_identity, self.payload.policy_identity):
+            raise ValueError("Closure target or accepted evidence is unavailable")
+        closure = inputs.gate.state.snapshot(self.payload.pr_number).accepted_closure
+        if closure is None or closure.closure_id != self.payload.round_id or not closure.source_identity:
+            raise ValueError("Closure target or accepted evidence is unavailable")
+        view = inputs.gate.closure_evidence().inspect(closure.source_identity)
+        if view.record is None or view.state is not EvidenceState.ACCEPTED:
+            raise ValueError("Closure target or accepted evidence is unavailable")
+        bound = _closure_discussion_binding(self.payload.repository, self.payload.pr_number, inputs, view.record)
+        if bound.attempt_sequence <= view.record.attempt_sequence:
+            if expected:
+                raise _OrdinaryDiscussionChanged("The original finding discussion changed")
             return False
-        try:
-            login = controller_author_set_for_client(self.client, self.payload.repository)
-            actual = substantive_discussion_digest(matches[0], login)
-            if expected and actual == expected:
-                return True
-            # Keep the immutable publication/effect identity. A later, actually
-            # retained independent decision may refresh the dependency binding,
-            # but a bare PASS or a newly computed digest cannot do so.
-            metadata = _strict_pull_request_target(self.client, self.payload.repository, self.payload.pr_number)
-            inputs = _two_tier_gate_inputs(self.client, self.payload.repository, metadata)
-            if inputs is None or (inputs.head_sha, inputs.base_sha, inputs.contract.identity, inputs.policy.identity) != (self.payload.target_head, self.payload.base_sha, self.payload.contract_identity, self.payload.policy_identity):
-                return False
-            closure = inputs.gate.state.snapshot(self.payload.pr_number).accepted_closure
-            if closure is None or closure.closure_id != self.payload.round_id or not closure.source_identity:
-                return False
-            view = inputs.gate.closure_evidence().inspect(closure.source_identity)
-            if view.record is None or view.state is not EvidenceState.ACCEPTED:
-                return False
-            bound = _closure_discussion_binding(self.payload.repository, self.payload.pr_number, inputs, view.record)
-            if bound.attempt_sequence <= view.record.attempt_sequence:
-                return False
-            _assert_ordinary_discussion_current(self.client, self.payload.repository, self.payload.pr_number, bound)
-            return any(item.thread_id == self.thread.id and item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest == actual for item in bound.thread_dispositions)
-        except Exception:
-            return False
+        _assert_ordinary_discussion_current(self.client, self.payload.repository, self.payload.pr_number, bound)
+        return any(item.thread_id == self.thread.id and item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest == actual for item in bound.thread_dispositions)
 
     def reconcile(self, operation: EffectOperation) -> EffectAttempt:
         try:
@@ -1914,9 +1935,9 @@ class _GitHubClosureThreadTransport:
         if len(matches) != 1:
             return EffectAttempt(UNCERTAIN, reason="Exact finding thread could not be observed")
         if matches[0].is_resolved:
-            if not self._discussion_is_current():
-                self._invalidate_retained_discussion_authority()
-                return EffectAttempt(UNCERTAIN, reason="Validated review-thread discussion is no longer current")
+            refusal = self._discussion_refusal()
+            if refusal is not None:
+                return refusal
             root_id = self.thread.comments[0].database_id
             if root_id is None:
                 return EffectAttempt(UNCERTAIN, reason="Finding root identity is unavailable")
@@ -1949,12 +1970,9 @@ class _GitHubClosureThreadTransport:
             return observed
         if not self.authorize() or not self.new_effect_authorizer():
             return EffectAttempt(REJECTED, reason="Closure authority is no longer current")
-        if not self._discussion_is_current():
-            self._invalidate_retained_discussion_authority()
-            return EffectAttempt(
-                REJECTED,
-                reason="Validated review-thread discussion is no longer current",
-            )
+        refusal = self._discussion_refusal()
+        if refusal is not None:
+            return refusal
         root_id = self.thread.comments[0].database_id
         if root_id is None:
             return EffectAttempt(REJECTED, reason="Finding root identity is unavailable")
@@ -1985,10 +2003,10 @@ class _GitHubClosureThreadTransport:
             observation = put_receipt(self.client, observation, receipt)
             if not self.authorize() or not self.new_effect_authorizer():
                 return EffectAttempt(REJECTED, reason="Closure authority changed before resolution")
-            if not self._discussion_is_current():
-                self._invalidate_retained_discussion_authority()
+            refusal = self._discussion_refusal()
+            if refusal is not None:
                 put_receipt(self.client, observation, replace(receipt, phase="ROLLED_BACK"))
-                return EffectAttempt(REJECTED, reason="Validated review-thread discussion changed before resolution")
+                return refusal
             self.client.resolve_review_thread(self.thread.id)
             if not self.authorize():
                 registry = StaleReviewThreadRegistry()
@@ -2025,7 +2043,7 @@ def _consume_closure_thread_resolutions(payload: AcceptedReviewPayload, strong: 
         if finding.status not in {"FIXED", "INVALID"} or finding.disposition_head_sha != payload.target_head or not finding.disposition_evidence.strip():
             unfinished.append({"thread_id": "", "phase": "disposition", "reason": f"Accepted closure evidence for {finding.finding_id} is unavailable"})
             continue
-        marker = f"<!-- auto-coder-two-tier-finding:v1:{publication_identity}:{hashlib.sha256(finding.finding_id.encode()).hexdigest()} -->"
+        marker = _strong_finding_marker(publication_identity, finding.finding_id)
         roots = [root for root in observation.roots if root.authenticated and root.body.startswith(marker)]
         matches = [thread for thread in threads if thread.comments and any(thread.comments[0].database_id == root.comment_id and thread.comments[0].body == root.body for root in roots)]
         if len(roots) != 1 or len(matches) != 1 or matches[0].comments_truncated:
@@ -3444,6 +3462,50 @@ def _allow_older_head_adversarial_threads(
         lookup_error=state.lookup_error,
         authenticated_controller_login=state.authenticated_controller_login,
     )
+
+
+def _include_resolved_strong_threads(client: Any, bridge: AcceptedFindingBridge, target: ProjectionTarget, claimed: Sequence[ClaimedReviewThread]) -> tuple[ClaimedReviewThread, ...]:
+    """Bind resolved native roots of outstanding findings in the same ordinary review."""
+    repo_name, pr_number = target.repository, target.pr_number
+    projection = project_accepted_findings(bridge, target, claimed)
+    supplied = {thread.root_comment_database_id for thread in claimed}
+    # The Strong lifecycle can lag behind local verification. Keep its
+    # finding in closure review without creating a second native obligation.
+    records = []
+    for record in outstanding_records(projection):
+        if record.ledger_disposition not in (BlockerDisposition.OPEN.value, BlockerDisposition.RECURRENCE.value):
+            continue
+        if record.association == ASSOCIATED and record.target_binding == BINDING_CURRENT and any(root not in supplied for root in record.root_comment_ids):
+            records.append(record)
+    if not records:
+        return tuple(claimed)
+
+    # A canonical blocker may also have ordinary aliases. Only select the
+    # authenticated publication of the finding's actual originating round.
+    effects = ReviewEffectRepository(repo_name)
+    publications = {owner: effects.confirmed_strong_publications(pr_number, owner) for owner in {record.round_id for record in records}}
+    markers: set[tuple[int, str]] = set()
+    for record in records:
+        owners = publications[record.round_id]
+        if len(owners) == 1:
+            marker = _strong_finding_marker(owners[0].payload_identity, record.finding_id)
+            markers.update((root, marker) for root in record.root_comment_ids if root not in supplied)
+    if not markers:
+        return tuple(claimed)
+    threads = client.get_pr_review_threads_strict(repo_name, pr_number)
+    selected = tuple(thread for thread in threads if thread.comments and thread.is_resolved is True and (thread.comments[0].database_id, thread.comments[0].body.split("\n", 1)[0]) in markers)
+    if not selected:
+        return tuple(claimed)
+    if len({thread.id for thread in threads}) != len(threads) or len({thread.comments[0].database_id for thread in selected}) != len(selected):
+        raise ValueError("Ambiguous Strong finding discussion")
+    state = _allow_older_head_adversarial_threads(
+        ClaimedReviewThreadGateState(blocking_unresolved=selected, authenticated_controller_login=controller_author_set_for_client(client, repo_name)),
+        resolve_reviewer_app_identity(repo_name).login,
+    )
+    if state.blocking_unresolved:
+        raise ValueError("Incomplete or unauthenticated Strong finding discussion")
+    recovered = tuple(replace(thread, revalidation_after_head_change=False, revalidation_discussion=True) for thread in state.claimed)
+    return tuple(claimed) + recovered
 
 
 def _include_pending_local_repair_threads(
@@ -8129,6 +8191,13 @@ def _coordinate_pr_review(
                 # From here onward only this attempt's validated result may
                 # drive the decision; a saved same-head verdict is history.
                 published_status = None
+                if resumption is not None and resumption.revalidate and not resumption.discussion_changed and retained_reuse is None:
+                    try:
+                        bridge, target = _accepted_state_inputs(repo_name, pr_data, head_sha)
+                        claimed_review_threads = _include_resolved_strong_threads(github_client, bridge, target, claimed_review_threads)
+                    except Exception as exc:
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, f"Strong finding discussion is unavailable: {exc}")
+                        return actions
                 closure_snapshot = None
                 if claimed_review_threads:
                     try:

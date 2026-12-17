@@ -367,3 +367,28 @@ verdict is PASS and the native thread is already resolved. The production-flow
 regression supplies that orthogonal model response before normal retention,
 reconstructs the stores and resumes the original immutable uncertain effect;
 it must remain nonauthorizing without another resolve or false confirmation.
+
+### Resolved Strong findings in the first ordinary closure
+
+When a repair head needs ordinary closure, Auto-Coder supplies the complete
+discussions of already resolved Strong roots alongside the unresolved inputs.
+This also applies when no earlier corrective handoff selected those roots.
+Each additional root must match the retained canonical association, the
+confirmed publication of its originating Strong round and the reviewer
+identity. Only canonical blockers in OPEN or RECURRENCE add resolved roots
+to this input. A locally verified blocker can still require independent Strong
+lifecycle closure without creating a new native thread obligation. Explicit
+discussion reassessments and unresolved threads keep their existing gates.
+
+The ordinary validator binds each independent `ADDRESSED` answer to the
+discussion it received. The accepted source supplies those bindings to the
+immutable closure effect. After a restart or CI wait, unchanged evidence can
+complete the same operation and reach the normal merge gate without another
+review. The head, base, contract, policy, opening, owning findings, attempt,
+publication, native receipts and final merge checks still apply.
+
+An unavailable read defers confirmation and preserves the producing result.
+An omitted root remains pending for independent validation. Neither a receipt
+nor a resolved flag fills a gap in an older payload. A substantive edit or
+reply requires independent reassessment, and a reopened thread remains subject
+to native settlement. The replacement evidence rules above still apply.

@@ -1192,6 +1192,12 @@ trace emissions and unrelated-root preservation, and covers reply/mutation
 failures, response-loss reconciliation, missing/untrusted roots and head-change
 rollback before successful retry.
 
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py`
+for the three-root producer and resumed merge regression. The
+`test_first_closure_binds_resolved_strong_discussion` case checks a single
+completed accepted-ordinary-closure event with three confirmations and zero
+unfinished roots. CI can still defer merge after this event.
+
 Ledger-ahead recovery keeps `pr.adversarial-validation` nonapproving until
 independent lifecycle closure. It reuses `pr.ordinary-closure` and, when audit
 authority changed, `pr.strong-audit`; no renderer or event schema changes are

@@ -81,6 +81,12 @@ without adding reviewer or provider effects. Publication receipts and identical
 observation bookkeeping do not create new review eligibility; genuine applicable
 authority or target changes retain their normal next action.
 
+One ordinary review can validate several previously resolved Strong roots.
+The `pr.review-thread-closure` entry counts confirmed and unfinished roots
+separately from reviewer invocations. An unavailable discussion read leaves
+the effect pending. Resuming the same proof after CI or readback recovers
+does not add another model invocation. The final merge has its own event.
+
 Recovery of a previously published BLOCKED decision records reuse of its
 producing ordinary attempt. The repair-delegation event carries
 `effect=adversarial-feedback-replay`, `source_attempt_sequence` and

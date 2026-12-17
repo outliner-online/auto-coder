@@ -193,3 +193,150 @@ def test_later_completed_attempt_does_not_renew_spent_binding_recovery(flow_env,
     assert len([key for key in flow.retained().reconciliation_attempts if key.startswith("discussion-binding-recovery-v1:")]) == 1
     flow.merge.assert_not_called()
     assert ReviewEffectRepository(REPO).get(original_effect["operation_id"]).status == "UNCERTAIN"
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_resumed_closure_consumes_first_published_binding(flow_env, monkeypatch, unavailable):
+    from auto_coder.pr_processor import _GitHubClosureThreadTransport
+    from auto_coder.util.gh_cache import ReviewThreadComment
+
+    flow = _repaired_flow(flow_env, monkeypatch, 7489, resolve_on_approve=True)
+    flow.production_thread_collection = True
+    flow.auto_status = True
+    flow.thread_resolved = True
+    flow.model_responses = [json.dumps({**json.loads(ADDRESSED), "thread_dispositions": []})]
+    first = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    effects = ReviewEffectRepository(REPO)
+    (original,) = [item for item in json.loads(effects.storage_path.read_text())["operations"].values() if item["purpose"] == "finding-thread-resolution"]
+    assert original["status"] == "UNCERTAIN", first
+    calls = flow.model_calls
+    flow.model_responses = [ADDRESSED]
+    assert json.loads(original["exact_payload"])["discussion_evidence"] == []
+    flow.merge.assert_not_called()
+    with monkeypatch.context() as outage:
+        if unavailable:
+            check = _GitHubClosureThreadTransport._discussion_is_current
+
+            def incomplete_read(transport):
+                with patch.object(flow, "threads", return_value=tuple(replace(thread, comments_truncated=True) for thread in flow.threads())):
+                    return check(transport)
+
+            outage.setattr(_GitHubClosureThreadTransport, "_discussion_is_current", incomplete_read)
+        second = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    if unavailable:
+        assert effects.get(original["operation_id"]).status == "UNCERTAIN"
+        flow.merge.assert_not_called()
+    assert flow.model_calls == calls + 1, second
+    assert flow.retained().ordinary_correction is not None, second
+    _reconstruct_flow_stores(flow)
+    resumed = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    assert flow.model_calls == calls + 1, resumed
+    assert flow.merge.call_count == 1, (first, second, resumed, flow.retained())
+    confirmed = effects.get(original["operation_id"])
+    assert confirmed.status == "CONFIRMED"
+    assert confirmed.exact_payload == original["exact_payload"]
+    assert len([item for item in json.loads(effects.storage_path.read_text())["operations"].values() if item["purpose"] == "finding-thread-resolution"]) == 1
+
+    # A replacement remains a live dependency even when the immutable
+    # producing closure lists no discussions at all.
+    flow.merge.reset_mock()
+    flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 300, author_login="human", body="Revisit the race", in_reply_to_id=flow.root_id))
+    flow.model_responses = [ordinary_response(flow.thread_id, status="STILL_VALID")]
+    _reconstruct_flow_stores(flow)
+    changed = flow.run(closure=ClosureScript(status="FIXED"), public_origin=True)
+    assert flow.model_calls == calls + 2, changed
+    assert "Revisit the race" in flow.validation_sections[-1]
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["unchanged", "edit", "reply", "head", "base", "contract", "policy", "incomplete", "reopened"])
+def test_first_closure_binds_resolved_strong_discussion(flow_env, monkeypatch, change):
+    from auto_coder.pr_processor import _record_pr_stage
+    from auto_coder.review_thread_closure_receipt import ClosureReceipt, format_receipt
+    from auto_coder.util.gh_cache import ReviewThreadComment
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+    from tests.test_effective_decision_pr_flow import CONTROLLER_LOGIN, _repair_to, make_flow
+
+    flow = make_flow(flow_env, monkeypatch, 7490, "cloud", saved_status=None, resolve_on_approve=True)
+
+    additional = ("finding-b", "finding-c")
+    flow.accept_finding(additional_resolved=additional)
+    _repair_to(flow, "repair-head")
+    flow.production_thread_collection = True
+    flow.auto_status = True
+    flow.thread_resolved = True
+    for thread in flow.threads():
+        root = thread.comments[0].database_id
+        receipt = ClosureReceipt(repository=REPO, pr_number=flow.pr, thread_id=thread.id, root_comment_database_id=root, operation_key=f"{root:064x}", validated_head_sha=flow.head, phase="RESOLVED", rationale="Earlier settlement", evidence="Verified the correction")
+        replies = flow.thread_replies if thread.id == flow.thread_id else thread.comments
+        replies.append(ReviewThreadComment(database_id=root + 100, author_login=CONTROLLER_LOGIN, body=format_receipt(receipt), in_reply_to_id=root))
+    flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 200, author_login="human", body="Original evidence", in_reply_to_id=flow.root_id))
+    ids = {thread.id for thread in flow.threads()}
+    assert len(ids) == 3
+    response = json.loads(ADDRESSED)
+    response["thread_dispositions"] = [dict(response["thread_dispositions"][0], thread_id=name) for name in sorted(ids)]
+    flow.model_responses = [json.dumps(response)]
+    flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
+    script = ClosureScript(additional_finding_ids=additional)
+
+    with patch("auto_coder.pr_processor._record_pr_stage", wraps=_record_pr_stage) as stages:
+        first = flow.run(closure=script, public_origin=True)
+    events = [call.args for call in stages.call_args_list if call.args[1] == "pr.review-thread-closure" and call.args[4].get("effect") == "accepted-ordinary-closure"]
+    assert len(events) == 1, first
+    assert events[0][3].value == "completed"
+    assert events[0][4] == {"confirmed_count": 3, "unfinished_count": 0, "unfinished": [], "examined_head": flow.head, "effect": "accepted-ordinary-closure"}
+    assert all(name in flow.validation_sections[-1] for name in ids), first
+    assert flow.model_calls == 1
+    flow.merge.assert_not_called()
+    effects = ReviewEffectRepository(REPO)
+
+    def resolutions():
+        return {item["operation_id"]: item["exact_payload"] for item in json.loads(effects.storage_path.read_text())["operations"].values() if item["purpose"] == "finding-thread-resolution"}
+
+    original = resolutions()
+    assert len(original) == 3, first
+    for payload in original.values():
+        assert {name for name, digest in json.loads(payload)["discussion_evidence"] if digest} == ids
+    reviews = len(flow.reviews)
+    _reconstruct_flow_stores(flow)
+    flow.post_ci = None
+    flow.model_responses = [ordinary_response(flow.thread_id, status="STILL_VALID")]
+    if change == "edit":
+        flow.thread_replies[-1].body = "New counterexample"
+    elif change == "reply":
+        flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 201, author_login="human", body="New counterexample", in_reply_to_id=flow.root_id))
+    elif change == "reopened":
+        flow.thread_resolved = False
+        flow.resolve_on_approve = False
+    elif change == "head":
+        _repair_to(flow, "next-head")
+    elif change == "base":
+        flow.current_base = "e" * 40
+        original_data = flow.pr_data
+        monkeypatch.setattr(flow, "pr_data", lambda: {**original_data(), "base": {"ref": "main", "sha": flow.current_base}})
+    elif change in {"contract", "policy"}:
+        from tests import test_effective_decision_pr_flow as boundary
+
+        if change == "contract":
+            monkeypatch.setattr(boundary, "CONTRACT", replace(boundary.CONTRACT, requirements_text="A new requirement"))
+        else:
+            monkeypatch.setattr(boundary, "POLICY", replace(boundary.POLICY, protocol_version="changed"))
+    elif change == "incomplete":
+        flow.extra_threads = tuple(replace(thread, comments_truncated=True) for thread in flow.extra_threads)
+    resumed = flow.run(closure=script, public_origin=True)
+    if change != "unchanged":
+        flow.merge.assert_not_called()
+        if change in {"edit", "reply"}:
+            assert flow.model_calls == 2, resumed
+            assert "New counterexample" in flow.validation_sections[-1]
+        if change == "incomplete":
+            assert flow.model_calls == 1
+        return
+    assert flow.model_calls == 1, resumed
+    assert flow.merge.call_count == 1, resumed
+    assert len(flow.reviews) == reviews
+    assert resolutions() == original
+    assert all(effects.get(operation_id).status == "CONFIRMED" for operation_id in original)
+    flow.client.reply_to_review_thread.assert_not_called()
+    flow.client.update_review_thread_comment.assert_not_called()
+    flow.client.resolve_review_thread.assert_not_called()
