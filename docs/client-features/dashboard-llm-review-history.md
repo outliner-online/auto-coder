@@ -1,5 +1,31 @@
 # Dashboard LLM review history
 
+Focused requirement verification belongs to the current ordinary review
+attempt. The dashboard shows the coordinator's final outcome after that
+verification. A preliminary hold is not a second published decision or retry.
+
+Native environment recovery appears in the existing adversarial-validation
+Decision Log. A scheduled recheck shows its original deadline and attempt; a
+reserved or spent hold shows why automatic work cannot continue. A successful
+readiness observation shows the newly allocated successor separately from the
+eventual native-test and semantic review results. The detail evidence rows keep
+the original attempt ID/sequence, durable phase, recheck outcome and successor
+ID/sequence without exposing full saved command arguments. No event grants
+approval or merge authority. The finite lifecycle and operator actions are
+documented in [native environment recovery](native-test-environment-recovery.md).
+
+Opt-in native test environment preparation appears in the existing adversarial
+validation detail and native review report. Its `preparation_*` facts show the
+selected profile and request identities, preparation/readiness stage, observed
+process exits and source fences separately from `verification_*` test facts.
+A completed setup or failed readiness check can coexist with a definitely
+unstarted test. Successful preparation followed by a failing test retains that
+test's actual exit even if adjudication fails. Unknown observations stay unknown,
+and a historical ready record supplies no live readiness or merge authority.
+The existing generic detail rows render these facts without a new workflow or
+schema; the bounded production-to-view regression is listed in
+`docs/dashboard-observability.md`.
+
 Ordinary Codex review repair stopped during current fence construction remains
 an unsuccessful `pr.repair-delegation` attempt (`FAILED`). After its authenticated
 coordinator releases that invocation's fresh claim, a later admitted same-task
@@ -58,6 +84,12 @@ Repeated unchanged processing and reconstructed processing reuse that evidence
 without adding reviewer or provider effects. Publication receipts and identical
 observation bookkeeping do not create new review eligibility; genuine applicable
 authority or target changes retain their normal next action.
+
+One ordinary review can validate several previously resolved Strong roots.
+The `pr.review-thread-closure` entry counts confirmed and unfinished roots
+separately from reviewer invocations. An unavailable discussion read leaves
+the effect pending. Resuming the same proof after CI or readback recovers
+does not add another model invocation. The final merge has its own event.
 
 Recovery of a previously published BLOCKED decision records reuse of its
 producing ordinary attempt. The repair-delegation event carries
@@ -270,6 +302,15 @@ approval or completion. Replaying a previously blocked decision uses the existin
 `additional_model_execution=false`. Reconstructed polling reuses a confirmed
 handoff rather than adding another model review or provider request.
 
+For a Codex corrective handoff, `cross_route_confirmed` counts findings covered
+by a confirmed ordinary source receipt under the accepted review's exact task
+and generation. The repair-delegation detail shows the count alongside the
+handoff and wait reason. App publication and thread closure have separate
+evidence.
+An unrelated completed turn or ambiguous request history preserves this count
+for the accepted repair. A fresh failed-correction handoff requires the original
+request fingerprint's native causal completion and a new independent rejection.
+
 When acknowledged cloud corrections leave ordinary review threads unresolved,
 the current head can enter its first independent review even without an authentic
 older-head finding. An existing authentic older-head finding can also continue
@@ -413,3 +454,55 @@ reports the ordinary repair-delegation handoff; later owner activity cannot repl
 it. A failed initial snapshot write emits the existing failed
 `pr.adversarial-validation` stage with `phase=remediation-snapshot` and invokes no
 backend or dependent effect. This adds no event fields or processing origin.
+
+Future ordinary Codex review-thread requests retain source/scope provenance
+privately in their existing native reservation. Complete, incomplete and
+unbounded capture dispositions are evidence only and do not appear as dashboard
+authority or receipt facts. Optional source/target freshness changes downgrade
+capture and retain the existing send outcome. An exact request-envelope integrity
+refusal uses the existing failed `pr.repair-delegation` outcome; accepted and
+unknown sends keep their existing outcomes. The App coordinator trace regressions remain in
+`tests/test_codex_app_review_repair.py`; the private before-wire and restart
+contract is verified in `tests/test_ordinary_repair_provenance.py`.
+
+Phase-one [ordinary source births](ordinary-source-births.md) remain private
+producer evidence. A pending or sealed birth and its possible-coverage records
+are never displayed as an independently authorized correction, provider receipt
+or review completion. Existing repair-delegation outcomes and mixed-feedback
+holds remain controlling; no dashboard projection or event schema changes.
+The captured publisher/reservation/restart regressions are in
+`tests/test_ordinary_source_birth.py`.
+The same-repository multi-owner birth correction remains private evidence:
+verified foreign native work no longer appears as missing current-owner history,
+and no new handoff or pair authority is projected. Captured sender and held
+controls are in `tests/test_ordinary_source_birth_multi_owner.py`.
+
+[Prepared ordinary proposals](prepared-ordinary-repair-proposals.md) are private
+pre-effect evidence. Staging does not turn the existing mixed-feedback wait into
+a handoff, acceptance or completion event, including after a separate native
+DISJOINT decision. Existing receipt/delegation outcomes and dashboard projection
+remain unchanged. The captured controller and native-proof controls are in
+`tests/test_ordinary_repair_proposal.py`.
+Repeated prepared-proposal polls now perform only historical integrity checks
+and remain the same held outcome. A stale or corrupt record is not refreshed
+into current authority. Scoped artifact-byte reuse and the unlocked live-read
+phase change no public receipt or review-history fact; production counting and
+no-wire controls are in `tests/test_ordinary_repair_proposal_cost.py`.
+
+[Typed ordinary pair admission](independently-adjudicated-ordinary-pair-admission.md)
+can now project a new ordinary handoff only after exact native independent proof,
+fresh revalidation, atomic owner reservation and a confirmed new provider receipt.
+The existing repair-delegation fields/outcomes display the result; unknown new
+delivery and every older unknown remain pending. A verdict creates no completion
+event.
+No private comparison content is projected. Production captured transport and
+trace regressions are in `tests/test_ordinary_pair_admission.py`.
+
+A bounded ordinary closure can show a confirmed native resolution followed
+by a reconciliation wait while the controller verifies the discussion.
+Resuming the accepted assessment reuses its attempt. A deferred effect adds
+no reviewer execution. The approval and the later merge remain separate events.
+
+If the closure publication lookup fails after acceptance, the deferred
+ordinary review shows the lookup reason. Resuming the unchanged assessment
+does not add a reviewer invocation.

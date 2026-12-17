@@ -60,6 +60,19 @@ class LinkedIssueClosureStore:
     def _key(repository: str, pr_number: int, merge_commit_sha: str, issue_number: int) -> tuple[object, ...]:
         return repository.casefold(), pr_number, merge_commit_sha, issue_number
 
+    def pending(self, repository: str) -> dict[tuple[int, str], set[int]]:
+        """Only previously reserved destinations may trigger worker recovery."""
+        pending: dict[tuple[int, str], set[int]] = {}
+        if not self.db_path.exists():
+            return pending
+        with self._connect() as connection:
+            for number, sha, issue in connection.execute(
+                "SELECT pr_number, merge_commit_sha, issue_number FROM linked_issue_closures WHERE repository=? AND (issue_closed != ? OR notification_state != ?)",
+                (repository.casefold(), CloseState.CLOSED.value, NotificationState.DELIVERED.value),
+            ):
+                pending.setdefault((number, sha), set()).add(issue)
+        return pending
+
     def reserve_notification(self, repository: str, pr_number: int, merge_commit_sha: str, issue_number: int) -> bool:
         """Atomically fence all peers before any transport call."""
         with self._connect() as connection:
@@ -119,20 +132,37 @@ class LinkedIssueClosureStore:
         return ClosureRecord(NotificationState(row[0]), row[1], CloseState(row[2]))
 
 
-def native_comment_receipt(comments: Iterable[Any], body: str, sender_login: str) -> str:
-    """Return an exact native receipt only for this payload and controller."""
+def native_comment_receipt(comments: Iterable[Any], body: str, sender_login: str, repository: str, issue_number: int, sender_id: int | None) -> str:
+    """Require a unique native receipt for this destination, payload and controller."""
     if not sender_login:
         return ""
+    # Pages can overlap. A stale match cannot override a conflicting observation
+    # of the same ID, regardless of which version appeared first.
+    rejected: set[int] = set()
+    receipt: tuple[int, int | None] | None = None
     for comment in comments:
-        if not isinstance(comment, dict) or comment.get("body") != body:
-            continue
-        user = comment.get("user") or {}
-        if str(user.get("login") or "").casefold() != sender_login.casefold():
+        if not isinstance(comment, dict):
             continue
         comment_id = comment.get("id")
-        if isinstance(comment_id, (str, int)) and str(comment_id):
-            return str(comment_id)
-    return ""
+        if type(comment_id) is not int or comment_id <= 0:
+            continue
+        user = comment.get("user")
+        if not isinstance(user, dict) or comment.get("body") != body:
+            rejected.add(comment_id)
+            continue
+        login = user.get("login")
+        account = user.get("id")
+        valid_account = account is None or (type(account) is int and account > 0)
+        same_author = isinstance(login, str) and login.casefold() == sender_login.casefold() and (sender_id is None or account == sender_id)
+        expected_url = f"https://github.com/{repository}/issues/{issue_number}#issuecomment-{comment_id}"
+        url = comment.get("html_url")
+        if not valid_account or not same_author or not isinstance(url, str) or url.casefold() != expected_url.casefold():
+            rejected.add(comment_id)
+            continue
+        if receipt is not None and receipt != (comment_id, account):
+            return ""
+        receipt = (comment_id, account)
+    return str(receipt[0]) if receipt and receipt[0] not in rejected else ""
 
 
 def dump_record(record: ClosureRecord) -> str:

@@ -96,6 +96,7 @@ class ClassificationResult:
     mutation_allowed: bool = False
     cleanup_allowed: bool = False
     diagnostics: tuple[str, ...] = ()
+    empty_unassociated_history: bool = False
 
 
 @dataclass(frozen=True)

@@ -674,7 +674,8 @@ def test_shared_account_guidance_reaches_production_gate_once(tmp_path, root_aut
     client.reply_to_review_thread.assert_not_called()
 
 
-def test_failed_ci_delivers_new_guidance_once_before_continuation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("review_without_merge", [False, True])
+def test_failed_ci_delivers_new_guidance_once_before_continuation(tmp_path, monkeypatch, review_without_merge):
     """Unchanged failed CI must not hide a new native review comment."""
     from auto_coder.execution_trace import TraceCollector, get_trace_collector
     from auto_coder.pr_processor import _record_review_feedback_state
@@ -709,7 +710,9 @@ def test_failed_ci_delivers_new_guidance_once_before_continuation(tmp_path, monk
     _record_review_feedback_state(state_path, {root_identity}, set())
     client = _github_client()
     config = AutomationConfig()
-    config.AUTO_MERGE = True
+    config.AUTO_MERGE = not review_without_merge
+    if review_without_merge:
+        config.review_without_merge_pr_url = "https://github.com/owner/repo/pull/5262"
     monkeypatch.setattr(TraceCollector, "_instance", None)
     collector = get_trace_collector()
     statuses = []
@@ -773,7 +776,8 @@ def test_failed_ci_delivers_new_guidance_once_before_continuation(tmp_path, monk
 
 
 @pytest.mark.parametrize("scenario", ["delivered", "pending", "rejected", "lookup-error", "no-threads", "provenance-only", "gate-disabled"])
-def test_failed_ci_review_intake_preserves_delivery_boundaries(tmp_path, scenario):
+@pytest.mark.parametrize("review_without_merge", [False, True])
+def test_failed_ci_review_intake_preserves_delivery_boundaries(tmp_path, scenario, review_without_merge):
     """Uncertain review work cannot become a generic CI continuation."""
     from auto_coder.pr_processor import _record_review_feedback_state
     from auto_coder.pr_repair_dispatch import PRRepairResult, RepairDisposition
@@ -796,7 +800,9 @@ def test_failed_ci_review_intake_preserves_delivery_boundaries(tmp_path, scenari
         thread.comments[0].body = "<!-- auto-coder-change-provenance-clarification:v1 -->\nIdentify the introducing commit"
     client = _github_client()
     config = AutomationConfig()
-    config.AUTO_MERGE = True
+    config.AUTO_MERGE = not review_without_merge
+    if review_without_merge:
+        config.review_without_merge_pr_url = "https://github.com/owner/repo/pull/5262"
     status = ProcessedPRResult(pr_data=_pr_data())
     with (
         patch("auto_coder.pr_processor._cloud_review_repair_state_path", return_value=state_path),

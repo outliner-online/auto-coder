@@ -321,6 +321,7 @@ def test_real_retry_lease_refuses_destination_advanced_during_delay(
         ("ACTION_SUMMARY: repaired", True, False, RepairDisposition.FAILED),
     ],
 )
+@pytest.mark.parametrize("scoped", [False, True], ids=["ordinary", "review-without-merge"])
 def test_update_entry_preserves_real_private_workspace_publication_facts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -329,6 +330,7 @@ def test_update_entry_preserves_real_private_workspace_publication_facts(
     resolve_file: bool,
     push_ok: bool,
     expected: RepairDisposition,
+    scoped: bool,
 ) -> None:
     work, pr_data = conflict_repository(tmp_path)
     monkeypatch.chdir(work)
@@ -364,7 +366,11 @@ def test_update_entry_preserves_real_private_workspace_publication_facts(
         patch("auto_coder.pr_processor._dispatch_cloud_conflict_repair") as cloud,
     ):
         cloud.return_value = MagicMock(disposition=RepairDisposition.REFUSED, reason="local origin", actions=())
-        result = _update_with_base_branch("owner/repo", pr_data, AutomationConfig(), github_client=github)
+        config = AutomationConfig()
+        if scoped:
+            config.review_without_merge_pr_url = "https://github.com/owner/repo/pull/2542"
+            config.AUTO_MERGE = False
+        result = _update_with_base_branch("owner/repo", pr_data, config, github_client=github)
 
     assert result.repair_result is not None
     assert result.repair_result.disposition is expected
@@ -430,3 +436,53 @@ def test_historical_jules_base_conflict_does_not_send_or_fallback(tmp_path, monk
     local.assert_not_called()
     assert result.repair_result.disposition is RepairDisposition.REFUSED
     assert not (work / ".git" / "MERGE_HEAD").exists()
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["ordinary-linked-issue-fallback", "scoped-pr-only-failure"])
+def test_remediation_failure_aborts_merge_without_rescheduling_issues_when_scoped(tmp_path, monkeypatch, _use_real_commands, scoped):
+    """Drive remediation -> base update -> real conflict resolver -> fallback."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock, call
+
+    from auto_coder.pr_repair_dispatch import PRRepairResult
+    from tests.fixtures.review_specification import ReviewSpecifications
+
+    work, data = conflict_repository(tmp_path)
+    data.update(body="<!-- auto-coder:local-llm -->\nCloses #17\nFixes #18", head_branch="feature", head_sha=data["head"]["sha"])
+    github = github_for_remote(work, {2542: data})
+    github.get_pr_details.side_effect = lambda pr: pr
+    github.get_pull_request.return_value = data
+    github.get_issue.side_effect = lambda _repo, number: {"number": number, "state": "closed"}
+    github.api_for.return_value.pulls.get.return_value = data
+    ReviewSpecifications(monkeypatch, tmp_path).adopt("owner/repo", 2542, 17, "## Requirements\nREQ-001: Preserve the conflict repair boundary.")
+    monkeypatch.chdir(work)
+    rejected = PRRepairResult(RepairDisposition.REFUSED, reason="Controlled local origin")
+    provider = Mock(return_value="CANNOT_FIX")
+    with (
+        patch("auto_coder.pr_processor.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.conflict_resolver.GitHubClient.get_instance", return_value=github),
+        patch("auto_coder.pr_processor._admit_ordinary_cloud_conflict_handoff", return_value=None),
+        patch("auto_coder.pr_processor._dispatch_cloud_conflict_repair", return_value=rejected),
+        patch("auto_coder.pr_processor._checkout_pr_branch", return_value=True),
+        patch("auto_coder.pr_processor.BranchManager", side_effect=lambda *_: nullcontext()),
+        patch("auto_coder.conflict_resolver.create_high_score_backend_manager", return_value=None),
+        patch("auto_coder.conflict_resolver.run_llm_prompt", provider),
+        patch("auto_coder.conflict_resolver.increment_attempt") as increment,
+        patch("auto_coder.conflict_resolver.git_push") as push,
+    ):
+        actions = _start_mergeability_remediation(2542, "dirty", "owner/repo", github, review_without_merge=scoped)
+    provider.assert_called_once()
+    assert actions.repair_result.disposition is RepairDisposition.FAILED, actions
+    assert git(work, "rev-parse", "HEAD").stdout.strip() == data["head"]["sha"]
+    assert git(work, "status", "--porcelain").stdout == ""
+    assert git(work, "rev-parse", "--verify", "MERGE_HEAD", check=False).returncode != 0
+    push.assert_not_called()
+    github.close_pr.assert_not_called()
+    if scoped:
+        github.get_issue.assert_not_called()
+        github.reopen_issue.assert_not_called()
+        increment.assert_not_called()
+    else:
+        assert [invocation.args[:2] for invocation in github.reopen_issue.call_args_list] == [("owner/repo", 17), ("owner/repo", 18)] * 2
+        trigger = f"pr-2542-{data['head']['sha'][:12]}"
+        assert increment.call_args_list == [call("owner/repo", 17, trigger=trigger), call("owner/repo", 18, trigger=trigger)] * 2

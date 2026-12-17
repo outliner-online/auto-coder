@@ -15,9 +15,91 @@ entry binds `operation_id`, `snapshot_sha256`, and complete sorted
 independence, explicitly against those named frozen records. Different identifiers,
 text or digests never establish independence. V1 supports one complete implementation
 finding per accepted result and no regression-gap/sub-Requirement partition.
-Shared registered Requirements remain overlapping, including paraphrases. Exact
+In v1, shared registered Requirements remain overlapping, including paraphrases. Exact
 current authoritative Requirement text is required; Objective or unrelated prose
 cannot create a duty. Canonical merged/ambiguous owners are held.
+
+Version 2 is an optional **proposal**, never an independence certificate. It
+permits shared or multiple qualified Requirements, each with its exact contract
+text. Its `separations` copies, `disjoint` assertion, different IDs, wording,
+paths, Requirements, or synthetic accepted-bridge aliases grant no send authority.
+A malformed, missing, or contradicted optional separation holds dispatch without
+rejecting the otherwise legitimate finding or its ordinary publication. An
+invalid proposal cannot register a birth; a valid proposal's sealed birth proves
+identity and non-attempt only. V1 acceptance and eligibility remain unchanged.
+
+The independent proof entry is the existing native review adjudication workflow:
+`ReviewAdjudicationService.refresh` -> `reconcile_pair_thread` -> `reconcile_thread` ->
+`AdjudicationLedger.ingest`. An existing separately allowlisted adjudicator posts
+an immutable native v3 decision on the published automated root. The actual
+numeric author must be authorized for adjudication and must not be in the root
+reviewer/proposer role, even if allowlisted for both. No principal or dashboard
+write endpoint is added. The strict v3 envelope retains the existing context,
+head, contract, physical source, decision UUID and supersession fields, and adds
+`repair_separation: {scope_sha256, relation, exhaustive: true}`. The relation is
+`DISJOINT`, `OVERLAP` or `UNVERIFIED`. Only a current, uncontradicted, independently
+accepted exhaustive `DISJOINT` verdict can admit a blocked proposed correction.
+These decisions never forward rationale as repair instructions, resolve findings,
+or create an adjudication repair effect. Native first-write, source-edit/deletion,
+revocation, conflicting-tip, stale revision and durable context CAS checks apply.
+V1/v2 decision serialization and native scoped-followup behavior are preserved.
+
+For blocked comparable proposals, the normal native context projection presents
+only an opaque comparison digest, freshly verified already-public native comment
+references and an `UNVERIFIED` template. Private task/incarnation/operation/receipt
+identifiers, findings and ledger snapshots never enter that public projection.
+The full comparison remains internal. It
+binds the entire immutable current accepted source and sealed revision, PR/task,
+head/base/contract/policy, owner incarnation and launch, canonical owner and owned
+native root/member set, every relevant frozen prior operation with its complete
+accepted scope and native group/target/fingerprint, prior canonical scopes, the
+canonical ledger revision and the exact in-doubt inventory. The digest is a
+binding, not a semantic verdict. Canonical `DISTINCT_DEFECT` identity matching is
+advisory text matching and cannot substitute for this separate producer. There
+is no new model assessment during dispatch; ordinary eligible work needs no
+uncertainty-partition assessment. A legacy/incomplete prior scope cannot expose
+a comparable pair or be made exhaustive by an adjudicator assertion.
+
+This is a supported separately allowlisted adjudicator path, not automatic
+recovery. The adjudicator must already have authorized access to sufficient
+complete evidence; public references and a digest alone cannot establish
+separation. Missing access or evidence requires `UNVERIFIED` and held dispatch.
+No authentication, configuration or access scope is added.
+
+Optional v3 observations use a separate durable `adjudication_pair_proofs` ledger
+with first-write/CAS and the existing immutable source, head and author policies.
+Malformed, unavailable, unauthorized, stale or consumed proof cannot change the
+general v1/v2 verdict, lifecycle, publication or repair effects. Consumption
+invalidates send permission at admission, not source health. Proof transactions
+finish before private scope reads/public projection; native admission retains
+forward owner -> accounting/state -> adjudication-store lock order. No proof
+ingestion holds a store transaction while acquiring an owner lock.
+
+Ordinary intake checks `review_repair_separation.require_independent_pair` before
+reserving pending work. The same production reader runs inside
+`CodexWorkFence`'s existing owner-serialized `validate_request`, and the existing
+final-authority callback re-reads it before native reservation/POST. A caller's
+`True` callback or proposer-created birth alone cannot waive the durable fence.
+A scoped native caller without the existing controller authority reader is held.
+Only the exact accepted finding supplies the new bounded payload, including all
+Requirements of a multi-Requirement finding. Old source/operation/receipt bytes
+and pending work are not rewritten or replayed. Restart and competing evaluators
+retain the existing atomic birth claim and native reservation rules.
+
+An exhaustive old attempt-level `run_started_at` repair and a current shard-level
+`started_at` repair can qualify under a shared Requirement only after this separate
+producer establishes that their complete corrective effects do not overlap. A
+true bound partial overlap or paraphrase with a self-claimed `disjoint` verdict
+remains published and held. A separately accepted `OVERLAP` verdict also holds it.
+Matching scope bytes alone establish neither equivalence nor separation.
+
+The missing capability for legacy wide unknown operations is an earlier
+authenticated exhaustive producer scope with an exact atomic operation/native
+membership and immutable target binding. It cannot be reconstructed from a
+comment, shared Requirement, new head or new review attestation. The supplied
+historical #6107 evidence contains no such complete old record, so it cannot
+qualify without replay; this feature neither recovers nor replays it. Validation
+uses a future bounded fixture, not a claim about that historical delivery.
 
 `strong_correction_scope.register_births` runs inside the existing owner lock,
 then review transition/store locks, after normal authenticated acceptance checks.
@@ -137,3 +219,23 @@ changed authority remains held; this introduces no caller role, send privilege,
 force path or legacy adoption. The real Strong producer/ordinary-intake positive
 also runs inside a draft-authority context captured from the existing verified
 origin, while preserving the old unknown's source, native and pending evidence.
+
+The `bounded_*` cases run actual Strong acceptance, native root observation,
+ordinary dispatch and the real WHAM payload builder/HTTP boundary captured on
+`codex.invalid`. Before each independent decision, the proposing finding is
+published and its dispatch is proved held. The normal production native service
+then accepts a separate actor's literal decision; no test seam seeds authority.
+Cases cover shared/multiple Requirements, genuinely bound partial overlap and
+paraphrase, missing/forged/proposer-owned/mismatched/stale/unavailable/contradicted
+pair decisions, edited independent sources during a real owner-lock wait,
+malformed proposals preserving publication, late reservations, restart and
+competing workers. The separate stale-binding case changes the canonical
+revision after a valid pair was accepted. All old operation/source/native
+uncertainty remains unchanged. The existing trace stage distinguishes missing
+independent proof, native confirmation, unknown/rejected transport and final
+pre-wire refusal. No live provider or GitHub mutation is performed by these tests.
+
+Expected retained canonical-ledger unavailability omits optional pair authority;
+ordinary accepted verdicts, publication, effects and subsequent threads continue.
+The bounded unavailable-canonical regression captures publication and provider
+transport, preserves the prior unknown operation and proves no scoped send.

@@ -30,11 +30,6 @@ class TraceIssues:
         self.lose_comment_response = False
         self.lose_close_response = False
 
-    def list_comments(self, owner, repo, issue, per_page=100):
-        self.trace.append(("GET comments", issue))
-        self.notification_decision.set()
-        return list(self.comments)
-
     def create_comment(self, owner, repo, issue, body):
         self.trace.append(("POST comment", issue, body))
         self.comments.append({"id": 7310742850, "body": body, "user": {"login": "auto-coder[bot]"}})
@@ -68,6 +63,12 @@ class TraceClient:
 
     def api_for(self, *_args, **_kwargs):
         return self
+
+    def get_issue_comments_strict(self, repository, issue):
+        assert repository == REPOSITORY
+        self.issues.trace.append(("GET comments", issue))
+        self.issues.notification_decision.set()
+        return list(self.issues.comments)
 
     def get_authenticated_controller_identity(self):
         return SimpleNamespace(login="auto-coder[bot]")
@@ -223,7 +224,13 @@ def test_production_lost_comment_response_reconstructs_until_exact_native_receip
     assert store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER).state is NotificationState.DELIVERY_UNKNOWN
 
     fixture = json.loads((Path(__file__).parent / "fixtures/linked_issue_closure/native_comment_receipt.json").read_text())
-    issues.comments = [fixture]
+    # Conflicts remain uncertain in the reverse order too. Identical evidence
+    # may repeat across pages and unrelated comments do not count as receipts.
+    unrelated = {"id": 132, "body": "Other discussion"}
+    issues.comments = [{**fixture, "body": "Edited"}, unrelated, fixture]
+    finalize_with_store(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
+    assert store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER).state is NotificationState.DELIVERY_UNKNOWN
+    issues.comments = [fixture, unrelated, dict(fixture)]
     finalize_with_store(LinkedIssueClosureStore(tmp_path / "closure.db"), client)
     record = store.get(REPOSITORY, PR_NUMBER, MERGE_SHA, ISSUE_NUMBER)
     assert record.state is NotificationState.DELIVERED

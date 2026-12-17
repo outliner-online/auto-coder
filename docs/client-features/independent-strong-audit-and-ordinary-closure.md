@@ -28,8 +28,8 @@ head corrective diff.
 
 Strong findings preserve their stable ID, exact Requirement references and
 text, reachable counterexample, expected and actual behavior, evidence,
-production boundary, consequence, and focused regression oracle. Complete
-`REQ-NNN: ...` quotations remain in those portable findings. A regression
+production boundary, consequence, and focused regression oracle. The controller
+loads each body from the round’s contract snapshot before acceptance. A regression
 gap also records the incorrect implementation admitted by existing tests and why
 those tests remain green. Ordinary closure must return exactly one evidence-backed
 `FIXED`, `INVALID`, `OPEN`, or `INCONCLUSIVE` disposition for every accepted
@@ -70,9 +70,9 @@ concrete reasons, keep the original capture in the interaction log, and bound an
 redacted preview to 2,000 characters. The result is evidence for the durable
 lifecycle; it cannot publish reviews, close threads, mutate Issues, or merge.
 The prompt specifies the exact portable finding keys and types, including
-string evidence, paired Requirement ID/text arrays, and the additional evidence
+string evidence, a nonempty Requirement ID array, and the additional evidence
 required for regression gaps. Prompt-schema regression tests pass the rendered
-example directly to the production parser without translating model output.
+example with a known contract ID to the production parser.
 The caller's `ReviewExecutionInput.mode` selects the response schema and supplies
 the result's role. Model output need not echo `mode`; any returned mode field has
 no authority to select a different schema or bypass closure requirements.
@@ -190,8 +190,19 @@ ordinary-attempt authority: the closure itself is never reopened, but the
 closure publication (checked before any transport work, so an uncertain receipt
 is preserved for the same effect) and the reuse of the closure completion as
 merge authority wait while a newer ordinary attempt for the head is running or
-ended without a clean PASS, or the authoritative target changed. A newer clean
-PASS leaves the closed findings closed.
+ended without a clean PASS, or the authoritative target changed.
+
+After certification, a later verified ordinary approval can clear the wait caused
+by a terminal execution or observation admission ERROR (#3244). The controller
+records the absence of blocking evidence and the reviewed target with each
+eligible published attempt. The successor must start after the ERROR finishes,
+cover the contract and receive effective approval. The successor must match
+the repository, PR, open epoch, head, base, contract, policy, Strong round
+and finding revision. The [historical recovery checks](durable-ordinary-closure-evidence.md#historical-execution-errors)
+also support an earlier pair of published attempts without the new fields.
+Status alone, unfinished work or a substantive finding keeps recovery blocked.
+No attempt is rewritten. Reentry resumes the original accepted publication and
+requires its authenticated acknowledgement and the normal independent merge checks.
 
 The closure publication is derived deterministically from the accepted ordinary
 source and names its real ordinary attempt, evaluated head and actual reviewer
@@ -203,7 +214,7 @@ Trace events use the `pr.ordinary-closure` stage and expose the head, backend,
 `additional_model_execution` (always `false`), `renewed_strong_required`, the
 publication result, and the acceptance/defer reason.
 
-Model JSON responses use `result` for both Strong and ordinary closure decisions. Internal typed and durable verdict attributes retain their existing representation. Explicit requirement references always use `#<issue>/REQ-NNN` across ordinary coverage and Strong findings, including single-Issue contracts; original Issue declarations and text remain unchanged.
+Model JSON responses use `result` for both Strong and ordinary closure decisions. Internal typed and durable verdict attributes retain their existing representation. Ordinary coverage, Strong findings and closure findings accept `REQ-NNN` when unique in the full bound contract. Otherwise use `#<issue>/REQ-NNN`. Accepted records retain qualified references and controller-supplied bodies. Historical records keep their original bindings.
 
 `tests/test_strong_audit_origins.py` connects the explicit
 `AutomationEngine.process_single(..., explicit_only=True, force=True)` origin

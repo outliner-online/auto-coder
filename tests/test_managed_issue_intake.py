@@ -1,6 +1,8 @@
 """Ordinary discovery, restart and resubmission across the specification cutover."""
 
+import json
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timezone
 
 import pytest
@@ -8,8 +10,9 @@ import pytest
 from auto_coder.automation_config import Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.managed_issue_intake import ManagedIssueIntake
+from auto_coder.specification_adoption import SpecificationAdoptionService
 from auto_coder.specification_work_state import WorkStateStore
-from tests.test_managed_specification_workflow import PRODUCT, FamilyScenario, git
+from tests.test_managed_specification_workflow import PAIR, PRODUCT, SPEC, FamilyScenario, git
 
 pytestmark = pytest.mark.usefixtures("_use_real_commands")
 
@@ -24,7 +27,7 @@ def installation(tmp_path, monkeypatch, children=()):
     for raw in env.github.issues.values():
         raw.update(created_at=OLD, updated_at=OLD, labels=[])
     env.events = []
-    monkeypatch.setattr(env.github, "get_issue_timeline_strict", lambda *_: deepcopy(env.events), raising=False)
+    monkeypatch.setattr(env.github, "get_issue_timeline_strict", lambda _repo, number: deepcopy(env.events) if number == 7 else [], raising=False)
     return env
 
 
@@ -99,16 +102,162 @@ def test_queued_review_or_unattributable_submission_preserves_history(tmp_path, 
     assert not env.workflow.plans.active(PRODUCT) and not env.prompts and not env.sends
 
 
-def test_missing_pair_retains_exact_pending_graph_then_recovers(tmp_path, monkeypatch):
-    env = installation(tmp_path, monkeypatch, (17,))
+@pytest.mark.asyncio
+async def test_worker_replays_original_group_after_pair_deferral_and_reviews_title_only_boundary(tmp_path, monkeypatch):
+    env = installation(tmp_path, monkeypatch, (17, 19))
     label(env)
+    env.github.issues[17]["title"] = "Leave unrelated processes running during cleanup"
+    env.github.issues[17]["body"] += "\r\n## Notes\r\nExact @owner text  \r\n"
+    original = deepcopy(env.github.issues)
     object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
     first = env.engine.observe_managed_issue(PRODUCT, 7)
     assert first.status == "deferred" and "specification" in first.reason.lower()
     assert not env.workflow.plans.active(PRODUCT) and not env.prompts
-    env.github.issues[17]["body"] = env.github.issues[17]["body"].replace("Deliver", "Incorrectly inferred")
-    second = env.engine.observe_managed_issue(PRODUCT, 7)
-    assert second.status == "blocked" and "different family or Objective" in second.reason
+
+    for number in (7, 17, 19):
+        raw = env.github.issues[number]
+        raw.update(title=f"Edited title {number}", body=raw["body"] + "\n## Notes\nLater edits", updated_at="2026-11-03T09:01:00Z")
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", SPEC)
+    env.engine = AutomationEngine(env.github, env.config)
+    default_answer = env.answer
+    boundary = "Leave unrelated processes running."
+    drafted_documents = {}
+
+    def answer(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        if data["operation"] == "repair":
+            env.prompts.append(data)
+            assert data["findings"] == ["The title-only boundary for unrelated processes is missing."]
+            documents = deepcopy(drafted_documents)
+            documents["17"]["requirements"][0]["text"] += " " + boundary
+            return json.dumps(dict(status="written", documents=documents, findings=[], choices=[], source_evidence=[{"path": "README.md", "excerpt": "Original contents"}]))
+        result = json.loads(default_answer(prompt))
+        if data["operation"] == "draft":
+            drafted_documents.update(result["documents"])
+        elif data["operation"] == "review":
+            first_member = data["original_submitted_issues"][0]
+            if "Leave unrelated processes" in first_member["title"] and boundary not in data["documents"]["17"]:
+                result.update(status="repair", findings=["The title-only boundary for unrelated processes is missing."])
+        return json.dumps(result)
+
+    env.answer = answer
+    gate = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert gate.status == "tracking", gate
+    plan = env.workflow.plans.by_root(PRODUCT, 7)
+    expected = [asdict(plan.member(n).submission) for n in (17, 19)]
+    assert [(source["issue_number"], source["native_issue_id"], source["title"], source["body"]) for source in expected] == [(n, original[n]["id"], original[n]["title"], original[n]["body"]) for n in (17, 19)]
+    assert all(plan.request_id in source["source_identity"] and source["source_identity"].endswith(original[source["issue_number"]]["updated_at"]) for source in expected)
+    assert (plan.root.submission.title, plan.root.submission.body) == (original[7]["title"], original[7]["body"])
+    service = env.candidates(env.github, PAIR)
+
+    async def review():
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        (observation,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+        return await service.assess(env.engine, observation)
+
+    repaired = await review()
+    assert repaired.status == "repaired", repaired
+    ready = await review()
+    assert ready.status == "ready", ready
+    assert [p["operation"] for p in env.prompts] == ["draft", "review", "repair", "review"]
+    assert all(p["original_submitted_issues"] == expected for p in env.prompts)
+    assert env.prompts[1]["candidate_head"] == env.prompts[2]["candidate_head"] != ready.ticket.identity.head_sha
+    assert env.engine.observe_managed_issue(PRODUCT, 7).plan_id == plan.plan_id
+    assert len(env.planning.pulls) == 1 and not env.sends
+
+    # Dispose of the pending operation through its supported withdrawal path,
+    # then submit the replacement against the exact previous plan.
+    assert SpecificationAdoptionService(service, env.workflow.work).withdraw(ready.binding.binding_id, "Owner withdrew pending specification A").status == "withdrawn"
+    env.planning.pulls[61]["state"] = "closed"
+    monkeypatch.setattr(env.planning, "get_pr_reviews_strict", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(env.planning, "get_pr_comments_strict", lambda *_: [])
+    monkeypatch.setattr(env.planning, "get_pr_review_threads_strict", lambda *_: [])
+    replacement = env.workflow.submit(PRODUCT, 7, "replacement-b", expected_plan_id=plan.plan_id, capture_submission=True)
+    assert replacement.groups[0].status == "submitted", replacement
+    b = env.workflow.plans.by_root(PRODUCT, 7)
+    assert [b.member(n).objective for n in (17, 19)] == [plan.member(n).objective for n in (17, 19)]
+    replacement_sources = [asdict(b.member(n).submission) for n in (17, 19)]
+    assert replacement_sources != expected
+    assert env.prompts[-1]["original_submitted_issues"] == replacement_sources
+    branch = env.planning.pulls[62]["head"]["ref"]
+    git(env.s, "update-ref", "refs/heads/" + branch, ready.ticket.identity.head_sha)
+    count = len(env.prompts)
+    reviewed_b = await review()
+    assert reviewed_b.status == "ready", reviewed_b
+    assert reviewed_b.ticket.identity.head_sha == ready.ticket.identity.head_sha
+    assert reviewed_b.ticket.identity.submitted_issues_digest != ready.ticket.identity.submitted_issues_digest
+    assert not await service.ready_for_adoption(env.engine, ready.ticket)
+    assert len(env.prompts) == count + 1 and env.prompts[-1]["original_submitted_issues"] == replacement_sources
+
+
+@pytest.mark.parametrize("change", ["revoked", "foreign-actor", "new-event", "objective", "topology", "member-removed", "closed-reopened"])
+def test_pinned_native_intake_requires_the_current_authority_and_graph(tmp_path, monkeypatch, change):
+    env = installation(tmp_path, monkeypatch, (17,))
+    label(env)
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "deferred"
+    env.github.issues[7]["updated_at"] = "2026-11-03T09:02:00Z"
+    if change == "revoked":
+        env.github.issues[7]["labels"] = []
+    elif change in {"foreign-actor", "new-event"}:
+        label(env, who=99 if change == "foreign-actor" else 7001, at="2026-11-03T09:01:00Z", number=2)
+        env.github.issues[7]["updated_at"] = "2026-11-03T09:02:00Z"
+    elif change == "objective":
+        env.github.issues[17]["body"] = env.github.issues[17]["body"].replace("Deliver", "Replace")
+    elif change == "topology":
+        env.events.append({"event": "sub_issue_added", "created_at": "2026-11-03T09:01:00Z"})
+    elif change == "closed-reopened":
+        env.events.extend(
+            {"event": event, "id": event_id, "actor": {"id": 99, "type": "User"}, "created_at": timestamp}
+            for event, event_id, timestamp in [
+                ("closed", 2, "2026-11-03T09:01:00Z"),
+                ("reopened", 3, "2026-11-03T09:02:00Z"),
+            ]
+        )
+    else:
+        env.github.children[7] = ()
+        env.github.parents[17] = None
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", SPEC)
+    env.engine = AutomationEngine(env.github, env.config)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "deferred"
+    assert not env.workflow.plans.active(PRODUCT) and not env.prompts
+    if change == "closed-reopened":
+        # A different supported label is a new owner submission after reopening.
+        label(env, "implementation-ready", at="2026-11-03T09:03:00Z", number=4)
+        env.github.issues[7]["labels"].append({"name": "review-ready"})
+        env.github.issues[17].update(title="Fresh owner submission", updated_at="2026-11-03T09:03:00Z")
+        accepted = env.engine.observe_managed_issue(PRODUCT, 7)
+        assert accepted.status == "tracking", accepted
+        assert [prompt["operation"] for prompt in env.prompts] == ["draft"]
+        (source,) = env.prompts[0]["original_submitted_issues"]
+        assert source["title"] == "Fresh owner submission"
+        assert source["source_identity"].endswith(":updated-at=2026-11-03T09:03:00Z")
+        accepted_plan = env.workflow.plans.by_root(PRODUCT, 7)
+        env.events.extend(
+            [
+                {"event": "closed", "id": 5, "created_at": "2026-11-03T09:04:00Z"},
+                {"event": "reopened", "id": 6, "created_at": "2026-11-03T09:05:00Z"},
+            ]
+        )
+        env.github.issues[7]["updated_at"] = "2026-11-03T09:05:00Z"
+        assert env.engine.observe_managed_issue(PRODUCT, 7).plan_id == accepted.plan_id
+        assert env.workflow.plans.by_root(PRODUCT, 7) == accepted_plan
+        assert len(env.prompts) == len(env.planning.pulls) == 1
+
+
+def test_opened_event_recovers_only_its_own_retained_issue_text(tmp_path, monkeypatch):
+    env = installation(tmp_path, monkeypatch)
+    raw = env.github.issues[7]
+    raw.update(created_at=NEW, updated_at=NEW, title="Original title")
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "deferred"
+    raw.update(title="Later title", updated_at="2026-11-03T09:01:00Z")
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", SPEC)
+    env.engine = AutomationEngine(env.github, env.config)
+    result = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert result.status == "waiting", result
+    assert env.prompts[0]["original_submitted_issues"][0]["title"] == "Original title"
+    assert len(env.planning.pulls) == 1
 
 
 def test_signed_label_delivery_and_restart_use_the_same_owner_event_as_discovery(tmp_path, monkeypatch):
@@ -169,3 +318,269 @@ async def test_daemon_polls_owner_change_after_startup_and_retries_incomplete_di
     assert not env.workflow.plans.active(PRODUCT)
     assert "adoption" in run(env).target_reason
     assert len(env.planning.pulls) == 1
+
+
+@pytest.mark.parametrize("history", ["notes", "reopened", "incomplete"])
+def test_native_preplan_replay_checks_only_changed_child_timeline(tmp_path, monkeypatch, history):
+    env = installation(tmp_path, monkeypatch, (17, 19))
+    label(env)
+    original = deepcopy(env.github.issues[17])
+    calls = []
+
+    def timeline(repository, number):
+        assert repository == PRODUCT
+        calls.append(number)
+        if number == 7:
+            return deepcopy(env.events)
+        assert number == 17
+        if history == "incomplete":
+            return None
+        if history == "reopened":
+            return [
+                {"id": 2, "event": "closed", "created_at": "2026-11-03T09:01:00Z", "actor": {"id": 99, "type": "User"}},
+                {"id": 3, "event": "reopened", "created_at": "2026-11-03T09:02:00Z", "actor": {"id": 99, "type": "User"}},
+            ]
+        return []
+
+    monkeypatch.setattr(env.github, "get_issue_timeline_strict", timeline)
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "deferred"
+    assert calls == [7] and not env.prompts
+    child = env.github.issues[17]
+    child.update(title="Edited title", body=child["body"] + "\n## Notes\nLater context", updated_at="2026-11-03T09:02:00Z")
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", SPEC)
+    env.engine = AutomationEngine(env.github, env.config)
+    result = env.engine.observe_managed_issue(PRODUCT, 7)
+    if history == "notes":
+        assert result.status == "tracking", result
+        source = env.prompts[0]["original_submitted_issues"][0]
+        assert (source["title"], source["body"]) == (original["title"], original["body"])
+    else:
+        assert result.status == "deferred", result
+        assert not env.workflow.plans.active(PRODUCT) and not env.prompts
+    assert calls.count(17) == 1 and 19 not in calls
+
+
+def _review_family(tmp_path, monkeypatch):
+    env = installation(tmp_path, monkeypatch, (17, 19, 23))
+    label(env)
+    github = env.github
+    env.writes = []
+    env.fresh_after_write = set()
+    read = github.get_blocked_by_strict
+
+    def observe(repo, number, *, fresh=False):
+        rows = read(repo, number, fresh=fresh)
+        if fresh:
+            env.fresh_after_write.add(number)
+        return rows
+
+    def mutate(repo_name, issue_number, dependency_id, *, add):
+        env.writes.append((repo_name, issue_number, dependency_id, add))
+        env.fresh_after_write.clear()
+        target = next(number for number, issue in github.issues.items() if issue["id"] == dependency_id)
+        current = set(github.dependencies[issue_number])
+        if add:
+            current.add(target)
+        else:
+            current.remove(target)
+        github.dependencies[issue_number] = tuple(sorted(current))
+        github.issues[issue_number]["updated_at"] = "2026-11-03T09:01:00Z"
+
+    monkeypatch.setattr(github, "get_blocked_by_strict", observe)
+    monkeypatch.setattr(github, "mutate_blocked_by_strict", mutate, raising=False)
+    return env
+
+
+def test_review_reverses_sibling_edge_before_drafting_and_keeps_undeclared_dependencies(tmp_path, monkeypatch):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    github.dependencies.update({19: (17,), 23: (17,)})
+    github.issues[17]["body"] = "Blocked-By: #19\n" + github.issues[17]["body"]
+    github.issues[19]["body"] = "Blocked-By:\n" + github.issues[19]["body"]
+    original = deepcopy(github.issues)
+    answer = env.answer
+    at_draft = []
+
+    def draft(prompt):
+        at_draft.append((dict(github.dependencies), set(env.fresh_after_write)))
+        return answer(prompt)
+
+    env.answer = draft
+    result = run(env)
+    plan = env.workflow.plans.by_root(PRODUCT, 7)
+    assert plan and plan.groups == ((17, 19, 23),), result
+    assert env.writes == [(PRODUCT, 19, original[17]["id"], False), (PRODUCT, 17, original[19]["id"], True)]
+    assert len(at_draft) == 1
+    dependencies, fresh = at_draft[0]
+    assert dependencies == {7: (), 17: (19,), 19: (), 23: (17,)}
+    assert {17, 19, 23} <= fresh
+    for member in plan.children:
+        assert member.dependencies == dependencies[member.issue]
+        assert member.submission.body == original[member.issue]["body"]
+        assert member.submission.source_identity.endswith(OLD)
+    assert len(env.planning.pulls) == 1
+
+    # A later drift on an accepted plan must not reactivate the writer.
+    github.dependencies[17] = ()
+    env.engine = AutomationEngine(github, env.config)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "deferred"
+    assert len(env.writes) == 2 and github.dependencies[17] == ()
+    assert len(at_draft) == len(env.planning.pulls) == 1
+
+
+@pytest.mark.parametrize("invalid", ["cycle", "mixed-cycle", "outside", "unauthorized", "unavailable"])
+def test_review_validates_entire_family_and_submission_before_any_dependency_write(tmp_path, monkeypatch, invalid):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    github.issues[17]["body"] = "Blocked-By: #19\n" + github.issues[17]["body"]
+    if invalid == "cycle":
+        github.issues[19]["body"] = "Blocked-By: #23\n" + github.issues[19]["body"]
+        github.issues[23]["body"] = "Blocked-By: #19\n" + github.issues[23]["body"]
+    elif invalid == "mixed-cycle":
+        github.dependencies[19] = (17,)
+    elif invalid == "unavailable":
+        github.offline.add(23)
+    elif invalid == "outside":
+        github.issues[23]["body"] = "Blocked-By: #7\n" + github.issues[23]["body"]
+    else:
+        env.events[0]["actor"]["id"] = 99
+    gate = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert gate.status == ("deferred" if invalid in {"unauthorized", "unavailable"} else "blocked"), gate
+    assert not env.writes and not env.workflow.plans.active(PRODUCT)
+    assert not env.prompts and not env.planning.pulls
+
+
+@pytest.mark.parametrize("failure", ["delayed", "lost-response"])
+def test_review_retries_partial_or_unconfirmed_dependencies_from_original_owner_event(tmp_path, monkeypatch, failure):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    github.issues[23]["body"] = "Blocked-By: #17, #19\n" + github.issues[23]["body"]
+    mutate = github.mutate_blocked_by_strict
+
+    def interrupted(repo_name, issue_number, dependency_id, *, add):
+        mutate(repo_name, issue_number, dependency_id, add=add)
+        if failure == "lost-response":
+            raise TimeoutError("Connection lost after applying the first edge")
+
+    read = github.get_blocked_by_strict
+
+    def delayed(repo, number, *, fresh=False):
+        # A successful return is not evidence that GitHub exposes the edge yet.
+        return [] if number == 23 else read(repo, number, fresh=fresh)
+
+    monkeypatch.setattr(github, "mutate_blocked_by_strict", interrupted)
+    if failure == "delayed":
+        monkeypatch.setattr(github, "get_blocked_by_strict", delayed)
+    result = run(env)
+    assert result.target_outcome.value == "deferred" and result.refill_retry_required and result.retry_not_before, result
+    assert env.writes and not env.workflow.plans.active(PRODUCT)
+    assert not env.prompts and not env.planning.pulls
+    if failure == "lost-response":
+        assert len(github.dependencies[23]) == 1
+
+    monkeypatch.setattr(github, "get_blocked_by_strict", read)
+    monkeypatch.setattr(github, "mutate_blocked_by_strict", mutate)
+    env.engine = AutomationEngine(github, env.config)
+    gate = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert gate.status == "tracking", gate
+    assert env.engine.observe_managed_issue(PRODUCT, 7).plan_id == gate.plan_id
+    assert sorted(env.writes) == [(PRODUCT, 23, github.issues[n]["id"], True) for n in (17, 19)]
+    assert github.dependencies[23] == (17, 19)
+    assert len(env.planning.pulls) == 1
+    assert [prompt["operation"] for prompt in env.prompts] == ["draft"]
+    assert env.workflow.plans.by_root(PRODUCT, 7).member(23).submission.source_identity.endswith(OLD)
+
+
+def test_review_rechecks_pinned_dependency_declaration_before_writing(tmp_path, monkeypatch):
+    env = _review_family(tmp_path, monkeypatch)
+    child = env.github.issues[23]
+    child["body"] = "Blocked-By: #17\n" + child["body"]
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", None)
+    first = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert first.status == "deferred" and "specification" in first.reason.lower() and not env.writes
+    child.update(body=child["body"].replace("#17", "#19"), updated_at="2026-11-03T09:01:00Z")
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY", SPEC)
+    env.engine = AutomationEngine(env.github, env.config)
+    second = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert second.status == "deferred", second
+    assert not env.writes and not env.workflow.plans.active(PRODUCT)
+    assert not env.prompts and not env.planning.pulls
+
+
+@pytest.mark.parametrize("mode", ["stale-once", "unconfirmed", "unreadable"])
+def test_review_waits_for_consistent_final_github_evidence(tmp_path, monkeypatch, mode):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    github.issues[19]["body"] = "Blocked-By: #17\n" + github.issues[19]["body"]
+    read = github.get_blocked_by_strict
+    after = []
+
+    def readback(repo, number, *, fresh=False):
+        rows = read(repo, number, fresh=fresh)
+        if env.writes and number == 19:
+            after.append(fresh)
+            if mode == "unreadable":
+                raise TimeoutError("readback interrupted")
+            if mode == "unconfirmed" or len(after) == 1:
+                return []
+        return rows
+
+    monkeypatch.setattr(github, "get_blocked_by_strict", readback)
+    result = run(env)
+    assert after and all(after)
+    assert result.target_outcome.value == "deferred" and result.refill_retry_required, result
+    assert not env.workflow.plans.active(PRODUCT) and not env.prompts and not env.planning.pulls
+    monkeypatch.setattr(github, "get_blocked_by_strict", read)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).status == "tracking"
+    assert env.writes == [(PRODUCT, 19, github.issues[17]["id"], True)]
+    assert len(env.prompts) == len(env.planning.pulls) == 1
+
+
+@pytest.mark.parametrize("change", ["revoked", "declaration", "moved"])
+def test_review_revalidates_remaining_writes_after_partial_sync(tmp_path, monkeypatch, change):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    child = github.issues[23]
+    child["body"] = "Blocked-By: #17, #19\n" + child["body"]
+    mutate = github.mutate_blocked_by_strict
+
+    def intervene(repo, number, dependency_id, *, add):
+        mutate(repo, number, dependency_id, add=add)
+        if change == "revoked":
+            github.issues[7]["labels"] = []
+        elif change == "declaration":
+            child["body"] = child["body"].replace("#17, #19", "#17")
+        else:
+            github.parents[19] = None
+
+    monkeypatch.setattr(github, "mutate_blocked_by_strict", intervene)
+    result = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert result.status == "deferred", result
+    assert env.writes == [(PRODUCT, 23, github.issues[17]["id"], True)]
+    assert not env.workflow.plans.active(PRODUCT) and not env.prompts and not env.planning.pulls
+
+
+def test_review_splits_oversized_originals_before_registration_without_losing_sibling_context(tmp_path, monkeypatch):
+    env = _review_family(tmp_path, monkeypatch)
+    github = env.github
+    github.issues[23]["body"] = "Blocked-By: #17, #19\n" + github.issues[23]["body"]
+    originals = {}
+    for number in (17, 19, 23):
+        github.issues[number]["body"] += f"\n## Context\n{'é' * 17000}\nEnd of {number}."
+        originals[number] = github.issues[number]["body"]
+    assert sum(map(len, originals.values())) < 96 * 1024 < sum(len(body.encode()) for body in originals.values())
+    gate = env.engine.observe_managed_issue(PRODUCT, 7)
+    assert gate.status == "tracking", gate
+    plan = env.workflow.plans.by_root(PRODUCT, 7)
+    assert plan.groups == ((17,), (19,), (23,)) and plan.member(23).dependencies == (17, 19)
+    assert len(env.prompts) == len(env.planning.pulls) == 3
+    for number, prompt in zip(originals, env.prompts, strict=True):
+        (source,) = prompt["original_submitted_issues"]
+        assert source["issue_number"] == number and source["body"] == originals[number]
+        assert prompt["family"]["selected"] == [number]
+        assert [child["issue"] for child in prompt["family"]["children"]] == list(originals)
+    assert len(env.prompts[-1]["family"]["sibling_contracts"]) == 2
+    env.engine = AutomationEngine(github, env.config)
+    assert env.engine.observe_managed_issue(PRODUCT, 7).plan_id == plan.plan_id
+    assert len(env.prompts) == len(env.planning.pulls) == 3 and len(env.writes) == 2

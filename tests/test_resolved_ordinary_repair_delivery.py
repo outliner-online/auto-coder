@@ -47,6 +47,9 @@ class CompletedRepairProvider(BoundedProvider):
     def get_completed_followup_remediation_turn(self, task_id, feedback_identity):
         return self.completed_repairs.get((task_id, feedback_identity), "")
 
+    def has_followup_remediation_generation(self, task_id, feedback_identity, token):
+        return bool(self.completed_repairs.get((task_id, feedback_identity))) and any(identity.startswith(feedback_identity + ":remediation:") for request in self.requests for identity in request) and pr_processor._cloud_task_remediation_token(self, task_id, feedback_identity) == token
+
     def send_existing_pr_followup(self, *args, **kwargs):
         if self.before_final_check is not None:
             self.before_final_check()

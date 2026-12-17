@@ -54,3 +54,58 @@ def pr_safety_resume(repo: str, pr: int, expected_head: str, reason: str, github
         click.echo(json.dumps({"repository": repository, "pr_number": pr, "decision": asdict(decision)}, indent=2, sort_keys=True))
     except Exception as exc:
         raise click.ClickException(f"PR automation was not resumed: {exc}") from exc
+
+
+@pr_safety_group.command(name="recover-issue-publication")
+@click.option("--repo", required=True)
+@click.option("--job", required=True)
+@click.option("--pr", required=True, type=click.IntRange(min=1))
+@click.option("--expected-head", required=True)
+@click.option("--expected-parent", required=True)
+@click.option("--expected-result", required=True)
+@click.option("--expected-owner", required=True)
+@click.option("--expected-execution", required=True)
+@click.option("--expected-adoption", required=True)
+@click.option("--reason", required=True)
+@click.option("--github-token", envvar="GITHUB_TOKEN", hidden=True)
+def recover_issue_publication(repo: str, job: str, pr: int, expected_head: str, expected_parent: str, expected_result: str, expected_owner: str, expected_execution: str, expected_adoption: str, reason: str, github_token: str | None) -> None:
+    """Authorize one exact manual recovery; ordinary polling retains all PR gates."""
+    from .deployment_channel import validate_repository_ownership
+    from .execution_trace import EventKind, Outcome, get_trace_collector
+    from .implementation_slots import ImplementationSlotRepository
+    from .issue_job_finalizer import IssueJobFinalizer
+    from .issue_publication_recovery import IssuePublicationRecovery
+    from .local_job_handoff import LocalJobStore
+    from .security_utils import redact_string
+
+    try:
+        validate_repository_ownership(repo)
+        github = GitHubClient(token=get_github_token_or_fail(github_token))
+        store = LocalJobStore()
+        record = store.get(job)
+        if record is None or record.repository != repo:
+            raise ValueError("Exact retained job is unavailable in this repository")
+
+        def forbidden_create(*_args):
+            raise RuntimeError("Manual recovery cannot create a PR")
+
+        finalizer = IssueJobFinalizer(store, ImplementationSlotRepository(repo, 1), github.find_pr_by_head_branch_strict, forbidden_create, github=github)
+        request = IssuePublicationRecovery(repo, job, pr, expected_head, expected_parent, expected_result, expected_owner, expected_execution, expected_adoption, reason)
+        collector = get_trace_collector()
+        with collector.start_execution(repository=repo, item_type="issue", item_number=record.target_number, origin="explicit-single-target", stage_id="issue.local-publication-finalization", label="Manual Issue publication recovery") as handle:
+            result = finalizer.recover_manual_publication(request)
+            outcome = Outcome.COMPLETED if result.disposition == "published" else Outcome.DEFERRED
+            collector.record_event(
+                EventKind.STAGE_RESULT,
+                stage_id="issue.local-publication-finalization",
+                origin="explicit-single-target",
+                label="Manual Issue publication recovery",
+                outcome=outcome,
+                facts={"job_id": job, "disposition": result.disposition, "pr_number": result.pr_number, "diagnostic": redact_string(result.diagnostic), "pending_reason": result.pending_reason.value if result.pending_reason else "", "manual_recovery": True},
+            )
+            handle.set_outcome(outcome)
+        if result.disposition != "published":
+            raise ValueError(result.diagnostic)
+        click.echo(json.dumps(asdict(result), sort_keys=True))
+    except Exception as exc:
+        raise click.ClickException(redact_string(f"Manual publication recovery unavailable: {exc}")) from exc

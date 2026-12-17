@@ -854,7 +854,7 @@ class TestAC005AdversarialIntegrityAndRotation:
 
         assert val_result.result == "NEEDS_FIX"
         assert len(val_result.findings) == 1
-        assert val_result.findings[0].violated_requirement == "REQ-001"
+        assert val_result.findings[0].violated_requirement == "greet() returns hello."
 
     def test_preflight_denial_fails_closed(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _use_real_commands) -> None:
         repo, head_sha = _build_test_repo(tmp_path)

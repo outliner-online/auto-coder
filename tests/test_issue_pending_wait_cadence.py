@@ -64,7 +64,7 @@ async def test_real_protected_owner_deferred_preserves_armed_wait(tmp_path, monk
     barrier = threading.Event()
     reader = engine.github.get_issue_dispatch_snapshot_strict.return_value
 
-    def strict(repo, number):
+    def strict(repo, number, *, fresh=False):
         assert (repo, number) == (PRODUCT, 7)
         reader_times.append(now[0])
         return dict(reader)

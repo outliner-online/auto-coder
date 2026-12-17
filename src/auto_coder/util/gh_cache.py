@@ -1979,7 +1979,7 @@ class GitHubClient:
         return "pr" if "pull_request" in item else "issue"
 
     @retry_with_backoff()
-    def get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int) -> Dict[str, Any]:
+    def get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int, *, fresh: bool = False) -> Dict[str, Any]:
         """Return a validated, cache-aware Issue API snapshot for dispatch gates.
 
         Fresh HTTP responses are reused; expired responses are revalidated using
@@ -1987,14 +1987,14 @@ class GitHubClient:
         Keeping type and body together also prevents them from being observed from
         different Issue revisions between separate requests.
         """
-        return self._get_issue_dispatch_snapshot_strict(repo_name, item_number)
+        return self._get_issue_dispatch_snapshot_strict(repo_name, item_number, fresh=fresh)
 
     def invalidate_issue_reads_for_adjudication(self, repo_name: str) -> None:
         """Force the next contributing-Issue reads to revalidate with GitHub."""
         self._invalidate_issue_reads(repo_name)
 
-    def _get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int) -> Dict[str, Any]:
-        item = self._read_issue_resource(repo_name, item_number)
+    def _get_issue_dispatch_snapshot_strict(self, repo_name: str, item_number: int, *, fresh: bool = False) -> Dict[str, Any]:
+        item = self._read_issue_resource(repo_name, item_number, fresh=fresh)
         if not isinstance(item, dict) or item.get("number") != item_number:
             raise ValueError(f"GitHub returned an ambiguous item for {repo_name}#{item_number}")
         return item
@@ -2013,18 +2013,19 @@ class GitHubClient:
         finally:
             self._invalidate_issue_reads(repo_name)
 
-    def _read_issue_resource(self, repo_name: str, issue_number: int, relation: str = "", *, paginated: bool = False, absent_on_404: bool = False) -> Any:
+    def _read_issue_resource(self, repo_name: str, issue_number: int, relation: str = "", *, paginated: bool = False, absent_on_404: bool = False, fresh: bool = False) -> Any:
         """Reuse fresh HTTP evidence; revalidate expired or locally changed data.
 
         Strict readers preserve errors and payload validation. Strictness does
         not require sending the same GET again while its HTTP cache is fresh.
-        A mutation invalidates every page, including reverse dependency edges.
+        Fresh reads revalidate each requested page independently of the repository
+        generation. A mutation invalidates every page, including reverse dependency edges.
         """
         owner, repo = repo_name.split("/")
         key = (repo_name, issue_number, relation)
         with self._issue_read_lock:
             generation = self._issue_read_generation.get(repo_name, 0)
-            revalidate = self._issue_read_observed.get(key, 0) != generation
+            revalidate = fresh or self._issue_read_observed.get(key, 0) != generation
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -2234,6 +2235,63 @@ class GitHubClient:
             if len(prs) < 100:
                 return None
             page += 1
+
+    def issue_publication_operator_strict(self, repo_name: str) -> str:
+        """Authenticate a personal operator with current repository push permission.
+
+        Installation credentials are controller authority, not an operator grant.
+        No cached identity or permission can authorize manual adoption.
+        """
+        if self._auth_provider is not None:
+            raise ValueError("Manual publication recovery requires personal operator authentication")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        user = api.users.get_authenticated()
+        repository = api.repos.get(owner, repo)
+        login = user.get("login")
+        permissions = repository.get("permissions")
+        if not isinstance(login, str) or not login or user.get("type") != "User" or repository.get("full_name") != repo_name or not isinstance(permissions, Mapping) or permissions.get("push") is not True:
+            raise ValueError("Authenticated operator lacks current repository push permission")
+        return login
+
+    def get_issue_publication_pr_strict(self, repo_name: str, branch_name: str, pr_number: int) -> Mapping[str, object]:
+        """Read exactly one open native PR for recovery, rejecting ambiguity."""
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, extra_headers={"Cache-Control": "no-cache"})
+        matches = []
+        page = 1
+        while True:
+            prs = api.pulls.list(owner, repo, state="open", head=f"{owner}:{branch_name}", per_page=100, page=page)
+            matches.extend(prs)
+            if len(prs) < 100:
+                break
+            page += 1
+        if len(matches) != 1 or matches[0].get("number") != pr_number:
+            raise ValueError("Recovery requires one unambiguous existing open PR")
+        return self.get_pr_details(api.pulls.get(owner, repo, pr_number))
+
+    def require_pr_publication_descendant_strict(self, repo_name: str, original: str, head: str) -> None:
+        """Prove a continued managed PR head without relabeling its publication."""
+        if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (original, head)):
+            raise ValueError("Publication lineage requires exact native commits")
+        owner, repo = repo_name.split("/")
+        api = self.api_for(repo_name, required_permissions={"contents": "read"}, extra_headers={"Cache-Control": "no-cache"})
+        comparison = api.repos.compare_commits(owner, repo, f"{original}...{head}")
+        base, merge_base, commits = comparison.get("base_commit"), comparison.get("merge_base_commit"), comparison.get("commits")
+        if (
+            comparison.get("status") != "ahead"
+            or comparison.get("behind_by") != 0
+            or type(comparison.get("ahead_by")) is not int
+            or comparison["ahead_by"] <= 0
+            or not isinstance(base, Mapping)
+            or base.get("sha") != original
+            or not isinstance(merge_base, Mapping)
+            or merge_base.get("sha") != original
+            or not isinstance(commits, list)
+            or not commits
+            or commits[-1].get("sha") != head
+        ):
+            raise ValueError("Current head has no verified native lineage from the recovered publication")
 
     def find_pr_by_head_branch_strict(self, repo_name: str, branch_name: str) -> Optional[Dict[str, Any]]:
         """Find an open or closed head-branch PR, propagating lookup failures."""
@@ -3449,6 +3507,8 @@ class GitHubClient:
                     headers={"Cache-Control": "no-cache"},
                     query={"per_page": per_page, "page": page},
                 )
+                if not isinstance(comments, list):
+                    raise RuntimeError(f"Invalid Issue comment page {page} for {repo_name}#{issue_number}")
             else:
                 comments = api.issues.list_comments(owner, repo, issue_number, per_page=per_page, page=page)
             if not comments:
@@ -3460,7 +3520,16 @@ class GitHubClient:
                 if hasattr(created_at, "isoformat"):
                     created_at = created_at.isoformat()
 
-                result.append({"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")})
+                entry = {"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")}
+                if fresh:
+                    # Check optional REST links before projecting away native fields.
+                    # Returning a partial conversation would hide conflicting scope.
+                    issue_url = f"https://api.github.com/repos/{repo_name}/issues/{issue_number}"
+                    comment_url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment.get('id')}"
+                    if str(comment.get("issue_url", issue_url)).casefold() != issue_url.casefold() or str(comment.get("url", comment_url)).casefold() != comment_url.casefold():
+                        raise RuntimeError(f"Conflicting Issue comment scope on page {page} for {repo_name}#{issue_number}")
+                    entry["html_url"] = comment.get("html_url")
+                result.append(entry)
 
             if len(comments) < per_page:
                 break
@@ -3683,6 +3752,19 @@ class GitHubClient:
         """
         return self._get_pr_reviews(repo_name, pr_number, require_complete=require_complete)
 
+    def get_pr_review_strict(self, repo_name: str, pr_number: int, review_id: int) -> dict:
+        """Read one exact native publication, without cached or listing fallback."""
+        credential = self._credential_for(repo_name, {"pull_requests": "read"})
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if credential.token:
+            headers["Authorization"] = f"Bearer {credential.token}"
+        response = _strict_request("GET", f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews/{review_id}", headers=headers, follow_redirects=False, timeout=30)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("id") != review_id:
+            raise RuntimeError("Native review identity is missing or changed")
+        return payload
+
     def get_check_runs_for_ref_strict(self, repo_name: str, head_sha: str) -> List[Dict[str, Any]]:
         """Fetch every native check run for an exact head without cache fallback."""
         owner, repo = repo_name.split("/")
@@ -3853,13 +3935,13 @@ class GitHubClient:
             logger.error(f"Failed to get all sub-issues for issue #{issue_number}: {e}")
             return []
 
-    def get_direct_sub_issues_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
+    def get_direct_sub_issues_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> List[Dict[str, Any]]:
         """Return complete direct-child membership using valid HTTP cache entries.
 
         Closed children are deliberately retained because execution state is not
         part of a submitted specification generation.
         """
-        items = self._read_issue_resource(repo_name, issue_number, "sub_issues", paginated=True)
+        items = self._read_issue_resource(repo_name, issue_number, "sub_issues", paginated=True, fresh=fresh)
         for item in items:
             if not isinstance(item, dict) or isinstance(item.get("number"), bool) or not isinstance(item.get("number"), int):
                 raise ValueError(f"GitHub returned an invalid direct child for {repo_name}#{issue_number}")
@@ -3867,9 +3949,9 @@ class GitHubClient:
                 raise ValueError(f"GitHub returned self-referential direct-child membership for {repo_name}#{issue_number}")
         return items
 
-    def get_parent_issue_details_strict(self, repo_name: str, issue_number: int) -> Optional[Dict[str, Any]]:
+    def get_parent_issue_details_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> Optional[Dict[str, Any]]:
         """Return the native parent relationship using valid HTTP cache entries."""
-        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True)
+        payload = self._read_issue_resource(repo_name, issue_number, "parent", absent_on_404=True, fresh=fresh)
         if payload is None:
             return None
         if isinstance(payload, dict) and isinstance(payload.get("parent"), dict):
@@ -3878,25 +3960,24 @@ class GitHubClient:
             raise ValueError(f"GitHub returned an ambiguous parent for {repo_name}#{issue_number}")
         return payload
 
-    def _get_issue_dependencies_strict(self, repo_name: str, issue_number: int, relation: str) -> List[Dict[str, Any]]:
+    def _get_issue_dependencies_strict(self, repo_name: str, issue_number: int, relation: str, *, fresh: bool = False) -> List[Dict[str, Any]]:
         """Return one complete native Issue dependency relation through the HTTP cache."""
         if relation not in {"blocked_by", "blocking"}:
             raise ValueError("unsupported Issue dependency relation")
-        items = self._read_issue_resource(repo_name, issue_number, f"dependencies/{relation}", paginated=True)
+        items = self._read_issue_resource(repo_name, issue_number, f"dependencies/{relation}", paginated=True, fresh=fresh)
         for item in items:
             if not isinstance(item, dict) or isinstance(item.get("number"), bool) or not isinstance(item.get("number"), int) or isinstance(item.get("id"), bool) or not isinstance(item.get("id"), int):
                 raise ValueError("GitHub returned a malformed Issue dependency")
         return items
 
-    def get_blocked_by_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
-        return self._get_issue_dependencies_strict(repo_name, issue_number, "blocked_by")
+    def get_blocked_by_strict(self, repo_name: str, issue_number: int, *, fresh: bool = False) -> List[Dict[str, Any]]:
+        return self._get_issue_dependencies_strict(repo_name, issue_number, "blocked_by", fresh=fresh)
 
     def get_blocking_strict(self, repo_name: str, issue_number: int) -> List[Dict[str, Any]]:
         return self._get_issue_dependencies_strict(repo_name, issue_number, "blocking")
 
-    @retry_with_backoff()
     def mutate_blocked_by_strict(self, repo_name: str, issue_number: int, dependency_id: int, *, add: bool) -> None:
-        """Add/remove an incoming dependency using its stable GitHub Issue ID."""
+        """Send once by stable Issue ID. A lost reply requires a fresh graph before another write."""
         owner, repo = repo_name.split("/")
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         base = f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by"

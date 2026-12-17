@@ -124,3 +124,9 @@ def test_central_commit_helper_uses_verified_environment_without_git_config(monk
     observed = subprocess.check_output(["git", "show", "-s", "--format=%an%n%ae%n%cn%n%ce"], cwd=root, text=True).splitlines()
     assert observed == [identity.login, identity.email, identity.login, identity.email]
     assert (root / ".git" / "config").read_bytes() == config_before
+
+
+def test_missing_controller_app_never_reads_personal_token(monkeypatch, tmp_path):
+    monkeypatch.setattr("auto_coder.github_controller_auth.get_github_token", lambda: pytest.fail("unexpected personal token lookup"))
+    with pytest.raises(ControllerGitIdentityError, match="configuration/controller_app_missing"):
+        resolve_controller_git_identity(REPOSITORY, home=tmp_path)

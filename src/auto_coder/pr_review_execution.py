@@ -21,7 +21,7 @@ from .invocation_admission import pr_review_designated
 from .logger_config import get_logger
 from .pr_review_cycle import ContractSnapshot, Finding, StrongPolicyIdentity
 from .prompt_loader import render_prompt
-from .requirement_contract import parse_requirement_contract
+from .requirement_contract import parse_requirement_contract, unique_requirement_aliases
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
 from .security_utils import redact_string
 from .utils import CommandExecutor, bind_command_execution_cwd, reset_command_execution_cwd
@@ -168,13 +168,7 @@ def execute_review(
     return result
 
 
-def _review_correction_basis(
-    review_input: ReviewExecutionInput,
-    result: ReviewExecutionResult,
-) -> tuple[Optional[ReviewCorrectionBasis], str]:
-    """Validate findings about the admitted revision when a reviewer leaves edits."""
-    if review_input.mode is not ReviewMode.STRONG_AUDIT or not result.is_complete or result.verdict != "FINDINGS" or not result.findings:
-        return None, "source edits require a complete pre-edit Strong FINDINGS result"
+def _review_manifest(review_input: ReviewExecutionInput) -> tuple[Optional[dict[str, str]], str]:
     declarations: dict[str, list[str]] = {}
     for issue_id in review_input.contract.issue_ids:
         if not re.fullmatch(r"#\d+", issue_id) or issue_id in declarations:
@@ -200,9 +194,22 @@ def _review_correction_basis(
         manifest.update((f"{issue_id}/{requirement_id}", text) for requirement_id, text in parsed.entries)
     if not manifest:
         return None, "The Strong report has no valid explicit Requirements snapshot"
+    return manifest, ""
+
+
+def _review_correction_basis(
+    review_input: ReviewExecutionInput,
+    result: ReviewExecutionResult,
+) -> tuple[Optional[ReviewCorrectionBasis], str]:
+    """Validate findings about the admitted revision when a reviewer leaves edits."""
+    if review_input.mode is not ReviewMode.STRONG_AUDIT or not result.is_complete or result.verdict != "FINDINGS" or not result.findings:
+        return None, "source edits require a complete pre-edit Strong FINDINGS result"
+    manifest, error = _review_manifest(review_input)
+    if manifest is None:
+        return None, error
     blockers = []
     for finding in result.findings:
-        if len(set(finding.requirement_ids)) != len(finding.requirement_ids):
+        if not finding.requirement_ids or len(finding.requirement_texts) != len(finding.requirement_ids) or len(set(finding.requirement_ids)) != len(finding.requirement_ids):
             return None, "The Strong report repeats a Requirement binding"
         for requirement_id, text in zip(finding.requirement_ids, finding.requirement_texts):
             authoritative_text = manifest.get(requirement_id)
@@ -513,7 +520,7 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
         return _diagnostic(expected, reviewer_provenance, "Invalid result")
 
     if expected.mode is ReviewMode.STRONG_AUDIT:
-        findings = _parse_findings(raw.get("findings"), expected.round_id, allow_scope=True)
+        findings = _parse_findings(raw.get("findings"), expected, allow_scope=True)
         if findings is None or (verdict == "FINDINGS") != bool(findings) or (verdict == "PASS" and findings):
             return _diagnostic(expected, reviewer_provenance, "Strong finding bundle is incomplete or contradicts verdict")
         return _result(expected, reviewer_provenance, str(verdict), findings=findings)
@@ -533,7 +540,7 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
     unresolved = any(item.status in {"OPEN", "INCONCLUSIVE"} for item in dispositions)
     if verdict == "PASS" and unresolved:
         return _diagnostic(expected, reviewer_provenance, "PASS contradicts unresolved finding dispositions")
-    new_findings = _parse_findings(raw.get("findings", []), expected.round_id)
+    new_findings = _parse_findings(raw.get("findings", []), expected)
     if new_findings is None:
         return _diagnostic(expected, reviewer_provenance, "New ordinary findings are malformed")
     if new_findings and verdict == "PASS":
@@ -541,20 +548,28 @@ def parse_review_result(response: str, expected: ReviewExecutionInput, reviewer_
     return _result(expected, reviewer_provenance, str(verdict), findings=new_findings, dispositions=dispositions, scope=scope, scope_evidence=scope_evidence)
 
 
-def _parse_findings(value: object, origin: str, *, allow_scope: bool = False) -> Optional[Tuple[Finding, ...]]:
+def _parse_findings(value: object, expected: ReviewExecutionInput, *, allow_scope: bool = False) -> Optional[Tuple[Finding, ...]]:
     if not isinstance(value, list):
         return None
     parsed = []
-    required = ("finding_id", "requirement_ids", "requirement_texts", "counterexample", "expected_behavior", "actual_behavior", "evidence", "affected_boundary", "focused_regression_scenario")
+    origin = expected.round_id
+    manifest, _ = _review_manifest(expected)
+    aliases = unique_requirement_aliases(manifest or {})
+    required = ("finding_id", "counterexample", "expected_behavior", "actual_behavior", "evidence", "affected_boundary", "focused_regression_scenario")
     for item in value:
-        if not isinstance(item, dict) or any(key not in item for key in required):
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key].strip() for key in required):
             return None
-        strings = [item[key] for key in required if key not in {"requirement_ids", "requirement_texts"}]
-        if not all(isinstance(part, str) and part.strip() for part in strings):
+        references = item.get("requirement_ids")
+        if not manifest or not isinstance(references, list) or not references:
             return None
-        ids, texts = item["requirement_ids"], item["requirement_texts"]
-        if not isinstance(ids, list) or not ids or not isinstance(texts, list) or len(ids) != len(texts) or not all(isinstance(x, str) and x.strip() for x in ids + texts):
+        ids: list[str] = []
+        for reference in references:
+            if not isinstance(reference, str):
+                return None
+            ids.append(aliases.get(reference, reference))
+        if len(ids) != len(set(ids)) or any(key not in manifest for key in ids):
             return None
+        texts = [manifest[key] for key in ids]
         regression = item.get("is_regression_gap", False)
         if not isinstance(regression, bool):
             return None
@@ -570,7 +585,11 @@ def _parse_findings(value: object, origin: str, *, allow_scope: bool = False) ->
             try:
                 scope = parse_attestation(item["correction_scope"])
             except ValueError:
-                return None
+                if not isinstance(item["correction_scope"], dict) or item["correction_scope"].get("version") != 2:
+                    return None
+                # Preserve the finding and publication; an invalid optional
+                # proposal cannot register a correction birth or send authority.
+                scope = json.dumps(item["correction_scope"], sort_keys=True)
         parsed.append(
             Finding(
                 finding_id=item["finding_id"],

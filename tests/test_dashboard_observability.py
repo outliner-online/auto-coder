@@ -350,7 +350,7 @@ def test_muse_noedit_automatic_permission_reaches_mounted_detail(mock_ui, tmp_pa
 
 
 @patch("auto_coder.dashboard.ui")
-@pytest.mark.parametrize("backend_type", ["muse", "codex", "claude", "gemini", "qwen", "opencode", "codex-cloud", "claude-routine", "jules"])
+@pytest.mark.parametrize("backend_type", ["codex-exec-cloud", "muse", "codex", "claude", "gemini", "qwen", "opencode", "codex-cloud", "claude-routine", "jules"])
 @pytest.mark.parametrize("continuation,error_type", [(False, None), (True, None), (False, RuntimeError), (True, KeyboardInterrupt)])
 def test_local_llm_dispatch_reaches_mounted_detail_before_return(mock_ui, tmp_path, backend_type, continuation, error_type):
     import contextlib

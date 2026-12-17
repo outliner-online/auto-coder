@@ -141,6 +141,11 @@ def ci_observation_merge_authority(snapshot: CIObservationSnapshot) -> Iterator[
         yield is_current_ci_observation(snapshot)
 
 
+def has_ci_read_phase() -> bool:
+    """Distinguish unscoped entry from evidence fenced in a caller phase."""
+    return getattr(_local, "phase", None) is not None
+
+
 def is_current_ci_observation(snapshot: CIObservationSnapshot) -> bool:
     """Return whether a snapshot still has authority in the active read phase."""
     phase = getattr(_local, "phase", None)
@@ -191,7 +196,15 @@ def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[Che
                     explicit_targets = item.get("executed_test_targets")
                     successful_targets = tuple(target for target in explicit_targets if isinstance(target, str)) if isinstance(explicit_targets, list) else ()
                     facts.append(
-                        WorkflowObservation(WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or ""), str(item.get("status") or "").lower() == "waiting", workflow_path, successful_targets)
+                        WorkflowObservation(
+                            WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt),
+                            _conclusion(str(item.get("status") or ""), item.get("conclusion")),
+                            str(item.get("name") or ""),
+                            str(item.get("status") or "").lower() == "waiting",
+                            workflow_path,
+                            successful_targets,
+                            completed_dispatch=item.get("event") == "workflow_dispatch" and item.get("status") == "completed",
+                        )
                     )
                 else:
                     deferred_checks.append(item)

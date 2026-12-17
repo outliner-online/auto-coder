@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, Tuple, Union, get_args, get_origin, get_type_hints
 
-from .adversarial_validation_attempts import AdversarialValidationAttemptRepository
+from .adversarial_validation_attempts import AdversarialValidationAttemptRepository, ClosureRecovery, ClosureReviewTarget
 from .pr_review_cycle import (
     FIXED,
     INVALID,
@@ -143,6 +143,7 @@ class ObservedTarget:
     base_sha: str
     contract: ContractSnapshot
     policy: StrongPolicyIdentity
+    closure_recovery: Optional[ClosureRecovery] = None
 
 
 TargetObserver = Callable[[], ObservedTarget]
@@ -396,7 +397,8 @@ def _decode(annotation: object, value: object) -> object:
 
 def serialize_ordinary_result(result: "AdversarialValidationResult", *, include_closure: bool = False) -> str:
     """Serialize normalized ordinary evidence without process-local authority objects."""
-    return json.dumps(_plain({item.name: getattr(result, item.name) for item in fields(result) if (item.repr or item.name == "correction_reference_context") and (include_closure or item.name != "closure_assessment")}), sort_keys=True)
+    retained_controller_fields = {"correction_reference_context", "native_recovery_request", "native_recovery_opening_token"}
+    return json.dumps(_plain({item.name: getattr(result, item.name) for item in fields(result) if (item.repr or item.name in retained_controller_fields) and (include_closure or item.name != "closure_assessment")}), sort_keys=True)
 
 
 def deserialize_ordinary_result(payload: str) -> "AdversarialValidationResult":
@@ -445,7 +447,7 @@ def _coverage_gap(coverage: Tuple[Tuple[str, str], ...], contract: ContractSnaps
     return f"ordinary evaluation did not verify Requirement(s): {', '.join(missing)}" if missing else ""
 
 
-def _ordinary_outcome(result: "AdversarialValidationResult") -> OrdinaryOutcome:
+def _ordinary_outcome(result: "AdversarialValidationResult", *, retain_payload: bool = True) -> OrdinaryOutcome:
     verdict = result.result.strip().upper()
     blockers = []
     if verdict != "PASS":
@@ -475,8 +477,13 @@ def _ordinary_outcome(result: "AdversarialValidationResult") -> OrdinaryOutcome:
         open_test_oracle_gap_count=len(result.open_test_oracle_gaps),
         specification_gap_count=len(result.specification_gaps),
         blockers=tuple(blockers),
-        payload=serialize_ordinary_result(result),
+        payload=serialize_ordinary_result(result) if retain_payload else "",
     )
+
+
+def clean_ordinary_pass(result: "AdversarialValidationResult", contract: ContractSnapshot) -> bool:
+    outcome = _ordinary_outcome(result, retain_payload=False)
+    return outcome.is_semantic_pass and not _coverage_gap(outcome.requirement_coverage, contract)
 
 
 class OrdinaryClosureEvidence:
@@ -726,7 +733,7 @@ class OrdinaryClosureEvidence:
 
         Committed evidence is never reopened by a later attempt, but it cannot
         bypass the changed-target gates, nor a newer ordinary attempt that is
-        still running or ended without a clean PASS (a newer clean PASS leaves the
+        still running or has an unresolved outcome (a newer clean PASS leaves the
         closed findings closed). Final merge additionally requires the cycle's own
         acknowledgements.
         """
@@ -738,7 +745,8 @@ class OrdinaryClosureEvidence:
             observed = observe()
             with self.attempts.serialized_transition():
                 snapshot = self.cycle.snapshot(record.pr_number)
-                newer_unresolved = self.attempts.has_unresolved_attempt_after(record.pr_number, record.head_sha, record.attempt_sequence)
+                target = ClosureReviewTarget(record.repository, record.pr_number, record.open_epoch, record.head_sha, record.base_sha, record.contract_identity, record.policy_identity, record.round_id, record.finding_set_revision)
+                newer_unresolved = self.attempts.has_unresolved_attempt_after(target, record.attempt_sequence, observed.closure_recovery)
         except Exception as exc:
             return False, f"authoritative state unavailable: {exc}"
         if not any(item.source_identity == source_id for item in snapshot.closures):

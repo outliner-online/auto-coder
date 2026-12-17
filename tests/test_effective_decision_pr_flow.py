@@ -79,6 +79,245 @@ REVIEWER_LOGIN = "auto-coder-reviewer[bot]"
 CONTROLLER_LOGIN = "auto-coder-controller[bot]"
 
 
+@pytest.mark.parametrize("source", ["bound", "stable-profile"])
+def test_public_ordinary_reviewer_requests_ci_repeat_and_resumes_with_evidence(flow_env: Env, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    from auto_coder.reviewer_ci_profiles import DIRECT_RUNNER_OS
+    from auto_coder.reviewer_ci_repeat import RepeatPolicy, ReviewerCIRepeat
+    from tests.test_reviewer_ci_profiles import ProfileCI
+    from tests.test_reviewer_ci_repeat import RULE, NativeRepeat, request
+
+    flow = make_flow(flow_env, monkeypatch, 6129, "cloud", saved_status=None, auto_status=True)
+    rule = replace(RULE, repository=REPO, pr_number=flow.pr, head_sha=flow.head, checkout_sha=flow.head, requirement_id="#2401/REQ-001")
+    native = NativeRepeat(rule=rule, head=flow.head)
+    allowed = rule
+    if source == "stable-profile":
+        rule = replace(rule, evidence_profile=DIRECT_RUNNER_OS)
+        native = ProfileCI(rule=rule)
+        allowed = RepeatPolicy(rule.key, rule.repository, rule.workflow_id, rule.workflow_path, rule.job_name, rule.scenario)
+    instances = []
+    responses = [
+        json.dumps(
+            {
+                "result": "INCONCLUSIVE",
+                "summary": "Awaiting the configured CI repetitions",
+                "decision_critical_evidence_gaps": [{"requirement_id": rule.requirement_id, "evidence_needed": "Independent repeated scenario evidence", "recovery_attempts": ["Requested native single-job repetition"]}],
+                "requirement_coverage": [{"requirement_id": rule.requirement_id, "status": "UNVERIFIED", "evidence": "Awaiting repeat evidence"}],
+            }
+        )
+    ]
+    flow.model_responses = ["placeholder", responses[0]]
+
+    def configured(_client, repository, pr_number, head, context, requirements):
+        owner = ReviewerCIRepeat(native, (allowed,), flow_env.tmp / "repeat.sqlite3", repository, pr_number, head, context, requirements)
+        if context and not instances:
+            flow.model_responses[0] = request(rule, context_identity=context)
+        if context:
+            instances.append(owner)
+        return owner
+
+    monkeypatch.setattr("auto_coder.reviewer_ci_repeat.configured_repeat_service", configured)
+    from auto_coder.execution_trace import Outcome
+    from auto_coder.pr_processor import _record_pr_stage
+
+    with patch("auto_coder.pr_processor._record_pr_stage", wraps=_record_pr_stage) as stages:
+        flow.run(public_origin=True, thread_gate_enabled=False)
+    evidence_waits = [call.args for call in stages.call_args_list if len(call.args) >= 5 and call.args[1] == "pr.adversarial-validation" and call.args[4].get("effect") == "reviewer-ci-evidence"]
+    assert len(evidence_waits) == 1
+    assert evidence_waits[0][3] == Outcome.DEFERRED
+    assert evidence_waits[0][4]["evidence_only"] is True
+    assert evidence_waits[0][4]["review_disposition"] == "RECONCILIATION_WAIT"
+    assert flow.model_calls == 1
+    assert native.posts == [f"/repos/{REPO}/actions/jobs/501/rerun"]
+    assert len(flow.reviews) == 1 and "INCONCLUSIVE" in flow.reviews[0]["body"]
+    flow.merge.assert_not_called()
+    assert flow.handoffs == 0
+
+    # Unchanged pending readback does not admit another review or POST.
+    flow.run(public_origin=True, thread_gate_enabled=False)
+    assert flow.model_calls == 1 and len(native.posts) == 1
+
+    # A real later job attempt reaches the existing ordinary review admission
+    # on the next process continuation, without --force or a changed head.
+    native.attempt = 2
+    flow.model_responses = responses.copy()
+    flow.run(public_origin=True, thread_gate_enabled=False)
+    assert flow.model_calls == 2
+    assert '"attempt": 2' in flow.review_prompts[-1]
+    assert '"job_id": 502' in flow.review_prompts[-1]
+    assert '"status": "evidence_ready"' in flow.review_prompts[-1]
+    assert len(native.posts) == 1 and flow.handoffs == 0
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome,ci", [("assertion_failure", "red"), ("setup_failure", "red"), ("unknown", "unknown"), ("pending", "pending")])
+@pytest.mark.parametrize("owner_available", [True, False])
+def test_public_handle_delivers_repeat_evidence_before_red_unknown_routes_once(flow_env: Env, monkeypatch: pytest.MonkeyPatch, outcome: str, ci: str, owner_available: bool) -> None:
+    from auto_coder.pr_repair_dispatch import RepairDisposition
+    from auto_coder.reviewer_ci_repeat import ReviewerCIRepeat
+    from tests.test_reviewer_ci_repeat import RULE, NativeRepeat, request
+
+    flow = make_flow(flow_env, monkeypatch, 6129, "cloud", saved_status=None, auto_status=True)
+    rule = replace(RULE, repository=REPO, head_sha=flow.head, checkout_sha=flow.head, pr_number=flow.pr, requirement_id="#2401/REQ-001")
+    native = NativeRepeat(rule=rule, head=flow.head)
+    created = []
+    flow.model_responses = ["request placeholder", json.dumps({"result": "PASS", "summary": "Evidence receipt is not approval", "findings": []})]
+
+    def configured(_client, repository, pr, head, context, requirements):
+        owner = ReviewerCIRepeat(native, (rule,), flow_env.tmp / "repeat.sqlite3", repository, pr, head, context, requirements)
+        if context and not created:
+            flow.model_responses[0] = request(rule, context_identity=context)
+        if context:
+            created.append(owner)
+        return owner
+
+    monkeypatch.setattr("auto_coder.reviewer_ci_repeat.configured_repeat_service", configured)
+    flow.run(public_origin=True, thread_gate_enabled=False)
+    assert flow.model_calls == 1 and len(native.posts) == 1
+    before_reviews = len(flow.reviews)
+    if not owner_available:
+        flow.reviewer_identity = ("replacement-reviewer", "codex", "strong")
+    native.attempt = 2
+    if outcome == "pending":
+        native.pending_attempts = (2,)
+    else:
+        native.statuses[2] = outcome
+    flow.model_responses = [json.dumps({"result": "PASS", "summary": "Receipt only", "findings": []})]
+    status = authoritative_ci_status(success=False, ids=[100], in_progress=ci == "pending", error="Native CI unavailable" if ci == "unknown" else None)
+    monkeypatch.setattr(flow, "_ci_results", lambda: status)
+    config = AutomationConfig()
+    config.AUTO_MERGE = True
+
+    def entry():
+        return _handle_pr_merge(flow.client, REPO, flow.pr_data(), config, {}, flow.status)
+
+    repair_result = SimpleNamespace(actions=["Existing CI repair route"], disposition=RepairDisposition.DEFERRED, retry_not_before=None, reason="Existing route")
+    with (
+        patch("auto_coder.pr_processor._is_codex_pr", return_value=True),
+        patch("auto_coder.pr_processor.get_detailed_checks_from_history", return_value=SimpleNamespace(failed_checks=[])),
+        patch("auto_coder.pr_processor._dispatch_codex_ci_failure_repair", return_value=repair_result) as ci_repair,
+        patch("auto_coder.pr_processor._coordinate_pr_review", side_effect=AssertionError("Red evidence is not a green review")),
+        patch("auto_coder.pr_processor._apply_review_adjudication_effects", return_value=([], False)) as effects,
+    ):
+        first = flow.run(entry=entry, public_origin=True, thread_gate_enabled=False)
+        actual_delivery = owner_available and outcome != "pending"
+        assert flow.model_calls == (2 if actual_delivery else 1), first
+        if actual_delivery:
+            assert flow.continuation_sessions == []
+            assert "review_context_restored" in flow.review_prompts[-1]
+            assert f'"status": "{outcome}"' in flow.review_prompts[-1]
+            assert '"attempt": 2' in flow.review_prompts[-1]
+        elif outcome != "pending":
+            assert any("Original independent reviewer owner unavailable" in action for action in first)
+        assert len(flow.reviews) == before_reviews
+        assert flow.status.outcome == PRProcessingOutcome.DEFERRED
+        effects.assert_not_called()
+        ci_repair.assert_not_called()
+        assert len(native.posts) == 1 and flow.handoffs == 0
+        flow.merge.assert_not_called()
+
+        # Receipt-only pass is over: unchanged evidence does not call the
+        # reviewer again and ordinary red/unknown/pending gates resume.
+        flow.run(entry=entry, public_origin=True, thread_gate_enabled=False)
+        assert flow.model_calls == (2 if actual_delivery else 1)
+        assert ci_repair.call_count == (1 if ci == "red" and owner_available else 0)
+
+
+def test_unrelated_red_pr_without_repeat_request_keeps_existing_route(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from auto_coder.pr_repair_dispatch import RepairDisposition
+    from auto_coder.reviewer_ci_repeat import RepeatPolicy, ReviewerCIRepeat
+    from tests.test_reviewer_ci_repeat import RULE, NativeRepeat
+
+    flow = make_flow(flow_env, monkeypatch, 6130, "cloud", saved_status=None)
+    native = NativeRepeat()
+    allowed = RepeatPolicy(RULE.key, REPO, RULE.workflow_id, RULE.workflow_path, RULE.job_name, RULE.scenario)
+    owner = ReviewerCIRepeat(native, (allowed,), flow_env.tmp / "repeat.sqlite3", REPO, flow.pr, flow.head, "", ())
+    with owner._db():
+        pass  # Enabled policy and a valid empty ledger do not create requests.
+    monkeypatch.setattr("auto_coder.reviewer_ci_repeat.configured_repeat_service", lambda *_args: owner)
+    monkeypatch.setattr(flow, "_ci_results", lambda: authoritative_ci_status(success=False, ids=[100]))
+    config = AutomationConfig()
+    config.AUTO_MERGE = True
+    result = SimpleNamespace(actions=["Existing CI repair route"], disposition=RepairDisposition.DEFERRED, retry_not_before=None, reason="Existing route")
+    with patch("auto_coder.pr_processor._is_codex_pr", return_value=True), patch("auto_coder.pr_processor.get_detailed_checks_from_history", return_value=SimpleNamespace(failed_checks=[])), patch("auto_coder.pr_processor._dispatch_codex_ci_failure_repair", return_value=result) as repair:
+        flow.run(entry=lambda: _handle_pr_merge(flow.client, REPO, flow.pr_data(), config, {}, flow.status), public_origin=True, thread_gate_enabled=False)
+    assert repair.call_count == 1
+    assert flow.model_calls == 0
+    assert native.posts == [] and native.reads == []
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize(("total", "changed_contract"), [(2, False), (3, False), (3, True)])
+def test_fresh_codex_manager_restores_same_logical_review_from_durable_ledger(flow_env: Env, monkeypatch: pytest.MonkeyPatch, total: int, changed_contract: bool) -> None:
+    import sqlite3
+
+    from auto_coder.local_session_continuation import LocalContinuationError
+    from auto_coder.reviewer_ci_repeat import ReviewerCIRepeat
+    from tests.test_reviewer_ci_repeat import RULE, NativeRepeat, request
+
+    flow = make_flow(flow_env, monkeypatch, 6129, "cloud", saved_status=None, auto_status=True)
+    flow.real_review_managers = True
+    flow.reviewer_identity = ("reviewer", "codex", "gpt-6.1-terra")
+    rule = replace(RULE, repository=REPO, head_sha=flow.head, checkout_sha=flow.head, pr_number=flow.pr, requirement_id="#2401/REQ-001")
+    native = NativeRepeat(rule=rule, head=flow.head)
+    path = flow_env.tmp / "repeat.sqlite3"
+    initial = []
+    flow.model_responses = ["request placeholder"]
+
+    def configured(_client, repository, pr, head, context, requirements):
+        if context and not initial:
+            flow.model_responses[0] = request(rule, context_identity=context, total=total)
+            initial.append(context)
+        return ReviewerCIRepeat(native, (rule,), path, repository, pr, head, context, requirements)
+
+    monkeypatch.setattr("auto_coder.reviewer_ci_repeat.configured_repeat_service", configured)
+    flow.run(public_origin=True, thread_gate_enabled=False)
+    assert flow.model_calls == 1 and len(native.posts) == 1
+    original = flow.constructed_review_managers[0]
+    assert original._clients["reviewer"].supports_retained_local_continuation is False
+    with pytest.raises(LocalContinuationError):
+        original.continue_session("fresh-session-1", "Receipt data", is_noedit=True)
+    flow.run(public_origin=True, thread_gate_enabled=False)
+    assert flow.model_calls == 1 and len(flow.constructed_review_managers) == 1
+    native.attempt = 2
+    if changed_contract:
+        flow.change_requirement("The same PR now has a different adopted CI requirement.")
+        flow.run(public_origin=True, thread_gate_enabled=False)
+        assert flow.model_calls == 1 and flow.handoffs == 0
+        assert native.posts == [f"/repos/{REPO}/actions/jobs/501/rerun"]
+        flow.merge.assert_not_called()
+        return
+    if total == 3:
+        # A successful second attempt satisfies only part of the stored
+        # request. The normal public route must enqueue the remaining attempt
+        # once, while unrelated reviews can proceed and no reviewer is called.
+        flow.run(public_origin=True, thread_gate_enabled=False)
+        assert flow.model_calls == 1 and len(flow.constructed_review_managers) == 1
+        assert native.posts == [f"/repos/{REPO}/actions/jobs/501/rerun", f"/repos/{REPO}/actions/jobs/502/rerun"]
+        flow.run(public_origin=True, thread_gate_enabled=False)
+        assert flow.model_calls == 1 and len(native.posts) == 2
+        native.attempt = 3
+    flow.model_responses = [json.dumps({"result": "PASS", "summary": "Evidence receipt only"})]
+    before = len(flow.reviews)
+    flow.run(public_origin=True, thread_gate_enabled=False)
+    assert flow.model_calls == 2 and len(flow.constructed_review_managers) == 2
+    restored = flow.constructed_review_managers[1]
+    assert restored is not original
+    assert restored.get_current_backend_identity() == original.get_current_backend_identity()
+    assert restored._retained_local_sessions == {}
+    assert restored._last_continue_session_resumed is False
+    assert flow.provider_noedit_calls[-1] is True
+    prompt = flow.review_prompts[-1]
+    assert "review_context_restored" in prompt and "not from\nconversation memory" in prompt
+    assert "prior_review_context" in prompt and "original_request" in prompt
+    assert f'"job_id": {500 + total}' in prompt and f'"attempt": {total}' in prompt
+    with sqlite3.connect(path) as db:
+        review_id = db.execute("SELECT review_id FROM review_contexts").fetchone()[0]
+        rows = db.execute("SELECT review_id,mode,response_sha256,session_id FROM review_results").fetchall()
+    assert rows == [(review_id, "review_context_restored", hashlib.sha256(flow.model_responses[0].encode()).hexdigest(), "fresh-session-2")]
+    assert len(flow.reviews) == before and flow.handoffs == 0 and len(native.posts) == total - 1
+    flow.merge.assert_not_called()
+
+
 @dataclass
 class ClosureScript:
     """The one ordinary reviewer's controlled closure assessment for the one accepted finding.
@@ -89,6 +328,7 @@ class ClosureScript:
 
     status: str = "FIXED"  # FIXED | INVALID | STILL_VALID
     finding_id: str = "finding-a"
+    additional_finding_ids: tuple[str, ...] = ()
     observable: bool = True  # False: the authoritative target cannot be read when the evidence is applied
     scope: str = "BOUNDED"  # BOUNDED | EXPANDED | UNKNOWN
     verdict: str = ""  # optional independent closure verdict
@@ -220,6 +460,13 @@ class Flow:
     attempts_started: int = 0
     activity: dict[str, str] = field(default_factory=dict)
     model_calls: int = 0
+    reviewer_identity: tuple[str, str, str] = ("reviewer", "codex", "strong")
+    real_review_managers: bool = False
+    constructed_review_managers: list[Any] = field(default_factory=list)
+    provider_noedit_calls: list[bool] = field(default_factory=list)
+    review_prompts: list[str] = field(default_factory=list)
+    continuation_prompts: list[str] = field(default_factory=list)
+    continuation_sessions: list[str] = field(default_factory=list)
     validation_sections: list[str] = field(default_factory=list)
     origin_available: bool = True
     exhausted: bool = False
@@ -307,9 +554,11 @@ class Flow:
 
     # -- arrangement ---------------------------------------------------
 
-    def accept_finding(self, *, gap: bool = True, finding_id: str = "finding-a", boundary: str = "src/state.py:delete_two") -> None:
+    def accept_finding(self, *, gap: bool = True, finding_id: str = "finding-a", boundary: str = "src/state.py:delete_two", additional_resolved: tuple[str, ...] = ()) -> None:
         save_empty_session(self.env, self.pr, self.head)
-        inputs = accept_strong(self.env, self.pr, [finding_json(finding_id, gap=gap, boundary=boundary)])
+        findings = [finding_json(finding_id, gap=gap, boundary=boundary)]
+        findings.extend(finding_json(name, boundary=f"src/state.py:{name}", scenario=f"Exercise {name}.") for name in additional_resolved)
+        inputs = accept_strong(self.env, self.pr, findings)
         strong = self.env.cycle.snapshot(self.pr).accepted_strong_round
         assert strong is not None
         assert self.router is not None
@@ -320,8 +569,10 @@ class Flow:
             published, reason = _consume_pending_two_tier_publication(REPO, self.pr, inputs, github_client=self.client)
         assert published, reason
         observation = reviewer.observe_authenticated_review_roots(REPO, self.pr, strong.head_sha)
-        assert observation.complete and len(observation.roots) == 1
-        self.root_body = observation.roots[0].body
+        assert observation.complete and len(observation.roots) == len(findings)
+        self.root_body = next(root.body for root in observation.roots if root.comment_id == self.root_id)
+        if additional_resolved:
+            self.extra_threads = tuple(ReviewThread(id=f"PRRT_{root.comment_id}", is_resolved=True, comments=[ReviewThreadComment(database_id=root.comment_id, author_id=4765828, author_login=REVIEWER_LOGIN, body=root.body)]) for root in observation.roots if root.comment_id != self.root_id)
         self.router.calls.clear()  # Only subsequent processing effects are counted by flow.reviews.
         self.gate_inputs = inputs
 
@@ -405,7 +656,7 @@ class Flow:
             return ClaimedReviewThreadGateState(unresolved=live, blocking_unresolved=live, has_blocking_unresolved=bool(live))
 
         manager = MagicMock()
-        manager.get_current_backend_identity.return_value = ("reviewer", "codex", "strong")
+        manager.get_current_backend_identity.return_value = self.reviewer_identity
         manager._last_session_id = "provider-session"
         manager._last_continue_session_resumed = True
         responses = self.model_responses
@@ -425,7 +676,7 @@ class Flow:
             payload["closure_assessment"] = {
                 "result": closure.verdict or ("FINDINGS" if closure.status == "STILL_VALID" else "PASS"),
                 "findings": [],
-                "dispositions": [{"finding_id": closure.finding_id, "status": "OPEN" if closure.status == "STILL_VALID" else closure.status, "evidence": f"Independent exact-finding {closure.status} evidence at {self.head[:8]}"}],
+                "dispositions": [{"finding_id": name, "status": "OPEN" if closure.status == "STILL_VALID" else closure.status, "evidence": f"Independent exact-finding {closure.status} evidence at {self.head[:8]}"} for name in (closure.finding_id, *closure.additional_finding_ids)],
                 "scope": closure.scope,
                 "scope_evidence": "Only the repair and its regression changed.",
             }
@@ -435,7 +686,12 @@ class Flow:
                 payload["closure_assessment"] = {"result": "PASS", "dispositions": "invalid"}
             return json.dumps(payload)
 
-        manager.continue_session.side_effect = next_response
+        def continue_response(session, prompt, **kwargs):
+            self.continuation_sessions.append(session)
+            self.continuation_prompts.append(prompt)
+            return next_response(prompt, **kwargs)
+
+        manager.continue_session.side_effect = continue_response
 
         def current_validation_context(repo_name: str, pr_data: dict[str, Any], *_args: object, **_kwargs: object):
             from auto_coder.adversarial_validator import _requirement_manifest_identity, _snapshot_digest, build_issue_requirement_manifest
@@ -458,15 +714,39 @@ class Flow:
             context.requirement_manifest_identity = _requirement_manifest_identity(context.issue_requirements, resolution.adopted_identity)
             return context
 
+        def capture_prompt(prompt: str, **kwargs: object) -> str:
+            self.review_prompts.append(prompt)
+            return next_response(prompt, **kwargs)
+
         def real_validation(*args: Any, **kwargs: Any):
-            with patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=next_response):
+            def resolve(validation_kind="pr", **options):
+                from auto_coder.backend_manager import BackendManager
+
+                assert validation_kind == "pr"
+                alias, backend_type, model = self.reviewer_identity
+                if options.get("required_backend_name") is not None:
+                    assert options["required_backend_name"] == alias
+                cli = SimpleNamespace(model_name=model, config_backend=SimpleNamespace(backend_type=backend_type), supports_retained_local_continuation=False)
+                current = BackendManager(alias, cli, {alias: lambda: cli}, order=[alias], automatic_session_resume=False)
+                self.constructed_review_managers.append(current)
+
+                def provider(**wire):
+                    self.provider_noedit_calls.append(wire["requested_noedit"])
+                    current._last_session_id = f"fresh-session-{len(self.constructed_review_managers)}"
+                    return capture_prompt(wire["prompt"])
+
+                current._execute_backend_with_providers = MagicMock(side_effect=provider)
+                return AdversarialValidationAvailability(backend_manager=current)
+
+            transport = patch("auto_coder.cli_helpers.resolve_adversarial_validation_availability", side_effect=resolve) if self.real_review_managers else patch("auto_coder.adversarial_validator.run_llm_prompt", side_effect=capture_prompt)
+            with transport:
                 section = kwargs.pop("claimed_review_threads_section", "")
                 self.validation_sections.append(section)
                 kwargs.pop("execution_cwd", None)  # the controlled worktree is not a git checkout
                 if closure is not None and kwargs.get("closure_input") is not None:
                     closure.calls.append(kwargs["closure_input"])
                     supplied.append(kwargs["closure_input"])
-                return run_adversarial_validation(*args, backend_manager=manager, session_registry=env.registry, claimed_review_threads_section=section, **kwargs)
+                return run_adversarial_validation(*args, backend_manager=None if self.real_review_managers else manager, session_registry=env.registry, claimed_review_threads_section=section, **kwargs)
 
         key = env.tmp / "reviewer.pem"
         key.write_text("fake", encoding="utf-8")
@@ -521,7 +801,7 @@ class Flow:
             )
         if public_origin:
             label = MagicMock()
-            label.__enter__.return_value = True
+            label.__enter__.return_value = label
             patches.extend(
                 [
                     patch(
@@ -2328,3 +2608,232 @@ def test_unverified_coverage_does_not_strand_saved_independent_test_correction(f
     assert flow.merge.call_count == 0 and all(review["event"] != "APPROVE" for review in flow.reviews)
     assert flow.env.cycle.snapshot(flow.pr).accepted_closure is None
     flow.client.resolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "condition,disposition,downloads,run_reads",
+    [
+        ("stable", "complete", [100], 2),
+        ("scoped", "complete", [100], 2),
+        ("pre-fenced", "superseded", [], 0),
+        ("observer-unavailable", "partial", [], 0),
+        ("deferred", "unavailable", [], 0),
+        ("new-attempt", "superseded", [100], 2),
+        ("fenced", "superseded", [100], 1),
+        ("wrong-head", "partial", [], 2),
+        ("unavailable", "partial", [100], 2),
+    ],
+)
+def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: Env, monkeypatch: pytest.MonkeyPatch, condition: str, disposition: str, downloads: list[int], run_reads: int) -> None:
+    from auto_coder.execution_trace import get_trace_collector
+    from auto_coder.github_ci_observer import ci_read_phase, fence_active_ci_observations, has_ci_read_phase, is_current_ci_observation
+    from auto_coder.github_request_governor import GitHubRequestDeferred
+    from auto_coder.util.github_action import _check_github_actions_status
+    from auto_coder.util.github_request_outcome import GitHubRequestContext
+    from tests.test_ci_review_evidence import NativeCI, _payload
+
+    flow = make_flow(flow_env, monkeypatch, 7, "cloud", saved_status=None, auto_status=True)
+    flow.model_responses = [
+        json.dumps(
+            {
+                "result": "INCONCLUSIVE",
+                "summary": "CI output does not establish requirement coverage",
+                "decision_critical_evidence_gaps": [{"requirement_id": "#2401/REQ-001", "evidence_needed": "Independent proof of behavior", "recovery_attempts": ["Inspected the available CI execution evidence."]}],
+                "requirement_coverage": [{"requirement_id": "#2401/REQ-001", "status": "UNVERIFIED", "evidence": "No semantic proof in native logs"}],
+            }
+        )
+    ]
+    native = NativeCI()
+    native.run.update(head_sha=flow.head, pull_requests=[{"number": flow.pr, "head": {"sha": flow.head}}])
+    native.jobs[0]["head_sha"] = flow.head
+    if condition == "new-attempt":
+        native.on_download = lambda: native.run_override.update(run_attempt=2)
+    elif condition == "fenced":
+        native.on_download = lambda: fence_active_ci_observations("controlled native delivery")
+    elif condition == "wrong-head":
+        native.jobs[0]["head_sha"] = "c" * 40
+    elif condition == "unavailable":
+        native.log_error = True
+
+    flow.client.api_for.side_effect = native.api_for
+    observations = []
+    observation_calls = []
+    native_reads = []
+    original_list = native.list_workflow_runs_for_repo
+
+    def list_runs(*args, **kwargs):
+        native_reads.append(kwargs)
+        if condition == "observer-unavailable" and len(observation_calls) == 2:
+            raise RuntimeError("Controlled native observation unavailable")
+        return original_list(*args, **kwargs)
+
+    native.list_workflow_runs_for_repo = list_runs
+
+    def observe(repository, pr_data, config, *_args, **_kwargs):
+        observation_calls.append((repository, pr_data["number"], pr_data["head"]["sha"]))
+        if condition == "deferred" and len(observation_calls) == 2:
+            raise GitHubRequestDeferred(GitHubRequestContext("ci-evidence", "1", "github-ci-observer", "https://api.github.com", "GET", "read", "/repos/{owner}/{repo}/actions/runs"), "controlled cooldown", 9999999999.0)
+        status = _check_github_actions_status(repository, pr_data, config, native)
+        observations.append(status.observation)
+        if condition == "pre-fenced" and len(observations) == 1:
+            fence_active_ci_observations("delivery accepted before initial collection")
+        return status
+
+    monkeypatch.setattr(flow, "_ci_results", lambda: observe)
+
+    reviewer_boundaries = []
+
+    def at_reviewer():
+        reviewer_boundaries.append((has_ci_read_phase(), native.downloads.copy(), native.run_reads, len(observations), any(is_current_ci_observation(item) for item in observations)))
+
+    caller_scoped = condition in {"scoped", "pre-fenced"}
+    collector = get_trace_collector()
+    with collector.start_execution(REPO, "pr", flow.pr, "ordinary-initial-ci-evidence") as execution:
+        with ci_read_phase("established caller phase") if caller_scoped else contextlib.nullcontext():
+            flow.run(public_origin=True, thread_gate_enabled=False, on_review=at_reviewer)
+
+    assert flow.model_calls == 2
+    prompt = flow.review_prompts[0]
+    payload = _payload(prompt)
+    (followup,) = flow.continuation_prompts
+    assert "Selected observation work (the complete allowed scope)" in followup
+    focused_packet = followup.split("Current authoritative CI execution evidence: ", 1)[1]
+    assert json.JSONDecoder().raw_decode(focused_packet)[0] == payload
+    evidence = payload["job_execution_evidence"]
+    assert (evidence["repository"], evidence["pr_number"], evidence["admitted_head_sha"]) == (REPO, flow.pr, flow.head)
+    assert evidence["disposition"] == disposition
+    assert evidence["observation_cycle"] == ("" if condition == "deferred" else observations[-1].cycle_id)
+    if disposition == "superseded":
+        assert evidence["runs"] == []
+        expected_reason = {"new-attempt": "identity mismatch", "fenced": "invalidated during collection", "pre-fenced": "no longer current"}[condition]
+        assert expected_reason in evidence["diagnostic"]
+        assert payload["provider_facts"] == []
+        assert payload["gate_pass_eligible"] is False
+    elif condition == "deferred":
+        assert evidence["runs"] == []
+        assert payload["availability"] == "unavailable"
+        assert "provider_facts" not in payload
+        assert "gate_pass_eligible" not in payload
+    elif condition == "observer-unavailable":
+        assert evidence["runs"] == []
+        assert payload["provider_facts"] == []
+        assert payload["gate_pass_eligible"] is False
+    else:
+        (run,) = evidence["runs"]
+        assert (run["workflow_path"], run["run_id"], run["run_attempt"], run["associated_head_sha"]) == (native.run["path"], "10", 1, flow.head)
+        (job,) = run["jobs"]
+        assert (job["job_id"], job["name"], job["status"], job["conclusion"]) == (100, native.jobs[0]["name"], "completed", "success")
+        assert job["log"] == (native.log if condition in {"stable", "scoped"} else "")
+        assert job["disposition"] == {"stable": "complete", "scoped": "complete", "wrong-head": "mismatched", "unavailable": "unavailable"}[condition]
+        assert payload["provider_facts"][0]["successful_test_targets"] == []
+    if condition not in {"stable", "scoped"}:
+        assert "HTTP 403 reproduced" not in prompt
+    # The initial decision is the first observation. Only unscoped review
+    # requests one fresh evidence read, which may be deferred before the wire.
+    expected_observations = 1 if caller_scoped or condition == "deferred" else 2
+    assert reviewer_boundaries == [(caller_scoped, downloads, run_reads, expected_observations, False)] * 2
+    assert len(observations) == expected_observations
+    assert observation_calls == [(REPO, flow.pr, flow.head)] * (1 if caller_scoped else 2)
+    assert len(native_reads) == expected_observations
+    assert all(read["head_sha"] == flow.head for read in native_reads)
+    assert all(observation is not None and not is_current_ci_observation(observation) for observation in observations)
+    ci_events = [event for event in collector.get_snapshot().events if event.execution_id == execution.scope.execution_id and event.stage_id == "pr.ci-observation"]
+    assert [event.facts["cycle_id"] for event in ci_events] == [item.cycle_id for item in observations]
+    assert [event.facts["availability"] for event in ci_events] == [item.availability.value for item in observations]
+    assert all(event.facts["examined_head"] == flow.head for event in ci_events)
+    assert native.downloads == downloads
+    if condition in {"pre-fenced", "observer-unavailable", "deferred"}:
+        flow.client.api_for.assert_not_called()
+    else:
+        flow.client.api_for.assert_called_once_with(REPO, required_permissions={"actions": "read"}, extra_headers={"Cache-Control": "no-cache"}, subsystem="adversarial-ci-evidence")
+    retained = flow.retained()
+    assert retained is not None and retained.status == "INCONCLUSIVE"
+    assert not any(review["event"] == "APPROVE" for review in flow.reviews)
+    flow.merge.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["ESTABLISHED", "VIOLATED", "PARTIAL", "changed_head", "save_only", "both"])
+def test_initial_hold_is_resolved_before_publication(flow_env: Env, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from auto_coder.adversarial_validator import _observation_identity
+    from auto_coder.ci_review_evidence import collect_ci_review_evidence
+
+    flow = make_flow(flow_env, monkeypatch, 9238, "cloud", saved_status=None, auto_status=True)
+    if outcome == "ESTABLISHED":
+        flow.real_review_managers = True
+        flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
+    requirement = "#2401/REQ-001"
+    initial = json.loads(ordinary_response("none", result="INCONCLUSIVE"))
+    initial.update(
+        summary="Restart behavior remains open.",
+        thread_dispositions=[],
+        requirement_coverage=[dict(requirement_id=requirement, status="UNVERIFIED", evidence="Save was verified.")],
+        decision_critical_evidence_gaps=[dict(requirement_id=requirement, evidence_needed="Does restart preserve accepted findings?", recovery_attempts=["Inspected save only."])],
+    )
+    scope = f"Authoritative requirement boundary for {requirement}"
+    entry = dict(requirement_id=requirement, requirement_text="Preserve accepted findings.", scope=scope, scope_anchor=scope, outcome="ESTABLISHED" if outcome == "changed_head" else outcome, evidence_source="src/state.py:40", evidence="Restart restores saved findings.")
+    if outcome in {"ESTABLISHED", "VIOLATED"}:
+        # Follow the ID-only protocol. Only the selected boundary and current
+        # manifest may supply scope and requirement prose.
+        entry = dict(requirement_id="REQ-001", observation_id=_observation_identity(requirement, scope), outcome=outcome, evidence_source=entry["evidence_source"], evidence=entry["evidence"])
+    if outcome == "VIOLATED":
+        entry.update(scope_description="Public restart calls load() with persisted findings.", expected_correction_outcome="Restart restores accepted findings.")
+        entry["evidence"] = "Public restart calls load() at src/state.py:40 with saved findings and returns an empty list."
+    if outcome == "PARTIAL":
+        entry.update(evidence="Only persistence confirmed.", remaining_question="Does restart restore?", targeted_verification_status="EXHAUSTED", targeted_verification_detail="Runner unavailable.")
+    answers = [entry]
+    if outcome in {"save_only", "both"}:
+        initial["requirement_coverage"][0]["evidence"] = "Save and restart remain open."
+        initial["decision_critical_evidence_gaps"][0]["evidence_needed"] = "Does restart restore?"
+        save = dict(entry, scope="save", scope_anchor="save", outcome="UNINSPECTED", remaining_question="Does save persist?", evidence="", evidence_source="")
+        initial["requirement_observations"] = [save]
+        answers = [dict(save, outcome="ESTABLISHED", remaining_question="", evidence="Save persists.", evidence_source="test_save")]
+        if outcome == "both":
+            answers.append(dict(entry, scope="Does restart restore?", scope_anchor="Does restart restore?", outcome="ESTABLISHED"))
+    focused = dict(result="PASS", summary="Scoped answer only", requirement_observations=answers, findings=[])
+    flow.model_responses = [json.dumps(initial), json.dumps(focused)]
+    published = []
+
+    def observe_dispatch():
+        published.append(len(flow.reviews))
+        if len(published) == 2 and outcome == "changed_head":
+            flow.live_head = "b" * 40
+
+    with patch("auto_coder.adversarial_validator.collect_ci_review_evidence", wraps=collect_ci_review_evidence) as collect:
+        actions = flow.run(on_review=observe_dispatch)
+    collect.assert_called_once()
+    assert published == [0, 0], actions
+    assert len(flow.review_prompts) + len(flow.continuation_prompts) == 2
+    prompt = (flow.review_prompts + flow.continuation_prompts)[-1]
+    policy = " ".join(prompt.split())
+    assert "path in scope_description" in policy
+    assert "expected_correction_outcome and the concrete counterexample and actual behavior in evidence" in policy
+    assert "Set evidence_source to the exact changed file and positive line number as repository-relative file:line" in policy
+    assert "Only the ordinary coordinator can admit a finding or authorize correction" in policy
+    batch = json.JSONDecoder().raw_decode(prompt.split("Selected observation work (the complete allowed scope):", 1)[1].lstrip())[0]
+    if outcome in {"save_only", "both"}:
+        assert [review["event"] for review in flow.reviews] == ["COMMENT" if outcome == "save_only" else "APPROVE"], actions
+        assert len({item["observation_id"] for item in batch}) == 2
+        assert [(item["scope"], item["remaining_question"]) for item in batch] == [("save", "Does save persist?"), ("Does restart restore?", "Does restart restore?")]
+        assert not flow.handoffs
+        return
+    (selected,) = batch
+    assert (selected["requirement_id"], selected["assessment_head_sha"], selected["assessment_base_sha"]) == (requirement, flow.head, flow_env.base)
+    if outcome in {"ESTABLISHED", "VIOLATED"}:
+        assert selected["observation_id"] == entry["observation_id"]
+        assert selected["requirement_text"] == "Preserve accepted findings."
+    assert selected["assessment_validation_snapshot"] and selected["assessment_requirement_manifest_identity"]
+    assert selected["evidence"] == "Save was verified."
+    assert selected["remaining_question"] == "Does restart preserve accepted findings?"
+    if outcome == "changed_head":
+        assert not flow.reviews and not flow.handoffs and not flow.merge.called, actions
+        return
+    expected = {"ESTABLISHED": "APPROVE", "VIOLATED": "REQUEST_CHANGES", "PARTIAL": "COMMENT"}[outcome]
+    assert [review["event"] for review in flow.reviews] == [expected], actions
+    assert flow.merge.call_count == 0
+    assert flow.handoffs == int(outcome == "VIOLATED"), "\n".join(actions)
+    if outcome == "VIOLATED":
+        assert "returns an empty list" in flow.handoff_text()
+        assert "Restart restores accepted findings." in flow.handoff_text()
+    if outcome != "ESTABLISHED":
+        flow.run()
+        assert (flow.model_calls, len(flow.reviews), flow.handoffs) == (2, 1, int(outcome == "VIOLATED"))

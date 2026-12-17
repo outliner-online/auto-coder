@@ -53,6 +53,13 @@ def test_real_startup_owner_discovery_never_fetches_documentary_issue(tmp_path, 
         monkeypatch.setattr(engine, name, idle)
     monkeypatch.setattr(engine, "_worker_loop", lane)
 
+    async def specification_lane(repository):
+        assert engine.startup_reconciled
+        lanes.append("specification")
+        await idle()
+
+    monkeypatch.setattr(engine, "_specification_progression_loop", specification_lane)
+
     async def startup():
         task = asyncio.create_task(engine.start_automation("outliner-online/auto-coder", concurrency=1))
         try:
@@ -62,12 +69,12 @@ def test_real_startup_owner_discovery_never_fetches_documentary_issue(tmp_path, 
                 assert not engine.startup_reconciled and lanes == []
             else:
                 for _ in range(200):
-                    if len(lanes) == 2:
+                    if len(lanes) == 3:
                         break
                     if task.done():
                         await task
                     await asyncio.sleep(0.01)
-                assert sorted(lanes) == ["issue", "pr"]
+                assert sorted(lanes) == ["issue", "pr", "specification"]
                 assert engine.startup_reconciled and engine.daemon_serving
                 github.get_open_entities_strict.assert_called_once_with("outliner-online/auto-coder")
         finally:

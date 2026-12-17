@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from .automation_config import AutomationConfig
 from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
+from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .security_utils import redact_string
 from .specification_merge_runtime import specification_candidates_for_pair
 from .specification_repository import ResolvedSpecificationPair, resolve_configuration_ownership_conflict, resolve_specification_pair
@@ -64,6 +65,8 @@ class ManagedSpecificationWorkflow:
         expected_plan_id: str | None = None,
         capture_submission: bool = False,
     ) -> FamilySubmission:
+        if capture_submission:
+            self.plans.begin_management_request(repository, root, request_id, groups, expected_plan_id)
         plan = self.authority.submit(repository, root, request_id, pair=self._pair(repository, root), groups=groups, expected_plan_id=expected_plan_id, capture_submission=capture_submission)
         return self.advance(plan)
 
@@ -103,28 +106,78 @@ class ManagedSpecificationWorkflow:
         return FamilySubmission(plan.plan_id, plan.root.issue, tuple(results))
 
 
-def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str) -> bool:
+def route_managed_family(engine: AutomationEngine, plan: FamilyPlan, routing_repository: str, *, routing_pass: FamilyRoutingPass | None = None, failure: FamilyAdmission | None = None) -> bool:
     """Reconcile child execution rows and identify tracking parents ready for a settlement check."""
+    from .automation_engine import _reconciliation_request_error
     from .issue_stage_routing import IMPLEMENTATION_STAGE, REVIEW_STAGE, implementation_classification
-    from .managed_family_admission import family_gates
+    from .logger_config import get_logger
+    from .managed_family_admission import family_routing_decision
+    from .managed_readiness_projection import ManagedReadinessProjection
+    from .util.github_request_outcome import GitHubRequestError
 
     repository = plan.pair.implementation.canonical_name
     if routing_repository.casefold() != repository.casefold():
         raise FamilyBlocked("The implementation lane does not belong to this submitted repository")
+    routing_pass = routing_pass or engine._family_routing_pass()
     routing = engine.issue_stage_routing
     if plan.tracking:
         routing.remove_target(routing_repository, plan.root.issue)
         routing.remove_departed_family_children(routing_repository, plan.root.issue, plan.member_numbers)
-    gates = family_gates(engine.github, plan)
+    if failure is not None and failure.failure_member is None:
+        gates = dict.fromkeys(plan.member_numbers, failure)
+        decision = None
+    else:
+        decision = family_routing_decision(engine.github, plan, routing_pass=routing_pass, member_failure=failure)
+        gates = decision.gates
+    projections = []
+    request_failure: Exception | None = None
+    revoked = False
     for number in plan.member_numbers:
         routing.remove(routing_repository, REVIEW_STAGE, number)
         gate = gates[number]
         if not gate.eligible:
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
-        snapshot = engine.github.get_issue_dispatch_snapshot_strict(repository, number)
+        try:
+            snapshot = engine.github.get_issue_dispatch_snapshot_strict(repository, number)
+        except Exception as exc:
+            if routing_pass is not None:
+                routing_pass.invalidate()
+            routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
+            if isinstance(exc, GitHubRequestError) or _reconciliation_request_error(exc) is not None:
+                # Preserve native cooldown/transport handling without discarding
+                # siblings already positively checked against this decision.
+                request_failure = exc
+                break
+            get_logger(__name__).warning("Managed family member projection {}#{} remains deferred: {}", repository, number, redact_string(str(exc)))
+            continue
+        if decision is None or not decision.matches_issue(repository, number, snapshot):
+            if routing_pass is not None:
+                routing_pass.observe_issue(repository, number, snapshot, plan=plan)
+            revoked = True
+            break
         if snapshot.get("id") != plan.member(number).native_id or snapshot.get("state") != "open":
             routing.remove(routing_repository, IMPLEMENTATION_STAGE, number)
             continue
+        projections.append((number, gate, snapshot))
+    if revoked or (decision is not None and any(gate.eligible for gate in gates.values()) and not decision.publication_current(engine.github, routing_pass)):
+        # The exact revision boundary survives member-local cache eviction.
+        # A known change on any member revokes all gates before publication;
+        # the normal durable invalidation claim remains untouched for retry.
+        routing_pass.invalidate(plan)
+        for member in plan.member_numbers:
+            routing.remove(routing_repository, REVIEW_STAGE, member)
+            routing.remove(routing_repository, IMPLEMENTATION_STAGE, member)
+        if request_failure is not None:
+            raise request_failure
+        return False
+    for number, gate, snapshot in projections:
         routing.reconcile(implementation_classification(routing_repository, number, gate.generation, engine._issue_refill_priority(snapshot), True, (), family_parent_number=plan.root.issue if plan.tracking else None))
+        try:
+            ManagedReadinessProjection(engine.github).schedule(plan, number, gate)
+            engine._wake_pending_work()
+        except Exception as exc:
+            get_logger(__name__).warning("Optional readiness intent persistence failed for {}#{}: {}", repository, number, redact_string(str(exc)))
+    if request_failure is not None:
+        raise request_failure
     return plan.tracking and all(gates[n].status == "terminal" for n in plan.member_numbers)

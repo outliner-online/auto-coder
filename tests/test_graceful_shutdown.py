@@ -338,12 +338,12 @@ def test_managed_routing_finishes_its_native_read_and_retains_followup_through_d
     release = threading.Event()
     native_read = github.get_issue_dispatch_snapshot_strict
 
-    def read(*args):
+    def read(repo, number, *, fresh=False):
         entered.set()
         assert release.wait(5)
         if read_failure:
             raise OSError("native family evidence unavailable")
-        return native_read(*args)
+        return native_read(repo, number, fresh=fresh)
 
     monkeypatch.setattr(github, "get_issue_dispatch_snapshot_strict", read)
     dispatch = MagicMock()
@@ -510,10 +510,10 @@ def test_refill_drains_an_adopted_issue_before_implementation_ownership(monkeypa
     release = threading.Event()
     native_read = github.get_issue_dispatch_snapshot_strict
 
-    def read(*args):
+    def read(repo, number, *, fresh=False):
         entered.set()
         assert release.wait(5)
-        return native_read(*args)
+        return native_read(repo, number, fresh=fresh)
 
     monkeypatch.setattr(github, "get_issue_dispatch_snapshot_strict", read)
     reserve = MagicMock()

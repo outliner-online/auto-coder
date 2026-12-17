@@ -16,7 +16,7 @@ from auto_coder.ci_review_evidence import (
 )
 from auto_coder.deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStore
 from auto_coder.ordinary_closure_evidence import deserialize_ordinary_result, serialize_ordinary_result
-from auto_coder.validation_runners import DynamicCheckExecution, VerificationExecutionMetadata, verification_execution_metadata
+from auto_coder.validation_runners import DynamicCheckExecution, RunnerPreparationMetadata, RunnerPreparationStage, VerificationExecutionMetadata, verification_execution_metadata
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -166,3 +166,124 @@ def test_metadata_projections_redact_before_bounds_and_durable_storage(tmp_path,
     restored = DeferredPRValidationStore("owner/repo", pending_path).load(7).restore_result()
     _assert_typed_metadata(restored, original)
     assert not restored.is_pass and not restored.allows_auto_merge
+
+
+@pytest.mark.parametrize("test_started", [False, True])
+def test_preparation_stage_graph_survives_saved_results_without_test_authority(tmp_path, test_started):
+    preparation = RunnerPreparationMetadata(
+        profile_name="worktree-local",
+        profile_digest="1" * 64,
+        configuration_digest="2" * 64,
+        request_digest="3" * 64,
+        requested_target="scripts/tests/nested/case.spec.ts",
+        translated_target="nested/case.spec.ts",
+        command=("scripts/tests/node_modules/.bin/vitest", "run", "nested/case.spec.ts"),
+        workspace_root="/review/isolated/pr-7",
+        expected_sha=HEAD,
+        source_digest="4" * 64,
+        status="unavailable",
+        stage="readiness",
+        observations=(
+            RunnerPreparationStage("prepare", ("npm", "ci"), True, True, 0, "completed", HEAD, HEAD, True),
+            RunnerPreparationStage("readiness", ("local-runner", "--version"), True, True, 9, "completed", HEAD, HEAD, True),
+        ),
+        diagnostic="Readiness exited with status 9",
+    )
+    execution = DynamicCheckExecution(
+        requested_target="tests/test_sample.py" if test_started else preparation.requested_target,
+        profile_name="earlier-selected-test" if test_started else preparation.profile_name,
+        started=test_started,
+        completed=test_started,
+        returncode=1 if test_started else None,
+        execution_outcome="completed" if test_started else "not_started",
+        output=RAW_OUTPUT,
+        preparation=preparation,
+    )
+    original = _result("test", "INCONCLUSIVE")
+    original.verification_execution = verification_execution_metadata(execution, phase="preparation", adjudication_status="not_requested")
+    payload = serialize_ordinary_result(original)
+    ordinary = deserialize_ordinary_result(payload)
+    pending_path = tmp_path / "pending.json"
+    DeferredPRValidationStore("owner/repo", pending_path).retain(_proposal(original))
+    retained = DeferredPRValidationStore("owner/repo", pending_path).load(7)
+    assert retained is not None
+
+    for restored in (ordinary, retained.restore_result()):
+        _assert_typed_metadata(restored, original)
+        receipt = restored.verification_execution
+        assert isinstance(receipt.preparation, RunnerPreparationMetadata)
+        assert isinstance(receipt.preparation.observations, tuple)
+        assert all(isinstance(stage, RunnerPreparationStage) for stage in receipt.preparation.observations)
+        assert receipt.preparation.observations[0].command == ("npm", "ci")
+        assert receipt.preparation.observations[1].returncode == 9
+        assert receipt.preparation.profile_digest == "1" * 64 and receipt.preparation.configuration_digest == "2" * 64
+        assert receipt.preparation.request_digest == "3" * 64 and receipt.preparation.source_digest == "4" * 64
+        assert receipt.started is test_started and receipt.completed is test_started
+        assert receipt.returncode == (1 if test_started else None)
+        assert not restored.is_pass and not restored.allows_auto_merge
+        assert restored.thread_dispositions == [] and restored.closure_assessment is None
+        assert restored.test_oracle_gaps == [] and restored.current_test_oracle_gaps == []
+    assert RAW_OUTPUT not in payload + pending_path.read_text()
+
+
+def test_clipped_preparation_metadata_keeps_request_identity_in_saved_result(monkeypatch):
+    secret = "private-preparation-command-value-123456789"
+    monkeypatch.setenv("PREPARATION_METADATA_TEST_TOKEN", secret)
+    preparation = RunnerPreparationMetadata(
+        profile_digest="1" * 64,
+        configuration_digest="2" * 64,
+        request_digest="3" * 64,
+        requested_target="x" * 505 + secret,
+        diagnostic="y" * 505 + secret,
+        command=("z" * 505 + secret,) * 40,
+        observations=(RunnerPreparationStage(stage="prepare", command=("z" * 505 + secret,) * 40),),
+    )
+    original = AdversarialValidationResult(result="ERROR", verification_execution=verification_execution_metadata(DynamicCheckExecution(preparation=preparation)))
+    payload = serialize_ordinary_result(original)
+    restored = deserialize_ordinary_result(payload)
+    receipt = restored.verification_execution.preparation
+    assert isinstance(receipt, RunnerPreparationMetadata) and receipt.metadata_truncated
+    assert receipt.profile_digest == "1" * 64 and receipt.configuration_digest == "2" * 64 and receipt.request_digest == "3" * 64
+    assert secret not in payload and secret[:10] not in payload
+    assert not restored.allows_auto_merge
+
+
+def test_native_recovery_request_retains_full_identity_through_deferred_reload(tmp_path):
+    from auto_coder.native_test_recovery import NativeRecoveryRequest
+
+    target = "tests/" + "nested/" * 400 + "native.spec.ts"
+    request = NativeRecoveryRequest(
+        repo_name="owner/repo",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        validation_snapshot="requirements-snapshot",
+        requirement_manifest_identity="manifest-one",
+        review_input_context_identity="input-one",
+        profile_digest="1" * 64,
+        configuration_digest="2" * 64,
+        requested_target=target,
+        translated_target=target.removeprefix("tests/"),
+        command=("local-runner", target.removeprefix("tests/")),
+        remaining_corrections=0,
+        failure_stage="readiness",
+    )
+    original = _result("test", "INCONCLUSIVE")
+    original.native_recovery_request = request
+    original.native_recovery_opening_token = "reopened:original-opening"
+    payload = serialize_ordinary_result(original)
+    restored = deserialize_ordinary_result(payload)
+    assert restored.native_recovery_request == request
+    assert restored.native_recovery_opening_token == original.native_recovery_opening_token
+    assert request.requested_target not in repr(original)
+    assert not restored.is_pass and not restored.allows_auto_merge
+    path = tmp_path / "pending-native.json"
+    DeferredPRValidationStore("owner/repo", path).retain(_proposal(original))
+    pending = DeferredPRValidationStore("owner/repo", path).load(7)
+    assert pending is not None
+    resumed = pending.restore_result()
+    assert resumed.native_recovery_request == request
+    assert resumed.native_recovery_request.remaining_corrections == 0
+    assert resumed.native_recovery_opening_token == "reopened:original-opening"
+    assert resumed.reviewer_session_registry is None
+    assert not resumed.allows_auto_merge

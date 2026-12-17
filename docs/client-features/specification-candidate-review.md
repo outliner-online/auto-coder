@@ -1,5 +1,12 @@
 # Reviewing a change specification in its dedicated repository
 
+Authoring and review follow the [shared external-read policy](../prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md#5c-bound-external-reads-by-the-decision).
+The canonical preflight and `specification_candidate.assess` prompt require a
+per-read decision map and runnable call/side-effect and independent-work oracles.
+Missing material API-efficiency rules belong in specification review, within
+fixed intent and the existing repair/owner-decision paths. The policy examples
+are future regression targets, not runtime guarantees.
+
 For work with a recorded implementation/specification repository pair, the
 candidate service can open or resume a specification PR in the designated
 specification branch. A specification contains the fixed Issue Objective, numbered
@@ -12,8 +19,41 @@ sorted implementation Issue numbers and a stable publication attempt. Construct
 the service with its two repository-authorized GitHub clients and two local Git
 clones whose origins match the recorded pair. The service pins the product
 target revision before drafting and verifies the model's cited evidence in
-that tree. Retry the same attempt after a missing response. Missing original
-intent, conflicting sources and material alternatives surface as decisions.
+that tree. Retry the same attempt after a missing response. Draft, repair, and
+independent review receive the same complete submitted title and Markdown body
+for each selected member, labeled with repository, Issue number, native ID, and
+submission identity. The saved input survives restarts and later edits.
+Incomplete or mismatched evidence defers with a member or plan diagnostic.
+Draft, repair, and injected prompt runners retain the 96 KiB argv safety bound.
+Registered independent review resolves the configured read-only reviewer normally.
+Complete review evidence above that bound can use the actual client's non-argv
+transport: Codex, Claude and OpenCode supply stdin followed by EOF; Muse supplies
+protocol input. The manager checks the effective client capability on every
+backend attempt, including rotation after quota or timeout failures. An alias
+cannot grant capability, and an unsupported fallback defers before invocation
+rather than putting the large prompt in argv or choosing a different route.
+Reviewer selection, dedicated configuration precedence and capability exclusions
+remain authoritative. No evidence is shortened to fit.
+
+Unavailable reviewers and delivery failures defer with a transport diagnostic;
+they cannot write a ready receipt. Delivery alone never approves a candidate:
+strict response parsing, checked product citations, exact family/head binding,
+current-observation checks and the independent verdict still control readiness
+and adoption.
+
+Review compares the exact head with the complete original Issue, including
+material constraints, exclusions, and acceptance conditions outside Requirements.
+Omissions, weakening, contradictions, and expansions prevent readiness.
+Equivalent wording can pass. A concrete, reproducible scenario can verify a
+behavioral requirement. Review requires a particular verification method when
+the submitted Issue, a binding existing contract, or an explicit owner decision
+specifies it. Explicit automation, regression coverage, and CI test-selection
+obligations belong in Requirements with linked acceptance scenarios. A passing
+receipt binds the original evidence and the candidate head. The controller treats
+the submitted Issue as data throughout authoring and review. Implementation uses
+the adopted specification.
+
+Conflicting Objectives and material alternatives retain the owner-decision path.
 An authenticated intake can submit an exact choice through `choose_draft` or
 `choose`; an Objective change uses the product Issue's existing Objective
 preflight and confirmation commands. A reply belongs to the presented request
@@ -32,6 +72,16 @@ open members, approved files, planning checks and native PR head. Issue-closing
 links and deferred GitHub merge routes block the request. The merge names the
 reviewed head and holds every member against withdrawal while delivery is
 uncertain.
+
+For a new managed ready review, the controller verifies the family immediately
+before publishing and reads each native relationship once more inside the
+reserved merge attempt. That final read must agree with the earlier observation.
+It checks that selected Issues are open, reloads sibling specifications and
+confirms the exact reviewer, review ID, text, commit, feedback and checks on
+the registered PR. It does not poll unrelated planning PRs during this step.
+The same read supplies the approved file digests and the passing ticket.
+A changed or unavailable input stops the send. The pre-publication evidence
+lasts only for this call and cannot authorize a later attempt.
 
 If the controller stops between reserving a native attempt and acquiring the
 group's permission to send, recovery records that the original attempt can no
@@ -69,7 +119,7 @@ only the exact confirmed original Objective. The model reads confirmed intent fo
 reasoning but does not transcribe it or supply source annotations. There is no
 Objective or authoring-notes field; extra fields or unexplained material inside
 list entries are rejected. The genuine source identity remains controller
-evidence. Current Issue text and parent text do not supply replacement intent.
+evidence. Later Issue edits and tracking parent text do not replace the submitted evidence for a member.
 Missing durable anchors and unresolved owner decisions retain their existing
 gates.
 
@@ -120,3 +170,35 @@ before existing validation and publication. It adds no processing origin,
 provider route, durable resumption path, outcome or structured trace field;
 the existing candidate service still owns decisions and publication guards.
 No production trace or dashboard projection change is required.
+
+
+## Large registered review transport regression (#3193)
+
+`tests/test_specification_review_transport.py` exercises the registered family
+producer, actual backend manager, Codex client and CommandExecutor with local Git
+histories and an inert byte-recording CLI receiver. Network connections are
+disabled. The receiver never computes a review; it returns a response supplied
+independently by the test. The equality oracle compares received evidence to
+original Issue snapshots and committed current/sibling artifacts, including
+multibyte text, literal mentions and late content. It covers legacy pre-invocation
+false deferral, above/below-bound delivery, broken delivery, unsupported effective
+transport (including quota rotation), missing siblings and wrong-head responses.
+Run the focused checks with:
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_specification_review_transport.py tests/test_backend_prompt_transport_budget.py tests/test_specification_candidate_assessment.py tests/test_specification_candidates.py tests/test_specification_candidate_family.py tests/test_codex_stdin_transport.py -q
+```
+
+The registered receiver cases use the production filesystem policy and require
+the existing Linux supervisor facilities (including ptrace). An unavailable
+child policy must defer before receiver invocation. A restricted outer sandbox
+cannot establish successful delivery; do not replace that policy with a passing
+test double or count its deferred outcome as an independent ready verdict.
+
+Observability assessment: this removes an argv-only rejection before the existing
+registered review invocation, without adding a provider route, processing origin,
+structured event, durable resumption path or result type. Existing `deferred` and
+`ready` outcomes retain their owners and exact-revision gates. This transport
+capability check requires no production trace or dashboard projection change.
+The regression above verifies the producer-to-receiver boundary; it does not
+claim live provider approval, deployment, or production adoption.

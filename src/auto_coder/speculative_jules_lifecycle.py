@@ -65,8 +65,9 @@ class RetiredJulesReader:
 class UnavailableSpeculativeClassifier:
     """Retain an explicit unknown decision when history cannot be opened."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, empty_unassociated_history: bool = False):
         self.reason = reason
+        self.empty_unassociated_history = empty_unassociated_history
 
     def classify(
         self,
@@ -78,6 +79,7 @@ class UnavailableSpeculativeClassifier:
         return ClassificationResult(
             ArtifactClassification.UNKNOWN,
             diagnostics=(self.reason,),
+            empty_unassociated_history=self.empty_unassociated_history,
         )
 
     def classify_pr(
@@ -135,6 +137,14 @@ class LifecycleDecision:
     allow_ordinary_processing: bool = True
     cleanup_pending: bool = False
     reason: str = ""
+    retry_not_before: Optional[float] = None
+    empty_unassociated_history: bool = False
+
+    @property
+    def fenced_action(self) -> str:
+        if self.retry_not_before is not None:
+            return self.reason
+        return f"Speculative Jules {self.classification.value.lower()} artifact fenced: {self.reason}"
 
 
 class SpeculativeCleanupStore:
@@ -235,7 +245,7 @@ class SpeculativeJulesLifecycle:
             return LifecycleDecision(result.classification, False, False, "verified retired Jules competitor")
         # Active candidates use the competition evaluator; suspected/conflicting
         # artifacts must be retried after authoritative evidence becomes available.
-        return LifecycleDecision(result.classification, False, False, "; ".join(result.diagnostics) or "candidate-aware evaluation required")
+        return LifecycleDecision(result.classification, False, False, "; ".join(result.diagnostics) or "candidate-aware evaluation required", empty_unassociated_history=result.empty_unassociated_history)
 
     def evaluate_merge_authority(
         self,
@@ -353,7 +363,8 @@ class RefreshingSpeculativeClassifier:
                 return None, ClassificationResult(ArtifactClassification.LEGACY, mutation_allowed=True)
             return None, ClassificationResult(
                 ArtifactClassification.UNKNOWN,
-                diagnostics=("retired Jules ownership cannot be reconciled from empty history",),
+                diagnostics=("retained association lacks readable ledger authority" if retained_association else "retired Jules ownership cannot be reconciled from empty history",),
+                empty_unassociated_history=not retained_association,
             )
         issue_numbers = tuple(dict.fromkeys((*hinted_issue_numbers, *ledger_issues)))
         classified = tuple((issue, self.classify(repository, issue, pr_repository, pr_number, independently_unrelated)) for issue in issue_numbers)
@@ -471,8 +482,10 @@ def get_speculative_jules_lifecycle(
             # A fresh worker can process an existing repository with retired
             # candidates. Installation identity is therefore never PR-origin
             # evidence. Retain UNKNOWN until this PR has independent provenance.
+            # Absence of every local history store permits only the existing
+            # exact managed-source retry, without supplying ordinary authority.
             return SpeculativeJulesLifecycle(
-                UnavailableSpeculativeClassifier("retired Jules history is unavailable before migration"),
+                UnavailableSpeculativeClassifier("retired Jules history is unavailable before migration", empty_unassociated_history=True),
                 SpeculativeCleanupStore(cleanup_path, initialize=False),
             )
         try:

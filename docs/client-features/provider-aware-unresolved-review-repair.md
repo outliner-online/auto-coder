@@ -25,6 +25,12 @@ ordinary PR coordinator with local App/native-read fixtures and no-network
 transport, covering delivery once, repeated receipts, final authority refusals
 and overlapping indeterminate work.
 
+New ordinary Codex attempts also retain private, fingerprint-bound producer
+evidence in that same native reservation; see
+[Ordinary review repair provenance](ordinary-review-repair-provenance.md).
+Canonical coverage and appended external prose have distinct explicit
+dispositions. Neither disposition grants send or separation authority.
+
 Saved adversarial reports can identify existing actionable roots by an exact
 native thread ID with a `STILL_VALID` disposition, including strong-audit roots.
 This preserves repair routing when the latest report rewords the original

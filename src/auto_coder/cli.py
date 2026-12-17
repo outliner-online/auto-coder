@@ -89,6 +89,9 @@ class ForceAwareGroup(click.Group):
                 # If resolution fails, let standard click mechanics handle the error
                 pass
 
+        # Reject before the root callback can override an existing checkout lock.
+        if ctx.params.get("force") and "--review-without-merge" in ctx.args:
+            raise click.UsageError("--review-without-merge cannot be combined with --force")
         return super().invoke(ctx)
 
 

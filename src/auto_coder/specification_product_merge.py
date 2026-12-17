@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import Literal
 
 from .automation_config import AutomationConfig
@@ -19,6 +20,10 @@ from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowPrBinding
 
 
+class ProductMergePendingCause(str, Enum):
+    MISSING_RETAINED_APPROVAL = "missing-retained-open-pr-approval"
+
+
 @dataclass(frozen=True)
 class ProductMergeOutcome:
     status: Literal["unmanaged", "delivered", "pending", "conflict"]
@@ -26,6 +31,7 @@ class ProductMergeOutcome:
     decision: TerminalDecision | None = None
     open_for_attempt: bool = False
     closed_without_delivery: bool = False
+    pending_cause: ProductMergePendingCause | None = None
 
     @property
     def permitted_to_finalize(self) -> bool:
@@ -252,7 +258,14 @@ class ProductMergePolicy:
             return ProductMergeOutcome("pending", "The native product PR has no confirmed integration", closed_without_delivery=closed_unsent)
         approval = self.work.merge_approval(binding.repository, binding.pr_number)
         if approval is None:
-            return ProductMergeOutcome("pending", "An external merge has no retained complete open-PR approval")
+            try:
+                full_sha(pr.get("merge_commit_sha"))
+            except ValueError:
+                return ProductMergeOutcome("pending", "The native product merge revision is unavailable or malformed")
+            exact_target = (pr.get("base", {}).get("ref"), pr.get("head", {}).get("repo", {}).get("full_name"), pr.get("head", {}).get("ref")) == (binding.target_branch, binding.head_repository, binding.head_ref)
+            ambiguous = native_state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}
+            cause = ProductMergePendingCause.MISSING_RETAINED_APPROVAL if exact_target and not ambiguous else None
+            return ProductMergeOutcome("pending", "An external merge has no retained complete open-PR approval", pending_cause=cause)
         return self._external(binding, approval, full_sha(pr.get("merge_commit_sha")))
 
     def reconcile_finalization(self, final: FinalReservation) -> FinalReservation | TerminalDecision:

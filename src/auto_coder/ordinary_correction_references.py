@@ -76,6 +76,7 @@ class ExternalReviewContext:
     blocker_id: str = ""
     authoritative_boundary: str = ""
     review_text: str = ""
+    original_native_finding_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,10 @@ class CanonicalCorrectionContext:
         if not self.external_review_context:
             # Retained contexts without source prose keep their original binding.
             payload.pop("external_review_context")
+        else:
+            for entry in payload["external_review_context"]:
+                if entry["original_native_finding_id"] is None:
+                    entry.pop("original_native_finding_id")
         return _digest(payload)
 
 
@@ -112,7 +117,15 @@ def build_correction_reference_context(
         # External intake retains the review source without inventing a typed
         # requirement scope. Its thread boundary is not a finding's code anchor.
         if not blocker.qualified_requirements and any(alias.alias_type == "external_review_comment" for alias in blocker.aliases):
-            external_review_context.append(ExternalReviewContext(blocker_id=blocker.blocker_id, authoritative_boundary=blocker.authoritative_boundary, review_text=blocker.accepted_scope.description))
+            roots = blocker.get_root_comment_ids()
+            external_review_context.append(
+                ExternalReviewContext(
+                    blocker_id=blocker.blocker_id,
+                    authoritative_boundary=blocker.authoritative_boundary,
+                    review_text=blocker.accepted_scope.description,
+                    original_native_finding_id=roots[0] if len(roots) == 1 else None,
+                )
+            )
             continue
         references.append(
             CanonicalCorrectionReference(

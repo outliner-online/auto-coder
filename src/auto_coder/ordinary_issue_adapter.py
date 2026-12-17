@@ -58,7 +58,7 @@ class OrdinaryIssueAdapterComposition:
     """Resolve candidates and invoke the existing provider effect owners."""
 
     _REMOTE_TYPES = {"codex-cloud", "claude-routine"}
-    _LOCAL_TYPES = {"codex", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "opencode"}
+    _LOCAL_TYPES = {"codex", "codex-exec-cloud", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "opencode"}
 
     def __init__(self, dispatch_guard: Optional[IssueDispatchGuard] = None) -> None:
         self._dispatch_guard = dispatch_guard or IssueDispatchGuard()
@@ -69,6 +69,7 @@ class OrdinaryIssueAdapterComposition:
         from .cloud_run import CloudRunRepository
         from .exceptions import AutoCoderUsageLimitError, CloudSubmissionNotStartedError
         from .execution_trace import EventKind, Outcome
+        from .issue_provider_deferral import IssueProviderNotStarted
         from .llm_backend_config import get_llm_config
         from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
         from .managed_implementation_handoff import implementation_prompt
@@ -263,6 +264,16 @@ class OrdinaryIssueAdapterComposition:
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)
                 else:
                     return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"unsupported backend type: {backend_type}")
+            except IssueProviderNotStarted as exc:
+                evidence = exc.evidence
+                if (
+                    backend_type != "codex-cloud"
+                    or active is None
+                    or (evidence.repository, evidence.issue_number, evidence.attempt, evidence.incarnation, evidence.adoption_id) != (request.repo_name, issue_number, request.identity.implementation_attempt_id, active.claim_incarnation, managed_contract.adoption.adoption_id)
+                ):
+                    return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="Unattributable provider read deferral")
+                actions = [f"Deferred implementation for issue #{issue_number}: {exc}"]
+                return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic=str(exc), read_deferral=evidence)
             except (AutoCoderUsageLimitError, CloudSubmissionNotStartedError, FileNotFoundError, LocalPreparationNotStartedError) as exc:
                 return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=str(exc))
             except Exception as exc:
@@ -280,4 +291,13 @@ class OrdinaryIssueAdapterComposition:
             return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="remote adapter returned without durable provider acceptance evidence")
 
         result = self._dispatch_guard.dispatch_candidates(request.identity, candidates, invoke, authorize_new_attempt=request.authorize_new_attempt)
+        if result.read_deferral is not None:
+            evidence = result.read_deferral
+            request.effects.record_dispatch_stage(
+                issue_number,
+                "issue.dispatch.codex-cloud",
+                f"issue#{issue_number} Codex Cloud dispatch",
+                Outcome.DEFERRED,
+                {"backend": "codex-cloud", "reason": "github read deferred before submission", "phase": evidence.phase, "retry_at": evidence.retry_at},
+            )
         return IssueDispatchExecution(result, actions)

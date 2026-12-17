@@ -170,7 +170,7 @@ def test_explicit_issue_waits_for_local_execution_and_finalization(tmp_path, mon
     if behavior != "newer_generation":
         monkeypatch.setattr("auto_coder.issue_local_job.IssueLocalJobAdapter.authorize_provider_entry", lambda *_args: behavior != "refused")
     else:
-        github.get_issue_dispatch_snapshot_strict.side_effect = lambda *_args: dict(snapshot)
+        github.get_issue_dispatch_snapshot_strict.side_effect = lambda _repo, _number, *, fresh=False: dict(snapshot)
         monkeypatch.setattr(engine, "_is_issue_author_allowed", lambda _snapshot: True)
         monkeypatch.setattr(engine, "_authorize_stale_jules_dispatch", lambda _repo, _number, current: current)
         monkeypatch.setattr(engine, "_get_authoritative_parent_number", lambda *_args: None)

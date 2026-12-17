@@ -130,6 +130,8 @@ def test_prompt_finding_schema_is_accepted_without_key_or_type_translation(regre
     expected = _input()
     prompt = build_review_prompt(expected)
     finding = json.loads(prompt.split("```json\n", 1)[1].split("```", 1)[0])
+    assert "requirement_texts" not in finding
+    finding["requirement_ids"] = ["#2101/REQ-007"]
     finding["is_regression_gap"] = regression_gap
     if regression_gap:
         finding["plausible_incorrect_implementation"] = "Only one deletion path checks the guard."
@@ -290,7 +292,7 @@ def test_strong_correction_retains_complete_current_requirement_evidence(regress
     blocker = basis.blockers[0]
     assert blocker.requirement_ids == ("#2101/REQ-007",)
     assert blocker.requirement_texts == ("Verify every outstanding finding.",)
-    assert result.findings[0].requirement_texts == tuple(payload["findings"][0]["requirement_texts"])
+    assert result.findings[0].requirement_texts == blocker.requirement_texts
     assert blocker.actual_behavior == payload["findings"][0]["actual_behavior"]
     assert blocker.kind == ("TEST_ORACLE" if regression_gap else "IMPLEMENTATION")
     if regression_gap:
@@ -298,9 +300,7 @@ def test_strong_correction_retains_complete_current_requirement_evidence(regress
         assert payload["findings"][0]["material_consequence"] in blocker.evidence
 
 
-@pytest.mark.parametrize(
-    "invalid", ["pass", "inconclusive", "malformed", "stale_head", "unknown_requirement", "changed_requirement_text", "mismatched_declaration_id", "changed_declaration_text", "unrelated_issue_same_text", "duplicate_requirement", "missing_counterexample", "optional_test", "invalid_gap_type"]
-)
+@pytest.mark.parametrize("invalid", ["pass", "inconclusive", "malformed", "stale_head", "unknown_requirement", "unrelated_issue_same_text", "duplicate_requirement", "missing_counterexample", "optional_test", "invalid_gap_type"])
 def test_strong_correction_requires_pre_edit_finding_bound_to_current_contract(invalid):
     expected = _input()
     payload = _correction_payload(expected)
@@ -310,14 +310,6 @@ def test_strong_correction_requires_pre_edit_finding_bound_to_current_contract(i
         payload["head_sha"] = "d" * 40
     elif invalid == "unknown_requirement":
         payload["findings"][0]["requirement_ids"] = ["#2101/REQ-999"]
-    elif invalid == "changed_requirement_text":
-        payload["findings"][0]["requirement_texts"] = ["Add optional coverage for every naming variant."]
-    elif invalid == "mismatched_declaration_id":
-        expected = replace(expected, contract=ContractSnapshot(("#2101",), "REQ-007: Verify every outstanding finding.\nREQ-008: Verify every outstanding finding."))
-        payload.update(_identity(expected))
-        payload["findings"][0]["requirement_texts"] = ["REQ-008: Verify every outstanding finding."]
-    elif invalid == "changed_declaration_text":
-        payload["findings"][0]["requirement_texts"] = ["REQ-007: Add optional coverage for every naming variant."]
     elif invalid == "unrelated_issue_same_text":
         expected = replace(expected, repository_evidence="Parent Issue #99 declares REQ-007: Verify every outstanding finding.")
         payload["findings"][0]["requirement_ids"] = ["#99/REQ-007"]
@@ -375,4 +367,36 @@ def test_captured_strong_declaration_retains_canonical_correction_basis():
     assert blocker.kind == "TEST_ORACLE"
     assert blocker.requirement_ids == ("#2894/REQ-006",)
     assert blocker.requirement_texts == (capture["expected_requirement_body"],)
-    assert result.findings[0].requirement_texts == tuple(payload["findings"][0]["requirement_texts"])
+    assert result.findings[0].requirement_texts == blocker.requirement_texts
+
+
+@pytest.mark.parametrize("mode", list(ReviewMode))
+@pytest.mark.parametrize("echo", [None, "REQ-008: Arbitrary prose"])
+def test_review_findings_use_snapshot_body(mode, echo):
+    expected = _input(mode)
+    payload = _correction_payload(expected)
+    if mode is ReviewMode.ORDINARY_CLOSURE:
+        payload.update(dispositions=[{"finding_id": "finding-a", "status": "OPEN", "evidence": "delete_two remains unguarded"}], scope="BOUNDED", scope_evidence="current diff inspected")
+    finding = payload["findings"][0]
+    finding["requirement_ids"] = ["REQ-007"]
+    finding.pop("requirement_texts")
+    if echo:
+        finding["requirement_texts"] = [echo]
+    result = parse_review_result(json.dumps(payload), expected, "reviewer")
+    assert result.verdict == "FINDINGS", result.diagnostic
+    assert result.findings[0].requirement_ids == ("#2101/REQ-007",)
+    assert result.findings[0].requirement_texts == ("Verify every outstanding finding.",)
+
+
+def test_strong_collision_requires_qualified_id_and_preserves_trusted_text_check():
+    expected = replace(_input(), contract=ContractSnapshot(("#1", "#2"), "Issue #1 REQ-007: First.\nIssue #2 REQ-007: Second."))
+    payload = _correction_payload(expected)
+    row = payload["findings"][0]
+    row.pop("requirement_texts")
+    row["requirement_ids"] = ["REQ-007"]
+    assert not parse_review_result(json.dumps(payload), expected, "reviewer").is_complete
+    row["requirement_ids"] = ["#2/REQ-007"]
+    result = parse_review_result(json.dumps(payload), expected, "reviewer")
+    assert result.findings[0].requirement_texts == ("Second.",)
+    tampered = replace(result, findings=(replace(result.findings[0], requirement_texts=("First.",)),))
+    assert _review_correction_basis(expected, tampered) == (None, "The Strong report does not match a current explicit Requirement")

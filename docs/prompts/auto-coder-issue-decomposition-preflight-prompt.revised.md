@@ -257,6 +257,56 @@ When Requirements both reverse a local action and preserve another actor's accep
 
 Put the selected semantics in Requirements and derive tests from them. If materially different user-visible policies remain possible and the user has not selected or delegated that choice, present the alternatives and ask before publishing a policy as authoritative. If completing these tables reveals independent correctness boundaries, revisit decomposition instead of continuously enlarging one Issue.
 
+### 5c. Bound external reads by the decision
+
+External reads must be scoped to evidence that can still change the pending
+decision. Avoid repository-wide reconciliation and irrelevant API calls; shared
+quota and independently eligible work continuing are acceptance dimensions even
+when the target outcome is correct. Preserve necessary current-authority checks
+immediately before a write, authorization and merge/review gates. This policy
+applies to external services generally, not only GitHub.
+
+- **Author:** map each material read to its target scope, decision it can change,
+  authoritative evidence producer, ordering, justified call/page bound and early
+  exit, and the effect of unavailable or stale evidence. Put required observable
+  limits and isolation in explicit Requirements. Define runnable acceptance and
+  regression oracles at the production boundary counting actual API calls,
+  pagination and side effects, and proving independently eligible work continues.
+- **Specification reviewer:** check that map and its oracles against fixed intent
+  and the submitted contract. Identify a missing API-efficiency rule as an
+  Issue/specification defect with a concrete quota or work-blocking consequence;
+  use the existing clarification/repair/owner-decision path, not a new classifier
+  or an invented implementation obligation.
+- **PR reviewer:** trace concrete native reads and pagination from the production
+  entry point; identify which can still change the decision. Derive and check a
+  meaningful path-specific bound or zero-read assertion. Exercise a common
+  short-circuit and a stale/unavailable response or concurrent relevant change;
+  count calls/effects and independently eligible work. Record observed evidence
+  and limitations, not speculation. Apply existing finding and material
+  test-oracle-gap criteria only to explicit applicable requirements; report a
+  missing policy separately as a specification gap. No global numeric budget or
+  blanket permission to skip a necessary last-write check follows from this policy.
+
+Owner-confirmed policy/regression examples below describe desired future work,
+not behavior claimed to be live or instructions to change runtime now:
+
+- **Managed-specification adoption (future #3224 work):** no startup or background
+  all-family dependency sweep. A webhook invalidates affected known work. Reread
+  only the candidate's current authoritative evidence
+  immediately before adopting, including after a missed webhook; a change
+  reevaluates only that adoption and unavailable evidence defers that one only.
+  Preserve atomic grouping, existing independent worker/ownership/initial-identity
+  recovery and verified product dependency gates. Do not assume webhook-only
+  recovery of missed initial events or weaken final guards. Oracles count zero
+  unrelated-family reads, targeted final reads and continued independent work
+  with missed events, unavailable evidence and a concurrent relevant change.
+- **Cancellation recovery:** a current, exact-head, exact-latest-attempt workflow
+  already `completed`/`success` needs zero job inventory pages and zero rerun
+  requests. Use the already-fetched exact run summary when sufficient. Count both
+  at the native API boundary; also exercise a stale summary or a concurrent
+  head/attempt change. Retain final verification and existing authorization before
+  an actual eligible non-success retry, and prove unrelated jobs can continue.
+
 ### 6. Build the dependency graph before creating Issues
 
 Auto-Coder's implementation ordering is controlled through explicit sibling dependency declarations. Parent relationships define the family; Issue numbers and creation order do not imply implementation precedence.
@@ -274,7 +324,7 @@ Therefore, before creating Issues:
 - reject cyclic dependency graphs before creation;
 - never use Issue numbers, child creation order, or prose such as “depends on #123” as a substitute for `Blocked-By:`;
 - create dependency roots and prerequisites before their dependents so every child's initial body can contain its final `Blocked-By:` references at creation time;
-- establish matching native sub-Issue and blocked-by relationships. A dependent child needs verified product delivery by each prerequisite. Closing a sibling or completing a planning PR alone does not establish delivery.
+- establish matching native sub-Issue relationships. For owner review, Auto-Coder synchronizes the declared sibling dependencies before drafting. For explicit `submit-work`, establish matching native blocked-by relationships first. A dependent child needs verified product delivery by each prerequisite. Closing a sibling or completing a planning PR alone does not establish delivery.
 
 Treat `Blocked-By:` as structural metadata, not as a merge-blocking Requirement. An explicitly empty declaration means the child has no declared incoming sibling dependency; omission is not equivalent and must not be used for generated children.
 
@@ -734,7 +784,7 @@ Optimize for reducing consequential implementation decisions,
 not for maximizing prompt length.
 ### 9. Issue authoring rules
 
-For each product Issue, write a single `## Objective` with the fixed one- or two-sentence purpose. Add `## Context` for informative evidence when helpful. A tracking parent also records child and dependency coordination. Generated children include `Parent-Issue: #<actual parent>` and exactly one `Blocked-By:` line, empty for a root or listing its actual prerequisite siblings. Keep native relationships in agreement. A standalone Issue has no parent or sibling prerequisites.
+For each product Issue, write a single `## Objective` with the fixed one- or two-sentence purpose. Add `## Context` for informative evidence when helpful. A tracking parent also records child and dependency coordination. Generated children include `Parent-Issue: #<actual parent>` and exactly one `Blocked-By:` line, empty for a root or listing its actual prerequisite siblings. Keep native parent relationships in agreement and follow §10a for dependency synchronization. A standalone Issue has no parent or sibling prerequisites.
 
 For each implementation member, author the following on its **registered specification PR** under `changes/<Issue number>.md`.
 
@@ -775,13 +825,15 @@ Otherwise, create the tracking parent first, then create children in a topologic
 
 ### 10a. Submit the completed intent and native graph
 
-Have the authorized owner submit the standalone Issue or the native tracking parent after the intended family and edges are complete. An operator can use the ordinary explicit submission:
+After completing the declarations and native parent links, the authorized owner can submit the standalone Issue or the tracking parent with a fresh `review-ready` label. For a new family, Auto-Coder validates the whole graph, synchronizes the declared dependencies and confirms a matching GitHub readback before drafting. This path needs no separate command.
+
+An operator can instead establish the matching native dependencies first and use the explicit submission:
 
 ```sh
 auto-coder management submit-work --repo org/product --issue 17 --request-id owner-submission-17
 ```
 
-Use a stable request ID for a retry of the same submission. A fresh owner submission label requests normal evaluation. An existing label and an old approval cannot establish a post-cutover request. Use the returned group details to locate the registered PR in the distinct specification repository. Review and repair requirements there. Never use this flow to publish implementation guidance into the product Issue. If a decision, repository access, or native graph is missing, report the actual status and obtain that evidence before advancing.
+Use a stable request ID for a retry of the same submission. An existing label and an old approval cannot establish a post-cutover request. Use the returned group details to locate the registered PR in the distinct specification repository. Review and repair requirements there. Never use this flow to publish implementation guidance into the product Issue. If a decision, repository access, or native graph is missing, report the actual status and obtain that evidence before advancing.
 
 The controller adopts the exact confirmed specification revision and supplies its immutable links to product implementation. The result may be a verified product PR merge or a verified no-change outcome. Specification cleanup proceeds separately, preserving the adopted file in Git history. For installation and bootstrap ordering, see the [operator cutover runbook](../client-features/specification-workflow-cutover.md).
 

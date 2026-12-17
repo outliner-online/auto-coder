@@ -172,6 +172,7 @@ def git_push(
     branch: Optional[str] = None,
     commit_message: Optional[str] = None,
     expected_remote_sha: Optional[str] = None,
+    recover_on_failure: bool = True,
 ) -> CommandResult:
     """
     Push all unpushed commits to remote with enhanced error handling.
@@ -186,6 +187,8 @@ def git_push(
         commit_message: Optional commit message for LLM fallback
         expected_remote_sha: When set, publish with an exact destination lease
             and return the first failure without unsafe recovery.
+        recover_on_failure: False retains the first ordinary push rejection
+            without pulling, changing commits, or invoking a model.
 
     Returns:
         CommandResult object with success status and output
@@ -210,7 +213,7 @@ def git_push(
     # An exact-head publication is deliberately fail-closed. In particular,
     # never turn a rejected lease into a pull/rebase, formatter recommit, or
     # LLM-assisted push that could target state other than the captured PR head.
-    if expected_remote_sha:
+    if expected_remote_sha or not recover_on_failure:
         return push_result
 
     cmd = CommandExecutor()

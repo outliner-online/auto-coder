@@ -1,5 +1,27 @@
 # Mandatory production-to-view dashboard observability regressions
 
+Exact manual Issue publication recovery and automatic remote-head deferral retain
+`issue.local-publication-finalization`. The generic detail view projects actual
+completed/deferred outcomes; association never implies review, CI or merge
+completion. `tests/test_issue_publication_recovery.py` joins the authenticated
+operator CLI and automatic runtime emissions to the mounted Issue detail view,
+with permission-refusal and remote-head-conflict negative controls and independent
+zero-effect assertions. The new `pending_reason` and explicit `manual_recovery`
+facts and runnable bounded command are recorded in `docs/dashboard-observability.md`.
+Ordinary ingress is separately exercised by
+`tests/test_issue_publication_recovery_ingress.py`: its authentic pre-association
+deferral reaches the mounted PR detail, while a corroborated settled recovery
+permits ordinary evaluation without inventing a provider or review-completion
+event. Historical retired-Jules ownership remains a negative fence.
+
+Recovered-origin topology reuse is internal to one proof and leaves those trace
+origins and outcomes unchanged. `tests/test_recovered_pr_family_validation.py`
+adds native request accounting at the public PR processor: a six-node family,
+reopened operator receipts and controlled quota reach the real CI/review routing
+gate, while the old independent-read control emits the existing quota deferral.
+Changed authority and historical retired ownership retain their fences. See the
+same dashboard inventory for the bounded command and precise stage limitation.
+
 Management-only Issue guidance backend selection retains the private correction
 receipts and existing backend execution diagnostics. It creates no ordinary
 Issue/PR dashboard job or completion event, including during suspended Release
@@ -281,3 +303,107 @@ and `issue.container-parent-completion` for the tracking parent's closure.
 `test_managed_family_wait_reaches_mounted_detail` exercises each decision in
 the real worker and renders its outcome in the mounted Issue detail view. The
 record includes the native decision's reason and the family plan ID when known.
+
+Managed Codex PR reevaluation displays the temporary source Issue HTTP status
+and requested retry time in dashboard detail evidence. The production worker
+regression in `tests/test_managed_codex_app_pr_attribution.py` checks the rendered
+deferred outcome and the pending invalidation, then restores the source read
+and observes ordinary eligibility on the same PR.
+`test_native_worker_revalidation_without_retired_history` in that file also
+drives native Issue HTTP responses through the real worker and author allowlist
+before any Jules history exists. Temporary 503/429/quota failures emit
+`pr.codex-origin-revalidation` with their original status and deadline. Recovery
+reenters ordinary admission on the same PR. Plain 401/403, unaccepted or
+conflicting launches, and retained Jules ownership produce no retry authority.
+
+`tests/test_native_bot_intake.py::test_bot_regular_cycles_restart_and_unrelated_human`
+drives the ordinary collector and real worker through the native intake gate,
+including controller reconstruction. It asserts `issue.specification-intake`
+BLOCKED with the confirmed non-human reason and renders that stage in the mounted
+Issue detail. Retention is bounded to five minutes, with no per-candidate list
+read; existing complete scheduled evidence can renew only its exact scope.
+The total-read and multi-page/multiple-Bot regressions in the same file prevent
+moving strict-read work into independent paginated repository scans.
+The existing schema and generic renderer carry the distinction;
+unknown authors remain DEFERRED, covered by
+`test_unknown_author_retries_and_recovers` in the same file.
+
+`tests/test_native_bot_webhook_handoff.py` retains real webhook/queue custody
+when optional denial cleanup fails, and fences an old Bot refusal for fresh
+human work after restart even if collector data is stale. Native-delivery and
+claim metadata disable negative reuse without supplying submission authority.
+This reaches the existing intake stage and preserves the mounted-stage contract
+above; it adds no trace schema, processing origin or success claim at webhook
+receipt.
+
+`tests/test_native_bot_polling_handoff.py` exercises the production scheduled
+native-list -> durable invalidation -> cursor boundary under real isolated
+SQLite authorization failures. Successful native evidence remains available for
+ordinary human intake when optional denial bookkeeping fails. Primary native
+collection errors and mandatory state/cursor failures retain their existing
+meaning. These tests preserve the same intake facts and mounted-stage contract;
+optional cache failure cannot fabricate source failure, admission or completion.
+
+`tests/test_managed_issue_polling_overlap.py` verifies frozen-window discovery and
+durable handoff through successful offset-page overlap, and the unrelated human
+control asserts the existing `issue.specification-intake` facts from the real
+controller. The mounted Bot and owner-wait controls continue to cover the same
+generic detail renderer. Only observation coalescing and negative-refresh trust
+change; no origin, stage schema, provider routing or completion meaning changes.
+
+Registered-family routing coalesces native topology observations within one bounded
+read-only pass. It retains one `issue.specification-intake` emission per member,
+with unchanged waiting admission, reason and plan facts. The production-route
+regression `test_reused_observation_preserves_intake_trace_and_mounted_detail` in
+`tests/test_managed_family_routing_observation.py` checks all five member events
+and mounted details while independently asserting 48 strict adapter calls. Final
+worker authority and its sibling-dependency/tracking-parent stages stay fresh.
+No processing origin, provider route, durable retry, schema or completion meaning
+changes; the measured adapter comparison and bounded command are recorded in
+`docs/dashboard-observability.md` and the family-submission fragment.
+
+A member-specific receipt failure in that routing pass keeps the child's intake
+stage DEFERRED while independently eligible siblings retain their exact lane
+rows. `test_member_receipt_failure_preserves_independent_eligible_sibling` drives
+the real registered route, checks the exact facts and mounted failed-child
+detail, and contrasts fresh topology failure/drift that still removes the family
+rows. Failure scope stays internal; event schemas, cooldown custody and final
+fresh authorization are unchanged.
+
+Family projection now stages all eligible native snapshots before publishing any
+positive row or presentation intent. The registered/lane drift regressions in
+`tests/test_managed_family_routing_observation.py` reject the entire affected
+projection and withdraw preexisting rows when an early or late snapshot revokes
+the graph. They assert zero positive publications and the root's unchanged
+DEFERRED tracking-intake event. Scope isolation and valid-graph member-local
+unavailability remain separately covered. There is no trace schema, origin or
+completion-semantics change; mounted intake/final-worker controls remain valid.
+
+Ordinary family reconciliation retains its decision's exact native comparison
+basis after member-local failure invalidates reuse. Its composed regressions in
+`tests/test_managed_family_routing_observation.py` verify unaffected sibling
+progress, zero false-ready rows/wakes after observed drift, exact generations and
+local readiness intents. These deterministic offload fixtures exercise production
+state transitions, not OS thread handoff. Typed request errors keep their identity
+and metadata. The existing mounted intake/final-worker checks remain the view
+oracle: no event schema, origin, provider route or completion meaning changes.
+
+A family decision also retains its verified native-delivery revision boundary
+through local positive publication. The real reconciler regression
+`test_reconciliation_rechecks_member_revisions_before_positive_publication`
+rejects early/late relationship-only revocation despite unchanged Issue fields,
+checks zero readiness rows/intents/wakes, and follows the real durable claim to
+a later valid generation. The unchanged control and prior composed failures
+remain covered. This reuses the delivery journal without a new trace schema,
+origin or completion claim; existing mounted intake/final-worker regressions
+remain the view controls. Its inline offloads are explicitly deterministic.
+
+Codex exec Cloud early thread receipts (#3215) are controller diagnostics,
+separate from the dashboard's existing `llm.local-execution` outcome. An observed
+UUID proves thread creation/attachment only, so neither that receipt nor its
+absence changes stage success or admission. Existing trace emissions and view
+projection need no schema change. The real subprocess and durable readback
+regressions are in `tests/test_codex_exec_cloud_progress.py`; routing remains
+covered by `tests/test_codex_exec_cloud_routing.py`. See the
+[Cloud CLI documentation](codex-exec-cloud.md#early-thread-receipts) for reader
+ownership, conclusions and host prerequisites.

@@ -13,6 +13,7 @@ name: Prompt Regression (Advisory)
         required: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -60,6 +61,7 @@ jobs:
           node-version: '24'
       - name: Run selective advisory evaluation
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           args=()
@@ -82,7 +84,12 @@ jobs:
           path = Path("prompt-eval-report/report.json")
           report = json.loads(path.read_text()) if path.exists() else {"error": "Evaluation report was not produced."}
           lines = ["# Prompt regression advisory", "", f"Base: `{report.get('base_sha') or 'unavailable'}`", f"Head: `{report.get('head_sha') or 'unavailable'}`", ""]
-          for target in report.get("targets", []): lines.append(f"- **{target['id']}**: {target['outcome']} — {target['reason']}")
+          for target in report.get("targets", []):
+            line = f"- **{target['id']}**: {target['outcome']} — {target['reason']}"
+            source = target.get("source") or {}
+            if target.get("outcome") == "REUSED":
+              line += f" Source: run {source.get('run_id')} attempt {source.get('run_attempt')} at `{source.get('head_sha')}`; reused by `{report.get('head_sha')}`."
+            lines.append(line)
           versions = sorted({t["promptfoo_version"] for t in report.get("targets", []) if t.get("promptfoo_version")})
           if versions: lines += ["", "Promptfoo versions used: " + ", ".join(versions)]
           if report.get("error"): lines.append(f"- **pipeline**: ERROR — {report['error']}")

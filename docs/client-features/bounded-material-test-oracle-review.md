@@ -1,5 +1,12 @@
 # Bounded material test-oracle review
 
+Ordinary PR reviewers receive the [shared external-read policy](../prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md#5c-bound-external-reads-by-the-decision)
+through AGENTS.md and `pr.adversarial_validation`: trace native calls/pages,
+check a decision-specific bound, and exercise short-circuit and stale/unavailable
+or concurrent-change paths, including shared quota and independent work.
+Evidence still needs the classifications below; an absent API-efficiency rule
+is a specification gap, not an invented requirement or automatic merge blocker.
+
 The initial authoritative adversarial review may report a small, consolidated
 set of material test-oracle gaps separately from demonstrated implementation
 violations and specification gaps. Each gap is tied to an explicit Issue

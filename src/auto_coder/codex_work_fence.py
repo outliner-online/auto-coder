@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Callable, Optional, TypeVar
 
 from .codex_observation import CodexRunObservation, ObservationBinding, PullRequestPresence
@@ -11,6 +11,7 @@ from .codex_work_accounting import CodexSendProvenance, CodexWorkAccounting, Cod
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository, ImplementationSlotUnavailable
 
 if TYPE_CHECKING:
+    from .ordinary_pair_admission import OrdinaryPreparedClaim
     from .util.gh_cache import GitHubClient
 
 T = TypeVar("T")
@@ -135,11 +136,31 @@ class CodexWorkFence:
             return _CodexSubject(run.pull_request_numbers[0], head_repo, head_ref)
         return _CodexSubject(None, run.publication_head_repository, run.publication_head_ref)
 
-    def execute(self, identity: CodexWorkIdentity, send: Callable[[], T], force: bool = False, *, send_provenance: Optional[CodexSendProvenance] = None, publication_observation: Optional[CodexRunObservation] = None, final_authority_check: Optional[Callable[[], bool]] = None) -> T:
+    def execute(
+        self,
+        identity: CodexWorkIdentity,
+        send: Callable[[], T],
+        force: bool = False,
+        *,
+        send_provenance: Optional[CodexSendProvenance] = None,
+        publication_observation: Optional[CodexRunObservation] = None,
+        final_authority_check: Optional[Callable[[], bool]] = None,
+        ordinary_prepared: Optional[OrdinaryPreparedClaim] = None,
+    ) -> T:
         if identity.repository != self.accounting.slots.repo_name:
             raise ImplementationSlotUnavailable("Codex work belongs to a different repository")
         owner = ImplementationOwner("issue", identity.issue_number)
         with self.accounting.slots.serialize(owner):
+            ordinary_claim = None
+            if ordinary_prepared is not None:
+                from .ordinary_pair_admission import validate_request as validate_ordinary_request
+
+                if final_authority_check is None:
+                    raise CodexWorkAuthorityRefused("Prepared ordinary correction requires final authority recheck")
+                try:
+                    ordinary_claim = validate_ordinary_request(self.accounting, identity, send_provenance, ordinary_prepared)
+                except Exception as exc:
+                    raise CodexWorkAuthorityRefused("Independent ordinary authority refused before native reservation") from exc
             if send_provenance is not None and send_provenance.strong_source:
                 from .strong_correction_scope import validate_request
 
@@ -160,6 +181,12 @@ class CodexWorkFence:
                     old_identity = CodexWorkIdentity(identity.repository, identity.issue_number, identity.incarnation, operation.logical_operation_id, operation.kind, operation.source_request_id, operation.task_id, operation.causal_baseline)
                     old_subject = self._subject(old_identity, operation.send_provenance)
                     if subject is None or old_subject is None or not subject.separate_from(old_subject):
+                        if ordinary_claim is not None:
+                            from .ordinary_repair_proposal import _json
+
+                            older = ordinary_claim.checked.proposal.older
+                            if len(older) == 1 and older[0].operation_id == operation.logical_operation_id and older[0].operation_json == _json(asdict(operation)):
+                                continue
                         if send_provenance is not None and send_provenance.strong_source:
                             from .strong_correction_scope import validate_send
 
@@ -179,6 +206,11 @@ class CodexWorkFence:
                     raise CodexWorkAuthorityRefused("Final scoped authority read failed before transport") from exc
                 if not current:
                     raise CodexWorkAuthorityRefused("Final scoped authority changed before transport")
+            if ordinary_prepared is not None:
+                try:
+                    ordinary_claim = validate_ordinary_request(self.accounting, identity, send_provenance, ordinary_prepared)
+                except Exception as exc:
+                    raise CodexWorkAuthorityRefused("Ordinary pair changed at final native reservation") from exc
             registration = self.accounting.register(
                 owner,
                 identity.incarnation,
@@ -188,6 +220,7 @@ class CodexWorkFence:
                 causal_baseline=identity.causal_baseline,
                 task_id=identity.task_id,
                 send_provenance=send_provenance,
+                **({"ordinary_claim": ordinary_claim} if ordinary_claim is not None else {}),
             )
             if not registration.created and send_provenance is not None:
                 raise CodexWorkOverlap("Existing Codex wire reservation cannot be replayed by force; duplicate send refused")

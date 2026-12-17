@@ -16,11 +16,12 @@ from typing import Optional, Sequence
 
 MARKER = "<!-- auto-coder-review-adjudication:v1 -->"
 SCOPED_MARKER = "<!-- auto-coder-review-adjudication:v2 -->"
+PAIR_MARKER = "<!-- auto-coder-review-adjudication:v3 -->"
 SERIALIZATION_VERSION = "review-adjudication-state:v1"
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_ENVELOPE = re.compile(r"^(?:[ \t]*\n)*<!-- auto-coder-review-adjudication:v[12] -->\s*\n```json\n([\s\S]*?)\n```\s*$")
+_ENVELOPE = re.compile(r"^(?:[ \t]*\n)*<!-- auto-coder-review-adjudication:v[123] -->\s*\n```json\n([\s\S]*?)\n```\s*$")
 _KEYS = {"decision_id", "context_id", "head_sha", "contract_digest", "verdict", "directive", "supersedes", "rationale", "source"}
 _PAIRS = {("UPHOLD", "FIX"), ("OVERRULE", "NO_CHANGE"), ("UNDECIDED", "NONE")}
 
@@ -81,6 +82,21 @@ def _parse_scoped(value: object) -> ScopedFollowup:
 
 
 @dataclass(frozen=True)
+class RepairSeparation:
+    """A separately authorized verdict over a server-built complete scope pair."""
+
+    scope_sha256: str
+    relation: str
+    exhaustive: bool = True
+
+
+def _parse_pair(value: object) -> RepairSeparation:
+    if not isinstance(value, dict) or set(value) != {"scope_sha256", "relation", "exhaustive"} or not isinstance(value["scope_sha256"], str) or not _SHA256.fullmatch(value["scope_sha256"]) or value["relation"] not in ("DISJOINT", "OVERLAP", "UNVERIFIED") or value["exhaustive"] is not True:
+        raise ValueError("pair verdict requires an exact complete scope digest and explicit relation")
+    return RepairSeparation(value["scope_sha256"], value["relation"])
+
+
+@dataclass(frozen=True)
 class Decision:
     decision_id: str
     context_id: str
@@ -92,6 +108,7 @@ class Decision:
     rationale: str
     source: str
     scoped_followup: Optional[ScopedFollowup] = None
+    repair_separation: Optional[RepairSeparation] = None
 
 
 @dataclass(frozen=True)
@@ -177,7 +194,9 @@ def parse_decision(body: str) -> Decision:
     except json.JSONDecodeError as exc:
         raise ValueError("invalid adjudication JSON") from exc
     scoped = body.lstrip().startswith(SCOPED_MARKER)
-    if not isinstance(value, dict) or set(value) != (_KEYS | {"scoped_followup"} if scoped else _KEYS):
+    pair_scope = body.lstrip().startswith(PAIR_MARKER)
+    extra = {"repair_separation"} if pair_scope else {"scoped_followup"} if scoped else set()
+    if not isinstance(value, dict) or set(value) != _KEYS | extra:
         raise ValueError("adjudication fields must exactly match the declared schema")
     if not isinstance(value["decision_id"], str) or not _UUID.fullmatch(value["decision_id"]):
         raise ValueError("decision_id must be a canonical lowercase UUID")
@@ -192,7 +211,7 @@ def parse_decision(body: str) -> Decision:
     pair = (value["verdict"], value["directive"])
     if pair not in _PAIRS:
         raise ValueError("unsupported verdict/directive pair")
-    if scoped and pair != ("UPHOLD", "FIX"):
+    if (scoped or pair_scope) and pair != ("UPHOLD", "FIX"):
         raise ValueError("scoped follow-up retains UPHOLD/FIX authority only")
     supersedes = value["supersedes"]
     if not isinstance(supersedes, list) or any(not isinstance(item, str) or not _UUID.fullmatch(item) for item in supersedes) or len(set(supersedes)) != len(supersedes):
@@ -212,15 +231,18 @@ def parse_decision(body: str) -> Decision:
         rationale=value["rationale"],
         source=value["source"],
         scoped_followup=_parse_scoped(value["scoped_followup"]) if scoped else None,
+        repair_separation=_parse_pair(value["repair_separation"]) if pair_scope else None,
     )
 
 
 def render_decision(decision: Decision) -> str:
     payload = asdict(decision)
     payload["supersedes"] = list(decision.supersedes)
-    marker = SCOPED_MARKER if decision.scoped_followup is not None else MARKER
+    marker = PAIR_MARKER if decision.repair_separation is not None else SCOPED_MARKER if decision.scoped_followup is not None else MARKER
     if decision.scoped_followup is None:
         payload.pop("scoped_followup")
+    if decision.repair_separation is None:
+        payload.pop("repair_separation")
     return f"{marker}\n```json\n{json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}\n```"
 
 
@@ -265,17 +287,22 @@ def _serialized_context(context: ReviewContext) -> dict:
         for record in group.values():
             if record["decision"].get("scoped_followup") is None:
                 record["decision"].pop("scoped_followup", None)
+            if record["decision"].get("repair_separation") is None:
+                record["decision"].pop("repair_separation", None)
     return value
 
 
 def _restore_decision(value: dict) -> Decision:
-    return Decision(**{**value, "supersedes": tuple(value["supersedes"]), "scoped_followup": _parse_scoped(value["scoped_followup"]) if value.get("scoped_followup") is not None else None})
+    return Decision(
+        **{**value, "supersedes": tuple(value["supersedes"]), "scoped_followup": _parse_scoped(value["scoped_followup"]) if value.get("scoped_followup") is not None else None, "repair_separation": _parse_pair(value["repair_separation"]) if value.get("repair_separation") is not None else None}
+    )
 
 
 class AdjudicationLedger:
     """Deterministic decision graph with permanent fail-closed retirement."""
 
-    def __init__(self, context: ReviewContext) -> None:
+    def __init__(self, context: ReviewContext, *, proof_only: bool = False) -> None:
+        self.proof_only = proof_only
         self._validate_context(context)
         self.context = context
         if not context.integrity_digest:
@@ -322,6 +349,8 @@ class AdjudicationLedger:
     def ingest(self, source: SourceComment, adjudicator_ids: Sequence[int], root_reviewer_ids: Sequence[int]) -> AdjudicationResult:
         body_hash = hashlib.sha256(source.raw_body.encode("utf-8")).hexdigest()
         physical = next((record for record in (*self.context.decisions.values(), *self.context.pending_decisions.values()) if record.source.comment_id == source.comment_id), None)
+        if physical is None and source.raw_body.lstrip().startswith(PAIR_MARKER) != self.proof_only:
+            return self._result(AdjudicationStatus.INVALID, source, None, "activity belongs to a different authority ledger")
         if self.context.retired_reason:
             return self._result(AdjudicationStatus.INVALID, source, physical.decision if physical else None, self.context.retired_reason)
         revoked_tip = self._revoked_tip_reason(adjudicator_ids, root_reviewer_ids)
@@ -364,12 +393,16 @@ class AdjudicationLedger:
                 self.tips(),
                 str(exc),
             )
+        if (decision.repair_separation is not None) != self.proof_only:
+            return self._result(AdjudicationStatus.INVALID, source, decision, "activity belongs to a different authority ledger")
         exact_source = (source.repository_id, source.repository, source.pr_number, source.thread_id, source.root_comment_id)
         exact_context = (self.context.repository_id, self.context.repository, self.context.pr_number, self.context.thread_id, self.context.root_comment_id)
         if not source.is_reply or exact_source != exact_context:
             return self._result(AdjudicationStatus.UNAUTHORIZED, source, decision, "source is not a reply in the registered root thread")
         if self.context.root_actor_type != "Bot" or source.author_id not in adjudicator_ids or self.context.root_author_id not in root_reviewer_ids:
             return self._result(AdjudicationStatus.UNAUTHORIZED, source, decision, "author or automated root is not authorized")
+        if decision.repair_separation is not None and source.author_id in root_reviewer_ids:
+            return self._result(AdjudicationStatus.UNAUTHORIZED, source, decision, "scope proposer cannot adjudicate repair separation")
         if decision.context_id != self.context.context_id or decision.head_sha != self.context.head_sha or decision.contract_digest != self.context.contract_digest:
             return self._result(AdjudicationStatus.STALE, source, decision, "decision does not match the registered context revision")
         if not source.update_revision:
@@ -476,7 +509,7 @@ class AdjudicationLedger:
 
     def _revoked_tip_reason(self, adjudicator_ids: Sequence[int], root_reviewer_ids: Sequence[int]) -> Optional[str]:
         tip_authors = {self.context.decisions[item].source.author_id for item in self.tips()}
-        if self.context.root_author_id not in root_reviewer_ids or not tip_authors.issubset(set(adjudicator_ids)):
+        if self.context.root_author_id not in root_reviewer_ids or not tip_authors.issubset(set(adjudicator_ids)) or self.proof_only and bool(tip_authors & set(root_reviewer_ids)):
             return "authorization of the root or a current tip author was revoked"
         return None
 
@@ -509,7 +542,7 @@ class AdjudicationLedger:
         return json.dumps({"version": SERIALIZATION_VERSION, "context": _serialized_context(self.context)}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     @classmethod
-    def loads(cls, raw: str) -> "AdjudicationLedger":
+    def loads(cls, raw: str, *, proof_only: bool = False) -> "AdjudicationLedger":
         try:
             value = json.loads(raw, object_pairs_hook=_pairs_hook)
             if not isinstance(value, dict) or set(value) != {"version", "context"} or value["version"] != SERIALIZATION_VERSION or not isinstance(value["context"], dict):
@@ -557,6 +590,6 @@ class AdjudicationLedger:
                     predecessor = decisions.get(predecessor_id)
                     if predecessor is None or cls._order(predecessor.source) >= cls._order(record.source):
                         raise ValueError
-            return cls(context)
+            return cls(context, proof_only=proof_only)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ValueError("corrupt review adjudication history") from exc

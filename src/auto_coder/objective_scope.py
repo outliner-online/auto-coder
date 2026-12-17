@@ -55,6 +55,8 @@ def handle_objective_scope_command(store: ObjectiveAnchorStore, snapshot: dict[s
         comment_id=int(comment_id),
         comment_created_at=created.isoformat(),
         preflight_identity=command.group(4) or "",
+        title=title if isinstance(title := snapshot.get("title"), str) else None,
+        body=body,
     )
     if command.group(1) == "preflight" and command.group(4) is not None:
         raise ValueError("A scope preflight request cannot select a prior preflight identity")

@@ -21,6 +21,7 @@ from .logger_config import get_logger
 from .objective_evidence import ObjectiveEvidenceConflict, ObjectiveScopeReceipt
 from .objective_scope import handle_objective_scope_command
 from .public_api import init_public_api, public_api_enabled
+from .review_diagnostic_echo import matches_diagnostic
 from .specification_validation_lifecycle import FINDINGS_MARKER_PREFIX
 from .util.gh_cache import evict_github_ci_cache, evict_github_entity_cache
 
@@ -305,6 +306,8 @@ async def process_github_payload(
     if event_type in entity_actions and action in entity_actions[event_type]:
         if _is_legacy_auto_coder_label_change(event_type, action, payload):
             logger.info(f"Ignoring {event_type} {action} webhook for the retired '{LEGACY_AUTO_CODER_LABEL}' label: no invalidation created")
+        elif authenticated_delivery and event_type == "pull_request_review" and action == "submitted" and await asyncio.to_thread(matches_diagnostic, repo_name, payload):
+            logger.info("Ignoring signed reviewer App ERROR diagnostic echo for review {}", payload["review"]["id"])
         elif _is_reviewer_app_findings_echo(engine, event_type, action, payload, repo_name):
             logger.info(f"Ignoring self-authored reviewer-App findings comment echo for {event_type} {action}: no invalidation created")
         else:

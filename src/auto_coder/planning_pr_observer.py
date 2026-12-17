@@ -171,9 +171,11 @@ class PlanningPrRoleConsumer:
         self._current: dict[tuple[str, str], PlanningPrObservation] = {}
         self._offered: set[tuple[str, str]] = set()
 
-    def refresh(self, authoritative: tuple[PlanningPrObservation, ...]) -> None:
+    def refresh(self, authoritative: tuple[PlanningPrObservation, ...], *, binding_id: str | None = None) -> None:
         """Offer only revisions authoritatively refreshed in the current pass."""
-        if not authoritative:
+        if binding_id is not None and any(item.binding_id != binding_id for item in authoritative):
+            raise ValueError("Targeted refresh includes a different planning PR")
+        if not authoritative and binding_id is None:
             self._withdraw_offers()
             return
         try:
@@ -186,7 +188,7 @@ class PlanningPrRoleConsumer:
         pending = tuple(durable[(item.binding_id, item.revision)] for item in authoritative if (item.binding_id, item.revision) in durable)
         current_identities = {(item.role, item.binding_id) for item in pending}
         for identity in tuple(self._current):
-            if identity not in current_identities:
+            if (binding_id is None or identity[1] == binding_id) and identity not in current_identities:
                 self._withdraw_identity(identity)
         for observation in pending:
             identity = (observation.role, observation.binding_id)

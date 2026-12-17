@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
+from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore, _Issue, _link
 from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
 from .specification_artifact import canonical_specification_path
@@ -27,14 +29,142 @@ class FamilyAdmission:
     adoption_id: str = ""
     retryable: bool = False
     failure: Exception | None = field(default=None, compare=False, repr=False)
+    # None scopes a failure to family authority; a number scopes it to that
+    # member's eligibility receipt after successful topology verification.
+    failure_member: int | None = field(default=None, compare=False)
 
     @property
     def eligible(self) -> bool:
         return self.status == "eligible"
 
 
-def _failure(exc: Exception, plan_id: str = "") -> FamilyAdmission:
-    return FamilyAdmission("blocked" if isinstance(exc, FamilyBlocked) else "deferred", redact_string(str(exc) or type(exc).__name__), plan_id, retryable=not isinstance(exc, FamilyBlocked), failure=exc)
+@dataclass(frozen=True)
+class _RoutingObservation:
+    client: object
+    fence: tuple[int, ...] | None
+    issues: tuple[_Issue, ...]
+
+
+def _matches_issue(issues: tuple[_Issue, ...], repository: str, number: int, snapshot: dict[str, Any]) -> bool:
+    seen = next((issue for issue in issues if issue.number == number), None)
+    if seen is None:
+        return False
+    try:
+        return _link(repository, snapshot) == (number, seen.native_id) and "pull_request" not in snapshot and (snapshot.get("body"), snapshot.get("updated_at"), snapshot.get("title"), snapshot.get("state")) == (seen.body, seen.updated_at, seen.title, seen.state)
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class FamilyRoutingDecision:
+    """Exact successful topology for this decision, independent of reuse eligibility.
+
+    A member's unavailable receipt can revoke cross-decision reuse without
+    erasing the comparison basis for the other members in this projection.
+    Failure gates are local results, never cached authority for later decisions.
+    """
+
+    plan: FamilyPlan
+    observation: _RoutingObservation | None
+    gates: dict[int, FamilyAdmission]
+
+    def matches_issue(self, repository: str, number: int, snapshot: dict[str, Any]) -> bool:
+        return self.observation is not None and repository.casefold() == self.plan.pair.implementation.canonical_name.casefold() and _matches_issue(self.observation.issues, repository, number, snapshot)
+
+    def publication_current(self, github: Any, routing_pass: FamilyRoutingPass) -> bool:
+        """Recheck local plan/member revocations without another native scan."""
+        observation = self.observation
+        if observation is None or observation.client is not github or observation.fence is None:
+            return False
+        try:
+            ManagedFamilyStore().require_current(self.plan)
+            return routing_pass.matches_revision(self.plan, observation.fence)
+        except Exception:
+            return False
+
+
+class FamilyRoutingPass:
+    """Bound topology reuse to read-only routing, never final authorization.
+
+    A pass has a fixed deadline. Callbacks cannot extend it, and every reuse
+    checks the durable plan and all members' native-delivery fences. Receipts
+    and eligibility are classified again so a later adoption is not hidden.
+    """
+
+    def __init__(self, revision: Callable[[str, int], int], *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._revision = revision
+        self._clock = clock
+        self._started = clock()
+        self._expires: float | None = None
+        self._observations: dict[FamilyPlan, _RoutingObservation] = {}
+
+    @property
+    def current(self) -> bool:
+        now = self._clock()
+        return self._started <= now and (self._expires is None or now < self._expires)
+
+    def invalidate(self, plan: FamilyPlan | None = None) -> None:
+        if plan is None:
+            self._observations.clear()
+        else:
+            self._observations.pop(plan, None)
+
+    def observe_issue(self, repository: str, number: int, snapshot: dict[str, Any], *, plan: FamilyPlan | None = None) -> bool:
+        """A newly supplied strict snapshot can revoke, never refresh, evidence."""
+        unchanged = True
+        observed = False
+        for observed_plan, observation in tuple(self._observations.items()):
+            if plan is not None and observed_plan != plan:
+                continue
+            if observed_plan.pair.implementation.canonical_name.casefold() != repository.casefold():
+                continue
+            observed = True
+            if not _matches_issue(observation.issues, repository, number, snapshot):
+                self._observations.pop(observed_plan, None)
+                unchanged = False
+        return unchanged and (plan is None or observed)
+
+    def _fence(self, plan: FamilyPlan) -> tuple[int, ...]:
+        repository = plan.pair.implementation.canonical_name
+        return tuple(self._revision(repository, member.issue) for member in (plan.root, *plan.children))
+
+    def matches_revision(self, plan: FamilyPlan, revision: tuple[int, ...]) -> bool:
+        return self._fence(plan) == revision
+
+    def verify(self, github: Any, store: ManagedFamilyStore, plan: FamilyPlan) -> _RoutingObservation:
+        store.require_current(plan)
+        try:
+            before = self._fence(plan)
+        except Exception:
+            self._observations.clear()
+            return _RoutingObservation(github, None, ManagedFamilyAuthority(github, store=store).verify(plan))
+        bounded = self.current
+        previous = self._observations.pop(plan, None)
+        if bounded and previous is not None and previous.client is github and previous.fence == before:
+            self._observations[plan] = previous
+            return previous
+        # Failed or partial verification is never retained. A changed fence
+        # revokes the previous observation even when the replacement read fails.
+        issues = ManagedFamilyAuthority(github, store=store).verify(plan)
+        try:
+            after = self._fence(plan)
+        except Exception:
+            self._observations.clear()
+            return _RoutingObservation(github, None, issues)
+        if before != after:
+            raise FamilyDeferred("The family changed during routing observation")
+        if self._expires is None:
+            # Initial network verification may take longer than the reuse
+            # interval. Start that interval only when stable evidence exists.
+            self._expires = self._clock() + 5.0
+        observation = _RoutingObservation(github, after, issues)
+        if bounded and self.current:
+            self._observations[plan] = observation
+        return observation
+
+
+def _failure(exc: Exception, plan_id: str = "", *, member: int | None = None) -> FamilyAdmission:
+    return FamilyAdmission("blocked" if isinstance(exc, FamilyBlocked) else "deferred", redact_string(str(exc) or type(exc).__name__), plan_id, retryable=not isinstance(exc, FamilyBlocked), failure=exc, failure_member=member)
 
 
 def _revision_matches(work: WorkStateStore, plan: FamilyPlan, issue: int, revision: AdoptedRevision) -> bool:
@@ -142,24 +272,50 @@ class _FamilyReceipts:
         return FamilyAdmission("eligible", "Adopted child contract and prerequisite deliveries are current", plan.plan_id, generation, member.native_id, state.adopted.adoption_id)
 
 
-def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None) -> dict[int, FamilyAdmission]:
+def family_gates(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> dict[int, FamilyAdmission]:
+    return family_routing_decision(github, plan, store=store, routing_pass=routing_pass, member_failure=member_failure).gates
+
+
+def family_routing_decision(github: Any, plan: FamilyPlan, *, store: ManagedFamilyStore | None = None, routing_pass: FamilyRoutingPass | None = None, member_failure: FamilyAdmission | None = None) -> FamilyRoutingDecision:
     numbers = (plan.root.issue, *(child.issue for child in plan.children if child.issue != plan.root.issue))
     try:
         store = store or ManagedFamilyStore()
-        ManagedFamilyAuthority(github, store=store).verify(plan)
+        if routing_pass is None:
+            observation = _RoutingObservation(github, None, ManagedFamilyAuthority(github, store=store).verify(plan))
+        else:
+            observation = routing_pass.verify(github, store, plan)
         receipts = _FamilyReceipts(store.work, plan)
     except Exception as exc:
-        return dict.fromkeys(numbers, _failure(exc, plan.plan_id))
+        if routing_pass is not None:
+            routing_pass.invalidate()
+        return FamilyRoutingDecision(plan, None, dict.fromkeys(numbers, _failure(exc, plan.plan_id)))
     gates = {}
     for number in numbers:
+        if member_failure is not None and member_failure.failure_member == number:
+            # Preserve this decision's failed receipt without retrying it into
+            # readiness. The siblings use the newly verified family above.
+            gates[number] = member_failure
+            continue
         try:
             gates[number] = receipts.gate(github, number)
         except Exception as exc:
-            gates[number] = _failure(exc, plan.plan_id)
-    return gates
+            if routing_pass is not None:
+                routing_pass.invalidate()
+            gates[number] = _failure(exc, plan.plan_id, member=number)
+    return FamilyRoutingDecision(plan, observation, gates)
 
 
 def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
+    """Independently fresh authority; routing observations cannot enter this gate."""
+    return _family_gate(github, repository, issue, work=work)
+
+
+def routing_family_gate(github: Any, repository: str, issue: int, routing_pass: FamilyRoutingPass, *, work: WorkStateStore | None = None) -> FamilyAdmission | None:
+    """Read-only intake classification within one bounded routing pass."""
+    return _family_gate(github, repository, issue, work=work, routing_pass=routing_pass)
+
+
+def _family_gate(github: Any, repository: str, issue: int, *, work: WorkStateStore | None = None, routing_pass: FamilyRoutingPass | None = None) -> FamilyAdmission | None:
     plan = None
     try:
         store = ManagedFamilyStore(work)
@@ -170,10 +326,20 @@ def managed_family_gate(github: Any, repository: str, issue: int, *, work: WorkS
             from .util.gh_cache import GitHubClient
 
             github = GitHubClient.get_instance()
-        ManagedFamilyAuthority(github, store=store).verify(plan)
+        if routing_pass is not None:
+            routing_pass.verify(github, store, plan)
+        else:
+            ManagedFamilyAuthority(github, store=store).verify(plan)
+    except Exception as exc:
+        if routing_pass is not None:
+            routing_pass.invalidate()
+        return _failure(exc, plan.plan_id if plan is not None else "")
+    try:
         return _FamilyReceipts(store.work, plan).gate(github, issue)
     except Exception as exc:
-        return _failure(exc, plan.plan_id if plan is not None else "")
+        if routing_pass is not None:
+            routing_pass.invalidate()
+        return _failure(exc, plan.plan_id, member=issue)
 
 
 def has_family_role(repository: str, issue: int, github: Any = None) -> bool:

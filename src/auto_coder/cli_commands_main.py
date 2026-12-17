@@ -20,13 +20,19 @@ from .git_utils import extract_number_from_branch, get_current_branch
 from .health_monitor import get_health_monitor, start_health_monitoring
 from .llm_backend_config import TASK_ONLY_BACKEND_TYPES, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
 from .logger_config import get_logger, setup_logger
-from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_invocations, redacted_dict
+from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_independent_review, observed_invocations, redacted_dict
 from .progress_footer import setup_progress_footer_logging
 from .security_utils import redact_data, redact_string
 from .util.gh_cache import GitHubClient, create_controller_client
 from .utils import VERBOSE_ENV_FLAG
 
 logger = get_logger(__name__)
+
+
+def _last_only_target(ctx: click.Context, _parameter: click.Parameter, targets: tuple[str, ...]) -> Optional[str]:
+    """Retain the scalar parser/callback API and count explicit selections."""
+    ctx.meta["process_issues_only_count"] = len(targets)
+    return targets[-1] if targets else None
 
 
 def _force_exit_after_second_sigint() -> None:
@@ -162,6 +168,8 @@ async def _run_process_issues_daemon(
 @click.option(
     "--only",
     "only_target",
+    multiple=True,
+    callback=_last_only_target,
     help="Process only a specific issue/PR by URL or number (e.g., https://github.com/owner/repo/issues/123 or 123)",
 )
 @click.option(
@@ -170,6 +178,9 @@ async def _run_process_issues_daemon(
     help="Authorize one durable, request-scoped Issue implementation attempt; requires --only and --force and preserves existing safety gates.",
 )
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
+@click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
+@click.option("--review-after-ci-recovery", help="Outliner review only after same-workflow recovery; failed HEAD:WORKFLOW_ID:RUN:ATTEMPT:PATH baseline. Requires --review-without-merge.")
+@click.option("--review-recovery-receipt", type=click.Path(dir_okay=False, path_type=Path), help="Durable supervisor recovery attempt.json; required with --review-after-ci-recovery.")
 @click.option(
     "--log-level",
     default="INFO",
@@ -205,11 +216,32 @@ def process_issues(
     result_file: Optional[Path],
     retry: bool = False,
     resume: bool = False,
+    review_without_merge: bool = False,
+    review_after_ci_recovery: Optional[str] = None,
+    review_recovery_receipt: Optional[Path] = None,
 ) -> None:
     """Process GitHub issues and PRs using AI CLI (codex or gemini)."""
 
     parent_context = click.get_current_context().parent
     operator_force = bool(parent_context and parent_context.params.get("force"))
+    if (review_after_ci_recovery is None) != (review_recovery_receipt is None):
+        raise click.UsageError("--review-after-ci-recovery and --review-recovery-receipt must be supplied together")
+
+    if review_after_ci_recovery is not None:
+        from .development_review_supervisor import recovery_baseline
+
+        try:
+            recovery_baseline(review_after_ci_recovery)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+        if not review_without_merge:
+            raise click.UsageError("--review-after-ci-recovery requires --review-without-merge")
+
+    if review_without_merge:
+        if operator_force or retry or resume or auto_merge or force_clean_before_checkout:
+            raise click.UsageError("--review-without-merge requires --no-auto-merge and cannot be combined with force, retry or resume operations")
+        if click.get_current_context().meta.get("process_issues_only_count", int(only_target is not None)) != 1 or not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*", only_target or ""):
+            raise click.UsageError("--review-without-merge requires exactly one canonical GitHub PR URL via --only")
 
     if retry and not (only_target and operator_force):
         raise click.UsageError("--retry requires --only and --force")
@@ -218,6 +250,10 @@ def process_issues(
 
     # Get repository name (from parameter, auto-detect, or --only URL)
     repo_name = get_repo_or_detect(repo, fallback_url=only_target)
+    if review_after_ci_recovery is not None and repo_name != "outliner-online/outliner":
+        raise click.UsageError("--review-after-ci-recovery is restricted to Outliner")
+    if review_without_merge and (only_target is None or only_target != f"https://github.com/{repo_name}/pull/{only_target.rsplit('/', 1)[-1]}"):
+        raise click.UsageError("--review-without-merge target must belong to the selected repository")
     from .deployment_channel import validate_repository_ownership
 
     validate_repository_ownership(repo_name)
@@ -378,6 +414,9 @@ def process_issues(
     engine_config.SKIP_MAIN_UPDATE_WHEN_CHECKS_FAIL = bool(skip_main_update)
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
+    engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
+    engine_config.review_after_ci_recovery = review_after_ci_recovery
+    engine_config.review_recovery_receipt = review_recovery_receipt
     engine_config.AUTO_MERGE_DEPENDABOT_PRS = bool(auto_merge_dependabot_prs)
     engine_config.DISABLE_LABELS = bool(disable_labels)
     engine_config.FORCE_CLEAN_BEFORE_CHECKOUT = bool(force_clean_before_checkout)
@@ -545,6 +584,7 @@ def process_issues(
                         "repair": redacted_dict(result.get("repair_result")),
                         "final_gate": redacted_dict(result.get("final_gate")),
                         "editing_invocations": [redacted_dict(item) for item in observed_invocations()],
+                        "independent_review": redacted_dict(observed_independent_review()),
                     },
                     sort_keys=True,
                 )

@@ -42,6 +42,25 @@ class ObjectiveSubmissionUnavailable(ValueError):
     """Review must wait for attributable member evidence."""
 
 
+@dataclass(frozen=True)
+class SubmittedIssueText:
+    repository: str
+    issue_number: int
+    native_issue_id: int
+    source_identity: str
+    title: str
+    body: str
+
+    def matches(self, repository: str, issue_number: int, native_issue_id: int, source_identity: str, objective: str) -> bool:
+        return (
+            (self.repository, self.issue_number, self.native_issue_id, self.source_identity) == (repository, issue_number, native_issue_id, source_identity)
+            and isinstance(self.title, str)
+            and bool(self.title.strip())
+            and isinstance(self.body, str)
+            and extract_objective(self.body) == ObjectiveExtraction("PRESENT", objective)
+        )
+
+
 def submission_source_identity(snapshot: dict[str, object], submission_identity: str) -> str:
     """Bind an attributable submission to the identified GitHub revision."""
     issue_id = snapshot.get("id")
@@ -56,7 +75,7 @@ def submitted_native_issue_id(source_identity: str) -> int | None:
     _, marker, revision = source_identity.rpartition(":issue-id=")
     if not marker:
         return None
-    match = re.fullmatch(r"([1-9][0-9]*):updated-at=.+", revision)
+    match = re.fullmatch(r"([1-9][0-9]*):(?:updated-at|revision)=.+", revision)
     if not match:
         raise ValueError("Malformed native Issue identity in the confirmed Objective submission")
     return int(match[1])
@@ -116,6 +135,8 @@ class ObjectiveScopeSelection:
     comment_id: int = 0
     comment_created_at: str = ""
     preflight_identity: str = ""
+    title: str | None = None
+    body: str | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +272,7 @@ class ObjectiveAnchorStore:
                 raise ValueError(f"Invalid Objective anchor source for Issue #{issue_number}")
             return ObjectiveAnchor(issue_number, str(saved["state"]), original, source, current)
 
-    def capture_submission(self, issue_number: int, submitted_body: str, source_identity: str) -> ObjectiveAnchor:
+    def capture_submission(self, issue_number: int, submitted_body: str, source_identity: str, *, title: str | None = None) -> ObjectiveAnchor:
         """Persist an explicit, attributable submission before drafting starts.
 
         Replaying the same submission is idempotent.  A different attributable
@@ -263,6 +284,7 @@ class ObjectiveAnchorStore:
         submitted = extract_objective(submitted_body)
         if submitted.status != "PRESENT" or submitted.text is None:
             raise ValueError("A submitted Issue requires exactly one non-empty Objective")
+        native_id = submitted_native_issue_id(source_identity) if title is not None else None
         key = str(issue_number)
         with self._locked():
             state = self._read()
@@ -270,7 +292,15 @@ class ObjectiveAnchorStore:
             if raw is not None and not isinstance(raw, dict):
                 raise ValueError(f"Invalid individual-review history for Issue #{issue_number}")
             record = raw if isinstance(raw, dict) else {}
+            sources_text = record.get("submitted_issue_text", {})
+            if not isinstance(sources_text, dict):
+                raise ValueError(f"Invalid original Issue text history for Issue #{issue_number}")
+            if title is not None and source_identity in sources_text:
+                existing = sources_text[source_identity]
+                if (existing["title"], existing["body"]) != (title, submitted_body):
+                    raise ObjectiveEvidenceConflict(f"Submission text changed for Issue #{issue_number}")
             saved = record.get("objective_anchor")
+            new_source = saved is None
             if saved is None:
                 saved = {
                     "repository": self.repository,
@@ -281,9 +311,6 @@ class ObjectiveAnchorStore:
                     "policy": OBJECTIVE_EVIDENCE_POLICY,
                     "submission_sources": [source_identity],
                 }
-                record["objective_anchor"] = saved
-                state[key] = record
-                self._write(state)
             elif not isinstance(saved, dict):
                 raise ValueError(f"Invalid Objective anchor for Issue #{issue_number}")
             else:
@@ -315,10 +342,28 @@ class ObjectiveAnchorStore:
                         raise ValueError(f"Invalid Objective submission sources for Issue #{issue_number}")
                     if source_identity not in sources:
                         sources.append(source_identity)
-                        record["objective_anchor"] = saved
-                        state[key] = record
-                        self._write(state)
+                        new_source = True
+            if new_source and title is not None and native_id is not None:
+                sources_text[source_identity] = asdict(SubmittedIssueText(self.repository, issue_number, native_id, source_identity, title, submitted_body))
+                record["submitted_issue_text"] = sources_text
+            if new_source:
+                record["objective_anchor"] = saved
+                state[key] = record
+                self._write(state)
         return self.capture(issue_number, submitted_body, source_identity)
+
+    def submitted_text(self, issue_number: int, source_identity: str) -> SubmittedIssueText | None:
+        with self._locked():
+            record = self._read().get(str(issue_number), {})
+            if isinstance(record, dict):
+                sources = record.get("submitted_issue_text", {})
+                raw = sources.get(source_identity) if isinstance(sources, dict) else None
+                if isinstance(raw, dict):
+                    try:
+                        return SubmittedIssueText(**raw)
+                    except TypeError:
+                        return None
+        return None
 
     def mark_submission_pending(self, issue_number: int, source_identity: str) -> None:
         """Record that readiness intake occurred without asserting owner approval."""
@@ -520,6 +565,9 @@ class ObjectiveAnchorStore:
                 "predecessor": previous,
                 "selected_revision": selected.revision,
             }
+            original = preflight["selection"]
+            if isinstance(original.get("title"), str) and isinstance(original.get("body"), str):
+                raw.setdefault("submitted_issue_text", {})[source] = asdict(SubmittedIssueText(self.repository, selected.issue_number, selected.issue_id, source, original["title"], original["body"]))
             raw["objective_anchor"] = confirmed
             raw["objective_submission_pending"] = []
             preflight["status"] = "accepted"
