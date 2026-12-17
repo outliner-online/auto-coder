@@ -431,6 +431,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
         reconciled.snapshot,
         blockers=(rooted,),
     )
+    requirements = (IssueRequirement("#10/REQ-001", "Exercise every recovery boundary."),)
     parsed = parse_adversarial_validation_response(
         json.dumps(
             {
@@ -440,8 +441,7 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
                 "requirement_observations": [
                     {
                         "owner_concern_id": "compound-recovery-finding",
-                        "requirement_id": "#10/REQ-001",
-                        "requirement_text": "Exercise every recovery boundary.",
+                        "requirement_id": "REQ-001",
                         "scope": f"{name} recovery",
                         "scope_anchor": f"recovery-{name.lower()}",
                         "scope_description": f"Current {name} recovery boundary",
@@ -464,14 +464,19 @@ def test_routed_and_resumed_review_deliver_current_observation_payload(tmp_ledge
                 "unexplained_changes": [],
                 "thread_dispositions": [],
             }
-        )
+        ),
+        requirements=requirements,
     )
     assert parsed.result == "PASS"
     observations = tuple(parsed.requirement_observations)
+    assert [(item.requirement_id, item.requirement_text, item.outcome) for item in observations] == [
+        ("#10/REQ-001", "Exercise every recovery boundary.", "ESTABLISHED"),
+        ("#10/REQ-001", "Exercise every recovery boundary.", "VIOLATED"),
+    ]
     assert (
         _bind_requirement_observations(
             observations,
-            (IssueRequirement("#10/REQ-001", "Exercise every recovery boundary."),),
+            requirements,
             head_sha="current-head",
             base_sha="base-head",
             validation_snapshot="snapshot",

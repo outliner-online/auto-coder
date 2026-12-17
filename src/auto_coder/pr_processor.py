@@ -4163,6 +4163,11 @@ def _has_retired_provider_bot_origin(pr_obj: Any) -> bool:
     return (get_pr_author_login(pr_obj) or "").casefold().startswith("google-labs-jules")
 
 
+def _is_dependency_bot_login(login: str) -> bool:
+    """Identify dependency services that cannot use the controller exception."""
+    return "dependabot" in login or "renovate" in login
+
+
 def _is_dependabot_pr(pr_obj: Any, controller_identity: Optional[Any] = None) -> bool:
     """Return True if the PR is authored by a dependency bot.
 
@@ -4174,7 +4179,7 @@ def _is_dependabot_pr(pr_obj: Any, controller_identity: Optional[Any] = None) ->
         if not login:
             return False
         login_lower = login.lower()
-        if "dependabot" in login_lower or "renovate" in login_lower:
+        if _is_dependency_bot_login(login_lower):
             return True
         # Only the proven repository controller may combine its App identity
         # with local-origin evidence to retain the ordinary local route.  Text

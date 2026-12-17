@@ -433,13 +433,14 @@ def test_strong_experiment_reports_original_defect_and_discards_fix(flow, no_sou
 @pytest.mark.parametrize(
     "requirement_id,requirement_text",
     [
+        ("REQ-001", None),
         ("#99/REQ-001", "REQ-002: greet() returns the string hello."),
         ("#99/REQ-001", "REQ-001: greet() returns the string goodbye."),
         ("#100/REQ-001", "REQ-001: greet() returns the string hello."),
     ],
 )
 @pytest.mark.parametrize("flow", ["defective"], indirect=True)
-def test_strong_experiment_with_mismatched_requirement_is_inconclusive(flow, no_source_publication, requirement_id, requirement_text):
+def test_strong_experiment_uses_bound_requirement_id(flow, no_source_publication, requirement_id, requirement_text):
     inputs = _pending_strong_inputs(flow)
     before = _caller_snapshot(flow.repository)
     flow.reviewer.mutation = _edit_source
@@ -447,15 +448,24 @@ def test_strong_experiment_with_mismatched_requirement_is_inconclusive(flow, no_
     def response(prompt):
         payload = json.loads(_strong_finding_response(prompt))
         payload["findings"][0].update(requirement_ids=[requirement_id], requirement_texts=[requirement_text])
+        if requirement_text is None:
+            del payload["findings"][0]["requirement_texts"]
         return json.dumps(payload)
 
     flow.reviewer.response_factory = response
 
     accepted, reason = pr_processor._execute_pending_strong_audit(REPO_NAME, PR_NUMBER, inputs)
 
-    assert not accepted, reason
     assert flow.head() == flow.initial_head
-    assert inputs.gate.state.snapshot(PR_NUMBER).accepted_strong_round is None
+    snapshot = inputs.gate.state.snapshot(PR_NUMBER)
+    if requirement_id == "#100/REQ-001":
+        assert not accepted, reason
+        assert snapshot.accepted_strong_round is None
+    else:
+        assert accepted, reason
+        assert snapshot.accepted_strong_round.verdict == "FINDINGS"
+        assert [(f.requirement_ids, f.requirement_texts) for f in snapshot.open_findings] == [(("#99/REQ-001",), ("greet() returns the string hello.",))]
+        assert snapshot.completion is None
     flow.merge.assert_not_called()
     assert _caller_snapshot(flow.repository) == before
 

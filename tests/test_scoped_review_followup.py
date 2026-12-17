@@ -53,7 +53,7 @@ def _registered_findings(tmp_path, monkeypatch, control):
     failure.update(requirement_texts=[requirement_texts["REQ-002"]], actual_behavior="The runner discards a child shard failure status.", expected_behavior="Return a nonzero status and retain the failing shard log.", counterexample="A child shard exits with status 3 but the runner exits 0.")
     if control == "duplicate_registered_obligation":
         failure["expected_behavior"] = "  " + "   ".join(coverage["expected_behavior"].split()) + "  "
-    with patch("tests.test_accepted_finding_bridge.CONTRACT", ContractSnapshot(("#9",), body)):
+    with patch("tests.test_accepted_finding_bridge.CONTRACT", ContractSnapshot(("#9",), "\n".join(f"Issue #9 {key}: {text}" for key, text in requirement_texts.items()))):
         inputs = accept_strong(env, PR, [coverage, failure])
     before = env.bridge().project(env.target(PR))
     assert before.complete

@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Union, cast
 
 import httpx
 
@@ -3043,6 +3043,7 @@ class AutomationEngine:
         # may not have been recorded if the previous process stopped before
         # its first candidate scan.
         slots = self._get_implementation_slots(repo_name)
+        await asyncio.to_thread(self._recover_ci_releases, repo_name, slots)
         await asyncio.to_thread(slots.reconcile, self.github, True)
         await asyncio.to_thread(self._resume_local_issue_publications, repo_name, slots)
         from .local_job_workspace_cleanup import reclaim_finalized_workspaces
@@ -3178,6 +3179,103 @@ class AutomationEngine:
                 result.target_reason = f"Local implementation publication deferred: {publication.diagnostic}"
         result.actions.append(result.target_reason)
         result.error = None if result.success else result.target_reason
+
+    def _recover_ci_releases(self, repository: str, slots: ImplementationSlotRepository) -> None:
+        store = self._get_local_job_store()
+        for number in store.pending_ci_release_numbers(repository):
+            if not self._replay_ci_release(store, repository, number, slots):
+                logger.warning("Retaining conflicting CI execution for {}#{}", repository, number)
+
+    @staticmethod
+    def _replay_ci_release(store: LocalJobStore, repository: str, number: int, slots: ImplementationSlotRepository) -> bool:
+        release = store.pending_ci_release(repository, number)
+        if release is not None:
+            prior = ImplementationOwner(release["owner_kind"], release["owner_number"])
+            if not slots.release_superseded_ci_execution(prior, release["owner_incarnation"], number, release["execution_id"], release["job_id"]):
+                return False
+            store.confirm_ci_release(release["job_id"])
+        return True
+
+    def _reconcile_ci_retirement(self, repository: str, candidate: Candidate, slots: ImplementationSlotRepository, owner: ImplementationOwner, explicit_only: bool) -> bool:
+        """Recover an interrupted release before deciding whether ordinary PR work may proceed."""
+        from .local_job_handoff import LocalJobState
+
+        number = int(candidate.data["number"])
+        store = self._get_local_job_store()
+        if not self._replay_ci_release(store, repository, number, slots):
+            return False
+        if explicit_only:
+            return True
+        job = store.unsettled_pr_repair(repository, number)
+        if job is None or job.kind is not LocalJobKind.PR_CI_FAILURE:
+            return True
+        if job.provider_entered or job.state not in {LocalJobState.PENDING, LocalJobState.RUNNING}:
+            return False
+        claim = store.get_pr_repair_claim(job.job_id)
+        incarnation = slots.owner_incarnation(owner)
+        if not claim or not incarnation or job.implementation_execution_id not in slots.active_execution_ids(owner):
+            return False
+
+        def identity(metadata: Mapping[str, Any]) -> tuple[str, ...]:
+            return tuple(value for side in ("head", "base") for value in (metadata[side]["repo"]["full_name"], metadata[side]["ref"], metadata[side]["sha"]))
+
+        metadata = self.github.get_pull_request_metadata_strict(repository, number)
+        if metadata.get("number") != number or metadata.get("state") != "open" or metadata.get("merged") is not False or metadata.get("merged_at") is not None:
+            return False
+        current = identity(metadata)
+        previous = (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity)
+        if not all(isinstance(value, str) and value.strip() == value and value for value in current + previous):
+            return False
+        if current == previous or current != identity(candidate.data) or current[0] != repository or current[3] != repository or previous[0] != repository or previous[3] != repository:
+            return False
+        if slots.resolve_owner("pr", metadata, self.github) != owner:
+            return False
+
+        prior_state = job.state
+
+        def settle() -> bool:
+            nonlocal prior_state
+            generation = candidate.invalidation_generation
+            fence = self.invalidations.latest_processing_claim(ClaimedInvalidation(EntityIdentity(repository, "pr", number), generation)) if generation is not None else nullcontext(True)
+            with fence as latest:
+                if not latest:
+                    return False
+                if store.retire_ci_repair(job, claim, owner.kind, owner.number, incarnation, current[2], current[5]):
+                    return True
+                # A runner refusing entry returns its claim to PENDING without a
+                # completion wake. Reconcile once while both fences still hold.
+                if job.state is not LocalJobState.RUNNING or not job.execution_incarnation.strip() or not job.runner_owner.strip():
+                    return False
+                pending = store.unsettled_pr_repair(repository, number)
+                if pending is None or pending.state is not LocalJobState.PENDING or pending.job_id != job.job_id or pending.implementation_execution_id != job.implementation_execution_id:
+                    return False
+                prior_state = pending.state
+                return store.retire_ci_repair(pending, claim, owner.kind, owner.number, incarnation, current[2], current[5])
+
+        # The SQLite transition competes directly with mark_provider_entered.
+        # Never wait for a provider holding the CI observation barrier.
+        if not slots.release_superseded_ci_execution(owner, incarnation, number, job.implementation_execution_id, job.job_id, settle):
+            return False
+        store.confirm_ci_release(job.job_id)
+        _record_pr_stage_result(
+            number,
+            "pr.repair-delegation",
+            f"pr#{number} local repair admission",
+            Outcome.DEFERRED,
+            {
+                "effect": "local-pr-repair-admission",
+                "admission_status": "superseded",
+                "job_id": job.job_id,
+                "backend": job.backend_name,
+                "repair_kind": claim.repair_kind,
+                "reason": "Authoritative PR head/base changed before provider entry",
+                "provider_started": False,
+                "prior_state": prior_state.value,
+                "prior_head": claim.head_sha,
+                "current_head": current[2],
+            },
+        )
+        return True
 
     def _retire_superseded_pending_pr_repair(self, repo_name: str, job: LocalJobRecord, slots: ImplementationSlotRepository) -> bool:
         """Release only an unentered stale claim before normal PR re-evaluation."""
@@ -6928,6 +7026,20 @@ class AutomationEngine:
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
                 result.actions = ["Deferred - graceful shutdown began before implementation ownership admission"]
                 return result
+            if candidate.type == "pr":
+                try:
+                    ready = self._reconcile_ci_retirement(repo_name, candidate, slots, owner, explicit_only)
+                except Exception as exc:
+                    logger.warning("Could not reconcile CI repair for {}#{}: {}", repo_name, item_number, exc)
+                    result.error = "CI repair reconciliation unavailable"
+                    ready = False
+                if not ready:
+                    result.outcome = PRProcessingOutcome.DEFERRED
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.target_reason = result.error or "Retained CI repair requires reconciliation"
+                    result.actions = [result.target_reason]
+                    _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.DEFERRED, {"owner": owner.key, "reason": result.target_reason})
+                    return result
             if explicit_only and candidate.type == "pr":
                 retained = self._get_local_job_store().unsettled_pr_repair(repo_name, item_number)
                 if retained is not None and self._retire_superseded_pending_pr_repair(repo_name, retained, slots):

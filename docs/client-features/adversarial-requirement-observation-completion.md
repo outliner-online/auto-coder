@@ -29,6 +29,17 @@ The focused response is accepted only while the repository, PR head, base, valid
 
 Every authoritative requirement omitted from an admitted observation array is represented as outstanding work using its exact requirement text and available coverage evidence. If focused verification fails, omits a selected item, or cannot finish, the original partial evidence and its limiting condition are retained unchanged. Separate targeted-verification fields distinguish deferred work with an available next step from work whose eligible methods or resources are exhausted. Any accepted current-target partial, uninspected, or undecided observation downgrades contradictory verified coverage and prevents a whole-PR pass. A timeout, refusal, unavailable capability, or exhausted verification opportunity does not establish a product violation or authorize an implementation correction.
 
+## Requirement and boundary references
+
+Report the requirement ID, scoped outcome and evidence with its source.
+The controller resolves short IDs against the entire bound manifest before
+deriving observation IDs. It ignores copied requirement prose. A new boundary
+needs a scope. For a retained or selected observation, the observation and
+requirement IDs can reference its unique recorded scope and anchor. An
+explicitly changed boundary cannot close the selected work. A selected batch
+cannot make an ambiguous ID unique. Current applicability and owner checks
+still govern every reuse of prior evidence, including after a restart.
+
 ## Native environment recovery
 
 A controller-admitted native recovery runs the exact previously unstarted target

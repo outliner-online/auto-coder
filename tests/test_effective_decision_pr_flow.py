@@ -2749,6 +2749,7 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
 
 @pytest.mark.parametrize("outcome", ["ESTABLISHED", "VIOLATED", "PARTIAL", "changed_head", "save_only", "both"])
 def test_initial_hold_is_resolved_before_publication(flow_env: Env, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from auto_coder.adversarial_validator import _observation_identity
     from auto_coder.ci_review_evidence import collect_ci_review_evidence
 
     flow = make_flow(flow_env, monkeypatch, 9238, "cloud", saved_status=None, auto_status=True)
@@ -2765,6 +2766,10 @@ def test_initial_hold_is_resolved_before_publication(flow_env: Env, monkeypatch:
     )
     scope = f"Authoritative requirement boundary for {requirement}"
     entry = dict(requirement_id=requirement, requirement_text="Preserve accepted findings.", scope=scope, scope_anchor=scope, outcome="ESTABLISHED" if outcome == "changed_head" else outcome, evidence_source="src/state.py:40", evidence="Restart restores saved findings.")
+    if outcome in {"ESTABLISHED", "VIOLATED"}:
+        # Follow the ID-only protocol. Only the selected boundary and current
+        # manifest may supply scope and requirement prose.
+        entry = dict(requirement_id="REQ-001", observation_id=_observation_identity(requirement, scope), outcome=outcome, evidence_source=entry["evidence_source"], evidence=entry["evidence"])
     if outcome == "VIOLATED":
         entry.update(scope_description="Public restart calls load() with persisted findings.", expected_correction_outcome="Restart restores accepted findings.")
         entry["evidence"] = "Public restart calls load() at src/state.py:40 with saved findings and returns an empty list."
@@ -2808,6 +2813,9 @@ def test_initial_hold_is_resolved_before_publication(flow_env: Env, monkeypatch:
         return
     (selected,) = batch
     assert (selected["requirement_id"], selected["assessment_head_sha"], selected["assessment_base_sha"]) == (requirement, flow.head, flow_env.base)
+    if outcome in {"ESTABLISHED", "VIOLATED"}:
+        assert selected["observation_id"] == entry["observation_id"]
+        assert selected["requirement_text"] == "Preserve accepted findings."
     assert selected["assessment_validation_snapshot"] and selected["assessment_requirement_manifest_identity"]
     assert selected["evidence"] == "Save was verified."
     assert selected["remaining_question"] == "Does restart preserve accepted findings?"
