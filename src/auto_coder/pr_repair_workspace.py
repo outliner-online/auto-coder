@@ -221,7 +221,7 @@ class PRRepairWorkspaceProducer:
             claim,
             workspace_path=workspace,
             source_commit=authority.head_sha,
-            source_ref=f"{authority.head_ref}@{authority.head_sha};{authority.base_ref}@{authority.base_identity}",
+            source_ref=authority.workspace_source_ref,
             work_branch=branch,
             publication_remote=remote,
             owner_incarnation=authority.upstream_incarnation,

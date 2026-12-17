@@ -157,7 +157,7 @@ class Harness:
         assert result is not None and result.disposition is RepairDisposition.DEFERRED
         return result.receipt
 
-    def offer_from_pr_handler(self) -> str:
+    def offer_from_pr_handler(self, backend_name: str = "codex") -> str:
         """Drive the supported PR-processing origin through durable admission."""
         from auto_coder import local_pr_repair_job
 
@@ -176,7 +176,7 @@ class Harness:
                 "get_detailed_checks_from_history",
                 return_value=MagicMock(spec=DetailedChecksResult, success=False, failed_checks=[{"id": 1, "name": "tests", "conclusion": "failure"}]),
             ),
-            patch.object(pr_processor, "_selected_local_backend_name", return_value="codex"),
+            patch.object(pr_processor, "_selected_local_backend_name", return_value=backend_name),
             patch.object(pr_processor, "check_pr_repair_exhaustion", return_value=None),
             patch.object(local_pr_repair_job, "LocalJobStore", return_value=self.store),
         ):
