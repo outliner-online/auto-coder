@@ -32,6 +32,7 @@ from .automation_config import AutomationConfig
 from .backend_manager import CLOUD_BACKEND_TYPES, BackendManager, run_llm_prompt
 from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObservation
 from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
+from .ci_review_logs import begin_log_phase, review_log_scope
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, require_review_workspace_binding
 from .github_ci_observer import ci_read_phase, end_ci_read_phase, has_ci_read_phase
@@ -4873,6 +4874,7 @@ def native_recovery_context_matches(request: NativeRecoveryRequest, context: Adv
     )
 
 
+@review_log_scope()
 def run_adversarial_validation(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -5045,6 +5047,8 @@ def run_adversarial_validation(
             repo_name,
             pr_number,
             head_sha,
+            review_logs=begin_log_phase(backend_type),
+            merge_sha=pr_data.get("merge_commit_sha"),
             retrieval_hints="\n".join([*context.all_changed_files, *context.changed_tests, *(requirement.text for requirement in context.issue_requirements), context.issue_context]),
         )
         summary = ci_review_evidence_metadata(
@@ -5066,8 +5070,8 @@ def run_adversarial_validation(
             payload["provider_facts"] = []
             if isinstance(payload.get("observation"), dict):
                 payload["observation"]["availability"] = "superseded"
-        payload["job_execution_evidence"] = asdict(evidence)
-        latest_ci_evidence = json.dumps(payload, sort_keys=True)
+        payload["job_execution_evidence"] = {"phase": phase, **asdict(evidence)}
+        latest_ci_evidence = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n" + render_prompt("pr.ci_log_search", include_header=False)
         return latest_ci_evidence
 
     def initial_ci_review_evidence() -> str:

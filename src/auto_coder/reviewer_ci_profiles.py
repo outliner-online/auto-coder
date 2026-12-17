@@ -71,7 +71,7 @@ def _step_log(text: str, step: dict) -> str:
 
 
 def official_job_log(api: Callable, repository: str, job_id: int) -> str:
-    """Same gh_cache native job-log endpoint used by ci_review_evidence."""
+    """Fetch the official job log for a controller-approved repetition."""
     raw = api(f"/repos/{repository}/actions/jobs/{job_id}/logs", verb="GET")
     if not isinstance(raw, (str, bytes)):
         raise ValueError("Official job log unavailable")
@@ -85,11 +85,60 @@ def actual_checkout(native: dict, text: str) -> str:
     checkout = _step(native, "Checkout code")
     if checkout.get("conclusion") != "success":
         raise ValueError("Checkout step did not succeed")
-    lines = _step_log(text, checkout).splitlines()
+    return _checkout_identity(_step_log(text, checkout))
+
+
+def _checkout_identity(output: str) -> str:
+    lines = output.splitlines()
     identities = [lines[index + 1] for index, line in enumerate(lines[:-1]) if re.fullmatch(r"\[command\][^\n]*[/ ]git log -1 --format=%H", line) and re.fullmatch(r"[0-9a-f]{40}", lines[index + 1])]
     if len(identities) != 1:
         raise ValueError("No unique actual checkout from native Checkout code step")
     return identities[0]
+
+
+def ordinary_checkout(native: dict[str, object], log: str, repository: str, head: str, merge_sha: object, pr_number: int) -> tuple[str, str]:
+    """Require the first runner action, before any candidate shell step."""
+    unknown = ("unknown", "")
+    try:
+        steps = native.get("steps")
+        if not isinstance(steps, list) or len(steps) < 2 or steps[0]["name"] != "Set up job":
+            return unknown
+        step = steps[1]
+        number = 2
+        if step["name"] == "Initialize containers":
+            if len(steps) < 3 or steps[0]["number"] != 1 or step["number"] != 2 or _step(native, "Initialize containers").get("conclusion") != "success":
+                return unknown
+            if not _time(step["started_at"]) <= _time(step["completed_at"]) <= _time(steps[2]["started_at"]):
+                return unknown
+            # A user step with the same display name still has a Run group.
+            first = re.search(r"(?m)^(\S+) ##\[group\]Run (.+?)\r?$", log)
+            if not first or not re.fullmatch(r"actions/checkout@[\w.-]+", first[2]):
+                return unknown
+            step, number = steps[2], 3
+            if not _time(step["started_at"]) <= _time(first[1]) < _time(step["completed_at"]) + timedelta(seconds=1):
+                return unknown
+        if step["number"] != number or not re.fullmatch(r"(?:Checkout(?: code| repository)?|Run actions/checkout@[^ ]+)", step["name"], re.I):
+            return unknown
+        if _step(native, step["name"]).get("conclusion") != "success":
+            return unknown
+        lines = _step_log(log, step)
+        groups = re.findall(r"^##\[group\]Run (.+)$", lines, re.M)
+        if not groups or not re.fullmatch(r"actions/checkout@[\w.-]+", groups[0]) or any(group.startswith("actions/checkout@") for group in groups[1:]):
+            return unknown
+        # A later shell step may share the final second with checkout.
+        lines = lines.split("##[group]Run ", 2)[1]
+        if re.findall(r"^Syncing repository: (.+)$", lines, re.M) != [repository]:
+            return unknown
+        sha = _checkout_identity(lines)
+        if sha == head:
+            return "standalone_head", sha
+        checkout_ref = re.search(rf"^\[command\][^\n]*[/ ]git checkout .*refs/remotes/pull/{pr_number}/merge$", lines, re.M)
+        merge = re.search(rf"^HEAD is now at ([0-9a-f]{{7,40}}) Merge {head} into [0-9a-f]{{40}}$", lines, re.M)
+        if sha == merge_sha or (checkout_ref and merge and sha.startswith(merge[1])):
+            return "synthetic_merge", sha
+        return "other", sha
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return unknown
 
 
 def _scenario(text: str) -> dict:
