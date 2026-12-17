@@ -95,9 +95,13 @@ checkout and its remotes untouched and unread, even when that checkout
 appears to match. It initializes Git in scratch and adds only the controller's
 canonical `https://github.com/<owner>/<repository>.git` origin. Both fetch
 and push URLs must match it exactly, including the suffix. The agent
-fetches only the named `refs/heads/...` and verifies
-FETCH_HEAD and detached HEAD against the bound SHA before editing. Later
-commands stay in that scratch checkout. Mismatch or denial stops the turn
+fetches only the named `refs/heads/...`. For an Issue implementation, the
+fetch must prove that the bound commit equals or is an ancestor of
+`FETCH_HEAD`. A fast-forward after dispatch therefore permits setup at the
+original commit. CI and review corrections still require the exact fetched
+tip. In all cases the agent verifies detached HEAD against the bound SHA
+before editing. Later commands stay in that scratch checkout.
+Mismatch or denial stops the turn
 without retry, alternate transport, credential inspection or auth changes.
 
 Issues use the admitted implementation target.
@@ -105,10 +109,19 @@ CI and review corrections use the admitted PR head. CI's combined head and
 base evidence and the Issue's remote-tracking ref stay in controller storage.
 
 The final answer contains only `PUSHED_COMMIT` and `ACTION_SUMMARY` lines,
-or `CANNOT_FIX` on refusal. The controller fetches the exact staging ref into
-the private clone, verifies the SHA and sole parent, then reads back the
-source and staging refs together and rechecks ownership. Only the verified
-tree enters the existing file checks and workspace handoff. The controller
+or `CANNOT_FIX` on refusal. Before dispatch the source tip must equal the
+bound SHA. After the push the controller fetches the exact staging ref
+into the private clone and verifies the reported SHA and sole parent.
+For Issues only, the same fetch brings the named source into a separate
+private ref. An advanced tip must descend from the bound SHA and must
+not already contain the staged commit. The controller reads back the
+source and staging refs together and rechecks ownership. Both tips must
+match the fetch, and the Issue work branch must still be absent. A
+missing ref, failed proof or further movement stops handoff without retry.
+CI and review still require the exact admitted source at readback.
+
+Only the verified staging tree enters the existing file checks and
+workspace handoff. The controller
 keeps its original HEAD and index, publication locks, final branch checks,
 validation and PR duties. A staging branch never counts as publication.
 It is retained for inspection. This path adds no deletion authority.

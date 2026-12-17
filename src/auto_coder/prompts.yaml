@@ -2371,6 +2371,8 @@ feature:
     ]
 
 codex_exec_cloud:
+  issue_source: 'git merge-base --is-ancestor $base FETCH_HEAD'
+  exact_source: 'test "$$(git rev-parse FETCH_HEAD)" = "$base"'
   push: |-
     Managed Cloud implementation for GitHub repository $repository.
     Exact source commit: $base
@@ -2392,7 +2394,7 @@ codex_exec_cloud:
     test "$$(git remote get-url --all origin)" = "https://github.com/$repository.git"
     test "$$(git remote get-url --push --all origin)" = "https://github.com/$repository.git"
     git fetch --no-tags --no-recurse-submodules origin $source_ref
-    test "$$(git rev-parse FETCH_HEAD)" = "$base"
+    $source_check
     git switch --detach $base
     test "$$(git rev-parse HEAD)" = "$base"
     pwd
