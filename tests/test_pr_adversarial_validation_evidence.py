@@ -1183,26 +1183,40 @@ def _state_loss_review():
     return response
 
 
-_STATE_CONTRACT = "## Objective\nProtect saved data.\n\n## Requirements\nREQ-001: Acknowledged writes survive restart.\n"
+_STATE_BODY = "Acknowledged writes survive restart."
+_STATE_CONTRACT = "## Objective\nProtect saved data.\n\n## Requirements\nREQ-001: {}\n"
 
 
-@pytest.mark.parametrize("echo", [None, "Acknowledged writes survive restart.", "Restore docs/client-features.yaml"])
-def test_ordinary_finding_uses_adopted_body(tmp_path, monkeypatch, audit_store, echo):
+@pytest.mark.parametrize(
+    "body,echo",
+    [
+        (_STATE_BODY, None),
+        (_STATE_BODY, _STATE_BODY),
+        (_STATE_BODY, "Restore docs/client-features.yaml"),
+        ("After migrating away from docs/client-features.yaml, acknowledged writes survive restart.", None),
+        ("When editing objective-only issues, acknowledged writes survive restart.", None),
+        ("When editing scenario-only drafts, acknowledged writes survive restart.", None),
+    ],
+)
+def test_ordinary_finding_uses_adopted_body(tmp_path, monkeypatch, audit_store, body, echo):
     response = _state_loss_review()
     submitted = response["findings"][0]
     if echo is not None:
         submitted["violated_requirement"] = echo
     raw = json.dumps(response)
-    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT, responses=[raw])
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(body), responses=[raw])
     scenario.run()
     record, payload = scenario.evidence()
     assert payload["responses"][0]["response"]["sha256"] == _sha(raw)
     assert record.native_verdict == payload["final"]["verdict"] == "NEEDS_FIX"
+    retained = EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER)
+    assert retained is not None and retained.status == "NEEDS_FIX"
+    assert retained.attempt_id == record.native_report["attempt_id"]
     assert record.native_report["specification_gaps"] == []
     assert record.native_report["requirement_coverage"] == [{**response["requirement_coverage"][0], "requirement_id": "#99/REQ-001"}]
     (finding,) = record.native_report["findings"]
     assert finding["requirement_ids"] == ["#99/REQ-001"]
-    assert finding["violated_requirement"] == finding["requirement_text"] == "Acknowledged writes survive restart."
+    assert finding["violated_requirement"] == finding["requirement_text"] == body
     for field in ("evidence", "counterexample", "required_behavior", "actual_behavior", "reachability"):
         assert finding[field] == submitted[field]
 
@@ -1213,7 +1227,7 @@ def test_invalid_demonstrated_finding_cannot_authorize_review(tmp_path, monkeypa
     finding = response["findings"][0]
     finding["violated_requirement"] = "Acknowledged writes survive restart."
     finding[field] = value
-    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT, responses=[json.dumps(response)])
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(_STATE_BODY), responses=[json.dumps(response)])
     scenario.run()
     record, payload = scenario.evidence()
     assert record.native_verdict == payload["final"]["verdict"] == "ERROR"
@@ -1242,3 +1256,55 @@ def test_retired_artifact_objection_uses_independent_evidence(tmp_path, monkeypa
     assert record.native_report["findings"] == []
     (gap,) = record.native_report["specification_gaps"]
     assert gap["affected_scope"] == "docs/client-features.yaml"
+    retained = EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER)
+    assert retained is not None and retained.status == "BLOCKED"
+
+
+@pytest.mark.parametrize("body", [_STATE_BODY, "When editing documentation, acknowledged writes survive restart."])
+def test_documentation_reference_does_not_turn_missing_tests_into_a_doc_defect(tmp_path, monkeypatch, audit_store, body):
+    response = _state_loss_review()
+    response["requirement_coverage"][0]["evidence"] = "No test covers restart."
+    response["findings"][0].update(
+        finding_identity="restart-untested",
+        correction_identity="test-restart",
+        anchor_path="docs_cache.py",
+        actual_behavior="No test restarts the process after a write.",
+        evidence="The suite checks only the in-memory value.",
+        counterexample="Removing the disk flush would leave all tests green.",
+        test_gap="The suite never reads a saved value in a new process.",
+        suggested_regression_scenario="Restart after saving and assert the acknowledged value survives.",
+    )
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(body), responses=[json.dumps(response)])
+    # A runtime module containing "docs" in its name is not a documentation claim.
+    scenario.client.get_pr_diff.return_value = scenario.client.get_pr_diff.return_value.replace("sample.py", "docs_cache.py")
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "NEEDS_TESTS"
+    assert record.native_report["findings"] == []
+    (gap,) = record.native_report["test_oracle_gaps"]
+    assert gap["requirement_id"] == "#99/REQ-001"
+    assert gap["requirement_text"] == body
+
+
+@pytest.mark.parametrize("source", ["the objective", "the acceptance scenario"])
+def test_context_only_demand_uses_reported_behavior(tmp_path, monkeypatch, audit_store, source):
+    response = _state_loss_review()
+    response["requirement_coverage"][0].update(status="VERIFIED", evidence="Restart recovers every acknowledged write.")
+    response["findings"][0].update(
+        finding_identity="missing-export",
+        correction_identity="add-export",
+        reachability="Open the recovery screen after restart.",
+        required_behavior=f"Offer the export mentioned only in {source}.",
+        actual_behavior="The recovery screen lacks an export button.",
+        evidence="sample.py renders only a restore button.",
+        counterexample="After restart the recovered writes cannot be exported.",
+    )
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT.format(_STATE_BODY), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "PASS"
+    assert record.native_report["findings"] == []
+    (gap,) = record.native_report["specification_gaps"]
+    assert gap["observed_case"] == "The recovery screen lacks an export button."
+    retained = EffectiveDecisionStore(REPO_NAME).load(PR_NUMBER)
+    assert retained is not None and retained.status == "BLOCKED"

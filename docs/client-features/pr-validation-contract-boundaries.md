@@ -76,6 +76,10 @@ Response normalization reconciles model outputs against the authoritative requir
    when unrelated valid findings survive. A finding with a foreign reference cannot
    be repaired by dropping that reference.
 3. Reclassifies retired-artifact and objective/scenario demands as `SpecificationGap`s.
+   These decisions and the distinction between a documentation defect and a missing
+   test depend on the reported defect and its evidence. Mentioning a retired path,
+   an objective, a scenario or documentation in the cited clause alone does not
+   classify the finding. The clause still determines explicit test obligations.
 4. Deduplicates overlapping categories between findings and test-oracle gaps.
 5. Feedback delivery and repair prompt assembly dispatch only surviving valid findings and
    material test-oracle gaps to repair agents, never converting specification gaps into repair

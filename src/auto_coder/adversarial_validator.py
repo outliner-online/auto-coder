@@ -3869,12 +3869,13 @@ def _populate_finding_requirement_text(findings: Sequence[AdversarialValidationF
         finding.violated_requirement = body
 
 
+# The bound clause identifies the obligation. Its wording does not describe
+# the reviewer's objection, which must be classified from the finding itself.
 def _is_retired_artifact_objection(finding: AdversarialValidationFinding) -> bool:
     """Return whether finding objects to the removal/omission of retired artifacts."""
     target_text = " ".join(
         [
             finding.anchor_path,
-            finding.violated_requirement,
             finding.required_behavior,
             finding.actual_behavior,
             finding.evidence,
@@ -3895,7 +3896,6 @@ def _is_objective_or_scenario_demand(
         [
             finding.finding_identity,
             finding.correction_identity,
-            finding.violated_requirement,
             finding.required_behavior,
             finding.actual_behavior,
             finding.counterexample,
@@ -3924,7 +3924,6 @@ def _is_documentation_defect(finding: AdversarialValidationFinding) -> bool:
             finding.anchor_path,
             finding.finding_identity,
             finding.correction_identity,
-            finding.violated_requirement,
             finding.required_behavior,
             finding.actual_behavior,
             finding.counterexample,
