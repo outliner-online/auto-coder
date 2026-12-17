@@ -116,6 +116,8 @@ class WorkflowObservation:
     successful_test_targets: tuple[str, ...] = ()
     # Repair-only classification; native conclusions remain merge authority.
     repair_trigger: bool | None = None
+    # Native dispatch evidence for CI watch reconciliation only.
+    completed_dispatch: bool = False
 
 
 @dataclass(frozen=True)

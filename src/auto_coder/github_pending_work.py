@@ -600,6 +600,12 @@ class PendingWorkStore:
             logger.error("Could not read interrupted GitHub pending obligations: {}", exc)
             raise PendingWorkPersistenceError("GitHub pending work could not be read") from exc
 
+    def has_pending_entity(self, entity: str) -> bool:
+        """Include running and blocked work without loading unrelated obligations."""
+        with _LOCK, self._connect() as connection:
+            rows = connection.execute("SELECT repository FROM github_pending_work WHERE entity = ?", (entity,))
+            return any(self._repository_key is None or repository_ownership_key(repository) == self._repository_key for (repository,) in rows)
+
     def all_pending(self) -> list[PendingObligation]:
         """Every retained obligation, for status/observability views."""
         try:

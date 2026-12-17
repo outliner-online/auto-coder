@@ -3763,6 +3763,7 @@ class AutomationEngine:
         wake = self._invalidation_wake_event
         stop_reader = threading.Event()
         residual: Optional[asyncio.Task[None]] = None
+        watches: Optional[asyncio.Task[int]] = None
         try:
             while True:
                 # Clear first: arrivals and reader completion during this pass
@@ -3779,9 +3780,15 @@ class AutomationEngine:
                 # Known PRs, including arrivals during the network read, never
                 # wait for the residual task or its origin-wide governor permit.
                 await AutomationEngine._promote_ci_batches(self.invalidations, repo_name)
+                if watches is not None and watches.done():
+                    watches.result()
+                    watches = None
+                if watches is None and await asyncio.to_thread(self.invalidations.ci_watch_due, repo_name):
+                    watches = asyncio.create_task(asyncio.to_thread(self._promote_ci_watches, repo_name, stop_reader), name="github-ci-watches")
+                    watches.add_done_callback(lambda _task: wake.set())
                 await self._enqueue_pending_invalidations(repo_name)
                 delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ready, repo_name)
-                ci_delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ci, repo_name, include_correlations=residual is None)
+                ci_delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ci, repo_name, include_correlations=residual is None, include_watches=watches is None)
                 if ci_delay is not None:
                     delay = ci_delay if delay is None else min(delay, ci_delay)
                 try:
@@ -3796,14 +3803,54 @@ class AutomationEngine:
             # Keep the reader owned through its real return and settlement,
             # refuse unsent reads, and do not claim another SHA during close.
             stop_reader.set()
-            if residual is not None:
-                while not residual.done():
-                    try:
-                        await asyncio.shield(residual)
-                    except asyncio.CancelledError:
-                        if residual.cancelled():
-                            raise
-                residual.result()
+            readers = [reader for reader in (residual, watches) if reader is not None]
+            finished = asyncio.gather(*readers, return_exceptions=True)
+            while not finished.done():
+                try:
+                    await asyncio.shield(finished)
+                except asyncio.CancelledError:
+                    continue
+            for result in finished.result():
+                if isinstance(result, BaseException):
+                    raise result
+
+    def _promote_ci_watches(self, repo_name: str, stop_reader: threading.Event) -> int:
+        """A timer can suppress admission, never authorize an effect."""
+        from .dispatch_claim_store import DispatchIdentity, get_dispatch_claim_store
+        from .github_ci_observer import ci_read_phase, is_current_ci_observation
+        from .pr_review_cycle import PrReviewCycleRepository
+        from .pr_review_effects import ReviewEffectRepository
+        from .util.github_action import _check_github_actions_status, ci_watch_fingerprint, ci_watch_pr_identity, settled_ci_dispatch
+
+        def needs_recovery(number: int) -> bool:
+            if get_pending_work_store(repo_name).has_pending_entity(f"pr:{number}") or ReviewEffectRepository(repo_name).has_unfinished_effect(number):
+                return True
+            cycle = PrReviewCycleRepository(repo_name).snapshot(number)
+            return bool(cycle.pending_effect or cycle.active_claim or cycle.retry_not_before)
+
+        def observe(number: int, head: str, paired: bool) -> Optional[str]:
+            try:
+                if paired and get_dispatch_claim_store().accepted_run_id(DispatchIdentity(repo_name, number, head, "ci.yml")) is None:
+                    return None
+                if needs_recovery(number):
+                    return None
+                with cancel_github_reads_when(lambda _context: stop_reader.is_set()), ci_read_phase("ci-watch"):
+                    pr = self.github.get_pull_request_metadata_strict(repo_name, number)
+                    if pr.get("number") != number or pr["head"]["sha"] != head or ci_watch_pr_identity(repo_name, pr) is None:
+                        return None
+                    checks = _check_github_actions_status(repo_name, pr, self.config, self.github)
+                    fingerprint = ci_watch_fingerprint(repo_name, pr, checks)
+                    if not fingerprint or needs_recovery(number) or (paired and not settled_ci_dispatch(checks)):
+                        return None
+                    if checks.observation is None or not is_current_ci_observation(checks.observation):
+                        return None
+                    return fingerprint
+            except Exception as exc:
+                # The ordinary worker owns authoritative retirement and retry policy.
+                logger.warning(f"CI watch needs reevaluation repository={repo_name} pr={number} error={type(exc).__name__}")
+                return None
+
+        return self.invalidations.promote_due_ci_watches(repo_name, observe=observe, stopping=stop_reader.is_set)
 
     async def _claude_followup_recovery_loop(self, repo_name: str) -> None:
         """Re-enter authoritative PR evaluation when retained quota waits mature."""
@@ -3872,9 +3919,8 @@ class AutomationEngine:
 
     @staticmethod
     async def _promote_ci_batches(invalidations: DurableInvalidationQueue, repo_name: str) -> None:
-        """Promote known batches/watches without performing a GitHub read."""
+        """Promote known webhook batches independently of network readers."""
         promoted = await asyncio.to_thread(invalidations.promote_due_ci, repo_name)
-        promoted += await asyncio.to_thread(invalidations.promote_due_ci_watches, repo_name)
         if promoted:
             logger.info(f"Promoted coalesced CI batches repository={repo_name} count={promoted}")
 

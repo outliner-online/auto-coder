@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .issue_provider_deferral import IssueProviderReadDeferral
 from .logger_config import get_logger
@@ -351,6 +351,8 @@ class DurableInvalidationQueue:
                 self._connection.execute(f"ALTER TABLE ci_webhook_deliveries ADD COLUMN {column} TEXT")
 
         watch_columns = {row[1] for row in self._connection.execute("PRAGMA table_info(ci_watches)")}
+        if "wait_fingerprint" not in watch_columns:
+            self._connection.execute("ALTER TABLE ci_watches ADD COLUMN wait_fingerprint TEXT")
         for column in ("batch_first_seen", "batch_watchdog_at"):
             if column not in watch_columns:
                 self._connection.execute(f"ALTER TABLE ci_watches ADD COLUMN {column} REAL")
@@ -726,27 +728,99 @@ class DurableInvalidationQueue:
                 """INSERT INTO ci_watches(repository, pr_number, head_sha, workflow_id,
                        next_reconcile_at) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(repository, pr_number, head_sha, workflow_id)
-                   DO UPDATE SET active = 1, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL""",
+                   DO UPDATE SET active = 1, wait_fingerprint = NULL, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL""",
                 (repository, pr_number, head_sha, workflow_id, created),
             )
         return True
 
-    def promote_due_ci_watches(self, repository: str, now: Optional[float] = None) -> int:
-        """Promote only due targeted watches and retain their 300-second clock."""
-        attempted = time.time() if now is None else now
+    def record_ci_wait(self, repository: str, number: int, head: str, fingerprint: str, *, dispatch_complete: bool = False) -> None:
+        """Bind the fallback only to the same verified snapshot as the ordinary wait."""
         with self._lock, self._connection:
-            rows = self._connection.execute(
-                """SELECT pr_number, head_sha, workflow_id FROM ci_watches
-                   WHERE repository = ? AND active = 1 AND operational_block IS NULL
-                     AND next_reconcile_at <= ?""",
-                (repository, attempted),
-            ).fetchall()
-            for number, head_sha, workflow_id in rows:
-                self._connection.execute(
-                    """UPDATE ci_watches SET last_attempt_at = ?, next_reconcile_at = ?, batch_first_seen = NULL, batch_watchdog_at = NULL
+            self._connection.execute(
+                """UPDATE ci_watches SET wait_fingerprint = CASE WHEN workflow_id = '' OR ? THEN ? END
+                   WHERE repository = ? AND pr_number = ? AND head_sha = ? AND workflow_id IN ('', 'ci.yml')
+                     AND active = 1 AND operational_block IS NULL AND publication_state = 'none'
+                     AND throttle_attempts = 0 AND batch_first_seen IS NULL""",
+                (dispatch_complete, fingerprint, repository, number, head),
+            )
+
+    def _idle_watch_group(self, repository: str, number: int, head: str, prior: str) -> list[tuple]:
+        """Return the exact clocks and epochs to fence across a shared read."""
+        rows = self._connection.execute(
+            """SELECT workflow_id, observation_epoch, next_reconcile_at,
+                      head_sha = ? AND wait_fingerprint = ? AND operational_block IS NULL
+                      AND publication_state = 'none' AND throttle_attempts = 0
+                      AND batch_first_seen IS NULL AND batch_watchdog_at IS NULL
+                      AND (workflow_id = '' OR (run_id IS NULL AND run_attempt IS NULL AND run_number IS NULL))
+                 FROM ci_watches WHERE repository = ? AND pr_number = ? AND active = 1 ORDER BY workflow_id""",
+            (head, prior, repository, number),
+        ).fetchall()
+        if [row[0] for row in rows] not in ([""], ["", "ci.yml"]) or not all(row[3] for row in rows):
+            return []
+        return rows
+
+    def ci_watch_due(self, repository: str) -> bool:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM ci_watches WHERE repository = ? AND active = 1 AND operational_block IS NULL AND next_reconcile_at <= ? LIMIT 1",
+                (repository, time.time()),
+            ).fetchone()
+            return row is not None
+
+    def promote_due_ci_watches(self, repository: str, now: Optional[float] = None, *, observe: Optional[Callable[[int, str, bool], Optional[str]]] = None, stopping: Optional[Callable[[], bool]] = None) -> int:
+        """Probe idle timers outside SQLite. A crash leaves the original deadline due."""
+        due_at = time.time() if now is None else now
+        query = """SELECT pr_number, head_sha, workflow_id, observation_epoch, next_reconcile_at,
+                     CASE WHEN publication_state = 'none' AND throttle_attempts = 0 AND batch_first_seen IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM ci_pending_prs WHERE repository = w.repository AND pr_number = w.pr_number)
+                       AND NOT EXISTS (SELECT 1 FROM entity_invalidations WHERE repository = w.repository AND entity_type = 'pr' AND entity_number = w.pr_number)
+                     THEN wait_fingerprint END AS idle_wait
+                   FROM ci_watches w WHERE repository = ? AND active = 1 AND operational_block IS NULL
+                     AND next_reconcile_at <= ?"""
+        with self._lock:
+            # Queue independent work before starting potentially slow probes.
+            rows = self._connection.execute(query + " ORDER BY idle_wait IS NOT NULL, next_reconcile_at", (repository, due_at)).fetchall()
+        single_watch = query + " AND pr_number = ? AND head_sha = ? AND workflow_id = ?"
+        promoted = 0
+        for row in rows:
+            if stopping and stopping():
+                break
+            number, head_sha, workflow_id, epoch, deadline, prior = row
+            attempted = time.time() if now is None else now
+            params = (repository, attempted, number, head_sha, workflow_id)
+            current = None
+            group: list[tuple] = []
+            if prior and observe:
+                # A previous probe may have taken long enough for a webhook or retirement.
+                with self._lock:
+                    if self._connection.execute(single_watch, params).fetchone() != row:
+                        continue
+                    group = self._idle_watch_group(repository, number, head_sha, prior)
+                if group:
+                    current = observe(number, head_sha, len(group) == 2)
+            if stopping and stopping():
+                break
+            with self._lock, self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                # A webhook, lifecycle change or independent retry owns its new clock.
+                latest = self._connection.execute(single_watch, params).fetchone()
+                if latest != row:
+                    continue
+                if group and self._idle_watch_group(repository, number, head_sha, prior) != group:
+                    continue
+                unchanged = bool(prior and current == prior)
+                # Only a verified match may service a sibling before its own deadline.
+                workflows = [member[0] for member in group if unchanged or member[2] <= attempted] if group else [workflow_id]
+                self._connection.executemany(
+                    """UPDATE ci_watches SET last_attempt_at = ?, next_reconcile_at = ?, batch_first_seen = NULL, batch_watchdog_at = NULL,
+                           wait_fingerprint = CASE WHEN ? THEN wait_fingerprint END
                        WHERE repository = ? AND pr_number = ? AND head_sha = ? AND workflow_id = ?""",
-                    (attempted, attempted + CI_RECONCILIATION_SECONDS, repository, number, head_sha, workflow_id),
+                    [(attempted, attempted + CI_RECONCILIATION_SECONDS, unchanged, repository, number, head_sha, workflow) for workflow in workflows],
                 )
+                if unchanged:
+                    logger.info(f"Unchanged CI watch repository={repository} pr={number} head={head_sha} epoch={epoch} deadline={deadline}")
+                    continue
+                promoted += 1
                 self._connection.execute(
                     """INSERT INTO entity_invalidations(repository, entity_type, entity_number, generation, state)
                        VALUES (?, 'pr', ?, 1, 'dirty')
@@ -754,19 +828,19 @@ class DurableInvalidationQueue:
                          generation = CASE WHEN state = 'processing' THEN generation + 1 ELSE generation END""",
                     (repository, number),
                 )
-        return len(rows)
+        return promoted
 
     def retire_ci_watches(self, repository: str, pr_number: int, current_head: Optional[str] = None) -> None:
         """Stop obsolete periodic work while retaining watch and claim history."""
         with self._lock, self._connection:
             if current_head is None:
                 self._connection.execute(
-                    "UPDATE ci_watches SET active = 0, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL WHERE repository = ? AND pr_number = ?",
+                    "UPDATE ci_watches SET active = 0, wait_fingerprint = NULL, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL WHERE repository = ? AND pr_number = ?",
                     (repository, pr_number),
                 )
             else:
                 self._connection.execute(
-                    "UPDATE ci_watches SET active = 0, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL WHERE repository = ? AND pr_number = ? AND head_sha <> ?",
+                    "UPDATE ci_watches SET active = 0, wait_fingerprint = NULL, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL WHERE repository = ? AND pr_number = ? AND head_sha <> ?",
                     (repository, pr_number, current_head),
                 )
 
@@ -789,7 +863,7 @@ class DurableInvalidationQueue:
             if history is None:
                 return False
             self._connection.execute(
-                "UPDATE ci_watches SET active = 0, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL WHERE repository = ? AND pr_number = ? AND head_sha <> ?",
+                "UPDATE ci_watches SET active = 0, wait_fingerprint = NULL, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at)), batch_first_seen = NULL, batch_watchdog_at = NULL WHERE repository = ? AND pr_number = ? AND head_sha <> ?",
                 (repository, pr_number, current_head),
             )
             current = self._connection.execute(
@@ -815,7 +889,7 @@ class DurableInvalidationQueue:
         target = time.time() + delay_seconds
         with self._lock, self._connection:
             cursor = self._connection.execute(
-                """UPDATE ci_watches SET batch_first_seen = NULL, batch_watchdog_at = NULL, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at), ?)
+                """UPDATE ci_watches SET wait_fingerprint = NULL, batch_first_seen = NULL, batch_watchdog_at = NULL, next_reconcile_at = MIN(next_reconcile_at, COALESCE(batch_first_seen + 2, next_reconcile_at), ?)
                    WHERE repository = ? AND pr_number = ? AND head_sha = ? AND active = 1""",
                 (target, repository, pr_number, head_sha),
             )
@@ -1002,15 +1076,15 @@ class DurableInvalidationQueue:
             ).fetchone()
         return None if not row or row[0] is None else max(0.0, float(row[0]) - time.time())
 
-    def seconds_until_next_ci(self, repository: str, *, include_correlations: bool = True) -> Optional[float]:
+    def seconds_until_next_ci(self, repository: str, *, include_correlations: bool = True, include_watches: bool = True) -> Optional[float]:
         with self._lock:
             row = self._connection.execute(
                 """SELECT MIN(eligible_at) FROM (
                      SELECT eligible_at FROM ci_pending_prs WHERE repository = ?
                      UNION ALL SELECT eligible_at FROM ci_correlations WHERE repository = ? AND state = 'pending' AND ?
                      UNION ALL SELECT next_reconcile_at FROM ci_watches
-                       WHERE repository = ? AND active = 1 AND operational_block IS NULL)""",
-                (repository, repository, include_correlations, repository),
+                       WHERE repository = ? AND active = 1 AND operational_block IS NULL AND ?)""",
+                (repository, repository, include_correlations, repository, include_watches),
             ).fetchone()
         return None if not row or row[0] is None else max(0.0, float(row[0]) - time.time())
 
@@ -1186,6 +1260,8 @@ class DurableInvalidationQueue:
                      AND state = 'queued' AND claimed_generation = ?""",
                 (_PRODUCT_APPROVAL_RECHECK_REQUESTED, identity.repository, identity.entity_type, identity.number, claim.generation),
             )
+            if cursor.rowcount and identity.entity_type == "pr":
+                self._connection.execute("UPDATE ci_watches SET wait_fingerprint = NULL WHERE repository = ? AND pr_number = ?", (identity.repository, identity.number))
             return cursor.rowcount == 1
 
     @contextmanager

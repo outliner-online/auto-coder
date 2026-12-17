@@ -31,7 +31,7 @@ from auto_coder.cli_helpers import create_high_score_backend_manager
 from auto_coder.cloud_manager import CloudManager, claude_session_alias
 from auto_coder.github_ci_observer import ci_observation_merge_authority, ci_read_phase, end_ci_read_phase
 from auto_coder.util.gh_cache import GitHubClient, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment, get_ghapi_client
-from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsStatusResult, _check_github_actions_status, _get_github_actions_logs, check_github_actions_and_exit_if_in_progress, get_detailed_checks_from_history, is_ci_observation_recovered
+from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsStatusResult, _check_github_actions_status, _get_github_actions_logs, check_github_actions_and_exit_if_in_progress, ci_watch_fingerprint, get_detailed_checks_from_history, is_ci_observation_recovered, settled_ci_dispatch
 
 from .accepted_finding_bridge import AMBIGUOUS, BINDING_CURRENT, AcceptedFindingBridge, AcceptedFindingProjection, AcceptedFindingRecord, OrdinaryDisposition, ProjectionTarget, source_identity_for
 from .adversarial_validation_attempts import AdversarialValidationAttempt, AdversarialValidationAttemptRepository
@@ -6816,6 +6816,7 @@ class PRReviewCoordinationResult(PRActionList):
         super().__init__(values)
         self.scope = scope
         self.disposition = ReviewDisposition.CORRECTION_WAITING
+        self.saved_validation_wait = False
 
     def record_disposition(self, disposition: ReviewDisposition | str) -> None:
         """Record the same typed outcome emitted by the authoritative producer."""
@@ -8120,6 +8121,8 @@ def _coordinate_pr_review(
                     )
                     actions.append(f"Skipped adversarial validation for PR #{pr_number}: commit {head_sha[:8]} was already validated as {published_status}")
                     if published_status != "PASS":
+                        # Repair, exhaustion and native recovery have independent obligations.
+                        actions.saved_validation_wait = published_status in {"INCONCLUSIVE", "BLOCKED", "ERROR"} and not independent_review_trigger and native_recovery is None
                         return actions
             if not reuse_published_review or saved_review_revalidation:
                 if force_adversarial_validation:
@@ -10122,7 +10125,7 @@ def _handle_pr_merge(
                     _record_pr_stage(pr_number, "pr.manual-ci-dispatch", f"pr#{pr_number} manual CI dispatch", Outcome.DEFERRED, {"workflow": workflow_id, "reason": "invalid CI watch identity"})
                     return actions
                 dispatch_result = trigger_workflow_dispatch(repo_name, workflow_id, head_branch, github_client, new_effect_guard=lambda: _pr_automation_decision(github_client, repo_name, pr_number))
-                recorded = claim_store.record_outcome(dispatch_identity, dispatch_result.outcome, holder_id=claim.holder_id)
+                recorded = claim_store.record_outcome(dispatch_identity, dispatch_result.outcome, holder_id=claim.holder_id, workflow_run_id=dispatch_result.workflow_run_id)
                 if not recorded:
                     logger.error(f"Failed to durably record dispatch outcome {dispatch_result.outcome.value} for {dispatch_identity.key()}; claim remains suppressing")
                 if dispatch_result.refusal is not None:
@@ -10152,6 +10155,11 @@ def _handle_pr_merge(
                 runtime=review_runtime,
                 prior_actions=actions,
             )
+            retry_pending = processing_status and (processing_status.error or processing_status.retry_not_before is not None or processing_status.repair_result is not None)
+            if isinstance(actions, PRReviewCoordinationResult) and actions.saved_validation_wait and watched_head and not retry_pending:
+                fingerprint = ci_watch_fingerprint(repo_name, pr_data, github_checks)
+                if fingerprint:
+                    ci_watch_store.record_ci_wait(repo_name, pr_number, watched_head, fingerprint, dispatch_complete=settled_ci_dispatch(github_checks))
             return actions
 
         # Step 4: GitHub Actions failed - handle Jules PR feedback loop
