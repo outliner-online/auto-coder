@@ -277,7 +277,59 @@ def test_retained_conflict_repair_requires_its_original_adoption_and_complete_co
     assert original.attempt_id != replace(original, adopted_specification_id=s.adoption.adoption_id).attempt_id
 
 
-@pytest.mark.parametrize("fault", ["none", "unmanaged", "missing", "wrong_scope", "corrupt", "stale", "changed_after_entry", "changed_after_edit", "closed"])
+def _run_ci_adapter(job, prepared, scenario, github, config, fault):
+    """Exercise entry and the real correction callbacks with local job and workspace doubles."""
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from auto_coder.local_ci_repair_execution import LocalCIRepairResult
+    from auto_coder.local_ci_repair_job import LocalCIRepairJobAdapter, LocalCIRepairJobPorts
+    from auto_coder.local_job_handoff import InvocationOutcome
+    from auto_coder.pr_processor import build_durable_ci_correction
+
+    job.job_id, job.execution_incarnation, job.runner_owner = "ci-31", "attempt-1", "runner"
+    pr = scenario.github.product_pr
+    pr["state"] = "open"
+    pr["base"]["sha"] = "b" * 40
+    store = MagicMock()
+    store.get.return_value = job
+    store.get_pr_repair_claim.return_value = SimpleNamespace(head_repository=PRODUCT, head_ref="product-17", head_sha=scenario.product_sha, base_repository=PRODUCT, base_ref="main", base_identity=pr["base"]["sha"], failed_check_identities=("unit",))
+    workspace = MagicMock()
+    workspace.prepare.return_value = prepared
+    workspace.capture_result.return_value.changed_files = ("product.py",)
+    ports = LocalCIRepairJobPorts(
+        source=lambda _: scenario.p,
+        github_client=lambda _: github,
+        authority=lambda *_: nullcontext(SimpleNamespace(allowed=True, failure_identities=("unit",))),
+        local_route=lambda *_: True,
+        correction=lambda record, ready: build_durable_ci_correction(record, ready, github, config),
+    )
+
+    def enter():
+        assert scenario.github.api.git.get_blob.call_count == int(bool(job.adopted_specification_id))
+        if fault == "changed_after_entry":
+            pr["head"]["ref"] = "other-branch"
+        return True
+
+    checkpoint = MagicMock(side_effect=enter)
+    execution = LocalCIRepairJobAdapter(store, workspace, ports).invoke_at_provider_entry(job, checkpoint)
+    checkpoint.assert_called_once_with()
+    captured = workspace.capture_result.call_args
+    assert captured.args[0].record is job
+    result = LocalCIRepairResult(**json.loads(captured.args[3]))
+    purposes = [entry.purpose for entry in captured.kwargs["editing_invocations"]]
+    if fault in {"none", "unmanaged"}:
+        assert execution.outcome is InvocationOutcome.COMPLETED
+        assert purposes == ["local-ci-repair", "local-ci-repair-follow-up"]
+    else:
+        assert execution.outcome is InvocationOutcome.FAILED
+        assert purposes == (["local-ci-repair"] if fault.endswith("_focused") or fault == "changed_after_edit" else [])
+    return result
+
+
+@pytest.mark.parametrize("fault", ["none", "unmanaged", "adopt_initial", "adopt_focused", "unavailable_initial", "unavailable_focused", "missing", "wrong_scope", "corrupt", "stale", "changed_after_entry", "changed_after_edit", "closed"])
 def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, fault):
     import json
     from types import SimpleNamespace
@@ -289,7 +341,8 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
 
     scenario = Scenario(tmp_path, runtime=True)
     scenario.ledger = WorkflowPrBindingRepository(PRODUCT)
-    if fault != "unmanaged":
+    race = fault.startswith(("adopt_", "unavailable_"))
+    if fault != "unmanaged" and not race:
         scenario.publish(scenario.reserve_product())
     github = MagicMock(spec=pr_processor.GitHubClient, wraps=scenario.github)
     github._auth_repository = PRODUCT
@@ -310,6 +363,21 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
         monkeypatch.setattr("auto_coder.issue_context.resolve_issue_oracles", ordinary)
         github.get_parent_issue_details = MagicMock(return_value={"number": 41, "title": "Original parent"})
         github.get_parent_issue_body = MagicMock(return_value="Keep the original parent context.")
+    elif race:
+        from auto_coder import issue_context
+
+        captured = ""
+        resolve = issue_context.resolve_issue_oracles
+        boundary = 2 if fault.endswith("_focused") else 1
+
+        def publish_during_resolution(*args, **kwargs):
+            if ordinary.call_count == boundary:
+                scenario.publish(scenario.reserve_product())
+                scenario.github.corrupt_blob = fault.startswith("unavailable_")
+            return resolve(*args, **kwargs)
+
+        ordinary = MagicMock(side_effect=publish_during_resolution)
+        monkeypatch.setattr(issue_context, "resolve_issue_oracles", ordinary)
     elif fault == "missing":
         captured = ""
     elif fault == "wrong_scope":
@@ -354,21 +422,28 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
 
     monkeypatch.setattr(pr_processor, "run_local_tests", verify)
     assert pr_processor.build_durable_ci_correction(job, prepared, None, config) is None
-    correction = pr_processor.build_durable_ci_correction(job, prepared, github, config)
-    assert correction.request.github_client is github
-    with correction.entry_reads(), correction.execution_context():
-        if fault in {"none", "changed_after_entry", "changed_after_edit"}:
-            # Repeat the adapter's actual entry read, not a fabricated receipt.
-            ManagedImplementationContracts(github).resolve_repair(PRODUCT, 31, captured)
-            assert scenario.github.api.git.get_blob.call_count == 1
-            if fault == "changed_after_entry":
-                scenario.github.product_pr["head"]["ref"] = "other-branch"
-        result = execute_correction_without_publication(correction.request, correction.diagnostics, correction.failed_tests, correction.ports, correction.extract_failed_tests)
+    if race or fault in {"none", "unmanaged", "changed_after_entry", "changed_after_edit"}:
+        result = _run_ci_adapter(job, prepared, scenario, github, config, fault)
+    else:
+        # Exercise the callback guard itself even for cases rejected earlier by the adapter.
+        correction = pr_processor.build_durable_ci_correction(job, prepared, github, config)
+        assert correction.request.github_client is github
+        with correction.execution_context():
+            result = execute_correction_without_publication(correction.request, correction.diagnostics, correction.failed_tests, correction.ports, correction.extract_failed_tests)
     singleton.assert_not_called()
     assert not result.candidate_head
+    if race:
+        assert initial.call_count == boundary - 1
+        manager.run_test_fix_prompt.assert_not_called()
+        assert result.attempt_started is (boundary == 2)
+        assert len(checks) == contexts.call_count == boundary - 1
+        assert [call.args for call in ordinary.call_args_list] == [(github, PRODUCT)] * boundary
+        assert scenario.github.api.git.get_blob.call_count == 1
+        assert ("failed its size or Git object identity check" if fault.startswith("unavailable_") else "became managed") in result.failure_reason
+        return
     if fault == "changed_after_entry":
         assert scenario.github.api.git.get_blob.call_count == 1
-        assert github.get_pull_request_metadata_strict.call_count == 3  # builder, entry, initial
+        assert github.get_pull_request_metadata_strict.call_count == 4  # builder, entry, exact target, initial
     refusals = {
         "missing": "retained repair does not identify",
         "wrong_scope": "does not match its confirmed role",
@@ -394,6 +469,8 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
             assert "Parent Issue #41 (CONTEXT ONLY - Parent of #42): Original parent" in call.args[0]
             assert "Keep the original parent context." in call.args[0]
         assert [call.args for call in ordinary.call_args_list] == [(github, PRODUCT)] * 2
+        assert contexts.call_count == 2
+        assert all(call.args[0] is github and call.args[4] is ordinary.return_value for call in contexts.call_args_list)
         assert [call.args for call in github.get_parent_issue_details.call_args_list] == [(PRODUCT, 42)] * 2
         assert [call.args for call in github.get_parent_issue_body.call_args_list] == [(PRODUCT, 42)] * 2
         planning.assert_not_called()
@@ -401,7 +478,7 @@ def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, f
     assert {call.args for call in planning.call_args_list} == {(SPEC,)}
     assert scenario.github.api.git.get_blob.call_count == (1 if fault == "closed" else 2)
     if fault == "none":
-        assert github.get_pull_request_metadata_strict.call_count == 4  # builder, entry, initial, focused
+        assert github.get_pull_request_metadata_strict.call_count == 5  # builder, entry, exact target, initial, focused
     assert [call.args[0] for call in contexts.call_args_list] == [github] * (2 if fault == "none" else 1)
     github.get_pull_request.assert_called_once_with(PRODUCT, 31)
     assert checks == [("test_selected.py", scenario.p)] * (2 if fault == "none" else 1)

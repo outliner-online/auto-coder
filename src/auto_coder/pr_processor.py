@@ -15129,12 +15129,25 @@ def _local_ci_correction_ports(
     def durable_resolution() -> IssueOracleResolution | None:
         if adopted_specification_id is None:
             return None
-        from .managed_implementation_contract import ManagedImplementationContracts
+        from . import issue_context
+        from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
         # Recheck the captured adoption after preparation and each focused run.
         # Refusals must escape the best-effort edit handlers before mark_started.
         contract = ManagedImplementationContracts(github_client).resolve_repair(repo_name, pr_number, adopted_specification_id)
-        return IssueOracleResolution(managed_contract=contract) if contract is not None else None
+        if contract is not None:
+            return IssueOracleResolution(managed_contract=contract)
+
+        # Ordinary resolution can observe a binding created since resolve_repair.
+        # Pass its checked result through so rendering cannot look it up again.
+        ordinary = issue_context.resolve_issue_oracles(github_client, repo_name, pr_data=pr_data, pr_body=pr_data.get("body", ""))
+        if not isinstance(ordinary, IssueOracleResolution):
+            raise ManagedContractUnavailable("Ordinary CI repair context is unavailable")
+        if ordinary.managed_unavailable or ordinary.error:
+            raise ManagedContractUnavailable(ordinary.error or "Managed CI repair authority is unavailable")
+        if ordinary.managed_contract is not None:
+            raise ManagedContractUnavailable("The PR became managed after the retained CI repair was classified as independent")
+        return ordinary
 
     def initial(logs: str, manager: object | None, targets: List[str], started: Callable[[], None]) -> Sequence[str]:
         # End immutable artifact reuse before the editor or focused checks run.

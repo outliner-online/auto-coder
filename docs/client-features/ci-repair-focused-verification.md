@@ -34,6 +34,11 @@ adoption, native PR and family. Reuse ends before editing. Focused corrections
 read the artifact afresh. Only a positively unmanaged result delegates to
 ordinary Issue context resolution, preserving any verified child and parent
 background without giving authority to PR text or an empty adoption ID.
+If ordinary resolution observes a new managed binding or cannot establish
+authority, correction stops before the next edit. Both prompts use the
+checked result directly, so rendering cannot silently resolve a different
+contract. A refusal preserves any earlier edit evidence and prevents
+publication of that failed correction.
 
 The durable adapter reuses the same bounded correction and focused selectors,
 with target existence resolved against the private workspace, but deliberately
