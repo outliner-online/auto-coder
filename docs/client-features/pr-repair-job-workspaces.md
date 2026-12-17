@@ -15,6 +15,26 @@ files, or stale remote-tracking refs. Foreign-head inputs and incomplete legacy
 admission records fail closed. The workspace binding is persisted before an
 adapter may enter a provider.
 
+Checkout materializes Git's canonical regular and executable permissions
+(`0644` and `0755`) using a `0022` mask only in the Git checkout subprocess.
+Before doing so, the producer requires its ownership anchor and an owned `0700`
+execution directory. The parent worker's mask (including `0077`), controller
+checkout permissions, and private directory protection remain unchanged. Source
+comparison still requires exact paths, bytes, executable modes and symlink targets;
+capture and recovery retain and compare every observed permission bit without
+normalization. Missing ownership or private protection refuses preparation.
+If ownership creation fails before publication, the producer leaves the
+execution path absent and preserves any existing unowned directory. The CI
+adapter refuses entry without a workspace binding, as covered by
+`tests/test_z_local_ci_repair_job.py::test_ownership_failure_before_publication`.
+`tests/test_pr_repair_workspace.py::test_private_checkout_umask_and_retained_integrity`
+exercises real Git preparation, capture and the publication consumer's revalidation
+under both masks, including source and retained-result tampering.
+
+This materialization policy changes no processing origin, admission authority,
+provider routing, durable outcome or structured trace schema. Existing preparation
+refusals and retained-result outcomes keep the dashboard observability contract.
+
 When a positively unentered PR job returns to pending, its next successful
 claim clears the previous workspace binding atomically with the new execution
 incarnation. Preparation then creates a fresh private workspace for that
