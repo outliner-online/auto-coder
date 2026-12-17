@@ -125,7 +125,7 @@ from .github_pending_work import PendingReason, WorkIdentity, get_pending_work_s
 from .github_request_governor import GitHubRequestDeferred
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .invocation_admission import bind_ci_repair_designation, bind_invocation_target, bind_pr_review_designation
-from .issue_context import extract_linked_issues_from_pr_body, get_linked_issues_context, managed_review_context, resolve_issue_oracles, validate_issue_references
+from .issue_context import IssueOracleResolution, extract_linked_issues_from_pr_body, get_linked_issues_context, managed_review_context, resolve_issue_oracles, validate_issue_references
 from .issue_stage_routing import IMPLEMENTATION_STAGE, ImplementationRetryRequest, IssueStageRoutingStore
 from .label_manager import LabelManager, LabelOperationError, filter_legacy_auto_coder_label
 from .llm_backend_config import get_pr_review_allowlist_from_config, get_review_adjudicator_allowlist_from_config
@@ -10318,7 +10318,7 @@ def _handle_pr_merge(
             update_base=lambda: _update_with_base_branch(repo_name, pr_data, config, github_client=github_client),
             summarize_checks=lambda checks: _create_github_action_log_summary(repo_name, config, list(checks), github_client=github_client),
             read_logs=lambda checks: _get_github_actions_logs(repo_name, config, list(checks), pr_data, github_client=github_client),
-            correction=_local_ci_correction_ports(repo_name, pr_data, config),
+            correction=_local_ci_correction_ports(repo_name, pr_data, config, github_client=github_client),
             extract_failed_tests=extract_all_failed_tests,
             trace_base_update=trace_base_update,
             admit=lambda authority: _offer_selected_local_pr_repair(
@@ -15100,6 +15100,9 @@ def _local_ci_correction_ports(
     pr_data: Dict[str, Any],
     config: AutomationConfig,
     *,
+    github_client: GitHubClient | None = None,
+    adopted_specification_id: str | None = None,
+    initial_reads: contextlib.ExitStack | None = None,
     captured_manager: object | None = None,
     workspace_root: Path | None = None,
 ) -> CorrectionPorts:
@@ -15123,8 +15126,22 @@ def _local_ci_correction_ports(
             logger.debug(f"Could not create high score backend manager: {exc}")
             return None
 
+    def durable_resolution() -> IssueOracleResolution | None:
+        if adopted_specification_id is None:
+            return None
+        from .managed_implementation_contract import ManagedImplementationContracts
+
+        # Recheck the captured adoption after preparation and each focused run.
+        # Refusals must escape the best-effort edit handlers before mark_started.
+        contract = ManagedImplementationContracts(github_client).resolve_repair(repo_name, pr_number, adopted_specification_id)
+        return IssueOracleResolution(managed_contract=contract) if contract is not None else None
+
     def initial(logs: str, manager: object | None, targets: List[str], started: Callable[[], None]) -> Sequence[str]:
-        return _apply_github_actions_fix(repo_name, pr_data, config, logs, backend_manager=manager, focused_targets=targets, on_invocation_started=started)  # type: ignore[arg-type]
+        # End immutable artifact reuse before the editor or focused checks run.
+        resolution = durable_resolution()
+        if initial_reads is not None:
+            initial_reads.close()
+        return _apply_github_actions_fix(repo_name, pr_data, config, logs, github_client=github_client, resolution=resolution, backend_manager=manager, focused_targets=targets, on_invocation_started=started)  # type: ignore[arg-type]
 
     def focused(targets: List[str]) -> FocusedVerification:
         with ProgressStage("Running focused local checks"):
@@ -15142,14 +15159,15 @@ def _local_ci_correction_ports(
             )
 
     def follow_up(raw: Dict[str, Any], history: List[Dict[str, object]], manager: object | None, started: Callable[[], None]) -> Tuple[Sequence[str], str]:
-        return _apply_local_test_fix(repo_name, pr_data, config, raw, history, backend_manager=manager, on_invocation_started=started)  # type: ignore[arg-type]
+        return _apply_local_test_fix(repo_name, pr_data, config, raw, history, github_client=github_client, resolution=durable_resolution(), backend_manager=manager, on_invocation_started=started)  # type: ignore[arg-type]
 
     from .util.github_action import is_item_closed_on_github
 
     def pr_closed() -> bool:
         from .util.gh_cache import GitHubClient as LocalGitHubClient
 
-        return is_item_closed_on_github(repo_name, "pr", pr_number, LocalGitHubClient.get_instance())
+        client = github_client if github_client is not None else LocalGitHubClient.get_instance()
+        return is_item_closed_on_github(repo_name, "pr", pr_number, client)
 
     return CorrectionPorts(
         automatic_fix_enabled=lambda: _is_automatic_test_fix_enabled(config, repo_name),
@@ -15173,6 +15191,8 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
     from .local_ci_repair_job import DurableCICorrection
     from .utils import bind_command_execution_cwd, reset_command_execution_cwd
 
+    if github_client is None or not isinstance(getattr(job, "adopted_specification_id", None), str):
+        return None
     try:
         payload = json.loads(job.invocation_input)
         captured_input = payload.get("invocation_input")
@@ -15206,8 +15226,9 @@ def build_durable_ci_correction(job: Any, prepared: Any, github_client: Any, con
                 reset_command_execution_cwd(token)
 
     request = LocalCIRepairRequest(job.repository, job.target_number, prepared.authority.head_sha, prepared.authority.head_ref, True, tuple(failed_checks), config, github_client)
-    ports = _local_ci_correction_ports(job.repository, pr_data, config, captured_manager=manager, workspace_root=prepared.workspace)
-    return DurableCICorrection(request, diagnostics, failed_tests, ports, extract_all_failed_tests, execution_context)
+    initial_reads = contextlib.ExitStack()
+    ports = _local_ci_correction_ports(job.repository, pr_data, config, github_client=github_client, adopted_specification_id=job.adopted_specification_id, initial_reads=initial_reads, captured_manager=manager, workspace_root=prepared.workspace)
+    return DurableCICorrection(request, diagnostics, failed_tests, ports, extract_all_failed_tests, execution_context, initial_reads)
 
 
 def _submit_ci_repair_candidate(repo_name: str, pr_number: int) -> CIRepairSubmission:
@@ -15259,6 +15280,7 @@ def _apply_github_actions_fix(
     backend_manager: Optional[BackendManager] = None,
     focused_targets: Optional[List[str]] = None,
     on_invocation_started: Optional[Callable[[], None]] = None,
+    resolution: IssueOracleResolution | None = None,
 ) -> List[str]:
     """Apply initial fix using GitHub Actions error logs.
 
@@ -15280,7 +15302,7 @@ def _apply_github_actions_fix(
         logger.info(f"Extracted important errors from GitHub Actions logs for PR #{pr_number}")
 
         # Extract linked issues context
-        linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
+        linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data, resolution)
 
         # Create prompt for GitHub Actions error fix (no commit/push by LLM)
         fix_prompt = render_prompt(
@@ -15336,6 +15358,7 @@ def _apply_local_test_fix(
     backend_manager: Optional[BackendManager] = None,
     github_client: Optional[Any] = None,
     on_invocation_started: Optional[Callable[[], None]] = None,
+    resolution: IssueOracleResolution | None = None,
 ) -> Tuple[List[str], str]:
     """Apply fix using local test failure logs.
 
@@ -15401,7 +15424,7 @@ def _apply_local_test_fix(
                 history_text = "\n\n".join(history_parts)
 
             # Extract linked issues context
-            linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data)
+            linked_issues_context = get_linked_issues_context(github_client, repo_name, pr_data.get("body", ""), pr_data, resolution)
 
             # Create prompt for local test error fix
             fix_prompt = render_prompt(

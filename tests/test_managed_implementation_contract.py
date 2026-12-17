@@ -275,3 +275,140 @@ def test_retained_conflict_repair_requires_its_original_adoption_and_complete_co
     latest = s.contracts().resolve_repair(PRODUCT, 31, s.adoption.adoption_id)
     assert latest.render() != current.render()
     assert original.attempt_id != replace(original, adopted_specification_id=s.adoption.adoption_id).attempt_id
+
+
+@pytest.mark.parametrize("fault", ["none", "unmanaged", "missing", "wrong_scope", "corrupt", "stale", "changed_after_entry", "changed_after_edit", "closed"])
+def test_durable_ci_callbacks_recheck_adopted_authority(tmp_path, monkeypatch, fault):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from auto_coder import pr_processor
+    from auto_coder.automation_config import AutomationConfig
+    from auto_coder.local_ci_repair_execution import execute_correction_without_publication
+
+    scenario = Scenario(tmp_path, runtime=True)
+    scenario.ledger = WorkflowPrBindingRepository(PRODUCT)
+    if fault != "unmanaged":
+        scenario.publish(scenario.reserve_product())
+    github = MagicMock(spec=pr_processor.GitHubClient, wraps=scenario.github)
+    github._auth_repository = PRODUCT
+    github.disable_labels = False
+    planning = MagicMock(return_value=scenario.github)
+    scenario.github.api.git.get_blob = MagicMock(wraps=scenario.github.api.git.get_blob)
+    monkeypatch.setattr("auto_coder.util.gh_cache.create_controller_client", planning)
+    captured = scenario.adoption.adoption_id
+    if fault == "unmanaged":
+        from auto_coder.issue_context import IssueOracleResolution, VerifiedIssueOracle
+
+        captured = ""
+        scenario.github.product_pr["body"] = "Fixes #42"
+        # Independent PR text alone supplies no oracle. Exercise the ordinary
+        # resolver boundary with a verified child and real parent rendering.
+        child = VerifiedIssueOracle(42, "Original child", "Keep the original child context.")
+        ordinary = MagicMock(return_value=IssueOracleResolution((42,), (child,)))
+        monkeypatch.setattr("auto_coder.issue_context.resolve_issue_oracles", ordinary)
+        github.get_parent_issue_details = MagicMock(return_value={"number": 41, "title": "Original parent"})
+        github.get_parent_issue_body = MagicMock(return_value="Keep the original parent context.")
+    elif fault == "missing":
+        captured = ""
+    elif fault == "wrong_scope":
+        scenario.github.product_pr["head"]["repo"]["full_name"] = "other/fork"
+    elif fault == "corrupt":
+        scenario.github.corrupt_blob = True
+    elif fault == "stale":
+        scenario.adopt("replacement", 71)
+
+    job = SimpleNamespace(repository=PRODUCT, target_number=31, backend_name="codex", adopted_specification_id=captured, invocation_input=json.dumps({"invocation_input": json.dumps({"failed_checks": ["unit"]})}))
+    prepared = SimpleNamespace(workspace=scenario.p, authority=SimpleNamespace(head_sha=scenario.product_sha, head_ref="product-17"))
+    config = AutomationConfig()
+    config.repo_name = PRODUCT
+    config.MAX_FIX_ATTEMPTS = 1
+    manager = MagicMock()
+    manager.get_last_backend_and_model.return_value = ("codex", "fixture")
+    manager.run_test_fix_prompt.return_value = "focused"
+    initial = MagicMock(return_value="initial")
+    singleton = MagicMock(side_effect=AssertionError("legacy singleton"))
+    monkeypatch.setattr(pr_processor.GitHubClient, "get_instance", singleton)
+    monkeypatch.setattr("auto_coder.cli_helpers.build_backend_manager", lambda **kwargs: manager)
+    monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", MagicMock())
+    contexts = MagicMock(wraps=pr_processor.get_linked_issues_context)
+    monkeypatch.setattr(pr_processor, "get_linked_issues_context", contexts)
+    monkeypatch.setattr(pr_processor, "run_llm_prompt", initial)
+    monkeypatch.setattr(pr_processor, "get_commit_log", lambda **kwargs: "")
+    monkeypatch.setattr(pr_processor, "_get_github_actions_logs", MagicMock(return_value="FAILED test_selected.py::test_case"))
+    monkeypatch.setattr(pr_processor, "extract_all_failed_tests", lambda logs: ["test_selected.py"])
+    monkeypatch.setattr(pr_processor, "extract_important_errors", lambda result: "AssertionError")
+    monkeypatch.setattr(pr_processor, "_submit_ci_repair_candidate", lambda *args: pytest.fail("unexpected publication"))
+    monkeypatch.delenv("AUTO_CODER_DEFER_LOCAL_TESTS", raising=False)
+    github.get_pull_request = MagicMock(return_value=scenario.github.product_pr)
+    github.get_pr_details = MagicMock(return_value={"state": "closed" if fault == "closed" else "open"})
+    (scenario.p / "test_selected.py").touch()
+    checks = []
+
+    def verify(config, *, test_file, workspace_root):
+        checks.append((test_file, workspace_root))
+        if fault == "changed_after_edit":
+            scenario.adopt("replacement", 71)
+        return {"command": "scripts/test.sh", "test_file": test_file, "success": False, "return_code": 1, "output": "AssertionError"}
+
+    monkeypatch.setattr(pr_processor, "run_local_tests", verify)
+    assert pr_processor.build_durable_ci_correction(job, prepared, None, config) is None
+    correction = pr_processor.build_durable_ci_correction(job, prepared, github, config)
+    assert correction.request.github_client is github
+    with correction.entry_reads(), correction.execution_context():
+        if fault in {"none", "changed_after_entry", "changed_after_edit"}:
+            # Repeat the adapter's actual entry read, not a fabricated receipt.
+            ManagedImplementationContracts(github).resolve_repair(PRODUCT, 31, captured)
+            assert scenario.github.api.git.get_blob.call_count == 1
+            if fault == "changed_after_entry":
+                scenario.github.product_pr["head"]["ref"] = "other-branch"
+        result = execute_correction_without_publication(correction.request, correction.diagnostics, correction.failed_tests, correction.ports, correction.extract_failed_tests)
+    singleton.assert_not_called()
+    assert not result.candidate_head
+    if fault == "changed_after_entry":
+        assert scenario.github.api.git.get_blob.call_count == 1
+        assert github.get_pull_request_metadata_strict.call_count == 3  # builder, entry, initial
+    refusals = {
+        "missing": "retained repair does not identify",
+        "wrong_scope": "does not match its confirmed role",
+        "changed_after_entry": "does not match its confirmed role",
+        "corrupt": "failed its size or Git object identity check",
+        "stale": "retained repair does not identify",
+    }
+    if fault in refusals:
+        assert refusals[fault] in result.failure_reason and not result.attempt_started
+        contexts.assert_not_called()
+        initial.assert_not_called()
+        manager.run_test_fix_prompt.assert_not_called()
+        assert checks == []
+        return
+    assert result.attempt_started and initial.call_count == 1
+    assert initial.call_args.kwargs["backend_manager"] is manager
+    if fault == "unmanaged":
+        assert result.failure_reason == ""
+        assert manager.run_test_fix_prompt.call_count == 1
+        for call in initial.call_args_list + manager.run_test_fix_prompt.call_args_list:
+            assert "Linked Issue #42: Original child" in call.args[0]
+            assert child.body in call.args[0]
+            assert "Parent Issue #41 (CONTEXT ONLY - Parent of #42): Original parent" in call.args[0]
+            assert "Keep the original parent context." in call.args[0]
+        assert [call.args for call in ordinary.call_args_list] == [(github, PRODUCT)] * 2
+        assert [call.args for call in github.get_parent_issue_details.call_args_list] == [(PRODUCT, 42)] * 2
+        assert [call.args for call in github.get_parent_issue_body.call_args_list] == [(PRODUCT, 42)] * 2
+        planning.assert_not_called()
+        return
+    assert {call.args for call in planning.call_args_list} == {(SPEC,)}
+    assert scenario.github.api.git.get_blob.call_count == (1 if fault == "closed" else 2)
+    if fault == "none":
+        assert github.get_pull_request_metadata_strict.call_count == 4  # builder, entry, initial, focused
+    assert [call.args[0] for call in contexts.call_args_list] == [github] * (2 if fault == "none" else 1)
+    github.get_pull_request.assert_called_once_with(PRODUCT, 31)
+    assert checks == [("test_selected.py", scenario.p)] * (2 if fault == "none" else 1)
+    assert manager.run_test_fix_prompt.call_count == (1 if fault == "none" else 0)
+    if fault == "changed_after_edit":
+        assert "retained repair does not identify" in result.failure_reason
+    else:
+        assert result.failure_reason == ""
+    for call in initial.call_args_list + manager.run_test_fix_prompt.call_args_list:
+        assert DOCUMENT in call.args[0] and "REQ-999" not in call.args[0]

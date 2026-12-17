@@ -21,6 +21,20 @@ editing. A changed or unavailable fact therefore remains definitely unentered;
 an entered invocation with an unknown end is retained for reconciliation and
 is not replayed as a new model call.
 
+The initial CI-log edit and each focused follow-up use the admitted product
+repository client to recheck the captured adoption. The existing specification
+reader selects the separately scoped repository client for the pinned artifact.
+Missing, replaced or unverifiable managed authority stops correction before
+the next model call. The focused PR closure check also uses the product client.
+No legacy singleton token is needed for these durable callbacks.
+
+Entry and initial rendering can share verified immutable specification bytes
+for the same client and adopted revision. Each still checks the current role,
+adoption, native PR and family. Reuse ends before editing. Focused corrections
+read the artifact afresh. Only a positively unmanaged result delegates to
+ordinary Issue context resolution, preserving any verified child and parent
+background without giving authority to PR text or an empty adoption ID.
+
 The durable adapter reuses the same bounded correction and focused selectors,
 with target existence resolved against the private workspace, but deliberately
 omits the synchronous submit port. Its typed completed, failed, or cannot-fix
