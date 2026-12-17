@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -83,11 +84,26 @@ def build_pr_local_job_adapters(
     def ci_route(job: Any, metadata: dict[str, Any]) -> bool:
         if not assess_pr_automation(github_client, job.repository, job.target_number).allowed:
             return False
-        if explicit_local_checkout(job) or _is_local_llm_pr(metadata):
+        if explicit_local_checkout(job):
             return True
-        # Only a local bot rejected on author identity can benefit from a lookup.
-        login = (get_pr_author_login(metadata) or "").lower()
-        if not login.endswith("[bot]") or _is_dependency_bot_login(login):
+
+        # The strict REST reader validates the PR number, not the author.
+        # An alias must never replace a missing or contradictory live login.
+        user = metadata.get("user")
+        if not isinstance(user, dict):
+            return False
+        login = user.get("login")
+        if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\[bot\])?", login, re.ASCII | re.IGNORECASE):
+            return False
+        login = login.lower()
+        if (get_pr_author_login(metadata) or "").lower() != login:
+            return False
+        if not login.endswith("[bot]"):
+            return user.get("type", "User") == "User" and _is_local_llm_pr(metadata)
+
+        # Require the live bot account ID, never a fallback author_id.
+        account_id = user.get("id")
+        if type(account_id) is not int or account_id <= 0 or _is_dependency_bot_login(login):
             return False
         if not _has_local_implementation_origin(metadata) or _has_retired_provider_bot_origin(metadata) or _is_codex_or_claude_pr(metadata):
             return False

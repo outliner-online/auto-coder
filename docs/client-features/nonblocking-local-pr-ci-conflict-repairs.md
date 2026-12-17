@@ -47,6 +47,9 @@ Standalone explicit PR processing immediately drives only its accepted job throu
 
 Before CI provider entry, the runner checks the retained failure generation,
 specification, open head/base target and automation guard.
+Outside explicit checkout, the current REST response must identify the author
+through `user.login`. Missing, malformed or contradictory author evidence stops
+entry before any controller lookup. Bot accounts also need a positive `user.id`.
 Explicit checkout and ordinary local PRs already accepted by the classifier
 need no identity lookup. Only a potential controller bot with local origin
 requires the repository's authenticated identity from the existing GitHub

@@ -12,13 +12,30 @@ from auto_coder.local_job_handoff import LocalJobKind
 from auto_coder.local_job_runner import LocalJobProviderEntryRefused
 from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 
+_PARTIAL_AUTHORS = {
+    "absent_user": {},
+    "null_user": {"user": None},
+    "absent_login": {"user": {"id": 42}},
+    "null_login": {"user": {"login": None, "id": 42}},
+    "empty_login": {"user": {"login": "", "id": 42}},
+    "blank_login": {"user": {"login": "  ", "id": 42}},
+    "invalid_login": {"user": {"login": 42}},
+    "padded_bot": {"user": {"login": "other[bot] ", "id": 42}},
+    "partial_bot": {"user": {"login": "other", "type": "Bot", "id": 42}},
+    "alias_only": {"author": "alice"},
+    "conflicting_author": {"author": "alice", "user": {"login": "other[bot]", "id": 42}},
+    "missing_bot_id": {"user": {"login": "autocoder-controller[bot]"}, "author_id": 42},
+}
 
-@pytest.mark.parametrize("case", ["controller", "human", "human_no_origin", "retired", "renovate", "explicit", "incomplete", "foreign", "dependabot", "missing", "wrong", "unavailable", "origin", "guard", "head", "base", "closed", "metadata", "generation", "spec"])
+
+@pytest.mark.parametrize(
+    "case", [*_PARTIAL_AUTHORS, "controller", "human", "human_no_origin", "retired", "renovate", "explicit", "explicit_absent", "explicit_blocked", "incomplete", "foreign", "dependabot", "missing", "wrong", "unavailable", "origin", "guard", "head", "base", "closed", "metadata", "generation", "spec"]
+)
 def test_controller_ci_route(tmp_path, monkeypatch, case):
     repo = "owner/repo"
     login = "autocoder-controller[bot]"
     head, base = "a" * 40, "b" * 40
-    job = SimpleNamespace(repository=repo, target_number=17, job_id="job", execution_incarnation="run", runner_owner="runner", invocation_input='{"explicit_local_checkout": true}' if case == "explicit" else "{}", adopted_specification_id="spec")
+    job = SimpleNamespace(repository=repo, target_number=17, job_id="job", execution_incarnation="run", runner_owner="runner", invocation_input='{"explicit_local_checkout": true}' if case.startswith("explicit") else "{}", adopted_specification_id="spec")
     store = Mock()
     store.get.return_value = job
     store.get_pr_repair_claim.return_value = SimpleNamespace(head_repository=repo, head_ref="feature", head_sha=head, base_repository=repo, base_ref="main", base_identity=base, failed_check_identities=("failure",))
@@ -30,6 +47,9 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
         "body": "" if case in {"origin", "explicit", "human_no_origin"} else "<!-- auto-coder:local-llm -->",
         "user": {"login": {"human": "alice", "human_no_origin": "alice", "retired": "google-labs-jules[bot]", "renovate": "renovate[bot]", "foreign": "other[bot]", "dependabot": "dependabot[bot]"}.get(case, login), "id": 42},
     }
+    if case in _PARTIAL_AUTHORS or case == "explicit_absent":
+        del metadata["user"]
+        metadata.update(_PARTIAL_AUTHORS.get(case, {}))
     github.get_pull_request_metadata_strict.return_value = metadata
     if case == "metadata":
         github.get_pull_request_metadata_strict.side_effect = RuntimeError("missing metadata")
@@ -39,7 +59,7 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
         identity.return_value = ControllerIdentity(login)
     if case in {"unavailable", "human", "explicit"}:
         identity.side_effect = RuntimeError("identity unavailable")
-    guard = Mock(return_value=SimpleNamespace(allowed=case != "guard"))
+    guard = Mock(return_value=SimpleNamespace(allowed=case not in {"guard", "explicit_blocked"}))
     monkeypatch.setattr(pr_local_job_runtime, "assess_pr_automation", guard)
     contract = Mock(side_effect=RuntimeError("spec revoked") if case == "spec" else None)
     monkeypatch.setattr(ManagedImplementationContracts, "resolve_repair", contract)
@@ -53,7 +73,7 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
     checkpoint = Mock(return_value=False)
     with pytest.raises(LocalJobProviderEntryRefused) as refusal:
         adapter.invoke_at_provider_entry(job, checkpoint)
-    if case in {"controller", "human", "explicit"}:
+    if case in {"controller", "human", "explicit", "explicit_absent"}:
         assert str(refusal.value) == "provider-entry checkpoint failed"
         checkpoint.assert_called_once_with()
         guard.assert_called_once_with(github, repo, 17)
@@ -66,7 +86,7 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
             "generation": "selected CI failure generation changed",
         }
         assert str(refusal.value) == expected.get(case, "PR head, base, open state, or local repair route changed")
-    if case in {"human", "human_no_origin", "retired", "dependabot", "renovate", "origin", "explicit", "generation", "spec", "metadata", "guard", "head", "base", "closed"}:
+    if case in _PARTIAL_AUTHORS or case in {"human", "human_no_origin", "retired", "dependabot", "renovate", "origin", "explicit", "explicit_absent", "explicit_blocked", "generation", "spec", "metadata", "guard", "head", "base", "closed"}:
         identity.assert_not_called()
     else:
         identity.assert_called_once_with(repo)
