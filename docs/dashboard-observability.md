@@ -657,6 +657,10 @@ trace. Accepted resumptions retain the stored operation repository in the
 `merge-operation-resumption` execution, strict GitHub refresh and normal candidate
 handoff. Escaping refresh errors remain `FAILED`; handled GitHub request errors
 remain `DEFERRED`. Neither retry pacing nor a 404 produces merge completion.
+For confirmed merges with pending linked Issues, the same execution records
+`pr.merge-operation-resume-refresh` as `DEFERRED` while closure remains uncertain
+or `COMPLETED` when settled. This describes closure recovery only. Run
+`bash scripts/test.sh tests/test_controller_merge_permissions.py::test_worker_recovers_only_journaled_closure_after_restart`.
 No event schema or renderer change is needed. Run
 `bash scripts/test.sh tests/test_merge_operation_resumption_isolation.py tests/test_dashboard_observability.py`.
 The shared-store collision test checks retained repository attribution through the

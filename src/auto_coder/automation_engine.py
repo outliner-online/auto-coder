@@ -141,7 +141,7 @@ from .logger_config import get_logger
 from .managed_family import FamilyDeferred
 from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .merge_operation_scheduler import get_merge_operation_scheduler
-from .merge_operation_state import MergeOperation
+from .merge_operation_state import EffectName, MergeOperation, OperationStatus
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
@@ -612,6 +612,25 @@ class _MergeOperationResumeHandler:
             _record_pr_stage_result(pr_number, "pr.strict-refresh", f"pr#{pr_number} strict refresh", Outcome.DEFERRED, {"reason": str(exc), "phase": "merge-operation-resumption"})
             return Outcome.DEFERRED
         pr_data = engine.github.get_pr_details(raw_pr)
+        if operation.status is OperationStatus.MERGE_CONFIRMED:
+            # A closure retry never enters candidate, approval or merge dispatch.
+            from .linked_issue_closure import LinkedIssueClosureStore
+            from .pr_processor import _close_linked_issues, _confirmed_merge_commit_sha
+            from .specification_product_merge import product_merge_policy
+
+            repository = operation.identity.repository
+            receipt = operation.effect(EffectName.MERGE).receipt
+            sha = _confirmed_merge_commit_sha(repository, pr_number)
+            outcome = Outcome.DEFERRED
+            terminal = pr_data.get("number") == pr_number and pr_data.get("state") == "closed" and raw_pr.get("merged") is True
+            if terminal and sha and receipt and receipt.merge_commit_sha == sha == raw_pr.get("merge_commit_sha"):
+                policy = product_merge_policy(engine.github).reconcile(repository, pr_number)
+                if policy.permitted_to_finalize and policy.status == "unmanaged":
+                    _close_linked_issues(repository, pr_number, engine.github, confirmed_merge_commit_sha=sha, resume_only=True)
+                    if (pr_number, sha) not in LinkedIssueClosureStore().pending(repository):
+                        outcome = Outcome.COMPLETED
+            _record_pr_stage_result(pr_number, "pr.merge-operation-resume-refresh", f"pr#{pr_number} merge-operation resume refresh", outcome, {"reason": "Linked-Issue closure pending" if outcome is Outcome.DEFERRED else "Linked-Issue closure settled"})
+            return outcome
         if pr_data.get("state") == "closed" or pr_data.get("merged") is True:
             from .merge_operation_state import get_merge_operation_store
 
