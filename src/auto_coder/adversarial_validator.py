@@ -45,7 +45,7 @@ from .ordinary_correction_references import CANONICAL_CORRECTION_PREFIX, Canonic
 from .pr_review_execution import ReviewExecutionInput, ReviewExecutionResult, build_review_prompt, parse_review_result
 from .progress_footer import ProgressStage
 from .prompt_loader import render_prompt
-from .requirement_contract import is_explicit_test_deliverable
+from .requirement_contract import is_explicit_test_deliverable, unique_requirement_aliases
 from .review_capture import validation_evidence
 from .review_correction_policy import ReviewCorrectionBasis, ReviewCorrectionBlocker, validate_review_correction_basis_json
 from .reviewer_session_registry import RecoveredFileEvidence, RequirementObservation, ReviewerSession, ReviewerSessionRegistry, TestOracleGap
@@ -639,7 +639,7 @@ def _bind_requirement_observations(
         if authoritative_text is None:
             return f"unknown observation requirement {observation.requirement_id}"
         if observation.requirement_text != authoritative_text:
-            return f"observation {observation.observation_id} does not quote its authoritative requirement text exactly"
+            return f"observation {observation.observation_id} has inconsistent controller Requirement text"
         if observation.owner_concern_id and observation.requirement_id not in accepted_owners.get(observation.owner_concern_id, set()):
             return f"observation {observation.observation_id} concern identity " f"{observation.owner_concern_id!r} does not own {observation.requirement_id}"
         scope_anchor = observation.scope_anchor or observation.scope
@@ -2101,7 +2101,7 @@ def _extract_thread_dispositions(raw_value: Any) -> List[ReviewThreadDisposition
             continue
         status = str(item.get("status", "")).strip().upper()
         rationale = str(item.get("rationale", "")).strip()
-        evidence = str(item.get("evidence", "")).strip()
+        evidence = item["evidence"].strip() if isinstance(item.get("evidence"), str) else ""
         if not thread_id or status not in VALID_REVIEW_THREAD_DISPOSITION_STATUSES or not rationale or not evidence:
             logger.warning(f"Dropping malformed thread_dispositions entry for thread_id={thread_id!r}: incomplete or invalid fields")
             continue
@@ -2394,11 +2394,35 @@ def _current_test_oracle_gap_reports(raw_gaps: object, gaps: Sequence[TestOracle
     return list(current.values())
 
 
+def _resolve_review_ids(parsed: dict, aliases: dict[str, str]) -> str:
+    """Resolve fresh semantic rows only. Return the section with conflicting keys."""
+    # Resolve before deriving identities, detecting duplicates or matching recorded gaps.
+    for section in ("requirement_coverage", "requirement_observations", "findings", "test_oracle_gaps", "evidence_recovery", "decision_critical_evidence_gaps"):
+        if isinstance(parsed, _DuplicateAwareDict) and section in parsed.duplicate_keys:
+            return section
+        rows = parsed.get(section)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if isinstance(row, _DuplicateAwareDict) and set(row.duplicate_keys) & {"requirement_id", "requirement_ids", "observation_id"}:
+                return section
+            key = row.get("requirement_id")
+            if isinstance(key, str):
+                row["requirement_id"] = aliases.get(key.strip(), key)
+            if isinstance(row.get("requirement_ids"), list):
+                row["requirement_ids"] = [aliases.get(key.strip(), key) if isinstance(key, str) else key for key in row["requirement_ids"]]
+    return ""
+
+
 def parse_adversarial_validation_response(
     response: str,
     recorded_test_oracle_gaps: Sequence[TestOracleGap] = (),
     closure_input: Optional[ReviewExecutionInput] = None,
     reviewer_provenance: str = "",
+    requirements: Sequence[IssueRequirement] = (),
+    boundaries: Sequence[RequirementObservation] = (),
 ) -> AdversarialValidationResult:
     """Parse the strong model's adversarial validation output.
 
@@ -2477,6 +2501,15 @@ def parse_adversarial_validation_response(
             if isinstance(parsed, dict):
                 raw_result = str(parsed.get("result", "")).strip().upper()
                 validation_evidence.observe_model_verdict(raw_result)
+                manifest = {entry.requirement_id: entry.text for entry in requirements}
+                if len(manifest) != len(requirements) or any(not text.strip() for text in manifest.values()):
+                    return _parse_error(raw_response, "schema_error", "Invalid review manifest", "Duplicate or empty Requirement")
+                aliases = unique_requirement_aliases(manifest)
+                if isinstance(parsed.get("requirement_coverage"), list):
+                    validation_evidence.observe_returned_coverage(parsed["requirement_coverage"])
+                duplicate = _resolve_review_ids(parsed, aliases)
+                if duplicate:
+                    return _parse_error(raw_response, "schema_error", "Duplicate review identity", duplicate)
                 summary = str(parsed.get("summary", "")).strip()
                 if isinstance(parsed, _DuplicateAwareDict) and "verification_probe" in parsed and set(parsed.duplicate_keys) & {"verification_probe", "dynamic_check_requested"}:
                     return _parse_error(raw_response, "verification_probe_protocol_error", "Ambiguous temporary verification request", "verification request fields must not be duplicated")
@@ -2545,7 +2578,6 @@ def parse_adversarial_validation_response(
                         "Malformed validator schema: requirement_coverage must be a list",
                         f"requirement_coverage must be a list, got {type(raw_requirement_coverage).__name__}",
                     )
-                validation_evidence.observe_returned_coverage(raw_requirement_coverage)
                 requirement_coverage: List[RequirementCoverageEntry] = []
                 seen_requirement_ids: set[str] = set()
                 valid_coverage_statuses = {"VERIFIED", "VIOLATED", "IRRELEVANT", "UNVERIFIED"}
@@ -2559,7 +2591,7 @@ def parse_adversarial_validation_response(
                         )
                     requirement_id = str(item.get("requirement_id", "")).strip()
                     status = str(item.get("status", "")).strip().upper()
-                    evidence = str(item.get("evidence", "")).strip()
+                    evidence = item["evidence"].strip() if isinstance(item.get("evidence"), str) else ""
                     if not requirement_id or status not in valid_coverage_statuses or not evidence:
                         return _parse_error(
                             raw_response,
@@ -2594,14 +2626,23 @@ def parse_adversarial_validation_response(
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "requirement observation entries must be objects")
                     requirement_id = str(item.get("requirement_id", "")).strip()
                     owner_concern_id = str(item.get("owner_concern_id", "")).strip()
-                    requirement_text = str(item.get("requirement_text", "")).strip()
+                    requirement_text = manifest.get(requirement_id, "")
+                    supplied_id = str(item.get("observation_id", "")).strip()
+                    if supplied_id:
+                        scopes = {(b.scope, b.scope_anchor or b.scope) for b in boundaries if b.requirement_id == requirement_id and b.observation_id == supplied_id and b.requirement_text == requirement_text}
+                        if len(scopes) == 1:
+                            retained_scope, retained_anchor = scopes.pop()
+                            item.setdefault("scope", retained_scope)
+                            item.setdefault("scope_anchor", retained_anchor)
+                    if any(not isinstance(item.get(field, ""), str) for field in ("scope", "scope_anchor", "remaining_question", "carry_forward_basis")):
+                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "Observation boundaries and evidence explanations must be strings")
                     scope = str(item.get("scope", "")).strip()
                     scope_anchor = str(item.get("scope_anchor", "")).strip() or scope
                     scope_description = str(item.get("scope_description", "")).strip()
                     expected_correction_outcome = str(item.get("expected_correction_outcome", "")).strip()
                     outcome = str(item.get("outcome", "")).strip().upper()
-                    evidence = str(item.get("evidence", "")).strip()
-                    evidence_source = str(item.get("evidence_source", "")).strip()
+                    evidence = item["evidence"].strip() if isinstance(item.get("evidence"), str) else ""
+                    evidence_source = item["evidence_source"].strip() if isinstance(item.get("evidence_source"), str) else ""
                     evidence_origin_id = str(item.get("evidence_origin_id", "")).strip()
                     remaining_question = str(item.get("remaining_question", "")).strip()
                     limiting_condition = str(item.get("limiting_condition", "")).strip()
@@ -2610,11 +2651,10 @@ def parse_adversarial_validation_response(
                     targeted_verification_detail = str(item.get("targeted_verification_detail", "")).strip()
                     targeted_verification_next_step = str(item.get("targeted_verification_next_step", "")).strip()
                     reuses_prior_evidence = item.get("reuses_prior_evidence", False)
-                    supplied_id = str(item.get("observation_id", "")).strip()
                     observation_id = supplied_id or _observation_identity(requirement_id, scope_anchor)
                     if (
                         not requirement_id
-                        or not requirement_text
+                        or (requirements and not requirement_text)
                         or not scope
                         or outcome not in valid_observation_outcomes
                         or (outcome != "UNINSPECTED" and (not evidence or not evidence_source))
@@ -2628,7 +2668,7 @@ def parse_adversarial_validation_response(
                         or (targeted_verification_status == "DEFERRED" and not targeted_verification_next_step)
                         or (targeted_verification_status == "EXHAUSTED" and targeted_verification_next_step)
                     ):
-                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a valid new or retained stable identity, clause text, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
+                        return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "observations require a valid new or retained stable identity, requirement ID, outcome, scoped evidence/provenance, and a remaining question for partial or undecided work")
                     if observation_id in seen_observation_ids:
                         return _parse_error(raw_response, "schema_error", "Duplicate requirement observation", f"observation {observation_id} appears more than once")
                     seen_observation_ids.add(observation_id)
@@ -2667,7 +2707,7 @@ def parse_adversarial_validation_response(
                     path = str(item.get("path", "")).strip()
                     source = str(item.get("source", "")).strip()
                     status = str(item.get("status", "")).strip().upper()
-                    evidence = str(item.get("evidence", "")).strip()
+                    evidence = item["evidence"].strip() if isinstance(item.get("evidence"), str) else ""
                     requirement_ids = item.get("requirement_ids", [])
                     if not path or not source or status not in {"RECOVERED", "UNAVAILABLE", "IRRELEVANT"} or not evidence or not isinstance(requirement_ids, list) or any(not isinstance(value, str) or not value.strip() for value in requirement_ids):
                         return _parse_error(raw_response, "schema_error", "Malformed evidence recovery entry", "each recovery entry requires path, supported source, status, evidence, and requirement_ids")
@@ -3658,6 +3698,7 @@ def _complete_changed_file_evidence(
     closure_input: Optional[ReviewExecutionInput] = None,
     reviewer_provenance: str = "",
     response_check: Optional[Callable[[str], None]] = None,
+    boundaries: Sequence[RequirementObservation] = (),
 ) -> AdversarialValidationResult:
     """Perform the one controller-driven, same-session coverage continuation."""
     unresolved = _remaining_unverified_paths(result, context)
@@ -3722,6 +3763,8 @@ def _complete_changed_file_evidence(
         recorded_test_oracle_gaps,
         closure_input,
         reviewer_provenance,
+        context.issue_requirements,
+        boundaries,
     )
     _log_contextual_parse_diagnostics(completion, response, backend_manager, context.pr_number, "evidence_completion")
     supplied_complete = {item["path"] for item in retrievals if item["status"] == "COMPLETE"}
@@ -4291,10 +4334,12 @@ def _parse_reviewer_response(
     recorded_test_oracle_gaps: Sequence[TestOracleGap] = (),
     closure_input: Optional[ReviewExecutionInput] = None,
     reviewer_provenance: str = "",
+    requirements: Sequence[IssueRequirement] = (),
+    boundaries: Sequence[RequirementObservation] = (),
 ) -> AdversarialValidationResult:
     """Parse one semantic reviewer response, giving it its own diagnostic identity."""
     with validation_evidence.response_parse(stage, response) as scope:
-        result = parse_adversarial_validation_response(response, recorded_test_oracle_gaps, closure_input, reviewer_provenance)
+        result = parse_adversarial_validation_response(response, recorded_test_oracle_gaps, closure_input, reviewer_provenance, requirements, boundaries)
         if scope is not None:
             scope.result = result
     return result
@@ -4310,7 +4355,7 @@ def _ordinary_input_head_blockers(
     lifecycle_session: Optional[ReviewerSession] = None,
 ) -> tuple[Optional[ReviewCorrectionBasis], str, Optional[AdversarialValidationResult]]:
     """Validate this response's pre-edit blockers without authorizing its edited tree."""
-    result = parse_adversarial_validation_response(response, recorded_gaps)
+    result = parse_adversarial_validation_response(response, recorded_gaps, requirements=context.issue_requirements)
     raw_verdict = result.raw_model_result.strip().upper()
     if raw_verdict not in {"NEEDS_FIX", "NEEDS_TESTS"}:
         return None, "A modified review tree requires pre-edit NEEDS_FIX or NEEDS_TESTS evidence to report a blocker", None
@@ -5166,7 +5211,20 @@ def run_adversarial_validation(
             "(Unverified path metadata unavailable)",
         )
     registry = session_registry or ReviewerSessionRegistry()
-    retained_observations = _merge_requirement_observations(*(session.requirement_observations for session in registry.sessions_for_pr(repo_name, pr_number)))
+    current_texts = {entry.requirement_id: entry.text for entry in context.issue_requirements}
+    # Session persistence unions concurrent checkpoints. Check each historical
+    # record independently, including after a provider session changes adoption.
+    history = []
+    for session in registry.sessions_for_pr(repo_name, pr_number):
+        if session.adopted_specification_id != context.adopted_specification_id:
+            continue
+        for item in session.requirement_observations:
+            if current_texts.get(item.requirement_id) != item.requirement_text:
+                continue
+            if context.adopted_specification_id and item.requirement_manifest_identity != context.requirement_manifest_identity:
+                continue
+            history.append(item)
+    retained_observations = _merge_requirement_observations(history)
     for observation in retained_observations:
         _ensure_evidence_origin_identity(observation)
     retained_observation_projection = json.dumps([asdict(observation) for observation in retained_observations], indent=2, sort_keys=True) if retained_observations else "(No accepted observation-level evidence has been recorded for this PR.)"
@@ -5377,7 +5435,7 @@ def run_adversarial_validation(
     canonical_recorded_gaps = effective_lifecycle_session.test_oracle_gaps if effective_lifecycle_session else ()
     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
     result = (
-        _parse_reviewer_response("initial", response, canonical_recorded_gaps, closure_input, reviewer_provenance)
+        _parse_reviewer_response("initial", response, canonical_recorded_gaps, closure_input, reviewer_provenance, context.issue_requirements, retained_observations)
         if native_recovery_continuation is None
         else AdversarialValidationResult(
             result="INCONCLUSIVE",
@@ -5413,6 +5471,7 @@ def run_adversarial_validation(
             closure_input,
             reviewer_provenance,
             response_check=lambda response: check_reviewer_response(response, result.test_oracle_gaps),
+            boundaries=retained_observations,
         )
         result = _apply_coverage_and_verdict_precedence(result, context)
     current_run_recovered_evidence = [replace(entry, requirement_ids=list(entry.requirement_ids)) for entry in result.evidence_recovery if entry.status in {"RECOVERED", "IRRELEVANT"} and (entry.path in context.unverified_files or entry.provenance == "REUSED_EQUIVALENT")]
@@ -5532,7 +5591,7 @@ def run_adversarial_validation(
                         raise RuntimeError("repository/PR/head/base/Requirements snapshot changed during temporary-program adjudication")
                     used_backend, used_type, used_model = manager_identity()
                     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
-                    followup_result = _parse_reviewer_response("verification_probe_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                    followup_result = _parse_reviewer_response("verification_probe_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance, context.issue_requirements, retained_observations)
                     if followup_result.result == "ERROR":
                         result = probe_failure("verification_probe_adjudication_failed", f"{followup_result.diagnostic_category}: {followup_result.diagnostic_reason}")
                     elif followup_result.is_exhausted:
@@ -5637,7 +5696,7 @@ def run_adversarial_validation(
                     reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
                     if refresh_ci_status is not None:
                         ci_status = refresh_ci_status()
-                    correction_result = _parse_reviewer_response("target_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                    correction_result = _parse_reviewer_response("target_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance, context.issue_requirements, retained_observations)
                     if correction_result.result == "ERROR":
                         result = verification_failure("dynamic_check_target_protocol_error", correction_result.diagnostic_reason or correction_result.summary, verdict="ERROR", summary="Dynamic verification target correction returned invalid evidence", phase="target_correction", status="failed")
                     else:
@@ -5714,7 +5773,7 @@ def run_adversarial_validation(
                         reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
                         if refresh_ci_status is not None:
                             ci_status = refresh_ci_status()
-                        correction_result = _parse_reviewer_response("target_selection_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                        correction_result = _parse_reviewer_response("target_selection_correction", correction_response, result.test_oracle_gaps, closure_input, reviewer_provenance, context.issue_requirements, retained_observations)
                         if correction_result.result == "ERROR":
                             result = verification_failure("dynamic_check_target_protocol_error", correction_result.diagnostic_reason or correction_result.summary, verdict="ERROR", summary="Dynamic verification target correction returned invalid evidence", phase="target_correction", status="failed")
                         else:
@@ -5876,7 +5935,7 @@ def run_adversarial_validation(
                         verify_execution_target("dynamic-check follow-up completion")
                         used_backend, used_type, used_model = manager_identity()
                         reviewer_provenance = "/".join(part for part in (used_backend, used_type, used_model) if part) or "unavailable"
-                        followup_result = _parse_reviewer_response("dynamic_check_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance)
+                        followup_result = _parse_reviewer_response("dynamic_check_followup", followup_response, result.test_oracle_gaps, closure_input, reviewer_provenance, context.issue_requirements, retained_observations)
                         _log_contextual_parse_diagnostics(followup_result, followup_response, backend_manager, pr_number, "dynamic_check_followup")
                         if followup_result.result == "ERROR":
                             result = verification_failure(
@@ -6024,6 +6083,8 @@ def run_adversarial_validation(
                 canonical_recorded_gaps,
                 closure_input,
                 reviewer_provenance,
+                context.issue_requirements,
+                retained_observations,
             )
             _log_contextual_parse_diagnostics(completion, completion_response, backend_manager, pr_number, "test_oracle_gap_completion")
             if completion.verification_probe is not None or completion.dynamic_check_requested:
@@ -6154,6 +6215,8 @@ def run_adversarial_validation(
                     canonical_recorded_gaps,
                     closure_input,
                     reviewer_provenance,
+                    context.issue_requirements,
+                    selected_observations,
                 )
                 focused_error = _validate_targeted_observation_results(selected_observations, focused.requirement_observations)
                 if focused.result == "ERROR":

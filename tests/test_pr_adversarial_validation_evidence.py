@@ -122,10 +122,10 @@ def _by_id(items: List[dict], key: str, value: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tmp_path, monkeypatch, audit_store):
+def test_twelve_unknown_verified_entries_are_diagnosable_and_not_accepted(tmp_path, monkeypatch, audit_store):
     body = _issue_body(12)
-    unqualified = [f"REQ-{index:03d}" for index in range(1, 13)]
-    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=body, responses=[_verified_payload(unqualified)])
+    unknown = [f"#98/REQ-{index:03d}" for index in range(1, 13)]
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=body, responses=[_verified_payload(unknown)])
 
     scenario.run()
 
@@ -169,10 +169,10 @@ def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tm
     assert response["stage"] == "initial" and response["response_id"] == "r1"
     assert response["prompt"]["sha256"] == _sha(scenario.reviewer.prompts[0]) and response["prompt"]["byte_length"] == len(scenario.reviewer.prompts[0].encode())
     assert response["manifest_transmitted"] is True and response["supplied_manifest_id"] == supplied["manifest_id"]
-    assert response["response"]["sha256"] == _sha(_verified_payload(unqualified)) and response["response_state"] == "nonempty"
+    assert response["response"]["sha256"] == _sha(_verified_payload(unknown)) and response["response_state"] == "nonempty"
     assert response["semantic_payload"] is None  # direct JSON: normalization changed nothing
     assert response["parse"]["state"] == "parsed" and response["parse"]["parsed_verdict"] == "PASS"
-    assert [(entry["id"], entry["status"]) for entry in response["parse"]["returned_entries"]] == [(rid, "VERIFIED") for rid in unqualified]
+    assert [(entry["id"], entry["status"]) for entry in response["parse"]["returned_entries"]] == [(rid, "VERIFIED") for rid in unknown]
     interaction = response["interaction"]
     assert interaction["association"] == "verified_review_scoped_interaction_records"
     assert interaction["interaction_ids"] == [record.interactions[0].interaction_id]
@@ -180,8 +180,8 @@ def test_twelve_unqualified_verified_entries_are_diagnosable_and_not_accepted(tm
 
     first = payload["coverage_checks"][0]
     assert first["performed"] is True and first["response_id"] == "r1"
-    assert first["expected_ids"] == qualified and first["returned_ids"] == unqualified
-    assert first["unknown_ids"] == unqualified and first["missing_ids"] == qualified and first["duplicate_ids"] == []
+    assert first["expected_ids"] == qualified and first["returned_ids"] == unknown
+    assert first["unknown_ids"] == unknown and first["missing_ids"] == qualified and first["duplicate_ids"] == []
     assert first["returned_count"] == 12 and first["counts_are_returned_evidence_not_acceptance"] is True
     assert first["verdict_before"] == "PASS" and first["verdict_after"] == "ERROR"
     assert first["diagnostic_category"] == "unknown_requirement_coverage_id"
@@ -1118,3 +1118,42 @@ def test_ordinary_audit_preview_redacts_secret_before_crossing_its_limit(tmp_pat
     assert len(report["raw_response_preview"]) <= 4000
     assert secret not in report["raw_response_preview"] and secret[:10] not in report["raw_response_preview"]
     assert "[REDACTED]" in report["raw_response_preview"]
+
+
+@pytest.mark.parametrize("echo", [None, "Synthetic inexact quote"])
+def test_ordinary_attempt_binds_short_observations(tmp_path, monkeypatch, audit_store, echo):
+    ids = ["REQ-001", "REQ-002", "REQ-003"]
+    response = json.loads(_verified_payload(ids))
+    response["requirement_observations"] = [{"requirement_id": key, "scope": f"boundary {key}", "outcome": "ESTABLISHED", "evidence": "sample.py guards this path", "evidence_source": "sample.py:1"} for key in ids]
+    if echo:
+        response["requirement_observations"][2]["requirement_text"] = echo
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_issue_body(3, "Long obligation " * 20), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == "PASS", record.native_report
+    assert len(scenario.reviewer.prompts) == 1
+    assert [row["id"] for row in payload["responses"][0]["parse"]["returned_entries"]] == ids
+    assert payload["responses"][0]["response"]["sha256"] == _sha(json.dumps(response))
+    assert payload["input"]["adopted_specification"]["document"]["sha256"] == _sha(scenario.issue_body)
+    assert payload["coverage_checks"][0]["returned_ids"] == [f"#99/{key}" for key in ids]
+    assert payload["final"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("bad", ["REQ-999", "#98/REQ-003", "missing evidence", "wrong owner", "duplicate"])
+def test_invalid_observation_never_authorizes_pass(tmp_path, monkeypatch, audit_store, bad):
+    response = json.loads(_verified_payload(["REQ-001", "REQ-002", "REQ-003"]))
+    row = {"requirement_id": "REQ-003", "scope": "production path", "outcome": "ESTABLISHED", "evidence": "sample.py checks", "evidence_source": "sample.py:1"}
+    response["requirement_observations"] = [row]
+    if bad == "missing evidence":
+        del row["evidence"]
+    elif bad == "wrong owner":
+        row["owner_concern_id"] = "unknown"
+    elif bad == "duplicate":
+        response["requirement_observations"].append({**row, "requirement_id": "#99/REQ-003"})
+    else:
+        row["requirement_id"] = bad
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_issue_body(3), responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == "ERROR"
+    assert payload["final"]["verdict"] == "ERROR"

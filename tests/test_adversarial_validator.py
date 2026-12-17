@@ -3326,7 +3326,7 @@ class TestRunAdversarialValidation:
             all_changed_files=["src/one.py"],
             issue_context="Issue specification",
             unverified_files=["src/one.py"],
-            issue_requirements=[IssueRequirement(requirement_id="REQ-001", text="Behavior remains correct")],
+            issue_requirements=[IssueRequirement(requirement_id="#42/REQ-001", text="Behavior remains correct")],
             validation_snapshot="snapshot-1",
             controller_file_evidence=[
                 FileDiffEvidence(path="src/one.py", patch="complete one", is_complete=True),
@@ -3374,7 +3374,9 @@ class TestRunAdversarialValidation:
         result = run_adversarial_validation("owner/repo", {"number": 100, "head_sha": "head-1"}, AutomationConfig(), backend_manager=manager)
 
         assert result.result == "NEEDS_FIX"
-        assert len(result.findings) == 1
+        assert [f.requirement_id for f in result.findings] == ["#42/REQ-001"]
+        assert result.findings[0].requirement_text == "Behavior remains correct"
+        assert result.evidence_recovery[0].requirement_ids == ["#42/REQ-001"]
         recovered = {entry.path: entry.status for entry in result.evidence_recovery}
         assert recovered == {"src/one.py": "RECOVERED"}
 
@@ -4380,9 +4382,9 @@ def test_ordinary_reviewer_receives_exact_id_authority_without_closure(requireme
     prompt = manager.continue_session.call_args.args[1] if resumed else invoke.call_args.args[0]
     authority = prompt.split("REQUIREMENT ID AUTHORITY (applies to initial review and rereview):\n", 1)[1]
     assert json.loads(authority.splitlines()[0]) == [requirement.requirement_id for requirement in requirements]
-    assert "even for a single Issue or a unique source" in authority
+    assert "REQ-NNN only when unique" in authority
     assert "Legacy\nextracted requirements retain their exact generated IDs" in authority
-    assert "Do not invent, renumber, or strip prefixes." in authority
+    assert "Do not invent IDs or change owners." in authority
     assert "ORDINARY STRONG-FINDING CLOSURE EXTENSION" not in prompt
     if resumed:
         invoke.assert_not_called()

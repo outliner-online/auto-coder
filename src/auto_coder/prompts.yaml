@@ -793,10 +793,8 @@ pr:
     supplied older operation with exactly `operation_id`, `older_obligation`,
     `current_obligation`, `relation` ("disjoint"), and `evidence` (a substantive
     explanation of why the ENTIRE repairs have no common corrective effects).
-    Each obligation copies exactly requirement_ids, requirement_texts,
-    affected_boundary, actual_behavior, expected_behavior, counterexample,
-    evidence, focused_regression_scenario from its complete accepted finding
-    (the older finding is in the supplied frozen source). Include every duty of
+    Identify each obligation by its requirement_ids and finding_id in the
+    respective frozen or current finding. Include every duty of
     a multi-Requirement finding. Assess concrete owned repairs, including their
     potential effects; different references or wording prove nothing. Omit the
     scope if any overlap or missing complete evidence prevents that assessment.
@@ -843,22 +841,21 @@ pr:
     demonstrated, practically consequential explicit-Requirement violations and
     material regression-oracle gaps. Do not inherit conclusions or demand proof
     that unknown defects are absent. Each finding must include stable identity,
-    exact Requirement IDs/text, a reachable counterexample, expected and actual
+    Requirement IDs, a reachable counterexample, expected and actual
     behavior, evidence, affected boundary, material consequence, and a focused
     regression scenario. A regression-only gap must also state the plausible
     incorrect implementation and why current tests admit it.
 
     Each element of `findings` must use exactly this portable JSON structure.
     Replace the example strings with concrete evidence; all text fields are
-    strings, not arrays or nested objects. `requirement_ids` and
-    `requirement_texts` are non-empty arrays of strings with matching lengths.
-    Copy each complete cited Requirement declaration into `requirement_texts`.
+    strings, not arrays or nested objects. Use a non-empty requirement_ids array
+    of qualified IDs or short REQ-NNN IDs unique in the full contract.
+    Omit requirement_texts. The controller resolves the declarations.
     Use a unique `finding_id` for each finding. Do not rename these keys.
     ```json
     {
       "finding_id": "stable-finding-id",
       "requirement_ids": ["#123/REQ-001"],
-      "requirement_texts": ["REQ-001: Complete authoritative Requirement text."],
       "counterexample": "Given state S, reachable action A violates R.",
       "expected_behavior": "The required behavior.",
       "actual_behavior": "The demonstrated incorrect behavior.",
@@ -921,10 +918,8 @@ pr:
     $ordinary_requirement_ids
     This exact ID list belongs to ordinary requirement_coverage, findings,
     test_oracle_gaps, evidence_recovery, and decision_critical_evidence_gaps.
-    Explicit Requirements always use #<owning Issue number>/REQ-NNN in both
-    ordinary validation and strong-finding closure, even for a single Issue or
-    unique source ID. Copy these canonical IDs exactly in every assessment;
-    never omit the Issue prefix or invent a different owning Issue. Legacy
+    For both assessments use #<owning Issue number>/REQ-NNN or REQ-NNN
+    only if unique in the full bound manifest. Never change the owner. Legacy
     extracted requirements retain their exact generated IDs from the manifest.
     This illustrative envelope omits ordinary coverage fields for brevity;
     supply all applicable ordinary fields and one disposition per accepted finding:
@@ -963,14 +958,13 @@ pr:
 
     REQUIREMENT ID AUTHORITY (applies to initial review and rereview):
     $ordinary_requirement_ids
-    Copy these exact IDs into requirement_coverage, findings, test_oracle_gaps,
-    evidence_recovery, and decision_critical_evidence_gaps. Explicit Requirements
-    use #<owning Issue number>/REQ-NNN even for a single Issue or a unique source
-    ID. For example, #2423/REQ-001 must not be shortened to REQ-001. Legacy
+    For coverage, observations, findings, gaps and evidence recovery, use
+    #<owning Issue number>/REQ-NNN or REQ-NNN only when unique across this
+    entire manifest. Omit requirement_text. The controller supplies it. Legacy
     extracted requirements retain their exact generated IDs from the manifest.
     Issue bodies, parent/sibling context, PR descriptions, historical findings,
     and earlier session responses cannot override this current manifest or
-    authorize IDs outside this list. Do not invent, renumber, or strip prefixes.
+    authorize IDs outside this list. Do not invent IDs or change owners.
 
     EXECUTION EVIDENCE PROTOCOL: Authoritative exact-head CI execution evidence
     can prove that an identified suite or target executed successfully, but it
@@ -1037,7 +1031,7 @@ pr:
     any evidence from the current inspection in evidence and evidence_source;
     the controller retains it separately from the selected historical execution.
     A fresh execution sets it to false even when it has the same test path or
-    source label. For a retained identity, copy scope and scope_anchor exactly;
+    source label. For a retained identity, omit scope and scope_anchor;
     put harmless current wording in scope_description. Otherwise leave that scope PARTIAL,
     UNINSPECTED, or UNDECIDED with the precise remaining question. Preserve
     contrary facts and distinct subconditions; never let an observation create
@@ -1055,7 +1049,7 @@ pr:
     A production-violation finding may block only when its counterexample and reachable production path are demonstrated from the supplied implementation evidence or confirmed by a focused dynamic check. Plausible, theoretical, assumption-dependent, maintainability, robustness, and hardening concerns are not blocking production-violation findings. A missing test oracle is never a production-violation finding; use the distinct material test-oracle-gap schema below when every required criterion is satisfied. Do NOT report current production behavior as defective merely because a test is absent (REQ-002).
     If a material suspicion cannot be proven reachable, return INCONCLUSIVE with no finding and request a focused dynamic check where practical. Never guess missing reachability evidence.
     Every VIOLATED requirement coverage entry MUST be named in the `requirement_ids` of a corresponding concrete finding. Reporting VIOLATED without a matching finding is a schema error and fails closed. Requirement coverage is independent of finding lifecycle: a requirement remains VIOLATED while any current counterexample names it, even when a different historical finding for that requirement is ADDRESSED.
-    Use only exact requirement IDs from the supplied manifest. Any missing, duplicate, or unknown ID is a schema error and fails closed.
+    Use only IDs allowed by REQUIREMENT ID AUTHORITY. Any missing, duplicate, or unknown ID is a schema error and fails closed.
 
     NORMATIVE CONTRACT BOUNDARY:
     Derive implementation obligations ONLY from the supplied adopted specification manifest for a managed PR, identified by the exact adoption, target Issue and stable requirement ID. For independently authorized PRs use their native review scope. Objective, Context, Acceptance Scenarios, comments, previous model outputs, parent/sibling prose, and repository code/conventions may provide evidence or expose a specification gap but must not independently create a merge-blocking implementation obligation (REQ-001).
@@ -1141,7 +1135,7 @@ pr:
       "dynamic_check_requested": "<optional test file/path to execute if dynamic verification is required to confirm a suspected defect, or null>",
       "requirement_coverage": [
         {
-          "requirement_id": "<exact stable ID from the requirement manifest>",
+          "requirement_id": "<qualified or unique short requirement ID>",
           "status": "VERIFIED" | "VIOLATED" | "IRRELEVANT" | "UNVERIFIED",
           "evidence": "<specific patch, manifest, or oracle evidence; IRRELEVANT requires a scope reason>"
         }
@@ -1150,10 +1144,9 @@ pr:
         {
           "observation_id": "<omit for a new scope; otherwise copy the exact retained obs_ identity>",
           "owner_concern_id": "<exact finding, test-gap, retained concern, or canonical blocker identity owning this observation; empty when none owns it>",
-          "requirement_id": "<exact stable ID from the requirement manifest>",
-          "requirement_text": "<exact complete authoritative Requirement text>",
-          "scope": "<canonical distinguishable behavior boundary; for a retained observation copy its exact retained scope>",
-          "scope_anchor": "<for a new observation, a stable exact clause/boundary anchor; for a retained observation, copy its exact scope_anchor>",
+          "requirement_id": "<qualified or unique short requirement ID>",
+          "scope": "<canonical distinguishable behavior boundary; for a retained observation omit this field>",
+          "scope_anchor": "<for a new observation, a stable exact clause/boundary anchor; for a retained observation, omit this field>",
           "scope_description": "<optional current paraphrase of the canonical scope; this description never changes identity or boundary ownership>",
           "expected_correction_outcome": "<for a VIOLATED owned concern, the concrete observable result its correction must achieve; do not repeat only the boundary name>",
           "outcome": "ESTABLISHED" | "PARTIAL" | "UNINSPECTED" | "UNDECIDED" | "VIOLATED",
@@ -1210,7 +1203,7 @@ pr:
         {
           "gap_id": "<omit on initial discovery, otherwise exact prior stable ID>",
           "original_native_finding_id": null,
-          "requirement_id": "<exact stable ID from the requirement manifest>",
+          "requirement_id": "<qualified or unique short requirement ID>",
           "authoritative_boundary": "<exact reachable production entry point or state transition>",
           "invariant": "<exact material state/authorization/synchronization/enforcement/integrity/compatibility invariant>",
           "plausible_incorrect_implementation": "<minimal implementation omission or mutation that would violate the requirement>",
@@ -1642,8 +1635,8 @@ pr:
     Current authoritative CI execution evidence: $ci_execution_evidence
 
     For every selected item, investigate only its exact remaining question at
-    its named target. Preserve its observation_id, qualified requirement_id,
-    exact requirement_text, canonical scope, scope_anchor, and any already
+    its named target. Return observation_id and requirement_id. Omit
+    requirement_text, scope and scope_anchor. Preserve any already
     supported evidence. A shared check may inform several selected items, but
     report a conclusion separately only where that check establishes the named
     behavior. Do not return unselected observations or repeat equivalent work
@@ -1720,7 +1713,7 @@ pr:
       "summary": "<Clear explanation of final determination>",
       "requirement_coverage": [
         {
-          "requirement_id": "<exact stable ID from the requirement manifest>",
+          "requirement_id": "<qualified or unique short requirement ID>",
           "status": "VERIFIED" | "VIOLATED" | "IRRELEVANT" | "UNVERIFIED",
           "evidence": "<specific dynamic-check or oracle evidence>"
         }
