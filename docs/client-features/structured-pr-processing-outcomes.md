@@ -139,3 +139,21 @@ Revert or exhausted commit budget is an external-intervention state, not a
 retryable repair or successful PR effect. Its durable worker evaluation is
 acknowledged with an explicit blocked diagnostic and no timed repair retry.
 See [PR automation intervention stops](pr-automation-intervention-stop.md).
+
+## Ordinary review diagnostic webhooks
+
+A signed GitHub `pull_request_review/submitted` for the controller's own
+ordinary `ERROR` diagnostic does not invalidate the PR. Before submitting
+the native `COMMENT`, the publisher indexes the repository, PR, reviewed
+head, authenticated reviewer App bot login and exact attempt-bearing body
+as a single digest in `~/.auto-coder/review_diagnostic_echo.db`. The POST
+receipt or a matching signed submission binds the native review ID, whichever
+arrives first. Replays use that same ID across worker restarts. The index
+contains no review text and grants no authority to merge or reuse a verdict.
+
+The publisher and webhook receiver must share this state. An unavailable index,
+unsigned route, changed head, different author or review, or missing identity
+evidence leaves normal intake active. Review edits, dismissals, approvals,
+thread events and explicit reevaluation keep their existing behavior.
+A suppressed delivery creates no worker evaluation and leaves any existing
+operational failure deadline intact.
