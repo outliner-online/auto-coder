@@ -502,3 +502,7 @@ A bounded ordinary closure can show a confirmed native resolution followed
 by a reconciliation wait while the controller verifies the discussion.
 Resuming the accepted assessment reuses its attempt. A deferred effect adds
 no reviewer execution. The approval and the later merge remain separate events.
+
+If the closure publication lookup fails after acceptance, the deferred
+ordinary review shows the lookup reason. Resuming the unchanged assessment
+does not add a reviewer invocation.

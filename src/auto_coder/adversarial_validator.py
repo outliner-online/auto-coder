@@ -1185,6 +1185,7 @@ class AdversarialValidationResult:
     diagnostic_reason: Optional[str] = None
     requirement_coverage: List[RequirementCoverageEntry] = field(default_factory=list)
     requirement_observations: List[RequirementObservation] = field(default_factory=list)
+    nonblocking_observation_failure: bool = field(default=False, repr=False)
     evidence_recovery: List[EvidenceRecoveryEntry] = field(default_factory=list)
     decision_critical_evidence_gaps: List[DecisionCriticalEvidenceGap] = field(default_factory=list)
     specification_gaps: List[SpecificationGap] = field(default_factory=list)
@@ -6398,6 +6399,8 @@ def run_adversarial_validation(
             concern_owners=_observation_concern_owners(result, retained_observations),
         )
     if observation_admission_error is not None:
+        # Preserve negative evidence before discarding the unadmitted observations.
+        result.nonblocking_observation_failure = result.allows_auto_merge and not any(item.outcome == "VIOLATED" for item in result.requirement_observations)
         result.result = "ERROR"
         result.diagnostic_category = "requirement_observation_admission_failed"
         result.diagnostic_reason = observation_admission_error
