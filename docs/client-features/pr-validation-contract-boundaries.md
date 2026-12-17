@@ -66,10 +66,15 @@ mutate the Issue body.
 ## Response normalization and repair dispatch
 
 Response normalization reconciles model outputs against the authoritative requirement manifest:
-1. Replaces misquoted requirement text in valid findings with authoritative text from the
-   manifest.
+1. Resolves each finding against the entire review-bound manifest. A short ID must
+   have exactly one owner. After grouping related findings, the controller fills
+   both `requirement_text` and `violated_requirement` from the cited bodies before
+   classification. Omitted or conflicting model quotations have no effect. The
+   reviewer still supplies nonempty string evidence, a reachable counterexample,
+   and the required and observed behavior. JSON null cannot supply evidence.
 2. Isolates findings citing unknown or sibling-only requirement IDs without failing validation
-   when unrelated valid findings survive.
+   when unrelated valid findings survive. A finding with a foreign reference cannot
+   be repaired by dropping that reference.
 3. Reclassifies retired-artifact and objective/scenario demands as `SpecificationGap`s.
 4. Deduplicates overlapping categories between findings and test-oracle gaps.
 5. Feedback delivery and repair prompt assembly dispatch only surviving valid findings and

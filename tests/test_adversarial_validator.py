@@ -493,6 +493,33 @@ def _demonstrated_finding_with_anchor(anchor_line: object) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("reference,verdict", [("REQ-001", "ERROR"), ("#41/REQ-001", "NEEDS_FIX")])
+def test_finding_echo_cannot_select_between_owners(reference, verdict):
+    requirements = [IssueRequirement("#41/REQ-001", "Preserve state"), IssueRequirement("#42/REQ-001", "Log changes")]
+    context = AdversarialValidationContext(pr_title="Update state", pr_diff="diff", issue_context="Linked requirements", all_changed_files=["src/state.py"], issue_requirements=requirements, requirement_manifest_mode="explicit-contract")
+    finding = _demonstrated_finding_with_anchor(42)
+    finding["requirement_id"] = reference
+    response = json.dumps(
+        {
+            "result": "NEEDS_FIX",
+            "summary": "State loss",
+            "findings": [finding],
+            "requirement_coverage": [
+                {"requirement_id": "#41/REQ-001", "status": "VIOLATED", "evidence": "State discarded on update"},
+                {"requirement_id": "#42/REQ-001", "status": "VERIFIED", "evidence": "Update logs emitted"},
+            ],
+        }
+    )
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response):
+        result = run_adversarial_validation("owner/repo", {"number": 100, "head_sha": "head"}, AutomationConfig(), backend_manager=MagicMock())
+    assert result.result == verdict
+    if verdict == "ERROR":
+        assert result.diagnostic_category == "unknown_finding_requirement_id"
+        assert result.findings == []
+    else:
+        assert [(f.requirement_id, f.violated_requirement) for f in result.findings] == [("#41/REQ-001", "Preserve state")]
+
+
 @pytest.mark.parametrize("anchor_line", [1817, "1817"])
 def test_review_anchor_accepts_integer_and_normalizes_decimal_string(anchor_line: object) -> None:
     response = json.dumps(
@@ -1000,12 +1027,11 @@ def test_one_counterexample_compacts_multiple_requirement_perspectives() -> None
         }
     )
 
-    result = parse_adversarial_validation_response(response)
+    result = parse_adversarial_validation_response(response, requirements=[IssueRequirement("REQ-001", "Failures propagate"), IssueRequirement("REQ-002", "Status distinguishes failure")])
 
     assert len(result.findings) == 1
     assert result.findings[0].all_requirement_ids == ["REQ-001", "REQ-002"]
-    assert "Failures propagate" in result.findings[0].violated_requirement
-    assert "Status distinguishes failure" in result.findings[0].violated_requirement
+    assert result.findings[0].violated_requirement == result.findings[0].requirement_text == "Failures propagate\n\nStatus distinguishes failure"
     assert "Propagate the fatal lookup failure" in result.findings[0].required_behavior
     assert "Record FAILED structured status" in result.findings[0].required_behavior
     assert "Returns success" in result.findings[0].actual_behavior
@@ -1276,7 +1302,7 @@ class TestParseAdversarialValidationResponse:
   ]
 }
 ```"""
-        result = parse_adversarial_validation_response(json_resp)
+        result = parse_adversarial_validation_response(json_resp, requirements=[IssueRequirement("REQ-001-test", "State must be persisted before event dispatch")])
         assert result.needs_fix
         assert not result.is_pass
         assert result.result == "NEEDS_FIX"

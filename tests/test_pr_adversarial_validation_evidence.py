@@ -1160,3 +1160,85 @@ def test_invalid_observation_never_authorizes_pass(tmp_path, monkeypatch, audit_
     record, payload = scenario.evidence()
     assert record.native_verdict == "ERROR"
     assert payload["final"]["verdict"] == "ERROR"
+
+
+def _state_loss_review():
+    response = json.loads(_verified_payload(["REQ-001"]))
+    response["result"] = "NEEDS_FIX"
+    response["requirement_coverage"][0].update(status="VIOLATED", evidence="Restart loses the acknowledged write.")
+    response["findings"] = [
+        {
+            "finding_identity": "lost-write",
+            "correction_identity": "persist-before-ack",
+            "requirement_ids": ["REQ-001"],
+            "evidence_classification": "DEMONSTRATED",
+            "reachability": "The public save handler calls save() then returns success.",
+            "required_behavior": "Persist the write before acknowledging it.",
+            "actual_behavior": "save() returns before flushing the write.",
+            "evidence": "sample.py:2 returns success before the queued flush.",
+            "counterexample": "Save A, terminate after success and restart. A is absent.",
+            "anchor_path": "sample.py",
+        }
+    ]
+    return response
+
+
+_STATE_CONTRACT = "## Objective\nProtect saved data.\n\n## Requirements\nREQ-001: Acknowledged writes survive restart.\n"
+
+
+@pytest.mark.parametrize("echo", [None, "Acknowledged writes survive restart.", "Restore docs/client-features.yaml"])
+def test_ordinary_finding_uses_adopted_body(tmp_path, monkeypatch, audit_store, echo):
+    response = _state_loss_review()
+    submitted = response["findings"][0]
+    if echo is not None:
+        submitted["violated_requirement"] = echo
+    raw = json.dumps(response)
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT, responses=[raw])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert payload["responses"][0]["response"]["sha256"] == _sha(raw)
+    assert record.native_verdict == payload["final"]["verdict"] == "NEEDS_FIX"
+    assert record.native_report["specification_gaps"] == []
+    assert record.native_report["requirement_coverage"] == [{**response["requirement_coverage"][0], "requirement_id": "#99/REQ-001"}]
+    (finding,) = record.native_report["findings"]
+    assert finding["requirement_ids"] == ["#99/REQ-001"]
+    assert finding["violated_requirement"] == finding["requirement_text"] == "Acknowledged writes survive restart."
+    for field in ("evidence", "counterexample", "required_behavior", "actual_behavior", "reachability"):
+        assert finding[field] == submitted[field]
+
+
+@pytest.mark.parametrize("field,value", [("evidence", None), ("counterexample", None), ("evidence", ["sample.py"]), ("counterexample", False), ("requirement_ids", ["#98/REQ-001"]), ("requirement_ids", ["REQ-999"]), ("requirement_ids", ["REQ-001", "#98/REQ-001"])])
+def test_invalid_demonstrated_finding_cannot_authorize_review(tmp_path, monkeypatch, audit_store, field, value):
+    response = _state_loss_review()
+    finding = response["findings"][0]
+    finding["violated_requirement"] = "Acknowledged writes survive restart."
+    finding[field] = value
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body=_STATE_CONTRACT, responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "ERROR"
+    assert record.native_report["findings"] == []
+    assert record.native_report["diagnostic_category"] == ("unknown_finding_requirement_id" if field == "requirement_ids" else "schema_error")
+
+
+def test_retired_artifact_objection_uses_independent_evidence(tmp_path, monkeypatch, audit_store):
+    response = _state_loss_review()
+    response["requirement_coverage"][0]["evidence"] = "Only standalone fragments remain."
+    response["findings"][0].update(
+        finding_identity="missing-index",
+        correction_identity="restore-index",
+        violated_requirement="Document shipped features.",
+        reachability="Open the documentation tree.",
+        required_behavior="Retain the legacy index.",
+        actual_behavior="docs/client-features.yaml was removed.",
+        evidence="The patch deletes the index.",
+        counterexample="Only standalone fragments remain.",
+        anchor_path="docs/client-features.yaml",
+    )
+    scenario = Scenario(tmp_path, monkeypatch, audit_store, issue_body="## Objective\nDocument features.\n\n## Requirements\nREQ-001: Document shipped features.\n", responses=[json.dumps(response)])
+    scenario.run()
+    record, payload = scenario.evidence()
+    assert record.native_verdict == payload["final"]["verdict"] == "PASS"
+    assert record.native_report["findings"] == []
+    (gap,) = record.native_report["specification_gaps"]
+    assert gap["affected_scope"] == "docs/client-features.yaml"

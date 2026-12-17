@@ -960,7 +960,7 @@ pr:
     $ordinary_requirement_ids
     For coverage, observations, findings, gaps and evidence recovery, use
     #<owning Issue number>/REQ-NNN or REQ-NNN only when unique across this
-    entire manifest. Omit requirement_text. The controller supplies it. Legacy
+    entire manifest. Omit requirement_text and violated_requirement. The controller supplies both. Legacy
     extracted requirements retain their exact generated IDs from the manifest.
     Issue bodies, parent/sibling context, PR descriptions, historical findings,
     and earlier session responses cannot override this current manifest or
@@ -1184,7 +1184,6 @@ pr:
           "original_native_finding_id": null,
           "correction_identity": "<concise independently actionable correction and regression-oracle identity>",
           "requirement_ids": ["<every exact stable ID from the requirement manifest violated by this counterexample>"],
-          "violated_requirement": "<The explicit requirement of the adopted specifications violated by this counterexample>",
           "evidence_classification": "DEMONSTRATED",
           "reachability": "<Concrete state/action path, including entry point and branches, established by supplied code or dynamic execution>",
           "required_behavior": "<Behavior explicitly required by the adopted requirement>",
@@ -1739,7 +1738,6 @@ pr:
           "finding_identity": "<concise concrete production path/root defect identity shared only by requirement perspectives of this finding>",
           "correction_identity": "<concise independently actionable correction and regression-oracle identity>",
           "requirement_ids": ["<every exact stable ID from the requirement manifest violated by this counterexample>"],
-          "violated_requirement": "<Exact explicit Issue requirement violated>",
           "evidence_classification": "DEMONSTRATED",
           "reachability": "<State/action path confirmed by the dynamic execution or supplied implementation>",
           "required_behavior": "<Behavior explicitly required by the Issue>",

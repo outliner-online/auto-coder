@@ -2044,23 +2044,6 @@ def validation_snapshot_is_current(
     return refreshed.validation_snapshot == expected_snapshot
 
 
-def _extract_finding_from_dict(f: Dict[str, Any]) -> Optional[AdversarialValidationFinding]:
-    """Helper to parse an AdversarialValidationFinding from a dictionary."""
-    req = str(f.get("violated_requirement", "")).strip()
-    ce = str(f.get("counterexample", "")).strip()
-    gap = str(f.get("test_gap", "")).strip()
-    scen = str(f.get("suggested_regression_scenario", "")).strip()
-
-    if req or ce or gap or scen:
-        return AdversarialValidationFinding(
-            violated_requirement=req or "Specification requirement violated",
-            counterexample=ce or "Specification violation identified",
-            test_gap=gap or "Existing tests do not assert this condition",
-            suggested_regression_scenario=scen or "Add regression test covering counterexample",
-        )
-    return None
-
-
 def _extract_thread_dispositions(raw_value: Any) -> List[ReviewThreadDisposition]:
     """Parse review-thread dispositions leniently: a malformed entry is dropped.
 
@@ -2780,30 +2763,15 @@ def parse_adversarial_validation_response(
                             unverified_suspicion = True
                             continue
 
-                        required_fields = {
-                            "finding_identity": str(item.get("finding_identity", "")).strip(),
-                            "correction_identity": str(item.get("correction_identity", "")).strip(),
-                            "violated_requirement": str(item.get("violated_requirement", "")).strip(),
-                            "reachability": str(item.get("reachability", "")).strip(),
-                            "required_behavior": str(item.get("required_behavior", "")).strip(),
-                            "actual_behavior": str(item.get("actual_behavior", "")).strip(),
-                            "evidence": str(item.get("evidence", "")).strip(),
-                            "counterexample": str(item.get("counterexample", "")).strip(),
-                            "anchor_path": str(item.get("anchor_path", "")).strip(),
-                        }
-                        raw_finding_requirement_ids = item.get("requirement_ids", [])
-                        if not isinstance(raw_finding_requirement_ids, list):
-                            return _parse_error(raw_response, "schema_error", "Malformed finding requirement IDs", "requirement_ids must be a list")
-                        finding_requirement_ids = list(
-                            dict.fromkeys(
-                                requirement_id
-                                for requirement_id in [
-                                    str(item.get("requirement_id", "")).strip(),
-                                    *(str(value).strip() for value in raw_finding_requirement_ids),
-                                ]
-                                if requirement_id
-                            )
-                        )
+                        required_fields = {}
+                        for name in ("finding_identity", "correction_identity", "reachability", "required_behavior", "actual_behavior", "evidence", "counterexample", "anchor_path"):
+                            field_value = item.get(name)
+                            required_fields[name] = field_value.strip() if isinstance(field_value, str) else ""
+                        primary = item.get("requirement_id", "")
+                        references = item.get("requirement_ids", [])
+                        if not isinstance(primary, str) or not isinstance(references, list) or any(not isinstance(ref, str) or not ref.strip() for ref in references):
+                            return _parse_error(raw_response, "schema_error", "Malformed finding requirement IDs", "Finding references must be string IDs")
+                        finding_requirement_ids = list(dict.fromkeys(ref.strip() for ref in [primary, *references] if ref.strip()))
                         if not finding_requirement_ids:
                             required_fields["requirement_ids"] = ""
                         missing_fields = [name for name, value in required_fields.items() if not value]
@@ -2815,7 +2783,6 @@ def parse_adversarial_validation_response(
                                 f"DEMONSTRATED finding is missing: {', '.join(missing_fields)}",
                             )
 
-                        req = required_fields["violated_requirement"]
                         ce = required_fields["counterexample"]
                         gap = str(item.get("test_gap", "")).strip() or "Existing tests do not assert this condition"
                         scen = str(item.get("suggested_regression_scenario", "")).strip() or "Add regression test covering counterexample"
@@ -2830,7 +2797,6 @@ def parse_adversarial_validation_response(
                                 correction_identity=required_fields["correction_identity"],
                                 correction_scope_fingerprint=str(item.get("correction_scope_fingerprint", "")).strip(),
                                 correction_context_fingerprint=str(item.get("correction_context_fingerprint", "")).strip(),
-                                violated_requirement=req,
                                 reachability=required_fields["reachability"],
                                 required_behavior=required_fields["required_behavior"],
                                 actual_behavior=required_fields["actual_behavior"],
@@ -2869,7 +2835,6 @@ def parse_adversarial_validation_response(
                         return _parse_error(raw_response, "correction_reference_invalid", "Conflicting canonical correction scope", "Repeated canonical correction has contradictory boundary or qualified requirements")
                     existing.requirement_ids = list(dict.fromkeys([*existing.all_requirement_ids, *finding.all_requirement_ids]))
                     for field_name in (
-                        "violated_requirement",
                         "reachability",
                         "required_behavior",
                         "actual_behavior",
@@ -2881,6 +2846,7 @@ def parse_adversarial_validation_response(
                         merged_values = list(dict.fromkeys(value for value in [getattr(existing, field_name), getattr(finding, field_name)] if value))
                         setattr(existing, field_name, "\n\n".join(merged_values))
                 findings = compacted_findings
+                _populate_finding_requirement_text(findings, manifest)
 
                 if unverified_suspicion and not findings:
                     for entry in requirement_coverage:
@@ -3894,22 +3860,13 @@ def _lacks_independent_irrelevance_scope_basis(evidence: str) -> bool:
     return True
 
 
-def _populate_finding_requirement_text(
-    findings: List[AdversarialValidationFinding],
-    requirements: List[IssueRequirement],
-) -> None:
-    """Attach authoritative manifest text to findings with known stable IDs."""
-    requirement_text_by_id = {requirement.requirement_id: requirement.text for requirement in requirements}
+def _populate_finding_requirement_text(findings: Sequence[AdversarialValidationFinding], manifest: dict[str, str]) -> None:
+    """Bind the entire compacted finding before any prose-based classification."""
     for finding in findings:
-        valid_ids = [rid for rid in finding.all_requirement_ids if rid in requirement_text_by_id]
-        if valid_ids:
-            finding.requirement_ids = valid_ids
-            if finding.requirement_id not in requirement_text_by_id:
-                finding.requirement_id = valid_ids[0]
-            authoritative_text = "\n\n".join(requirement_text_by_id[rid] for rid in valid_ids)
-            finding.requirement_text = authoritative_text
-            if not finding.violated_requirement:
-                finding.violated_requirement = authoritative_text
+        ids = finding.all_requirement_ids
+        body = "\n\n".join(manifest[rid] for rid in ids) if all(rid in manifest for rid in ids) else ""
+        finding.requirement_text = body
+        finding.violated_requirement = body
 
 
 def _is_retired_artifact_objection(finding: AdversarialValidationFinding) -> bool:
@@ -3932,9 +3889,8 @@ def _is_objective_or_scenario_demand(
     expected_requirement_ids: set[str],
 ) -> bool:
     """Return whether finding demands an outcome mentioned only in Objective or Acceptance Scenario."""
-    req_id = finding.requirement_id.strip().upper()
-    if req_id.startswith(("OBJECTIVE", "CONTEXT", "AS-", "SCENARIO-")) or req_id in {"OBJECTIVE", "CONTEXT"}:
-        return True
+    if not expected_requirement_ids.issuperset(finding.all_requirement_ids):
+        return all(rid.upper().startswith(("OBJECTIVE", "CONTEXT", "AS-", "SCENARIO-")) for rid in finding.all_requirement_ids)
     target_text = " ".join(
         [
             finding.finding_identity,
@@ -4086,11 +4042,17 @@ def _normalize_findings_and_gaps(
         return
 
     # 1. Populate authoritative requirement text
-    _populate_finding_requirement_text(result.findings, context.issue_requirements)
+    _populate_finding_requirement_text(result.findings, req_text_by_id)
 
     # 2. Reclassify SpecificationGaps
     retained_findings: List[AdversarialValidationFinding] = []
+    unknown_findings: List[AdversarialValidationFinding] = []
     for finding in result.findings:
+        # Never drop a foreign ID to salvage a partially bound finding.
+        context_only = _is_objective_or_scenario_demand(finding, expected_requirement_ids)
+        if not context_only and not expected_requirement_ids.issuperset(finding.all_requirement_ids):
+            unknown_findings.append(finding)
+            continue
         if _is_retired_artifact_objection(finding):
             gap = SpecificationGap(
                 question="Should docs/client-features.yaml be maintained alongside standalone documentation fragments?",
@@ -4109,7 +4071,7 @@ def _normalize_findings_and_gaps(
                     entry.evidence = (entry.evidence + "; retired artifact objection tracked as specification_gap").strip("; ")
             continue
 
-        if _is_objective_or_scenario_demand(finding, expected_requirement_ids):
+        if context_only:
             gap = SpecificationGap(
                 question=f"Should the outcome '{finding.required_behavior or finding.violated_requirement}' be required?",
                 why_existing_issue_is_insufficient="The behavior is mentioned only in the Objective or Acceptance Scenario and is not specified in the explicit Requirements manifest.",
@@ -4125,21 +4087,13 @@ def _normalize_findings_and_gaps(
 
         retained_findings.append(finding)
 
-    # 3. Isolate unknown / sibling-only findings if valid findings exist
-    surviving_findings: List[AdversarialValidationFinding] = []
-    unknown_findings: List[AdversarialValidationFinding] = []
-    for finding in retained_findings:
-        if any(rid in expected_requirement_ids for rid in finding.all_requirement_ids):
-            surviving_findings.append(finding)
-        else:
-            unknown_findings.append(finding)
-
-    if surviving_findings:
-        retained_findings = surviving_findings
-        if unknown_findings:
-            logger.warning(f"Isolated {len(unknown_findings)} finding(s) referencing unknown or sibling-only requirement IDs " f"({', '.join(f.requirement_id for f in unknown_findings)}) without discarding valid findings.")
-    else:
-        retained_findings = unknown_findings
+    # 3. Preserve unrelated valid findings. Otherwise leave the unknown
+    # references for the coverage gate, without reclassifying their evidence.
+    if unknown_findings:
+        if not retained_findings:
+            result.findings = unknown_findings
+            return
+        logger.warning(f"Isolated {len(unknown_findings)} finding(s) referencing unknown or sibling-only requirement IDs " f"({', '.join(f.requirement_id for f in unknown_findings)}) without discarding valid findings.")
 
     # 4. Promote evidenced gap-only reports for affirmative test deliverables.
     promoted_gap_ids: set[str] = set()
@@ -4568,16 +4522,12 @@ def _enforce_coverage_and_verdict_precedence(
         return result
 
     if unknown_finding_requirement_ids:
-        if not result.findings or all(f.requirement_id in unknown_finding_requirement_ids for f in result.findings):
-            reason = f"Findings reference IDs outside the deterministic manifest: {', '.join(unknown_finding_requirement_ids)}"
-            result.result = "ERROR"
-            result.summary = "Invalid validator response: findings referenced unknown stable requirement IDs"
-            result.findings = []
-            result.diagnostic_category = "unknown_finding_requirement_id"
-            result.diagnostic_reason = reason
-            return result
-        else:
-            result.findings = [f for f in result.findings if any(rid in expected_requirement_ids for rid in f.all_requirement_ids)]
+        result.result = "ERROR"
+        result.summary = "Invalid validator response: findings referenced unknown stable requirement IDs"
+        result.findings = []
+        result.diagnostic_category = "unknown_finding_requirement_id"
+        result.diagnostic_reason = f"Findings reference IDs outside the deterministic manifest: {', '.join(unknown_finding_requirement_ids)}"
+        return result
 
     if unknown_gap_requirement_ids:
         result.test_oracle_gaps = [gap for gap in result.test_oracle_gaps if gap.requirement_id in expected_requirement_ids]
