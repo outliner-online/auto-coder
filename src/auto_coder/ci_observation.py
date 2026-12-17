@@ -147,6 +147,8 @@ class CIObservationSnapshot:
     facts: tuple[CIObservationFact, ...] = field(default_factory=tuple)
     unavailable_reason: str | None = None
     diagnostic_facts: tuple[CIObservationFact, ...] = field(default_factory=tuple)
+    # Keep retrieval hints outside facts serialized by CI watches and product gates.
+    retrieval_executions: tuple[tuple[CheckExecutionIdentity, WorkflowExecutionIdentity], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.cycle_id:

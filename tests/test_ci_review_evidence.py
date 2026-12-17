@@ -12,12 +12,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from auto_coder.adversarial_validator import AdversarialValidationContext, IssueRequirement, run_adversarial_validation
+from auto_coder.adversarial_validator import AdversarialValidationContext, IssueRequirement, _ci_decision_evidence_equivalent, format_ci_execution_evidence, run_adversarial_validation
 from auto_coder.automation_config import AutomationConfig
+from auto_coder.ci_observation import CheckExecutionIdentity, CheckObservation, CIConclusion, WorkflowExecutionIdentity
+from auto_coder.ci_repair_authority import CIRepairAuthority, ci_fact_identity, evaluate_ci_repair_snapshot
+from auto_coder.ci_repair_feedback import build_ci_repair_feedback
 from auto_coder.ci_review_evidence import CIReviewEvidenceLimits, collect_ci_review_evidence
 from auto_coder.github_ci_observer import ci_read_phase, end_ci_read_phase
 from auto_coder.reviewer_session_registry import ReviewerSessionRegistry
-from auto_coder.util.github_action import _check_github_actions_status
+from auto_coder.util.github_action import _check_github_actions_status, ci_watch_fingerprint
 from auto_coder.utils import CommandResult
 
 REPOSITORY = "owner/repo"
@@ -112,6 +115,7 @@ def _review(api: NativeCI, tmp_path: Path, *, response: str = RESPONSE, correcti
     config = AutomationConfig()
     with ci_read_phase("production-ci-review-test"):
         status = _check_github_actions_status(REPOSITORY, PR, config, api)
+        api.observed_status = status
 
         def refresh():
             end_ci_read_phase("target-correction-refresh")
@@ -374,6 +378,230 @@ def test_context_hints_reach_late_native_job_after_cataloging_all_runs(tmp_path:
     assert len(api.downloads) == 8
     assert workflow["jobs"][21]["log"] == api.log
     assert all(fact["successful_test_targets"] == [] for fact in _payload(prompt)["provider_facts"] if "successful_test_targets" in fact)
+
+
+class OverBudgetCI(MultiWorkflowCI):
+    """Five native workflow shapes, with more execution jobs than log slots."""
+
+    def __init__(self, workflow_path: str) -> None:
+        super().__init__()
+        self.run.update(id=49327432897, workflow_id=219345642, path=workflow_path)
+        self.run["check_suite_id"] = 133345290891
+        self.other_runs = [{**self.run, "id": 20 + index, "workflow_id": 30 + index, "check_suite_id": 2000 + index, "path": f".github/workflows/{name}.yml"} for index, name in enumerate(("a-node26", "b-compose", "c-hosting", "d-hosting-compose-preview"))]
+        self.jobs[21]["name"] = "Server unit shard"
+        self.jobs[22]["name"] = "Browser execution"
+        for job in self.jobs:
+            job["run_id"] = 49327432897
+        self.jobs[21]["id"] = 151788440709
+        self.jobs[22]["id"] = 151788608591
+        self.requests: list[str] = []
+        self.raw_checks = [
+            {
+                "id": job["id"],
+                "name": job["name"],
+                "head_sha": HEAD,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"id": 15368, "slug": "github-actions"},
+                "check_suite": {"id": self.run["check_suite_id"]},
+                "details_url": f"https://github.com/{REPOSITORY}/actions/runs/49327432897/job/{job['id']}",
+            }
+            for job in self.jobs[21:23]
+        ]
+        self.checks.list_for_ref = self.list_for_ref
+
+    def list_for_ref(self, *args: object, **kwargs: object) -> dict[str, object]:
+        self.requests.append("checks")
+        assert args == ("owner", "repo")
+        assert kwargs == {"ref": HEAD, "per_page": 100, "page": 1}
+        return {"total_count": len(self.raw_checks), "check_runs": self.raw_checks}
+
+    def list_workflow_runs_for_repo(self, *args: object, **kwargs: object) -> dict[str, object]:
+        self.requests.append("workflows")
+        assert args == ("owner", "repo")
+        assert kwargs == {"head_sha": HEAD, "per_page": 100, "page": 1}
+        return super().list_workflow_runs_for_repo(*args, **kwargs)
+
+    def __call__(self, path: str, *, verb: str, query: dict[str, int] | None = None) -> dict[str, object]:
+        self.requests.append(path)
+        if path.endswith("/jobs"):
+            assert query == {"per_page": 25, "page": 1}
+            if "/runs/49327432897/" not in path:
+                run_id = int(path.split("/runs/", 1)[1].split("/", 1)[0])
+                return {"total_count": 12, "jobs": [{**self.jobs[0], "id": run_id * 100 + index, "run_id": run_id, "name": "Auxiliary guard"} for index in range(12)]}
+            assert path == f"/repos/{REPOSITORY}/actions/runs/49327432897/attempts/{self.run['run_attempt']}/jobs"
+            return {"total_count": len(self.jobs), "jobs": self.jobs[:25]}
+        assert verb == "GET" and query is None
+        for run in [*self.other_runs, self.run]:
+            if path == f"/repos/{REPOSITORY}/actions/runs/{run['id']}":
+                return dict(run)
+        raise AssertionError(f"Unexpected native request: {path}")
+
+
+@pytest.mark.parametrize("workflow_path", [".github/workflows/ci.yml", ".github/workflows/z-renamed.yml"])
+@pytest.mark.parametrize(
+    "association",
+    [
+        "current",
+        "wrong-attempt",
+        "unassociated",
+        "renamed-check",
+        "foreign-app",
+        "forged-app",
+        "wrong-head",
+        "wrong-suite",
+        "missing-suite",
+        "inconsistent-suite",
+        "missing-run",
+        "ambiguous-suite",
+        "ambiguous-run",
+        "duplicate-check",
+        "rerun",
+        "foreign-url",
+        "inconsistent-url",
+        "wrong-job",
+        "missing",
+        "invalidated",
+    ],
+)
+def test_ordinary_review_prioritizes_attributable_execution_with_fixed_budgets(tmp_path: Path, workflow_path: str, association: str) -> None:
+    api = OverBudgetCI(workflow_path)
+    context = _context()
+    context.changed_tests = ["server/unit/mcp-create-item.test.ts", "browser/execution.spec.ts"]
+    context.all_changed_files = ["hosting/compose/node26/preview/server/unit/browser/execution.ts"]
+    if association == "wrong-attempt":
+        for check in api.raw_checks:
+            check["run_attempt"] = 2
+    elif association == "unassociated":
+        for check in api.raw_checks:
+            check.pop("details_url")
+    elif association == "renamed-check":
+        for check in api.raw_checks:
+            check["name"] = "Auxiliary guard"
+    elif association in {"foreign-app", "forged-app"}:
+        for check in api.raw_checks:
+            check["app"] = {"id": 15368 if association == "foreign-app" else 99999, "slug": "foreign-app" if association == "foreign-app" else "github-actions"}
+    elif association == "wrong-head":
+        for check in api.raw_checks:
+            check["head_sha"] = "c" * 40
+    elif association in {"wrong-suite", "missing-suite"}:
+        for check in api.raw_checks:
+            check["check_suite"] = {"id": 99999} if association == "wrong-suite" else {}
+    elif association == "inconsistent-suite":
+        api.run["check_suite_id"] = 99999
+    elif association == "missing-run":
+        for check in api.raw_checks:
+            check["details_url"] = check["details_url"].replace("/runs/49327432897/", "/runs/999/")
+    elif association == "ambiguous-suite":
+        api.other_runs[0]["check_suite_id"] = api.run["check_suite_id"]
+    elif association == "ambiguous-run":
+        api.other_runs[0]["id"] = 49327432897
+    elif association == "duplicate-check":
+        api.raw_checks += [dict(check) for check in api.raw_checks]
+    elif association == "rerun":
+        api.run["run_attempt"] = 2
+    elif association in {"foreign-url", "inconsistent-url", "wrong-job"}:
+        for check in api.raw_checks:
+            if association == "foreign-url":
+                check["details_url"] = check["details_url"].replace(REPOSITORY, "foreign/repo")
+            elif association == "inconsistent-url":
+                check["html_url"] = check["details_url"].replace("/runs/49327432897/", "/runs/20/")
+            else:
+                check["details_url"] = check["details_url"].rsplit("/", 1)[0] + "/999"
+    elif association == "missing":
+        api.raw_checks = []
+
+    if association == "invalidated":
+        api.on_download = lambda: end_ci_read_phase("superseded-during-log-read")
+    result, prompt, _ = _review(api, tmp_path, context=context)
+    payload = _payload(prompt)
+    evidence = payload["job_execution_evidence"]
+    assert result.result == "INCONCLUSIVE"
+    assert not result.is_pass
+    assert payload["gate_pass_eligible"] is (association not in {"wrong-head", "invalidated"})
+    assert all(fact.get("successful_test_targets", []) == [] for fact in payload["provider_facts"])
+    if association == "current":
+        assert evidence["runs"][0]["run_id"] == "49327432897"
+    status = api.observed_status
+    snapshot = status.observation
+    assert snapshot is not None
+    for check in (fact for fact in snapshot.facts if isinstance(fact, CheckObservation)):
+        assert check.execution == CheckExecutionIdentity("99999" if association == "forged-app" else "15368", check.execution.check_id)
+        assert check.repair_trigger is check.timeout_job_id is check.job_timeout_seconds is None
+        assert dict(snapshot.retrieval_executions).get(check.execution) == (WorkflowExecutionIdentity("219345642", "49327432897", 1) if association in {"current", "renamed-check", "invalidated"} else None)
+    if association not in {"wrong-head", "invalidated"}:
+        stripped = replace(status, observation=replace(snapshot, retrieval_executions=()))
+        assert _ci_decision_evidence_equivalent(status, stripped)
+        assert format_ci_execution_evidence(status) == format_ci_execution_evidence(stripped)
+    assert api.requests.count("workflows") == api.requests.count("checks") == 1
+    catalogs = [path for path in api.requests if path.endswith("/jobs")]
+    if association == "wrong-head":
+        assert evidence["disposition"] == "partial"
+        assert evidence["runs"] == []
+        assert catalogs == api.downloads == []
+        assert len(api.requests) == 2
+        return
+    assert len(catalogs) == 4
+    assert len(api.downloads) <= 8
+    assert len(api.requests) + len(api.downloads) <= 22
+    if association == "invalidated":
+        assert evidence["disposition"] == "superseded"
+        assert evidence["runs"] == []
+        return
+    assert len(api.requests) + len(api.downloads) == 22
+    assert evidence["omitted_run_count"] == 1
+    assert evidence["disposition"] == "partial"
+    assert len(api.downloads) == 8
+    run_paths = [f"/repos/{REPOSITORY}/actions/runs/{run['run_id']}" for run in evidence["runs"]]
+    catalog_reads = [entry for run, path in zip(evidence["runs"], run_paths) for entry in (path, f"{path}/attempts/{run['run_attempt']}/jobs")]
+    assert api.requests == ["workflows", "checks", *catalog_reads, *run_paths]
+    assert sum(len(job["log"]) for run in evidence["runs"] for job in run["jobs"]) <= 24000
+    if association == "current":
+        assert [run["run_id"] for run in evidence["runs"]] == ["49327432897", "23", "20", "21"]
+        assert api.downloads[:2] == [151788440709, 151788608591]
+        primary = evidence["runs"][0]
+        assert primary["omitted_job_count"] == 44
+        assert primary["jobs"][21]["log"] == api.log
+        assert primary["jobs"][22]["log"] == api.log
+        assert primary["jobs"][0]["disposition"] == "omitted"
+        assert [(fact["workflow_id"], fact["run_id"], fact["run_attempt"]) for fact in payload["provider_facts"] if fact["kind"] == "check"] == [(None, None, None)] * 2
+    else:
+        assert [run["run_id"] for run in evidence["runs"]] == ["23", "49327432897" if association == "ambiguous-run" else "20", "21", "22"]
+        assert evidence["omitted_run_ids"] == ["49327432897"]
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure", "skipped", "pending"])
+def test_raw_native_retrieval_ties_leave_gate_and_repair_facts_identical(conclusion: str) -> None:
+    api = OverBudgetCI(".github/workflows/generic.yml")
+    # Supplied #6164 native identities. The check payload has no run_attempt.
+    for check in api.raw_checks:
+        check.update(conclusion=None if conclusion == "pending" else conclusion, status="in_progress" if conclusion == "pending" else "completed")
+    statuses = []
+    for trusted in (True, False):
+        if not trusted:
+            for check in api.raw_checks:
+                check["app"]["slug"] = "untrusted-app"
+        with ci_read_phase(f"native-retrieval-gate-neutral-{trusted}"):
+            statuses.append(_check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api))
+    before, after = statuses
+    if conclusion in {"success", "skipped"}:
+        pr = {**PR, "id": 7, "state": "open", "merged": False, "draft": False, "base": {**PR["base"], "repo": {"full_name": REPOSITORY}, "ref": "main"}}
+        fingerprint = ci_watch_fingerprint(REPOSITORY, pr, before)
+        assert fingerprint is not None
+        assert fingerprint == ci_watch_fingerprint(REPOSITORY, pr, after)
+    assert (before.success, before.in_progress, before.error, before.ids, before.waiting_runs) == (conclusion in {"success", "skipped"}, conclusion == "pending", None, [20, 21, 22, 23, 49327432897], [])
+    assert (after.success, after.in_progress, after.error, after.ids, after.waiting_runs) == (before.success, before.in_progress, before.error, before.ids, before.waiting_runs)
+    assert _ci_decision_evidence_equivalent(before, after)
+    assert before.observation.facts == after.observation.facts
+    assert [repr(fact) for fact in before.observation.facts] == [repr(fact) for fact in after.observation.facts]
+    assert [ci_fact_identity(fact) for fact in before.observation.facts] == [ci_fact_identity(fact) for fact in after.observation.facts]
+    assert evaluate_ci_repair_snapshot(before.observation) == evaluate_ci_repair_snapshot(after.observation)
+    if conclusion == "failure":
+        assert build_ci_repair_feedback(CIRepairAuthority(True, "current exact-head CI failure", HEAD, before.observation)) == build_ci_repair_feedback(CIRepairAuthority(True, "current exact-head CI failure", HEAD, after.observation))
+    assert dict(before.observation.retrieval_executions) == {CheckExecutionIdentity("15368", job): WorkflowExecutionIdentity("219345642", "49327432897", 1) for job in ("151788440709", "151788608591")}
+    assert after.observation.retrieval_executions == ()
+    assert api.requests == ["workflows", "checks", "workflows", "checks"]
+    assert api.downloads == []
 
 
 @pytest.mark.parametrize("as_bytes", [False, True])
