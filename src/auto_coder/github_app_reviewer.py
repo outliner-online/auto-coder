@@ -42,6 +42,7 @@ from .pr_finding_reconciliation import (
     parse_historical_pr_review_roots,
     reconcile_pr_findings_before_publication,
 )
+from .review_diagnostic_echo import confirm_diagnostic, prepare_diagnostic, reject_diagnostic
 from .util.github_request_outcome import (
     DeliveryCertainty,
     GitHubApiOutcome,
@@ -895,6 +896,12 @@ class GitHubAppReviewer:
             refused = new_effect_refusal()
             if refused is not None:
                 return refused
+            diagnostic_key = None
+            # The ordinary publication path already resolved this App via /app.
+            # Bind only standalone diagnostics, never reviews creating threads.
+            ordinary_error = result.result.strip().upper() == "ERROR" and result.attempt_id and not result.local_repair_generation_id
+            if effective_ledger is not None and ordinary_error and event == "COMMENT" and not comments and file_level_clarification is None:
+                diagnostic_key = prepare_diagnostic(repo_name, pr_number, validated_head_sha, identity.login, review_body)
             stage = "review_publication"
             effect_entered = True
             try:
@@ -909,8 +916,12 @@ class GitHubAppReviewer:
                         **({"comments": comments} if comments else {}),
                     },
                 )
-            except GitHubRequestError as exc:
-                if effective_ledger is not None and unrooted_blocker_ids:
+            except (GitHubRequestError, httpx.HTTPStatusError) as exc:
+                status = exc.outcome.status if isinstance(exc, GitHubRequestError) else exc.response.status_code
+                unsent = isinstance(exc, GitHubRequestError) and exc.outcome.delivery == DeliveryCertainty.DEFINITELY_NOT_SENT
+                if diagnostic_key is not None and (unsent or status in {400, 401, 403, 404, 422}):
+                    reject_diagnostic(diagnostic_key)
+                if isinstance(exc, GitHubRequestError) and effective_ledger is not None and unrooted_blocker_ids:
                     if exc.outcome.status in {400, 422, 401, 403}:
                         effective_ledger.reject_publication_intent(
                             self._api_url,
@@ -920,6 +931,14 @@ class GitHubAppReviewer:
                             reason=exc.outcome.message or "Request failed",
                         )
                 raise
+
+            if diagnostic_key is not None:
+                try:
+                    receipt = response.json()
+                    if isinstance(receipt, dict):
+                        confirm_diagnostic(diagnostic_key, receipt.get("id"))
+                except ValueError:
+                    logger.warning("Native diagnostic review response was unreadable")
 
             if effective_ledger is not None and unrooted_blocker_ids:
                 stage = "receipt_reconciliation"
