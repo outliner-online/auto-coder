@@ -493,6 +493,33 @@ def _demonstrated_finding_with_anchor(anchor_line: object) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("reference,verdict", [("REQ-001", "ERROR"), ("#41/REQ-001", "NEEDS_FIX")])
+def test_finding_echo_cannot_select_between_owners(reference, verdict):
+    requirements = [IssueRequirement("#41/REQ-001", "Preserve state"), IssueRequirement("#42/REQ-001", "Log changes")]
+    context = AdversarialValidationContext(pr_title="Update state", pr_diff="diff", issue_context="Linked requirements", all_changed_files=["src/state.py"], issue_requirements=requirements, requirement_manifest_mode="explicit-contract")
+    finding = _demonstrated_finding_with_anchor(42)
+    finding["requirement_id"] = reference
+    response = json.dumps(
+        {
+            "result": "NEEDS_FIX",
+            "summary": "State loss",
+            "findings": [finding],
+            "requirement_coverage": [
+                {"requirement_id": "#41/REQ-001", "status": "VIOLATED", "evidence": "State discarded on update"},
+                {"requirement_id": "#42/REQ-001", "status": "VERIFIED", "evidence": "Update logs emitted"},
+            ],
+        }
+    )
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=response):
+        result = run_adversarial_validation("owner/repo", {"number": 100, "head_sha": "head"}, AutomationConfig(), backend_manager=MagicMock())
+    assert result.result == verdict
+    if verdict == "ERROR":
+        assert result.diagnostic_category == "unknown_finding_requirement_id"
+        assert result.findings == []
+    else:
+        assert [(f.requirement_id, f.violated_requirement) for f in result.findings] == [("#41/REQ-001", "Preserve state")]
+
+
 @pytest.mark.parametrize("anchor_line", [1817, "1817"])
 def test_review_anchor_accepts_integer_and_normalizes_decimal_string(anchor_line: object) -> None:
     response = json.dumps(
@@ -1000,12 +1027,11 @@ def test_one_counterexample_compacts_multiple_requirement_perspectives() -> None
         }
     )
 
-    result = parse_adversarial_validation_response(response)
+    result = parse_adversarial_validation_response(response, requirements=[IssueRequirement("REQ-001", "Failures propagate"), IssueRequirement("REQ-002", "Status distinguishes failure")])
 
     assert len(result.findings) == 1
     assert result.findings[0].all_requirement_ids == ["REQ-001", "REQ-002"]
-    assert "Failures propagate" in result.findings[0].violated_requirement
-    assert "Status distinguishes failure" in result.findings[0].violated_requirement
+    assert result.findings[0].violated_requirement == result.findings[0].requirement_text == "Failures propagate\n\nStatus distinguishes failure"
     assert "Propagate the fatal lookup failure" in result.findings[0].required_behavior
     assert "Record FAILED structured status" in result.findings[0].required_behavior
     assert "Returns success" in result.findings[0].actual_behavior
@@ -1276,7 +1302,7 @@ class TestParseAdversarialValidationResponse:
   ]
 }
 ```"""
-        result = parse_adversarial_validation_response(json_resp)
+        result = parse_adversarial_validation_response(json_resp, requirements=[IssueRequirement("REQ-001-test", "State must be persisted before event dispatch")])
         assert result.needs_fix
         assert not result.is_pass
         assert result.result == "NEEDS_FIX"
@@ -3326,7 +3352,7 @@ class TestRunAdversarialValidation:
             all_changed_files=["src/one.py"],
             issue_context="Issue specification",
             unverified_files=["src/one.py"],
-            issue_requirements=[IssueRequirement(requirement_id="REQ-001", text="Behavior remains correct")],
+            issue_requirements=[IssueRequirement(requirement_id="#42/REQ-001", text="Behavior remains correct")],
             validation_snapshot="snapshot-1",
             controller_file_evidence=[
                 FileDiffEvidence(path="src/one.py", patch="complete one", is_complete=True),
@@ -3374,7 +3400,9 @@ class TestRunAdversarialValidation:
         result = run_adversarial_validation("owner/repo", {"number": 100, "head_sha": "head-1"}, AutomationConfig(), backend_manager=manager)
 
         assert result.result == "NEEDS_FIX"
-        assert len(result.findings) == 1
+        assert [f.requirement_id for f in result.findings] == ["#42/REQ-001"]
+        assert result.findings[0].requirement_text == "Behavior remains correct"
+        assert result.evidence_recovery[0].requirement_ids == ["#42/REQ-001"]
         recovered = {entry.path: entry.status for entry in result.evidence_recovery}
         assert recovered == {"src/one.py": "RECOVERED"}
 
@@ -4380,9 +4408,9 @@ def test_ordinary_reviewer_receives_exact_id_authority_without_closure(requireme
     prompt = manager.continue_session.call_args.args[1] if resumed else invoke.call_args.args[0]
     authority = prompt.split("REQUIREMENT ID AUTHORITY (applies to initial review and rereview):\n", 1)[1]
     assert json.loads(authority.splitlines()[0]) == [requirement.requirement_id for requirement in requirements]
-    assert "even for a single Issue or a unique source" in authority
+    assert "REQ-NNN only when unique" in authority
     assert "Legacy\nextracted requirements retain their exact generated IDs" in authority
-    assert "Do not invent, renumber, or strip prefixes." in authority
+    assert "Do not invent IDs or change owners." in authority
     assert "ORDINARY STRONG-FINDING CLOSURE EXTENSION" not in prompt
     if resumed:
         invoke.assert_not_called()
