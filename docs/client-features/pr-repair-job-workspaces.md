@@ -23,6 +23,10 @@ checkout permissions, and private directory protection remain unchanged. Source
 comparison still requires exact paths, bytes, executable modes and symlink targets;
 capture and recovery retain and compare every observed permission bit without
 normalization. Missing ownership or private protection refuses preparation.
+If ownership creation fails before publication, the producer leaves the
+execution path absent and preserves any existing unowned directory. The CI
+adapter refuses entry without a workspace binding, as covered by
+`tests/test_z_local_ci_repair_job.py::test_ownership_failure_before_publication`.
 `tests/test_pr_repair_workspace.py::test_private_checkout_umask_and_retained_integrity`
 exercises real Git preparation, capture and the publication consumer's revalidation
 under both masks, including source and retained-result tampering.

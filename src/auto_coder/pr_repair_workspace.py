@@ -157,9 +157,7 @@ class PRRepairWorkspaceProducer:
         except OSError as exc:
             if workspace.parent.exists() or workspace.parent.is_symlink():
                 raise PRRepairWorkspaceError("job workspace already exists without a new binding") from exc
-            logger.warning("Workspace ownership evidence unavailable for job {}: {}", record.job_id, exc)
-            workspace.parent.mkdir(parents=True, exist_ok=False)
-            ownership_anchor = ""
+            raise PRRepairWorkspaceError("PR workspace ownership could not be established") from exc
         identity = workspace.parent.stat(follow_symlinks=False)
         try:
             return self._prepare_repository(claim, repository, workspace, authority, ownership_anchor)
