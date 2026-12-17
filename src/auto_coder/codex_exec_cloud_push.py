@@ -68,6 +68,10 @@ class CloudDelivery:
         delivery.verify()
         return delivery
 
+    @property
+    def _local_ref(self) -> str:
+        return "refs/auto-coder/" + self.ref.rsplit("/", 1)[1]
+
     def verify(self, sha: str | None = None) -> None:
         job = self.managed.job
         root = self.binding.caller_root
@@ -88,7 +92,17 @@ class CloudDelivery:
         if job.kind == LocalJobKind.ISSUE_IMPLEMENTATION:
             refs.append("refs/heads/" + job.work_branch)
             _git(root, "check-ref-format", refs[-1])
-        expected = [f"{job.source_commit}\t{self.source}"]
+        tip = job.source_commit
+        if sha and job.kind == LocalJobKind.ISSUE_IMPLEMENTATION:
+            # Bind the joint readback to the same tip fetched with staging.
+            # A changed tip after this fetch requires a new proof, so fail closed.
+            workspace = self.binding.workspace
+            tip = _git(workspace, "rev-parse", "--verify", self._local_ref + "-source")
+            if tip != job.source_commit:
+                _git(workspace, "merge-base", "--is-ancestor", job.source_commit, tip)
+                if _git(workspace, "rev-list", "-1", sha, "--not", tip) != sha:
+                    raise WorkspaceHandoffError("Cloud delivery source already contains the staged commit")
+        expected = [f"{tip}\t{self.source}"]
         if sha:
             expected.append(f"{sha}\t{self.ref}")
         if len(set(refs)) != len(refs) or sorted(_git(root, "ls-remote", "--refs", self.remote, *refs).splitlines()) != sorted(expected):
@@ -100,12 +114,15 @@ class CloudDelivery:
             raise WorkspaceHandoffError("Invalid Cloud delivery receipt")
         sha, summary = match.groups()
         workspace = self.binding.workspace
-        local = "refs/auto-coder/" + self.ref.rsplit("/", 1)[1]
+        local = self._local_ref
         # The manager clone points at a local path. Never use its origin,
         # tracking refs, or an implicit URL rewrite for delivery.
         if _git(workspace, "ls-remote", "--get-url", self.remote) != self.remote:
             raise WorkspaceHandoffError("Cloud delivery repository was redirected")
-        _git(workspace, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", self.remote, f"{self.ref}:{local}")
+        refspecs = [f"{self.ref}:{local}"]
+        if self.managed.job.kind == LocalJobKind.ISSUE_IMPLEMENTATION:
+            refspecs.append(f"{self.source}:{local}-source")
+        _git(workspace, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", self.remote, *refspecs)
         if _git(workspace, "rev-list", "--parents", "-1", local) != f"{sha} {self.binding.initial_commit}":
             raise WorkspaceHandoffError("Cloud delivery commit or parent mismatch")
         self.verify(sha)
