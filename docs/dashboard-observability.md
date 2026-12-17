@@ -5148,3 +5148,12 @@ broadcast coalescing, exhaustion, persistence failure and post-effect errors for
 both received 503 and no-response delivery. Separate real-wire 403/429 controls
 and retained Retry-After/deadline assertions prevent conflating received errors
 with throttle or no-contact evidence.
+
+For #3177, complete 503 headers followed by a body interruption produce the
+same deferred strict-refresh evidence and deadline as a complete 503. The
+original wire observation reaches the governor once. The tests above include
+`test_received_503_recovers_through_reopened_store[interrupted]` through the
+real cache, `test_received_forbidden_keeps_intervention` for received 403,
+`test_due_read_serializes_overlapping_broadcast` for concurrent intake and
+`test_due_fresh_refusal_prevents_effects` for dependency and ownership gates.
+Neither the dashboard schema nor the set of dispatch origins changes.

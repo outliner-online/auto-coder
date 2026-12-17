@@ -92,3 +92,9 @@ three-attempt budget, retained deadline and governor admission. No old
 intervention pause is cleared. The independent received-response regression is
 `tests/test_received_issue_503_recovery.py`; the existing initial-read matrix
 also runs received 503 controls alongside the no-response cases.
+
+The first snapshot can fail after GitHub returns 503 headers but before the
+body finishes. The controller uses the matching wire receipt and its Retry-After
+even in that case. It makes no immediate second request. A body interruption
+on another status or outside initial admission keeps its original disposition.
+Successful responses and unrelated resource reads need no 503 metadata.

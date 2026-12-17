@@ -41,16 +41,23 @@ def read_flow(tmp_path, monkeypatch, request):
 
     governor = GitHubRequestGovernor(store_path=tmp_path / "governor.sqlite3", wait_budget=0)
 
+    state["observations"] = []
+
+    def observe(outcome):
+        state["observations"].append(outcome)
+        governor.observe(outcome)
+
     def new_engine():
         engine = AutomationEngine(github, AutomationConfig(jules_mode=False))
         engine.implementation_slots = ImplementationSlotRepository("owner/repo", 3, tmp_path / "slots.json")
+        engine.implementation_slots.start_execution = MagicMock(wraps=engine.implementation_slots.start_execution)
         engine._is_issue_author_allowed = lambda _snapshot: True
         engine._defer_initial_issue_stabilization = lambda *_args: False
         engine._is_issue_specification_validation_enabled = lambda *_args: False
         engine._is_issue_decomposition_validation_enabled = lambda *_args: False
         engine.pending_work_scheduler = MagicMock()
         state["engine"] = engine
-        configure_github_request_boundary(governor.admit_blocking, governor.observe)
+        configure_github_request_boundary(governor.admit_blocking, observe)
         return engine
 
     state["new_engine"] = new_engine
@@ -68,6 +75,11 @@ def read_flow(tmp_path, monkeypatch, request):
     calls = []
     launches = []
 
+    class InterruptedBody(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"{"
+            raise httpx.ReadError("Interrupted after headers")
+
     def wire(request):
         state.setdefault("paths", []).append((request.method, request.url.path))
         assert request.method == "GET"
@@ -84,13 +96,21 @@ def read_flow(tmp_path, monkeypatch, request):
         calls.append(number)
         # Enumeration succeeds; common dispatch's initial snapshot fails.
         if number == state.get("fault_target", 7) and ((state["fail"] and calls.count(number) >= 2) or calls.count(number) == state.get("late_fail_at")):
+            if request_mode == "interrupted":
+                assert request.headers["authorization"] == "Bearer offline-token"
+                return httpx.Response(state.get("status", 503), headers=state["headers"], stream=InterruptedBody(), request=request)
             if request_mode in {"503", "403", "429"}:
+                assert request.headers["authorization"] == "Bearer offline-token"
                 return httpx.Response(int(request_mode), headers=state.get("headers", {}), json={"message": "Service Unavailable" if request_mode == "503" else "Forbidden"}, request=request)
             raise fault_type("Offline read interrupted", request=request)
         payload = state["recovered"] if number == 7 else {**issue, "number": 8, "id": 80}
         return httpx.Response(200, json=payload, request=request)
 
-    monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda **_kwargs: httpx.Client(transport=DiagnosticTransport(httpx.MockTransport(wire), admission_hook=governor.admit_blocking, observation_hook=governor.observe, subsystem="controller-issue-read")))
+    if request_mode == "interrupted":
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _transport, request: wire(request))
+    else:
+        monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda **_kwargs: httpx.Client(transport=DiagnosticTransport(httpx.MockTransport(wire), admission_hook=governor.admit_blocking, observation_hook=observe, subsystem="controller-issue-read")))
     real_process = engine._process_single_candidate
 
     def observed_process(*args, **kwargs):
@@ -263,6 +283,10 @@ def test_read_retention_failure_is_repository_intervention(read_flow, monkeypatc
     assert faults[0]["disposition"] == "intervention_required"
     assert store.all_pending() == []
     assert launches == []
+    store.defer.assert_called_once()
+    engine.github.add_labels.assert_not_called()
+    engine.github.remove_labels.assert_not_called()
+    engine.implementation_slots.start_execution.assert_not_called()
 
 
 def test_existing_intervention_is_not_cleared(read_flow):

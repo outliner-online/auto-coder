@@ -187,7 +187,7 @@ from .update_manager import check_for_updates_and_restart
 from .util.gh_cache import IMPLEMENTATION_READY_LABEL, GitHubClient, InvalidOpenEntitiesObservation, InvalidSubIssueRelationshipError, get_ghapi_client, is_implementation_ready, parse_parent_issue_number, parse_parent_issue_url_number, resolve_authoritative_item_type
 from .util.github_action import check_and_handle_closed_state, get_github_actions_logs_from_url, is_item_closed_on_github
 from .util.github_cache import get_github_cache
-from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read, is_unavailable_issue_read
+from .util.github_request_outcome import DeliveryCertainty, GitHubApiOutcome, GitHubReadCancelled, GitHubRequestError, GitHubRequestOutcome, cancel_github_reads_when, configure_github_request_boundary, is_issue_resource_read, is_unavailable_issue_read
 from .utils import CommandExecutor, get_target_container, log_action
 from .validation_scheduler import ValidationAdmissionDeferred, ValidationJob, ValidationScheduler
 from .worker_startup_failure import StartupReconciliationFailure
@@ -621,9 +621,14 @@ class _MergeOperationResumeHandler:
         return _map_candidate_result_outcome(result)
 
 
-def _initial_issue_read_unavailable(error: GitHubRequestError, repository: str, number: int) -> bool:
-    """Evidence for reevaluating one pre-effect Issue GET, never for replaying effects."""
-    return is_unavailable_issue_read(error.outcome, repository, number)
+def _initial_issue_read_error(error: Exception, repository: str, number: int) -> GitHubRequestError | None:
+    """Recover a received 503 only at a pre-effect strict snapshot boundary."""
+    if isinstance(error, GitHubRequestError):
+        return error if is_unavailable_issue_read(error.outcome, repository, number) else None
+    receipt = getattr(error, "_auto_coder_issue_receipt", None)
+    if isinstance(receipt, GitHubRequestOutcome) and receipt.status == 503 and is_unavailable_issue_read(receipt, repository, number):
+        return GitHubRequestError(receipt)
+    return None
 
 
 class _IssueProcessingStageHandler:
@@ -670,9 +675,12 @@ class _IssueProcessingStageHandler:
             return StageOutcome()
         try:
             fresh_issue = engine.github.get_issue_dispatch_snapshot_strict(self._repo_name, issue_number)
-        except GitHubRequestError as exc:
-            return StageOutcome(error=exc, read_reevaluation=_initial_issue_read_unavailable(exc, self._repo_name, issue_number))
         except Exception as exc:
+            unavailable = _initial_issue_read_error(exc, self._repo_name, issue_number)
+            if unavailable is not None:
+                return StageOutcome(error=unavailable, read_reevaluation=True)
+            if isinstance(exc, GitHubRequestError):
+                return StageOutcome(error=exc)
             logger.opt(exception=True).warning("Issue pending-work initial refresh failed repository={} issue={}", self._repo_name, issue_number)
             return StageOutcome(blocked_reason=PendingReason.EVALUATION_FAILED, blocked_error=str(exc))
         if not isinstance(fresh_issue, dict) or fresh_issue.get("number") != issue_number or "pull_request" in fresh_issue:
@@ -6932,14 +6940,17 @@ class AutomationEngine:
                 try:
                     try:
                         observed = self.github.get_issue_dispatch_snapshot_strict(repo_name, item_number)
-                    except GitHubRequestError as exc:
-                        if continue_execution or generation_serialized or retry or advance_issue_attempt or not _initial_issue_read_unavailable(exc, repo_name, item_number):
+                    except (GitHubRequestError, httpx.RequestError) as exc:
+                        if continue_execution or generation_serialized or retry or advance_issue_attempt:
+                            raise
+                        unavailable = _initial_issue_read_error(exc, repo_name, item_number)
+                        if unavailable is None:
                             raise
                         return self._defer_issue_evaluation(
                             repo_name,
                             item_number,
                             candidate.data,
-                            exc,
+                            unavailable,
                             result,
                             revision_known=False,
                             read_reevaluation=True,

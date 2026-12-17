@@ -460,7 +460,7 @@ def _finalize_caching_response(
     return finalize_response(resp, base, observation_hook, "local_cache_hit")
 
 
-def _finalize_caching_failure(observation_hook: ObservationHook | None, failure: BaseException) -> None:
+def _finalize_caching_failure(observation_hook: ObservationHook | None, failure: BaseException) -> GitHubRequestOutcome | None:
     """Retain known wire headers when cache/body processing prevents a response.
 
     Consuming these observations does not decode a body or complete the caller's
@@ -486,6 +486,7 @@ def _finalize_caching_failure(observation_hook: ObservationHook | None, failure:
                 observation_hook(outcome)
             except BaseException:
                 pass
+    return outcomes[-1] if outcomes else None
 
 
 def _caching_request(client: httpx.Client, method: str, url: str, *, path_template: str, subsystem: str = "ghapi", **kwargs: Any) -> httpx.Response:
@@ -508,7 +509,11 @@ def _caching_request(client: httpx.Client, method: str, url: str, *, path_templa
     try:
         resp = client.request(method, url, extensions=extensions, **kwargs)
     except BaseException as exc:
-        _finalize_caching_failure(observation_hook, exc)
+        received = _finalize_caching_failure(observation_hook, exc)
+        # Preserve the original exception outside initial Issue admission. Only
+        # this operation's terminal wire receipt can explain a broken body.
+        if isinstance(exc, (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.DecodingError)) and received is not None and received.context.operation_id == operation_id and received.status == 503 and subsystem == "controller-issue-read":
+            setattr(exc, "_auto_coder_issue_receipt", received)
         raise
     outcome = _finalize_caching_response(resp, operation_id=operation_id, subsystem=subsystem, path_template=path_template, started=started, observation_hook=observation_hook)
     resp.extensions["auto_coder_request_provenance"] = outcome.provenance
@@ -2054,9 +2059,10 @@ class GitHubClient:
                 )
                 # Preserve received 503 evidence only for the strict Issue resource.
                 # Other operations and response policies retain their existing errors.
-                outcome = response.extensions.get("auto_coder_request_outcome")
-                if not relation and isinstance(outcome, GitHubRequestOutcome) and outcome.status == 503 and is_unavailable_issue_read(outcome, repo_name, issue_number):
-                    raise GitHubRequestError(outcome)
+                if not relation and getattr(response, "status_code", None) == 503:
+                    outcome = getattr(response, "extensions", {}).get("auto_coder_request_outcome")
+                    if isinstance(outcome, GitHubRequestOutcome) and outcome.status == 503 and is_unavailable_issue_read(outcome, repo_name, issue_number):
+                        raise GitHubRequestError(outcome)
                 if require_native_absence and response.status_code == 404:
                     provenance = response.extensions.get("auto_coder_request_provenance")
                     if provenance is not RequestProvenance.NETWORK:
