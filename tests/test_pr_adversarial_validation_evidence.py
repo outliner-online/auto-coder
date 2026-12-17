@@ -354,21 +354,18 @@ def test_duplicate_returned_ids_are_retained_as_parsed(tmp_path, monkeypatch, au
     assert payload["final"]["kind"] == "semantic_response"
 
 
-def test_dynamic_followup_gets_its_own_response_and_check(tmp_path, monkeypatch, audit_store):
-    from tests.test_pr_adversarial_review_audit import _add_dynamic_check_script
-
-    repo, head_sha = _build_pr_repo(tmp_path)
-    head_sha = _add_dynamic_check_script(repo, head_sha)
+@pytest.mark.parametrize(
+    "submitted_id,checked_id,unknown_ids,verdict",
+    [
+        ("REQ-001", "#99/REQ-001", [], "PASS"),
+        ("#98/REQ-001", "#98/REQ-001", ["#98/REQ-001"], "ERROR"),
+    ],
+)
+def test_dynamic_followup_gets_its_own_response_and_check(tmp_path, monkeypatch, audit_store, submitted_id, checked_id, unknown_ids, verdict):
     ids = ["#99/REQ-001"]
-    initial = json.loads(_verified_payload(ids))
-    initial["dynamic_check_requested"] = "tests/test_sample.py::test_greet"
-    reviewer = RecordingReviewer("reviewer", responses=[json.dumps(initial), _verified_payload(["REQ-001"])], session_id="session-S")
-    scenario = Scenario(tmp_path / "unused", monkeypatch, audit_store, issue_body=_issue_body(1), responses=[], reviewer=reviewer)
-    scenario.repo, scenario.head_sha = repo, head_sha
-    scenario.client = _build_github_client(head_sha, issue_body=_issue_body(1), repo=repo)
-    scenario.pr_data = _build_pr_data(head_sha, repo=repo)
-    scenario.config.TEST_SCRIPT_PATH = str(repo / "scripts" / "test.sh")
-    monkeypatch.setattr("auto_coder.pr_processor.isolated_pr_head_worktree", lambda *a, **k: _static_worktree(repo))
+    followup = _verified_payload([submitted_id])
+    reviewer = RecordingReviewer("reviewer", responses=[_initial_with_dynamic_check(), followup], session_id="session-S")
+    scenario = _dynamic_followup_scenario(tmp_path, monkeypatch, audit_store, reviewer)
 
     scenario.run()
 
@@ -379,12 +376,18 @@ def test_dynamic_followup_gets_its_own_response_and_check(tmp_path, monkeypatch,
     assert second["manifest_transmitted"] is True and second["supplied_manifest_id"] == first["supplied_manifest_id"]
     assert first["interaction"]["interaction_ids"] == [record.interactions[0].interaction_id]
     assert second["interaction"]["interaction_ids"] == [record.interactions[1].interaction_id]
-    # The earlier favorable coverage is never attached to the later (unknown-ID) response.
+    # Capture the submitted spelling even when both checks resolve to the same owner.
+    assert second["response"]["sha256"] == _sha(followup)
+    assert second["parse"]["returned_entries"] == [{"id": submitted_id, "status": "VERIFIED"}]
     assert first["parse"]["parsed_verdict"] == "PASS" and second["parse"]["parsed_verdict"] == "PASS"
     performed = [check for check in payload["coverage_checks"] if check["performed"]]
     assert [check["response_id"] for check in performed][:2] == ["r1", "r2"]
-    assert performed[0]["unknown_ids"] == [] and performed[1]["unknown_ids"] == ["REQ-001"]
-    assert payload["final"]["source_response_id"] == "r2" and payload["final"]["verdict"] == "ERROR"
+    assert performed[0]["returned_ids"] == ids and performed[0]["unknown_ids"] == []
+    assert performed[1]["expected_ids"] == ids and performed[1]["returned_ids"] == [checked_id]
+    assert performed[1]["unknown_ids"] == unknown_ids
+    assert performed[1]["verdict_after"] == verdict
+    assert payload["final"]["source_response_id"] == "r2"
+    assert payload["final"]["verdict"] == record.native_verdict == verdict
 
 
 def test_target_correction_continuation_names_the_manifest_it_continues(tmp_path, monkeypatch, audit_store):
