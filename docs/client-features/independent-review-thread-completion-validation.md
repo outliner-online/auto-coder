@@ -375,9 +375,10 @@ discussions of already resolved Strong roots alongside the unresolved inputs.
 This also applies when no earlier corrective handoff selected those roots.
 Each additional root must match the retained canonical association, the
 confirmed publication of its originating Strong round and the reviewer
-identity. Only canonical blockers in OPEN or RECURRENCE add resolved roots
-to this input. A locally verified blocker can still require independent Strong
-lifecycle closure without creating a new native thread obligation. Explicit
+identity. OPEN and RECURRENCE blockers retain ordinary closure duties.
+A VERIFIED_CORRECTION root also supplies its discussion when the Strong
+finding still needs lifecycle closure. This input does not create a second
+ordinary resolve or rollback obligation. Explicit
 discussion reassessments and unresolved threads keep their existing gates.
 
 The ordinary validator binds each independent `ADDRESSED` answer to the
@@ -392,3 +393,21 @@ An omitted root remains pending for independent validation. Neither a receipt
 nor a resolved flag fills a gap in an older payload. A substantive edit or
 reply requires independent reassessment, and a reopened thread remains subject
 to native settlement. The replacement evidence rules above still apply.
+
+### Settlement after bounded acceptance
+
+The ordinary approval waits for the producing bounded closure to finish
+its effects. A confirmed native resolve can still need authenticated receipt
+or discussion readback. The controller reuses the accepted source and the
+original effect identity across restarts. The retained follow-up marker alone
+does not prove a change. Only a current accepted binding covering every marked
+root with independent ADDRESSED evidence can retire a preserved marker without
+a reviewer. The store clears those markers only if the entire decision
+still matches the verified snapshot under its write lock. A concurrent marker,
+decision or publisher change leaves the new record intact and defers admission
+until the next authoritative read. An invalidated binding still requires
+independent assessment.
+
+After confirmed approval the attempt records the effective PASS when the raw
+NEEDS_TESTS came solely from accepted gaps that the lifecycle closed. Prior
+attempts and unrelated findings keep their own outcomes.

@@ -467,6 +467,23 @@ class EffectiveDecisionStore:
         except (OSError, ValueError, TypeError) as exc:
             raise DecisionRetentionError("Retained ordinary publisher unsent release could not be persisted") from exc
 
+    def clear_verified_discussion_markers(self, expected: RetainedDecision) -> None:
+        """Retire only the preserved markers on the exact snapshot verified by admission."""
+        if not expected.discussion_revalidation_preserves_authority or not expected.discussion_revalidation_thread_ids:
+            raise DecisionRetentionError("No preserved discussion markers to clear")
+        try:
+            with self._locked():
+                state = self._read()
+                raw = state.get(str(expected.pr_number))
+                if raw is None or self._decode(raw) != expected:
+                    raise DecisionRetentionError("Retained decision changed during discussion verification")
+                raw.update(discussion_revalidation_thread_ids=[], discussion_revalidation_preserves_authority=False, updated_at=time.time())
+                self._write(state)
+        except DecisionRetentionError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise DecisionRetentionError("Verified discussion markers could not be cleared") from exc
+
     def update(self, pr_number: int, **changes: object) -> RetainedDecision:
         previous = self.load(pr_number)
         if previous is None:

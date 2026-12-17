@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -340,3 +340,158 @@ def test_first_closure_binds_resolved_strong_discussion(flow_env, monkeypatch, c
     flow.client.reply_to_review_thread.assert_not_called()
     flow.client.update_review_thread_comment.assert_not_called()
     flow.client.resolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["same", "reply", "missing", "outage", "provenance", "base", "policy", "contract", "head"])
+def test_verified_root_settlement(flow_env, monkeypatch, change):
+    from auto_coder.pr_processor import _GitHubClosureThreadTransport, _retain_pending_discussion_revalidation
+    from auto_coder.util.gh_cache import ReviewThreadComment
+    from tests.test_effective_decision_pr_flow import BlockerDisposition, _repair_to, make_flow
+
+    flow = make_flow(flow_env, monkeypatch, 7491, "local", saved_status=None, resolve_on_approve=True)
+    flow.accept_finding()
+    _repair_to(flow, "repair-head")
+    snapshot = flow_env.ledger.get_snapshot("https://api.github.com", REPO, flow.pr)
+    flow_env.ledger.record_transition("https://api.github.com", REPO, flow.pr, "local-verification", snapshot.ledger_revision, snapshot.blockers[0].blocker_id, BlockerDisposition.VERIFIED_CORRECTION, "Independent local verifier accepted this exact correction", reviewed_head_sha=flow.head)
+    flow.production_thread_collection = flow.auto_status = True
+    flow.thread_resolved = True
+    flow.model_responses = [ADDRESSED if change != "missing" else json.dumps({**json.loads(ADDRESSED), "thread_dispositions": []})]
+    with monkeypatch.context() as outage:
+        if change != "missing":
+            outage.setattr(_GitHubClosureThreadTransport, "_discussion_is_current", Mock(side_effect=ValueError("readback unavailable")))
+        first = flow.run(closure=ClosureScript(), public_origin=True)
+    assert flow.thread_id in flow.validation_sections[-1], first
+    assert flow.model_calls == 1
+    assert [v["event"] for v in flow.reviews] == ["COMMENT"], first
+    flow.merge.assert_not_called()
+    assert flow_env.cycle.snapshot(flow.pr).accepted_closure.publication_status == "PENDING"
+    retained = flow.retained()
+    attempt = retained.ordinary_correction.attempt_id
+    if change == "missing":
+        assert retained.discussion_revalidation_thread_ids == [flow.thread_id]
+        return
+    assert _retain_pending_discussion_revalidation(REPO, flow.pr, [flow.thread_id])
+    _reconstruct_flow_stores(flow)
+    if change == "reply":
+        flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 201, author_login="human", body="New counterexample", in_reply_to_id=flow.root_id))
+        flow.model_responses = [ordinary_response(flow.thread_id, status="STILL_VALID")]
+    if change in {"base", "policy", "contract", "head", "provenance"}:
+        from tests import test_effective_decision_pr_flow as boundary
+
+        if change == "provenance":
+            monkeypatch.setattr(AdversarialValidationAttemptRepository, "get", lambda self, attempt_id: None)
+        elif change == "base":
+            flow.current_base = "f" * 40
+            original = flow.pr_data
+            monkeypatch.setattr(flow, "pr_data", lambda: {**original(), "base": {"ref": "main", "sha": flow.current_base}})
+        elif change == "contract":
+            monkeypatch.setattr(boundary, "CONTRACT", replace(boundary.CONTRACT, requirements_text="Changed acceptance condition"))
+        elif change == "policy":
+            monkeypatch.setattr(boundary, "POLICY", replace(boundary.POLICY, protocol_version="changed"))
+        else:
+            _repair_to(flow, "new-repair")
+        flow.model_responses = [ordinary_response(flow.thread_id, status="STILL_VALID")]
+        flow.run(closure=ClosureScript(), public_origin=True)
+        flow.merge.assert_not_called()
+        assert "APPROVE" not in [v["event"] for v in flow.reviews]
+        flow.client.resolve_review_thread.assert_not_called()
+        if change == "provenance":
+            assert flow.model_calls == 1
+        return
+    if change == "outage":
+        with patch.object(flow, "threads", return_value=tuple(replace(thread, comments_truncated=True) for thread in flow.threads())):
+            flow.run(closure=ClosureScript(), public_origin=True)
+        assert flow.model_calls == 1
+        assert [v["event"] for v in flow.reviews] == ["COMMENT"]
+        flow.merge.assert_not_called()
+        _reconstruct_flow_stores(flow)
+    resumed = flow.run(closure=ClosureScript(), public_origin=True)
+    if change == "reply":
+        assert flow.model_calls == 2, resumed
+        assert "New counterexample" in flow.validation_sections[-1]
+        flow.merge.assert_not_called()
+        assert "APPROVE" not in [v["event"] for v in flow.reviews]
+        return
+    assert flow.model_calls == 1, resumed
+    assert flow.merge.call_count == 1, resumed
+    assert flow.retained().discussion_revalidation_thread_ids == []
+    assert flow.retained().status == AdversarialValidationAttemptRepository(REPO).get(attempt).status == "PASS"
+    assert [v["event"] for v in flow.reviews] == ["COMMENT", "APPROVE"]
+    flow.client.resolve_review_thread.assert_not_called()
+    flow.client.reply_to_review_thread.assert_not_called()
+    flow.client.update_review_thread_comment.assert_not_called()
+
+
+@pytest.mark.parametrize("published,interleave", [(False, None), (True, None), (False, "marker"), (False, "publisher"), (False, "decision")])
+def test_confirmed_resolve_with_retained_marker(flow_env, monkeypatch, published, interleave):
+    from auto_coder import pr_processor
+    from auto_coder.pr_processor import _GitHubClosureThreadTransport, _retain_pending_discussion_revalidation
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+
+    flow = _repaired_flow(flow_env, monkeypatch, 7492, resolve_on_approve=True)
+    flow.production_thread_collection = flow.auto_status = True
+    flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
+    before = len(flow.reviews)
+    calls = flow.model_calls
+    current = _GitHubClosureThreadTransport._discussion_is_current
+
+    def readback(transport):
+        if flow.thread_resolved and not published:
+            raise ValueError("Temporary loss of discussion readback after resolve")
+        return current(transport)
+
+    with patch.object(_GitHubClosureThreadTransport, "_discussion_is_current", readback):
+        first = flow.run(closure=ClosureScript(), public_origin=True)
+    assert flow.model_calls == calls + 1, first
+    assert [review["event"] for review in flow.reviews[before:]] == (["COMMENT", "APPROVE"] if published else ["COMMENT"]), first
+    flow.client.resolve_review_thread.assert_called_once_with(flow.thread_id)
+    flow.merge.assert_not_called()
+    attempt = flow.retained().ordinary_correction.attempt_id
+    if published:
+        assert AdversarialValidationAttemptRepository(REPO).get(attempt).status == "PASS"
+    assert _retain_pending_discussion_revalidation(REPO, flow.pr, [flow.thread_id])
+    _reconstruct_flow_stores(flow)
+    flow.post_ci = None
+    competing = []
+    if interleave:
+        verify = pr_processor._confirmed_marker_binding
+
+        def write_after_verification(client, retained):
+            confirmed = verify(client, retained)
+            if confirmed and not competing:
+                writer = EffectiveDecisionStore(REPO)
+                if interleave == "publisher":
+                    writer.pin_publication_publisher(retained, 4765828)
+                elif interleave == "marker":
+                    _retain_pending_discussion_revalidation(REPO, flow.pr, ["PRRT_other"])
+                else:
+                    writer.update(flow.pr, status="BLOCKED", next_action="RECONCILIATION")
+                competing.append(writer.load(flow.pr))
+            return confirmed
+
+        monkeypatch.setattr(pr_processor, "_confirmed_marker_binding", write_after_verification)
+    resumed = flow.run(closure=ClosureScript(), public_origin=True)
+    assert flow.model_calls == calls + 1, resumed
+    if interleave:
+        (written,) = competing
+        assert flow.retained() == written, resumed
+        if interleave == "publisher":
+            assert written.has_uncertain_ordinary_publication
+            assert written.publication_publisher_app_id == 4765828
+        elif interleave == "marker":
+            assert written.discussion_revalidation_thread_ids == [flow.thread_id, "PRRT_other"]
+        else:
+            assert written.status == "BLOCKED"
+        assert any("Retained decision changed during discussion verification" in action for action in resumed)
+        flow.merge.assert_not_called()
+        assert [review["event"] for review in flow.reviews[before:]] == ["COMMENT"]
+        flow.client.resolve_review_thread.assert_called_once_with(flow.thread_id)
+        flow.client.unresolve_review_thread.assert_not_called()
+        return
+    assert flow.merge.call_count == 1, resumed
+    assert [review["event"] for review in flow.reviews[before:]] == ["COMMENT", "APPROVE"]
+    assert AdversarialValidationAttemptRepository(REPO).get(attempt).status == "PASS"
+    assert flow.retained().discussion_revalidation_thread_ids == []
+    flow.client.resolve_review_thread.assert_called_once_with(flow.thread_id)
+    assert flow.client.reply_to_review_thread.call_count == flow.client.update_review_thread_comment.call_count == 1
+    flow.client.unresolve_review_thread.assert_not_called()

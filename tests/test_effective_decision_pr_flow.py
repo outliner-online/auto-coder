@@ -801,7 +801,7 @@ class Flow:
             )
         if public_origin:
             label = MagicMock()
-            label.__enter__.return_value = True
+            label.__enter__.return_value = label
             patches.extend(
                 [
                     patch(
