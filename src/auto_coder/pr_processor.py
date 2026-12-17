@@ -15288,6 +15288,17 @@ def _submit_ci_repair_candidate(repo_name: str, pr_number: int) -> CIRepairSubmi
     )
 
 
+def _managed_cloud_ci() -> bool:
+    """A refused Cloud delivery must not enter the focused-test retry loop."""
+    from .llm_backend_config import get_llm_config
+    from .muse_background_observation import current_muse_job_observation
+
+    managed = current_muse_job_observation()
+    if managed is None or managed.job.kind is not LocalJobKind.PR_CI_FAILURE or managed.job.cloud_edit_transport != "push":
+        return False
+    return get_llm_config(repo_name=managed.job.repository).resolve_backend_type(managed.job.backend_name) == "codex-exec-cloud"
+
+
 def _apply_github_actions_fix(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -15351,6 +15362,8 @@ def _apply_github_actions_fix(
             if on_invocation_started is not None:
                 on_invocation_started()
             response = run_llm_prompt(fix_prompt, backend_manager=backend_manager)
+            if response == "CANNOT_FIX" and _managed_cloud_ci():
+                raise RuntimeError("Cloud CI delivery refused")
 
         if response:
             response_preview = response.strip()[: config.MAX_RESPONSE_SIZE] if response.strip() else "No response"
@@ -15361,6 +15374,8 @@ def _apply_github_actions_fix(
     except AutoCoderRetryableBackendError:
         raise
     except Exception as e:
+        if _managed_cloud_ci():
+            raise
         logger.error(f"Error applying GitHub Actions fix for PR #{pr_number}: {e}")
         actions.append(f"Error applying GitHub Actions fix for PR #{pr_number}: {e}")
 
@@ -15480,6 +15495,8 @@ def _apply_local_test_fix(
                 if on_invocation_started is not None:
                     on_invocation_started()
                 llm_response = manager.run_test_fix_prompt(fix_prompt, current_test_file=tr.test_file)
+                if llm_response == "CANNOT_FIX" and _managed_cloud_ci():
+                    raise RuntimeError("Cloud CI delivery refused")
 
             if llm_response:
                 response_preview = llm_response.strip()[: config.MAX_RESPONSE_SIZE] if llm_response.strip() else "No response"
@@ -15490,6 +15507,8 @@ def _apply_local_test_fix(
         except AutoCoderRetryableBackendError:
             raise
         except Exception as e:
+            if _managed_cloud_ci():
+                raise
             actions.append(f"Error applying local test fix for PR #{pr_number}: {e}")
             logger.error(f"Error applying local test fix for PR #{pr_number}: {e}", exc_info=True)
 

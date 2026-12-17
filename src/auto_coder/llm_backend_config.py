@@ -272,6 +272,8 @@ class BackendConfig:
     url: Optional[str] = None
     # Codex Cloud environment and best-of-N task settings
     environment_id: Optional[str] = None
+    # Runtime provenance only. A merged value can otherwise come from the global file.
+    environment_repository: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     attempts: int = 1
     # For custom configurations
     extra_args: Dict[str, Any] = field(default_factory=dict)
@@ -515,6 +517,7 @@ class LLMBackendConfiguration:
         if "backend_cloud" in base_data:
             raise ValueError(f"Retired key 'backend_cloud' is present in {config_path}; move ordinary selection to [backend]")
         effective_data = base_data
+        explicit_environments: set[str] = set()
 
         # If repo_name is provided, check for repository-specific override
         if repo_name:
@@ -533,9 +536,17 @@ class LLMBackendConfiguration:
                 if "backend_cloud" in override_data:
                     raise ValueError(f"Retired key 'backend_cloud' is present in {override_path}; move ordinary selection to [backend]")
                 effective_data = deep_merge_config_dict(base_data, override_data)
+                overrides = override_data.get("backends")
+                for name, settings in overrides.items() if isinstance(overrides, dict) else ():
+                    if isinstance(settings, dict) and "environment_id" in settings:
+                        explicit_environments.add(name)
 
         try:
-            return cls._load_from_data(effective_data, config_path=config_path)
+            config = cls._load_from_data(effective_data, config_path=config_path)
+            for name in explicit_environments:
+                if name in config.backends:
+                    config.backends[name].environment_repository = repo_name
+            return config
         except Exception as e:
             if isinstance(e, ValueError):
                 raise

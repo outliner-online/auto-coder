@@ -282,7 +282,8 @@ class PRCorrectionJobAdapter:
 
         from .llm_backend_config import get_llm_config
 
-        is_muse = get_llm_config(repo_name=job.repository).resolve_backend_type(job.backend_name) == "muse"
+        backend_type = get_llm_config(repo_name=job.repository).resolve_backend_type(job.backend_name)
+        observe_job = backend_type == "muse" or (backend_type == "codex-exec-cloud" and job.cloud_edit_transport == "push")
 
         def observed_executor(current_request: LocalReviewRepairRequest, worktree: str) -> str:
             workspace = Path(worktree).resolve()
@@ -307,7 +308,7 @@ class PRCorrectionJobAdapter:
         outcome = execute_local_review_repair(
             request,
             store=store,
-            executor=observed_executor if is_muse else executor,
+            executor=observed_executor if observe_job else executor,
             allowance_authority=authority,
             accepted_claim=LocalReviewRepairClaim(True, "executing", request.attempt_id, incarnation),
             local_job_id=job.job_id,
