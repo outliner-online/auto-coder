@@ -16,7 +16,7 @@ import pytest
 
 from auto_coder.codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, CloudStartObserver
 from auto_coder.issue_dispatch import CandidateHandoff, IssueAttemptIdentity, IssueDispatchGuard
-from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
+from auto_coder.local_job_handoff import LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore
 from auto_coder.local_session_continuation import LocalContinuationError
 from auto_coder.muse_background_observation import bind_muse_job_observation
 from auto_coder.worktree_utils import isolated_local_llm_worktree
@@ -49,6 +49,29 @@ def _managed_job(tmp_path):
     claim = store.claim(offer.job_id, "controller-one")
     assert claim is not None and claim.acquired
     return store, claim.record
+
+
+def _bound_job(repo, tmp_path, monkeypatch):
+    from auto_coder import codex_exec_cloud_push
+
+    store, job = _managed_job(tmp_path)
+    remote = tmp_path / "remote.git"
+    url = "https://github.com/owner/repo.git"
+    _git(tmp_path, "clone", "--bare", str(repo), str(remote))
+    _git(repo, "remote", "add", "origin", url)
+    claim = LocalJobClaim(job, True)
+    assert store.bind_workspace(claim, workspace_path=repo, source_commit=_git(repo, "rev-parse", "HEAD").strip(), source_ref="refs/remotes/origin/main", work_branch="issue-3215", publication_remote=url, owner_incarnation="", owner_generation=None)
+    assert store.mark_provider_entered(claim)
+    git = codex_exec_cloud_push._git
+
+    def offline(root, *args):
+        if args[0] in {"ls-remote", "fetch"} and "--get-url" not in args:
+            assert url in args
+            args = tuple(str(remote) if arg == url else arg for arg in args)
+        return git(root, *args)
+
+    monkeypatch.setattr(codex_exec_cloud_push, "_git", offline)
+    return store, store.get(job.job_id), remote
 
 
 def _read_while_alive(path, status="observed"):
@@ -87,7 +110,7 @@ def test_live_managed_receipt_precedes_failed_exit(manager, client, repo, tmp_pa
     lines = [_line({"type": "thread.started", "thread_id": S1})] if observed else []
     _plan(tmp_path, monkeypatch, lines, wait=True, exit=7, signal=failure == "signal")
     client.timeout = 3 if failure == "timeout" else 20
-    store, job = _managed_job(tmp_path)
+    store, job, _ = _bound_job(repo, tmp_path, monkeypatch)
     before = _git(repo, "status", "--porcelain")
     with bind_muse_job_observation(store, job, job.runner_owner), ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(contextvars.copy_context().run, manager._run_llm_cli, "edit")

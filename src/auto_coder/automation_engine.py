@@ -3788,7 +3788,10 @@ class AutomationEngine:
                     watches.add_done_callback(lambda _task: wake.set())
                 await self._enqueue_pending_invalidations(repo_name)
                 delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ready, repo_name)
-                ci_delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ci, repo_name, include_correlations=residual is None, include_watches=watches is None)
+                # A running reader owns the due watch clock until its completion
+                # wakes us. Webhook batches must still fire during the read.
+                deadline = self.invalidations.seconds_until_next_ci if watches is None else self.invalidations.seconds_until_next_ci_webhook
+                ci_delay = await asyncio.to_thread(deadline, repo_name, include_correlations=residual is None)
                 if ci_delay is not None:
                     delay = ci_delay if delay is None else min(delay, ci_delay)
                 try:

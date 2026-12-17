@@ -121,3 +121,35 @@ processing and leaves future independent deadlines intact. Another head,
 another workflow, an independently pinned run, unresolved publication or a
 new webhook cannot be settled by this comparison. The dispatch claim remains
 under its existing owner.
+
+The queue keeps comparison digests in an adjacent SQLite file with the
+`.ci-waits` suffix. The shared queue schema stays readable and writable by
+the deployed controller. A digest must match the native watch key, observation
+epoch, last attempt and deadline. Missing evidence or a clock advanced by
+another version requires ordinary evaluation. The queue rechecks these
+values after the network read before advancing any clock. While the reader
+owns a due watch, the scheduler still waits on independent webhook deadlines
+and wakes on reader completion.
+
+Comparison storage is optional. Each access uses a separate connection
+with no SQLite lock wait. Only startup may initialize an empty file. The
+queue checks the schema on every use and never attaches the file or puts
+comparison triggers on native tables. An unavailable, busy, read-only or
+unrecognized store sends the due watch through ordinary admission. Loss
+during a probe also prevents suppression without repeating the network read.
+
+The native watch owns the comparison version. Its existing
+`observation_availability` text holds a `ci-wait-v1:` token with a fresh
+random nonce. This token has no CI or merge authority. With no webhook
+batch bound, `batch_watchdog_at` retains the exact periodic deadline used
+for the comparison. Both controller versions clear that saved deadline
+on watch registration, retirement and restoration, even when the epoch and
+next deadline stay identical. A real webhook takes over the batch fields
+and advances the epoch as before.
+
+The controller rechecks the group and its previous version before renewal.
+Under the native writer lock it commits the comparison first and publishes
+the matching token with the native clock change. A crash between commits
+leaves a version mismatch and the original watch due. Revocation uses only
+native data, so an older copy of the file cannot undo it. Legacy unversioned
+comparisons require ordinary evaluation.

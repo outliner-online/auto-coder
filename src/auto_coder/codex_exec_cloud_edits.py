@@ -21,7 +21,7 @@ class CloudEditResult:
     tree: str
 
 
-def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree: str | None = None) -> CloudEditResult:
+def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree: str | None = None, pushed: tuple[str, str] | None = None) -> CloudEditResult:
     """Import a base-bound cumulative diff without changing the real index or HEAD."""
     # Never let ambient Git settings redirect validation or mutation to a peer.
     env = {key: value for key, value in os.environ.items() if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}}
@@ -42,15 +42,19 @@ def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree
     if response.strip() == "CANNOT_FIX":
         return CloudEditResult("CANNOT_FIX", accepted_tree)
 
-    parts = response.removesuffix("\n").split("\n", 3)
-    if len(parts) != 4 or parts[0] != f"BASE_COMMIT: {base}" or parts[2] != "<<<PATCH>>>" or (parts[3] != "<<<END_PATCH>>>" and not parts[3].endswith("\n<<<END_PATCH>>>")):
-        raise WorkspaceHandoffError("Missing or mismatched Codex Cloud edit envelope")
-    summary = parts[1].rstrip()
-    if not summary.startswith("ACTION_SUMMARY: ") or len(summary.splitlines()) != 1 or "\x00" in summary:
-        raise WorkspaceHandoffError("Missing or invalid Codex Cloud action summary")
-    patch = parts[3].removesuffix("<<<END_PATCH>>>").encode("utf-8")
-    if (patch and not patch.startswith(b"diff --git ")) or (not patch and previous_tree is None) or b"\x00" in patch or b"\n<<<END_PATCH>>>" in patch:
-        raise WorkspaceHandoffError("Invalid Codex Cloud edit payload")
+    patch = b""
+    if pushed:
+        commit, summary = pushed
+    else:
+        parts = response.removesuffix("\n").split("\n", 3)
+        if len(parts) != 4 or parts[0] != f"BASE_COMMIT: {base}" or parts[2] != "<<<PATCH>>>" or (parts[3] != "<<<END_PATCH>>>" and not parts[3].endswith("\n<<<END_PATCH>>>")):
+            raise WorkspaceHandoffError("Missing or mismatched Codex Cloud edit envelope")
+        summary = parts[1].rstrip()
+        if not summary.startswith("ACTION_SUMMARY: ") or len(summary.splitlines()) != 1 or "\x00" in summary:
+            raise WorkspaceHandoffError("Missing or invalid Codex Cloud action summary")
+        patch = parts[3].removesuffix("<<<END_PATCH>>>").encode("utf-8")
+        if (patch and not patch.startswith(b"diff --git ")) or (not patch and previous_tree is None) or b"\x00" in patch or b"\n<<<END_PATCH>>>" in patch:
+            raise WorkspaceHandoffError("Invalid Codex Cloud edit payload")
 
     def changes(before: str, after: str) -> dict[bytes, tuple[bytes, bytes, bytes, bytes]]:
         raw = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", before, after, "--").split(b"\0")
@@ -63,7 +67,7 @@ def apply_cloud_edit(workspace: Path, base: str, response: str, *, previous_tree
     apply = ("apply", "--binary", "--whitespace=nowarn")
     with tempfile.TemporaryDirectory() as directory:
         index = str(Path(directory) / "index")
-        git("read-tree", base, index=index)
+        git("read-tree", commit if pushed else base, index=index)
         if patch:
             # Git can silently skip malformed file headers. Validate every
             # supplied file before deriving the delta from the accepted tree.

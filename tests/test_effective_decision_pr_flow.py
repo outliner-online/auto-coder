@@ -328,6 +328,7 @@ class ClosureScript:
 
     status: str = "FIXED"  # FIXED | INVALID | STILL_VALID
     finding_id: str = "finding-a"
+    additional_finding_ids: tuple[str, ...] = ()
     observable: bool = True  # False: the authoritative target cannot be read when the evidence is applied
     scope: str = "BOUNDED"  # BOUNDED | EXPANDED | UNKNOWN
     verdict: str = ""  # optional independent closure verdict
@@ -553,9 +554,11 @@ class Flow:
 
     # -- arrangement ---------------------------------------------------
 
-    def accept_finding(self, *, gap: bool = True, finding_id: str = "finding-a", boundary: str = "src/state.py:delete_two") -> None:
+    def accept_finding(self, *, gap: bool = True, finding_id: str = "finding-a", boundary: str = "src/state.py:delete_two", additional_resolved: tuple[str, ...] = ()) -> None:
         save_empty_session(self.env, self.pr, self.head)
-        inputs = accept_strong(self.env, self.pr, [finding_json(finding_id, gap=gap, boundary=boundary)])
+        findings = [finding_json(finding_id, gap=gap, boundary=boundary)]
+        findings.extend(finding_json(name, boundary=f"src/state.py:{name}", scenario=f"Exercise {name}.") for name in additional_resolved)
+        inputs = accept_strong(self.env, self.pr, findings)
         strong = self.env.cycle.snapshot(self.pr).accepted_strong_round
         assert strong is not None
         assert self.router is not None
@@ -566,8 +569,10 @@ class Flow:
             published, reason = _consume_pending_two_tier_publication(REPO, self.pr, inputs, github_client=self.client)
         assert published, reason
         observation = reviewer.observe_authenticated_review_roots(REPO, self.pr, strong.head_sha)
-        assert observation.complete and len(observation.roots) == 1
-        self.root_body = observation.roots[0].body
+        assert observation.complete and len(observation.roots) == len(findings)
+        self.root_body = next(root.body for root in observation.roots if root.comment_id == self.root_id)
+        if additional_resolved:
+            self.extra_threads = tuple(ReviewThread(id=f"PRRT_{root.comment_id}", is_resolved=True, comments=[ReviewThreadComment(database_id=root.comment_id, author_id=4765828, author_login=REVIEWER_LOGIN, body=root.body)]) for root in observation.roots if root.comment_id != self.root_id)
         self.router.calls.clear()  # Only subsequent processing effects are counted by flow.reviews.
         self.gate_inputs = inputs
 
@@ -671,7 +676,7 @@ class Flow:
             payload["closure_assessment"] = {
                 "result": closure.verdict or ("FINDINGS" if closure.status == "STILL_VALID" else "PASS"),
                 "findings": [],
-                "dispositions": [{"finding_id": closure.finding_id, "status": "OPEN" if closure.status == "STILL_VALID" else closure.status, "evidence": f"Independent exact-finding {closure.status} evidence at {self.head[:8]}"}],
+                "dispositions": [{"finding_id": name, "status": "OPEN" if closure.status == "STILL_VALID" else closure.status, "evidence": f"Independent exact-finding {closure.status} evidence at {self.head[:8]}"} for name in (closure.finding_id, *closure.additional_finding_ids)],
                 "scope": closure.scope,
                 "scope_evidence": "Only the repair and its regression changed.",
             }
@@ -796,7 +801,7 @@ class Flow:
             )
         if public_origin:
             label = MagicMock()
-            label.__enter__.return_value = True
+            label.__enter__.return_value = label
             patches.extend(
                 [
                     patch(

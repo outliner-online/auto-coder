@@ -2,9 +2,12 @@
 
 import asyncio
 import json
+import multiprocessing
+import os
 import sqlite3
 import threading
-from contextlib import contextmanager
+import time
+from contextlib import ExitStack, contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -15,7 +18,7 @@ from auto_coder.adversarial_validator import AdversarialValidationResult, format
 from auto_coder.automation_config import AutomationConfig, Candidate
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.dispatch_claim_store import DispatchClaimStore, DispatchIdentity, DispatchOutcome
-from auto_coder.entity_invalidation import CIWebhookDelivery, ClaimedInvalidation, DurableInvalidationQueue, EntityIdentity
+from auto_coder.entity_invalidation import EXTERNAL_MERGE_APPROVAL_WAIT, CIWebhookDelivery, ClaimedInvalidation, DurableInvalidationQueue, EntityIdentity
 from auto_coder.github_controller_auth import ControllerIdentity
 from auto_coder.github_pending_work import WorkIdentity, get_pending_work_store
 from auto_coder.pr_progress_policy import CIEvidenceState, ProgressRoute, PRProgressDecision
@@ -428,7 +431,7 @@ def test_unassociated_green_does_not_cover_fallback(controller, fallback, wire, 
     monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda: 1000)
     assert controller._promote_ci_watches(REPO, threading.Event()) == 1
     assert fallback.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
-    assert fallback._connection.execute("SELECT next_reconcile_at, wait_fingerprint FROM ci_watches WHERE workflow_id = 'ci.yml'").fetchone() == (1001, None)
+    assert fallback._connection.execute("SELECT next_reconcile_at, observation_availability FROM ci_watches WHERE workflow_id = 'ci.yml'").fetchone() == (1001, "unavailable")
     assert not wire.sent
 
 
@@ -549,3 +552,411 @@ def test_legacy_paired_digest_cannot_replace_missing_receipt(controller, fallbac
     assert controller._promote_ci_watches(REPO, threading.Event()) == 1
     assert fallback.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
     assert not wire.sent and not wire.observed
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.real_specification_repository_admission
+def test_deployed_writer_advances_watch_during_probe(tmp_path, monkeypatch):
+    from tests.test_issue_dispatch_shared_version_store import load_deployed
+
+    path = tmp_path / "queue.db"
+    old = load_deployed(monkeypatch, "entity_invalidation").DurableInvalidationQueue(path)
+    assert old.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    schema = old._connection.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall()
+    queue = DurableInvalidationQueue(path)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    probe = Mock(return_value="stable")
+    assert queue.promote_due_ci_watches(REPO, now=1000, observe=probe) == 0
+    probe.assert_called_once_with(93, HEAD, False)
+    queue._connection.close()
+    queue = DurableInvalidationQueue(path)
+
+    def race(number, head, paired):
+        assert (number, head, paired) == (93, HEAD, False)
+        assert old._connection.execute("SELECT last_attempt_at, next_reconcile_at FROM ci_watches").fetchall() == [(1000, 1300)]
+        assert old.promote_due_ci_watches(REPO, now=1301) == 1
+        return "stable"
+
+    assert queue.promote_due_ci_watches(REPO, now=1300, observe=race) == 0
+    claim = old.claim(REPO)
+    assert claim.identity.number == 93 and old.begin_processing(claim)
+    assert not old.complete(claim)
+    assert old._connection.execute("SELECT last_attempt_at, next_reconcile_at FROM ci_watches").fetchall() == [(1301, 1601)]
+    queue._connection.close()
+    queue = DurableInvalidationQueue(path)
+    assert queue.promote_due_ci_watches(REPO, now=1601, observe=probe) == 1
+    assert probe.call_count == 1
+    assert queue.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+    assert old._connection.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall() == schema
+
+
+def test_scheduler_keeps_webhook_deadline_during_watch_read(controller, wire, monkeypatch):
+    establish(controller, wire)
+    wire.replies.append((200, PR, {}))
+    replies(wire)
+    entered, release = threading.Event(), threading.Event()
+    send = httpx.HTTPTransport.handle_request
+
+    def block(transport, request):
+        if request.url.path == PATHS[-1]:
+            entered.set()
+            assert release.wait(5)
+        return send(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", block)
+
+    async def run():
+        queue = controller.invalidations
+        scheduler = asyncio.create_task(controller._invalidation_loop(REPO))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert queue.seconds_until_next_ci(REPO) == 0
+            assert queue.seconds_until_next_ci_webhook(REPO) is None
+            assert queue.accept_ci_delivery(CIWebhookDelivery(REPO, "other", "workflow_run", "completed", (94,), "b" * 40), now=time.time() - 1)
+            assert 0 < queue.seconds_until_next_ci_webhook(REPO) <= 1
+            controller._invalidation_wake_event.set()
+            candidate = await asyncio.wait_for(controller.queue.get(), 3)
+            assert (candidate.type, candidate.data, candidate.invalidation_generation) == ("pr", {"number": 94}, 1)
+            assert controller.queue.empty()
+        finally:
+            release.set()
+            scheduler.cancel()
+            await asyncio.gather(scheduler, return_exceptions=True)
+
+    asyncio.run(run())
+    assert [r.url.path for r in wire.sent] == PATHS
+
+
+def test_unreadable_comparison_file_keeps_native_recovery(tmp_path):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    queue._connection.close()
+    (tmp_path / "queue.db.ci-waits").write_bytes(b"unreadable comparison evidence")
+    queue = DurableInvalidationQueue(path)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    probe = Mock(return_value="stable")
+    assert queue.promote_due_ci_watches(REPO, now=1000, observe=probe) == 1
+    probe.assert_not_called()
+    assert queue.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+
+
+@pytest.mark.parametrize("case", ["readonly-empty", "readonly-compatible", "journal-directory", "missing-columns", "unknown", "deny-create", "deny-delete"])
+def test_optional_wait_setup_failure_keeps_native_events_and_timers(tmp_path, monkeypatch, case, request):
+    path = tmp_path / "queue.db"
+    side = tmp_path / "queue.db.ci-waits"
+    if case in ("readonly-compatible", "journal-directory"):
+        queue = DurableInvalidationQueue(path)
+        assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+        queue.record_ci_wait(REPO, 93, HEAD, "stable")
+        queue._connection.close()
+    elif case.startswith("deny-"):
+        # Fail independent setup both during and after table creation.
+        denied = sqlite3.SQLITE_CREATE_TABLE if case == "deny-create" else sqlite3.SQLITE_DELETE
+        connect = sqlite3.connect
+
+        def restricted(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            if kwargs.get("uri"):
+                db.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == denied else sqlite3.SQLITE_OK)
+            return db
+
+        monkeypatch.setattr(sqlite3, "connect", restricted)
+    else:
+        db = sqlite3.connect(side)
+        with db:
+            if case == "readonly-empty":
+                db.execute("VACUUM")
+            else:
+                table = "ci_waits" if case == "missing-columns" else "other"
+                db.execute(f"CREATE TABLE {table}(fingerprint TEXT)")
+                db.execute(f"INSERT INTO {table} VALUES ('stable')")
+        db.close()
+    if case == "journal-directory":
+        directory = tmp_path / "evidence"
+        directory.mkdir()
+        target = directory / side.name
+        side.rename(target)
+        side.symlink_to(target)
+        directory.chmod(0o555)
+        request.addfinalizer(lambda: directory.chmod(0o755))
+    if case.startswith("readonly-"):
+        side.chmod(0o444)
+    original = side.read_bytes() if side.exists() else b""
+    for moment in (1000, 1300):
+        queue = DurableInvalidationQueue(path)
+        assert not queue._ci_waits_available
+        assert "waits" not in {row[1] for row in queue._connection.execute("PRAGMA database_list")}
+        assert queue._connection.execute("SELECT name FROM sqlite_temp_master WHERE name IN ('watched_ci', 'clear_ci_wait')").fetchall() == []
+        if case not in ("readonly-compatible", "journal-directory"):
+            assert queue.ensure_ci_watch(REPO, 93, HEAD, now=moment)
+        queue.record_ci_wait(REPO, 93, HEAD, "stable")
+        probe = Mock(return_value="stable")
+        assert queue.promote_due_ci_watches(REPO, now=moment, observe=probe) == 1
+        probe.assert_not_called()
+        claim = queue.claim(REPO)
+        assert claim.identity == EntityIdentity(REPO, "pr", 93)
+        assert queue.begin_processing(claim)
+        assert not queue.complete(claim)
+        assert queue.accept_ci_delivery(CIWebhookDelivery(REPO, str(moment), "workflow_run", "completed", (93,), HEAD), now=moment)
+        monkeypatch.setattr("auto_coder.entity_invalidation.time.time", lambda moment=moment: moment + 2)
+        assert queue.promote_due_ci(REPO) == 1
+        claim = queue.claim(REPO)
+        assert claim.identity == EntityIdentity(REPO, "pr", 93)
+        assert queue.begin_processing(claim)
+        assert not queue.complete(claim)
+        queue._connection.close()
+        assert side.read_bytes() == original
+        if case.startswith("readonly-"):
+            assert side.stat().st_mode & 0o777 == 0o444
+
+
+@contextmanager
+def unavailable_waits(path, fault):
+    side = path.with_name(path.name + ".ci-waits")
+    peer = sqlite3.connect(side, timeout=0)
+    try:
+        if fault == "drop":
+            peer.execute("DROP TABLE ci_waits")
+        elif fault == "busy":
+            peer.execute("BEGIN IMMEDIATE")
+        elif fault == "readonly":
+            side.chmod(0o444)
+        elif fault == "missing":
+            side.rename(path.with_suffix(".offline"))
+        else:
+            raise AssertionError(fault)
+        yield
+    finally:
+        peer.close()
+
+
+@pytest.mark.parametrize("fault", ["drop", "busy", "readonly", "missing"])
+def test_runtime_wait_failure_preserves_timer_webhook_and_approval(tmp_path, monkeypatch, fault):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue._ci_waits_available
+    assert [row[1] for row in queue._connection.execute("PRAGMA database_list")] == ["main"]
+    clock = [1000]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    other_head = "b" * 40
+    for number, head in ((93, HEAD), (94, other_head)):
+        assert queue.ensure_ci_watch(REPO, number, head)
+        queue.record_ci_wait(REPO, number, head, "stable")
+    identity = EntityIdentity(REPO, "pr", 94)
+    assert queue.invalidate(identity)
+    claim = queue.claim(REPO)
+    with unavailable_waits(path, fault):
+        assert queue.begin_processing(claim)
+        queue.defer(claim, EXTERNAL_MERGE_APPROVAL_WAIT, 1400)
+        assert queue.ensure_ci_watch(REPO, 94, other_head)
+        queue.record_ci_wait(REPO, 94, other_head, "stable")
+        assert queue.schedule_ci_watch_recheck(REPO, 94, other_head)
+        queue.retire_ci_watches(REPO, 94)
+        assert queue.restore_ci_watches_for_open_lifecycle(REPO, 94, other_head)
+        assert queue.accept_ci_delivery(CIWebhookDelivery(REPO, "ci-94", "workflow_run", "completed", (94,), other_head))
+        clock[0] = 1002
+        assert queue.promote_due_ci(REPO) == 1
+        assert queue.get_deferred(identity) is None
+        claim = queue.claim(REPO)
+        assert claim.identity == identity and queue.begin_processing(claim)
+        assert not queue.complete(claim)
+        probe = Mock(return_value="stable")
+        assert queue.promote_due_ci_watches(REPO, observe=probe) == 1
+        probe.assert_not_called()
+        claim = queue.claim(REPO)
+        assert claim.identity == EntityIdentity(REPO, "pr", 93) and queue.begin_processing(claim)
+        assert not queue.complete(claim)
+        assert queue.seconds_until_next_ci(REPO) == 300
+        assert queue.pending_count(REPO) == 0
+
+
+@pytest.mark.parametrize("fault", ["drop", "busy", "readonly", "missing"])
+def test_loss_during_matching_probe_requires_ordinary_work(tmp_path, fault):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    with ExitStack() as stack:
+        probe = Mock(side_effect=lambda *_: stack.enter_context(unavailable_waits(path, fault)) or "stable")
+        assert queue.promote_due_ci_watches(REPO, now=1000, observe=probe) == 1
+        probe.assert_called_once_with(93, HEAD, False)
+    assert queue.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+
+
+@pytest.mark.parametrize("change", ["reopen", "recheck", "processing", "record"])
+def test_old_side_copy_cannot_rebind_after_same_clock_change(tmp_path, change):
+    path = tmp_path / "queue.db"
+    first = DurableInvalidationQueue(path)
+    assert first.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    first.record_ci_wait(REPO, 93, HEAD, "stable")
+    writer = DurableInvalidationQueue(path)
+    with unavailable_waits(path, "busy"):
+        if change == "reopen":
+            writer.retire_ci_watches(REPO, 93)
+            assert writer.restore_ci_watches_for_open_lifecycle(REPO, 93, HEAD)
+        elif change == "recheck":
+            assert writer.schedule_ci_watch_recheck(REPO, 93, HEAD)
+        elif change == "processing":
+            assert writer.invalidate(EntityIdentity(REPO, "pr", 93))
+            claim = writer.claim(REPO)
+            assert writer.begin_processing(claim)
+            assert not writer.complete(claim)
+        else:
+            writer.record_ci_wait(REPO, 93, HEAD, "replacement")
+    writer._connection.close()
+    first._connection.close()
+    queue = DurableInvalidationQueue(path)
+    assert queue._connection.execute("SELECT observation_epoch, last_attempt_at, next_reconcile_at FROM ci_watches").fetchall() == [(0, None, 1000)]
+    probe = Mock(return_value="stable")
+    assert queue.promote_due_ci_watches(REPO, now=1000, observe=probe) == 1
+    probe.assert_not_called()
+    assert queue.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+
+
+@pytest.mark.usefixtures("_use_real_commands")
+@pytest.mark.real_specification_repository_admission
+def test_deployed_reopen_cannot_alias_same_watch_epoch(tmp_path, monkeypatch):
+    from tests.test_issue_dispatch_shared_version_store import load_deployed
+
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    old = load_deployed(monkeypatch, "entity_invalidation").DurableInvalidationQueue(path)
+    old.retire_ci_watches(REPO, 93)
+    assert old.restore_ci_watches_for_open_lifecycle(REPO, 93, HEAD)
+    assert old._connection.execute("SELECT active, observation_epoch, last_attempt_at, next_reconcile_at FROM ci_watches").fetchall() == [(1, 0, None, 1000)]
+    probe = Mock(return_value="stable")
+    assert DurableInvalidationQueue(path).promote_due_ci_watches(REPO, now=1000, observe=probe) == 1
+    probe.assert_not_called()
+
+
+def test_native_rollback_after_side_commit_never_publishes_new_comparison(tmp_path):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    queue._connection.execute("""CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF observation_availability ON ci_watches
+        WHEN NEW.observation_availability LIKE 'ci-wait-v1:%' BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        queue.record_ci_wait(REPO, 93, HEAD, "replacement")
+    queue._connection.close()
+    with sqlite3.connect(tmp_path / "queue.db.ci-waits") as db:
+        assert db.execute("SELECT fingerprint FROM ci_waits").fetchone()[0].endswith(":replacement")
+    queue = DurableInvalidationQueue(path)
+    probe = Mock(return_value="replacement")
+    assert queue.promote_due_ci_watches(REPO, now=1000, observe=probe) == 1
+    probe.assert_not_called()
+    assert queue.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+
+
+def _exit_before_timer_commit(path):
+    queue = DurableInvalidationQueue(path)
+    queue._connection.create_function("stop_here", 0, lambda: os._exit(73))
+    queue._connection.execute("""CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF last_attempt_at ON ci_watches
+        BEGIN SELECT stop_here(); END""")
+    queue.promote_due_ci_watches(REPO, now=1000, observe=lambda *_: "stable")
+
+
+def test_process_exit_between_timer_commits_keeps_original_obligation(tmp_path):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    queue._connection.close()
+    child = multiprocessing.get_context("spawn").Process(target=_exit_before_timer_commit, args=(path,))
+    child.start()
+    child.join(15)
+    if child.is_alive():
+        child.terminate()
+        child.join()
+    assert child.exitcode == 73
+    with sqlite3.connect(tmp_path / "queue.db.ci-waits") as db:
+        assert db.execute("SELECT last_attempt_at, next_reconcile_at FROM ci_waits").fetchall() == [(1000, 1300)]
+    queue = DurableInvalidationQueue(path)
+    assert queue._connection.execute("SELECT last_attempt_at, next_reconcile_at FROM ci_watches").fetchall() == [(None, 1000)]
+    probe = Mock(return_value="stable")
+    assert queue.promote_due_ci_watches(REPO, now=1000, observe=probe) == 1
+    probe.assert_not_called()
+    assert queue.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+
+
+def test_side_commit_blocked_by_reader_falls_back_without_replaying_probe(tmp_path):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    reader = sqlite3.connect(tmp_path / "queue.db.ci-waits", timeout=0)
+
+    def hold_read_lock(*_):
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT next_reconcile_at FROM ci_waits").fetchone() == (1000,)
+        return "stable"
+
+    try:
+        probe = Mock(side_effect=hold_read_lock)
+        assert queue.promote_due_ci_watches(REPO, now=1000, observe=probe) == 1
+        probe.assert_called_once_with(93, HEAD, False)
+        assert reader.execute("SELECT next_reconcile_at FROM ci_waits").fetchone() == (1000,)
+    finally:
+        reader.close()
+    reopened = DurableInvalidationQueue(path)
+    assert reopened.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+    assert reopened._connection.execute("SELECT observation_availability, next_reconcile_at FROM ci_watches").fetchall() == [("unavailable", 1300)]
+
+
+def test_replacement_at_identical_clocks_during_probe_owns_new_version(tmp_path):
+    path = tmp_path / "queue.db"
+    queue = DurableInvalidationQueue(path)
+    assert queue.ensure_ci_watch(REPO, 93, HEAD, now=1000)
+    queue.record_ci_wait(REPO, 93, HEAD, "stable")
+    peer = DurableInvalidationQueue(path)
+
+    def replace(*_):
+        peer.retire_ci_watches(REPO, 93)
+        assert peer.restore_ci_watches_for_open_lifecycle(REPO, 93, HEAD)
+        peer.record_ci_wait(REPO, 93, HEAD, "replacement")
+        return "stable"
+
+    assert queue.promote_due_ci_watches(REPO, now=1000, observe=replace) == 0
+    assert queue.claim(REPO) is None
+    queue._connection.close()
+    reopened = DurableInvalidationQueue(path)
+    assert reopened._connection.execute("SELECT observation_epoch, last_attempt_at, next_reconcile_at FROM ci_watches").fetchall() == [(0, None, 1000)]
+    probe = Mock(return_value="replacement")
+    assert reopened.promote_due_ci_watches(REPO, now=1000, observe=probe) == 0
+    probe.assert_called_once_with(93, HEAD, False)
+    assert reopened.claim(REPO) is None
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_paired_runtime_loss_preserves_receipt_and_wire_budget(controller, fallback, wire, monkeypatch, tmp_path, during):
+    establish(controller, wire)
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    identity = DispatchIdentity(REPO, 93, HEAD, "ci.yml")
+    store = pr_processor.get_dispatch_claim_store()
+    assert store.accepted_run_id(identity) == 12
+    with ExitStack() as stack:
+        loss = unavailable_waits(tmp_path / "queue.db", "busy")
+        if during:
+            wire.replies.append((200, PR, {}))
+            replies(wire)
+            send = httpx.HTTPTransport.handle_request
+
+            def lock_on_final_read(transport, request):
+                if request.url.path == PATHS[-1]:
+                    stack.enter_context(loss)
+                return send(transport, request)
+
+            monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lock_on_final_read)
+        else:
+            stack.enter_context(loss)
+        assert controller._promote_ci_watches(REPO, threading.Event()) == 1
+        assert fallback.claim(REPO).identity == EntityIdentity(REPO, "pr", 93)
+        assert fallback._connection.execute("SELECT workflow_id, next_reconcile_at FROM ci_watches ORDER BY workflow_id").fetchall() == [("", 1300), ("ci.yml", 1001)]
+    assert [r.url.path for r in wire.sent] == (PATHS if during else [])
+    assert len(wire.observed) == (3 if during else 0)
+    assert store.accepted_run_id(identity) == 12
+    assert not store.try_acquire_claim(identity).acquired

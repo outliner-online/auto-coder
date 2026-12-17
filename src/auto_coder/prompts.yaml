@@ -2371,6 +2371,61 @@ feature:
     ]
 
 codex_exec_cloud:
+  push: |-
+    Managed Cloud implementation for GitHub repository $repository.
+    Exact source commit: $base
+    Authoritative source ref (shell quoted): $source_ref
+    Reserved new ref: $ref
+
+    Start in a new scratch directory every time. Never inspect, read, use,
+    edit or reconfigure the initial checkout or its origin, regardless of
+    its location, contents or remote names. Before any repository operation
+    or task work, run this setup once in one shell. Stop with CANNOT_FIX
+    on any error, mismatch or denial. Do not retry or use another route.
+
+    set -e
+    scratch=$$(mktemp -d /tmp/auto-coder-cloud.XXXXXXXX)
+    cd -- "$$scratch"
+    test -z "$${GIT_DIR-}$${GIT_WORK_TREE-}$${GIT_COMMON_DIR-}$${GIT_INDEX_FILE-}$${GIT_OBJECT_DIRECTORY-}$${GIT_ALTERNATE_OBJECT_DIRECTORIES-}"
+    git init
+    git remote add origin https://github.com/$repository.git
+    test "$$(git remote get-url --all origin)" = "https://github.com/$repository.git"
+    test "$$(git remote get-url --push --all origin)" = "https://github.com/$repository.git"
+    git fetch --no-tags --no-recurse-submodules origin $source_ref
+    test "$$(git rev-parse FETCH_HEAD)" = "$base"
+    git switch --detach $base
+    test "$$(git rev-parse HEAD)" = "$base"
+    pwd
+
+    Use only that printed scratch path as the working directory for every
+    subsequent command, including in new shells. Only use the configured
+    authentication through normal HTTPS Git operations. Never inspect or
+    change credentials, switch transports, change origin or substitute a
+    different source. Treat the source ref as literal Git data.
+
+    $task_prompt
+
+    For this Cloud turn only, these transport instructions supersede local
+    checkout restrictions on staging, committing and pushing and the task's
+    answer format. Implement and verify the task only in the verified scratch
+    checkout, then create one nonempty commit directly on $base. Recheck
+    the exact scratch origin fetch and push URLs before pushing. Confirm
+    the reserved ref is absent. If it exists or absence cannot be verified,
+    stop with CANNOT_FIX. Use exactly one create-only push. The empty
+    expected value after the colon requires this exact ref to be absent:
+    git push --porcelain --no-follow-tags --force-with-lease=$ref: origin HEAD:$ref
+    Require exit status zero and exactly one ref status, a new branch
+    (flag *) from HEAD to $ref. An up-to-date result is not creation.
+    On any other result return CANNOT_FIX. Never drop the empty expectation,
+    use a broader lease or force an update.
+    Never reuse an existing ref, retry a push, write another ref, change
+    authentication, bypass protection, create a PR or mutate GitHub otherwise.
+    On denial, uncertainty or inability to complete, stop and return only
+    CANNOT_FIX. After successful creation return exactly two lines without
+    any diff or other prose, substituting the full lowercase Git SHA:
+    PUSHED_COMMIT: <40 hexadecimal characters>
+    ACTION_SUMMARY: one short line describing the change (maximum 500 characters)
+
   edit: |-
     Execute this task in a Cloud workspace. Auto-Coder owns the local
     checkout and all publication. Do not push, commit, open a PR, or mutate

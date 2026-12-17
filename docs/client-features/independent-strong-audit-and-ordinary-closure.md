@@ -190,8 +190,19 @@ ordinary-attempt authority: the closure itself is never reopened, but the
 closure publication (checked before any transport work, so an uncertain receipt
 is preserved for the same effect) and the reuse of the closure completion as
 merge authority wait while a newer ordinary attempt for the head is running or
-ended without a clean PASS, or the authoritative target changed. A newer clean
-PASS leaves the closed findings closed.
+ended without a clean PASS, or the authoritative target changed.
+
+After certification, a later verified ordinary approval can clear the wait caused
+by a terminal execution or observation admission ERROR (#3244). The controller
+records the absence of blocking evidence and the reviewed target with each
+eligible published attempt. The successor must start after the ERROR finishes,
+cover the contract and receive effective approval. The successor must match
+the repository, PR, open epoch, head, base, contract, policy, Strong round
+and finding revision. The [historical recovery checks](durable-ordinary-closure-evidence.md#historical-execution-errors)
+also support an earlier pair of published attempts without the new fields.
+Status alone, unfinished work or a substantive finding keeps recovery blocked.
+No attempt is rewritten. Reentry resumes the original accepted publication and
+requires its authenticated acknowledgement and the normal independent merge checks.
 
 The closure publication is derived deterministically from the accepted ordinary
 source and names its real ordinary attempt, evaluated head and actual reviewer

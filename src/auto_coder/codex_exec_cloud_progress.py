@@ -97,8 +97,11 @@ class CloudProgressStore:
                 status, thread_id = "invalid", None
             db.execute("UPDATE codex_cloud_starts SET thread_id=?, status=? WHERE execution_id=?", (thread_id, status, identity.execution_id))
 
-    def read(self, execution_id: str) -> CloudStartReceipt | None:
+    def read(self, execution_id: str, *, owner: CloudInvocationIdentity | None = None) -> CloudStartReceipt | None:
         with self._connect() as db:
+            if owner is not None:
+                db.execute("BEGIN")
+                self._fence(db, owner)
             row = db.execute("SELECT * FROM codex_cloud_starts WHERE execution_id=?", (execution_id,)).fetchone()
         return CloudStartReceipt(CloudInvocationIdentity(*row[:9]), row[9], row[10]) if row else None
 
