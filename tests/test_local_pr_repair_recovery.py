@@ -531,6 +531,84 @@ def test_ordinary_ci_retirement_restart(pending_repair, failure):
 
 
 @pytest.mark.parametrize("pending_repair", [("pr", RepairKind.CI_FAILURE)], indirect=True)
+@pytest.mark.parametrize("failure", ["enumeration", "lookup", "acknowledgement"])
+@pytest.mark.asyncio
+async def test_startup_retries_unavailable_ci_release_before_slot_reconciliation(pending_repair, failure, tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+    from unittest.mock import AsyncMock
+
+    from auto_coder.automation_engine import STARTUP_RECONCILIATION_EFFECT, STARTUP_RECONCILIATION_STAGE, _StartupReconciliationHandler
+    from auto_coder.github_pending_work import PendingWorkStore, WorkIdentity
+    from auto_coder.local_job_handoff import LocalJobStoreUnavailable
+
+    engine, slots, owner, job = pending_repair
+    jobs = engine.local_job_store
+    lifetime = slots.owner_incarnation(owner)
+    other = ImplementationOwner("pr", 18)
+    unrelated = slots.start_execution(other)
+    assert unrelated
+    # Crash boundary after durable retirement but before the slot write.
+    assert jobs.retire_ci_repair(job, jobs.get_pr_repair_claim(job.job_id), owner.kind, owner.number, lifetime, "H2", "B1")
+    before = slots.storage_path.read_bytes()
+    pending = PendingWorkStore(tmp_path / "pending.sqlite3")
+    identity = WorkIdentity(job.repository, "startup", STARTUP_RECONCILIATION_STAGE)
+    monkeypatch.setattr("auto_coder.automation_engine.get_pending_work_store", lambda repo: pending)
+    monkeypatch.setattr("auto_coder.automation_engine.recover_obligations_at_startup", MagicMock())
+    monkeypatch.setattr(slots, "reconcile", MagicMock())
+    monkeypatch.setattr(engine, "_resume_local_issue_publications", MagicMock())
+    monkeypatch.setattr(engine, "_reconcile_open_github_entities", AsyncMock())
+    monkeypatch.setattr(engine, "_reconcile_managed_families", AsyncMock())
+    engine._loop = asyncio.get_running_loop()
+    engine._startup_reconciliation_event = asyncio.Event()
+    engine._shutdown_event = asyncio.Event()
+    wake = asyncio.Event()
+    monkeypatch.setattr(engine, "_wake_pending_work", wake.set)
+    # Make only the selected journal operation fail in the isolated SQLite store.
+    column = "pr_number" if failure == "enumeration" else "execution_id"
+    with jobs._operation_connection() as db:
+        if failure == "acknowledgement":
+            db.execute("CREATE TRIGGER reject_ack BEFORE UPDATE OF released_at ON local_ci_retirements BEGIN SELECT RAISE(ABORT, 'unavailable'); END")
+        else:
+            db.execute(f"ALTER TABLE local_ci_retirements RENAME COLUMN {column} TO unavailable")
+    startup = asyncio.create_task(engine._perform_startup_reconciliation(job.repository))
+    try:
+        await asyncio.wait_for(wake.wait(), 3)
+        obligation = pending.get(identity)
+        assert obligation is not None and obligation.unfinished_effects == (STARTUP_RECONCILIATION_EFFECT,)
+        handler = _StartupReconciliationHandler(engine, job.repository)
+        with pytest.raises(LocalJobStoreUnavailable) as unavailable:
+            await asyncio.to_thread(handler.dispatch, obligation)
+        assert isinstance(unavailable.value.__cause__, sqlite3.Error)
+        assert not startup.done() and not engine._startup_reconciliation_event.is_set()
+        slots.reconcile.assert_not_called()
+        assert slots.active_execution_ids(other) == (unrelated,)
+        if failure == "acknowledgement":
+            assert slots.active_execution_ids(owner) == ()
+            assert jobs.pending_ci_release(job.repository, job.target_number) is not None
+        else:
+            assert slots.storage_path.read_bytes() == before
+        with jobs._operation_connection() as db:
+            if failure == "acknowledgement":
+                db.execute("DROP TRIGGER reject_ack")
+            else:
+                db.execute(f"ALTER TABLE local_ci_retirements RENAME COLUMN unavailable TO {column}")
+        outcome = await asyncio.to_thread(handler.dispatch, obligation)
+        assert outcome.completed_effects == (STARTUP_RECONCILIATION_EFFECT,)
+        assert pending.complete_effect(identity, STARTUP_RECONCILIATION_EFFECT)
+        await asyncio.wait_for(startup, 3)
+    finally:
+        engine._shutdown_event.set()
+        await asyncio.wait_for(startup, 3)
+    slots.reconcile.assert_called_once_with(engine.github, True)
+    engine._reconcile_open_github_entities.assert_awaited_once_with(job.repository)
+    assert jobs.pending_ci_release(job.repository, job.target_number) is None
+    assert slots.active_execution_ids(owner) == ()
+    assert slots.owner_incarnation(owner) == lifetime
+    assert slots.active_execution_ids(other) == (unrelated,)
+
+
+@pytest.mark.parametrize("pending_repair", [("pr", RepairKind.CI_FAILURE)], indirect=True)
 def test_ordinary_pending_ci_retirement_prevents_late_claim(pending_repair):
     from auto_coder.automation_config import ProcessedPRResult
 

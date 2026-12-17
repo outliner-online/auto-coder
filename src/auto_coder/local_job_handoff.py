@@ -46,7 +46,7 @@ class InvocationOutcome(str, Enum):
 
 
 class LocalJobStoreUnavailable(RuntimeError):
-    """Authoritative local-job enumeration could not be established."""
+    """Authoritative local-job recovery could not be completed."""
 
 
 START_NOTIFICATION_RECONCILE_INTERVAL_SECONDS = 60.0
@@ -1025,13 +1025,22 @@ class LocalJobStore:
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise RuntimeError("local PR repair attempt lookup failed") from exc
 
+    @contextmanager
+    def _ci_release_connection(self) -> Iterator[sqlite3.Connection]:
+        """Keep interrupted releases behind the existing startup retry barrier."""
+        try:
+            with self._operation_connection() as connection:
+                yield connection
+        except (OSError, sqlite3.Error) as exc:
+            raise LocalJobStoreUnavailable("CI retirement journal unavailable during slot release recovery") from exc
+
     def pending_ci_release_numbers(self, repository: str) -> tuple[int, ...]:
         """Rediscover only interrupted slot releases, including PRs no longer open."""
-        with self._operation_connection() as connection:
+        with self._ci_release_connection() as connection:
             return tuple(row[0] for row in connection.execute("SELECT pr_number FROM local_ci_retirements WHERE repository=? AND released_at IS NULL", (repository,)))
 
     def pending_ci_release(self, repository: str, number: int) -> Optional[sqlite3.Row]:
-        with self._operation_connection() as connection:
+        with self._ci_release_connection() as connection:
             release = connection.execute(
                 "SELECT r.*, j.job_id AS verified FROM local_ci_retirements r LEFT JOIN local_jobs j "
                 "ON j.job_id=r.job_id AND j.repository=r.repository AND j.target_number=r.pr_number AND j.kind=? "
@@ -1044,7 +1053,7 @@ class LocalJobStore:
             return release
 
     def confirm_ci_release(self, job_id: str) -> None:
-        with self._operation_connection() as connection:
+        with self._ci_release_connection() as connection:
             connection.execute("UPDATE local_ci_retirements SET released_at=? WHERE job_id=? AND released_at IS NULL", (time.time(), job_id))
 
     def retire_ci_repair(self, job: LocalJobRecord, claim: RetainedPRRepairClaim, owner_kind: str, owner_number: int, incarnation: str, head: str, base: str) -> bool:
