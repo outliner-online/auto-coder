@@ -403,8 +403,8 @@ def test_real_strong_scope_birth_and_ordinary_mixed_dispatch(tmp_path, monkeypat
             wham.send_follow_up.assert_called_once()
             return
         if control == "unrelated_requirement":
-            failure["requirement_texts"] = ["Publish unrelated repository settings"]
-            with pytest.raises(AssertionError, match="not in the authoritative contract"):
+            failure["correction_scope"]["requirements"] = ["#9/REQ-001"]
+            with pytest.raises(AssertionError, match="exact registered finding/older operations"):
                 accept_strong(env, PR, [failure], head=NEXT)
             wham.send_follow_up.assert_called_once()
             return
