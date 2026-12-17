@@ -276,6 +276,8 @@ def check_backend_prerequisites(backends: list[str]) -> None:
         # Known backend types
         if backend_name in ("codex", "codex-mcp"):
             check_codex_cli_or_fail()
+        elif backend_name == "codex-exec-cloud":
+            check_cli_tool(tool_name="codex", install_url="https://github.com/openai/codex", cmd_override_env="AUTOCODER_CODEX_CLI")
         elif backend_name == "antigravity":
             check_gemini_cli_or_fail()
         elif backend_name == "qwen":
@@ -301,7 +303,7 @@ def check_backend_prerequisites(backends: list[str]) -> None:
                 # Recursively check the backend_type
                 check_backend_prerequisites([backend_config.backend_type])
             else:
-                raise click.ClickException(f"Unsupported backend specified: {backend_name}. " f"Either use a known backend type (codex, antigravity, qwen, auggie, claude, claude-routine, codex-cloud, muse, aider, opencode) " f"or configure backend_type in llm_config.toml")
+                raise click.ClickException(f"Unsupported backend specified: {backend_name}. " f"Either use a known backend type (codex, antigravity, qwen, auggie, claude, claude-routine, codex-cloud, codex-exec-cloud, muse, aider, opencode) " f"or configure backend_type in llm_config.toml")
 
 
 def build_backend_manager(
@@ -409,6 +411,11 @@ def build_backend_manager(
             use_noedit_options=use_noedit_options,
         )
 
+    def _create_codex_exec_cloud_client(backend_name: str):
+        from .codex_exec_cloud_client import CodexExecCloudClient
+
+        return CodexExecCloudClient(backend_name=backend_name, use_noedit_options=use_noedit_options)
+
     def _create_codex_mcp_client(backend_name: str):
         """Create a CodexMCPClient."""
         from .codex_mcp_client import CodexMCPClient
@@ -455,6 +462,7 @@ def build_backend_manager(
         "auggie": _create_auggie_client,
         "muse": _create_muse_client,
         "codex": _create_codex_client,
+        "codex-exec-cloud": _create_codex_exec_cloud_client,
         "codex-mcp": _create_codex_mcp_client,
         "aider": _create_aider_client,
         "claude-routine": _create_claude_routine_client,
@@ -465,31 +473,8 @@ def build_backend_manager(
     # Build factory dictionary with support for aliases
     selected_factories: Dict[str, Callable[[], Any]] = {}
     for backend_name in selected_backends:
-        # Check if it's a direct match first
-        if backend_name in ["codex", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "claude-routine", "codex-cloud", "opencode"]:
-            # Use the appropriate factory based on backend name
-            if backend_name == "codex":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_codex_client, backend_name))
-            elif backend_name == "codex-mcp":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_codex_mcp_client, backend_name))
-            elif backend_name == "antigravity":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_gemini_client, backend_name))
-            elif backend_name == "qwen":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_qwen_client, backend_name))
-            elif backend_name == "auggie":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_auggie_client, backend_name))
-            elif backend_name == "muse":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_muse_client, backend_name))
-            elif backend_name == "claude":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_claude_client, backend_name))
-            elif backend_name == "aider":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_aider_client, backend_name))
-            elif backend_name == "claude-routine":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_claude_routine_client, backend_name))
-            elif backend_name == "codex-cloud":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_codex_cloud_client, backend_name))
-            elif backend_name == "opencode":
-                selected_factories[backend_name] = cast(Callable[[], Any], partial(_create_opencode_client, backend_name))
+        if backend_name in backend_type_factories:
+            selected_factories[backend_name] = cast(Callable[[], Any], partial(backend_type_factories[backend_name], backend_name))
         else:
             backend_config = config.get_backend_config(backend_name)
             if backend_config:

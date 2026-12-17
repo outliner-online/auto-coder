@@ -171,9 +171,9 @@ class ManagedImplementationContracts:
         return self._github
 
     def _require_family(self, repository: str, number: int, *, generation: str | None = None, adoption: str | None = None) -> None:
-        from .managed_family_admission import managed_family_gate
+        from .recovered_family_validation import recovered_family_gate
 
-        gate = managed_family_gate(self._github, repository, number, work=self.work)
+        gate = recovered_family_gate(self._github, repository, number, work=self.work)
         if gate is None:
             raise ManagedContractUnavailable("No submitted specification plan owns this Issue; submit the fixed Objective and await specification adoption")
         if not gate.eligible or generation is not None and gate.generation != generation or adoption is not None and gate.adoption_id != adoption:

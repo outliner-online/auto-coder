@@ -466,6 +466,15 @@ def test_notification_state_failures_are_diagnostic_and_preserve_uncertainty(tmp
         diagnostics.clear()
 
         LocalIssueStartNotifier(failing_store, github)._reconcile(claimed)
+        assert any("readback claim failed" in message for message in diagnostics)
+        assert base.get_start_notification(job.job_id).state is StartNotificationState.INDETERMINATE  # type: ignore[union-attr]
+
+        class ReceiptFailureStore(LocalJobStore):
+            def set_start_notification_state(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+                raise RuntimeError("receipt write failed")
+
+        diagnostics.clear()
+        LocalIssueStartNotifier(ReceiptFailureStore(base.path), github)._reconcile(claimed)
         assert any("reconciliation receipt write failed" in message for message in diagnostics)
         assert base.get_start_notification(job.job_id).state is StartNotificationState.INDETERMINATE  # type: ignore[union-attr]
     finally:

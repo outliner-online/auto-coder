@@ -31,3 +31,19 @@ and execution logs, including successful output. See
 [Native CI job evidence](adversarial-ci-job-evidence.md) for collection identity,
 availability and limits. Those logs do not produce the optional authoritative
 named-target success field.
+
+Implementation agents give new or changed acceptance and regression tests
+stable native names and expose each outcome through existing searchable CI
+output or supplied structured reports. Preserve runner exit status and gates
+without synthetic success messages, extra runs, calls or downloads.
+
+Ordinary reviewers reuse current results for the exact suite or named case.
+A merge checkout with independently established matching content retains its
+merge attribution. Head association alone cannot establish that match. Dots
+or counts can establish a suite outcome while leaving a case unconfirmed.
+Missing local tools alone do not warrant replay. Inspect production reachability
+and committed assertions separately. After bounded inspection, explain each
+material hold by naming the requirement and subbehavior, why the inspected
+assertions and CI leave it open, and the smallest useful verification.
+Uncertainty alone establishes neither missing regression protection nor a
+defect. This guidance leaves controller suppression and verdict rules unchanged.

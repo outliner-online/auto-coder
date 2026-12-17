@@ -145,11 +145,13 @@ class CandidateStore:
     def _matches(row: Optional[sqlite3.Row], ticket: CandidateTicket) -> bool:
         return row is not None and row["generation"] == ticket.generation and row["identity"] == ticket.identity.encode()
 
-    def observe(self, identity: CandidateIdentity) -> CandidateTicket:
+    def observe(self, identity: CandidateIdentity, *, predecessor: CandidateTicket | None = None) -> CandidateTicket:
         """Obtain a ticket for freshly checked inputs; repeated uninterrupted reads are idempotent."""
         encoded = identity.encode()
         with self._transaction(write=True) as db:
             row = self._current(db, identity.binding_id)
+            if predecessor is not None and not self._matches(row, predecessor):
+                raise ValueError("Candidate was superseded during review publication")
             if row is not None and row["identity"] == encoded:
                 return CandidateTicket(identity, row["generation"])
             # The planning inbox issues a new delivery ID for an observed A-B-A

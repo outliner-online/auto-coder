@@ -12,11 +12,12 @@ from typing import TYPE_CHECKING, Callable, Literal
 from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore
 from .objective_evidence import ObjectiveAnchorStore, SubmittedIssueText, extract_objective
 from .planning_pr_observer import PlanningPrObservation
-from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, evaluate_candidate
+from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, CandidateTransportUnavailable, evaluate_candidate
 from .specification_candidate_checks import CandidateFeedback, candidate_feedback
 from .specification_candidate_family import CandidateFamilyEvidence, family_evidence, selected_original_issues
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher
-from .specification_candidate_state import CandidateIdentity, CandidateStore, CandidateTicket
+from .specification_candidate_state import CandidateFamilyReceipt, CandidateIdentity, CandidateStore, CandidateTicket
+from .specification_product_source import ProductSourceUnavailable
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrBindingRepository, WorkflowPrMemberIdentity, WorkflowPrPurpose
@@ -77,6 +78,17 @@ class _Review:
     ticket: CandidateTicket
 
 
+@dataclass(frozen=True)
+class PublishedPass:
+    """In-flight reviewer response. Only the post-publication read can turn it into a passing ticket."""
+
+    review: _Review
+    finding_id: int
+    body: str
+    detail: str
+    receipt: CandidateFamilyReceipt
+
+
 class SpecificationCandidateService:
     """A transitional production entry point. Adoption consumes its fresh, qualified ticket."""
 
@@ -106,7 +118,7 @@ class SpecificationCandidateService:
         self.prompt_runner = prompt_runner
         self.family_authority = family_authority or ManagedFamilyAuthority(product_client, store=ManagedFamilyStore(work_store), pairs=self.pairs)
 
-    def _work(self, numbers: tuple[int, ...], attempt: str, *, registering: bool = False) -> _Work:
+    def _work(self, numbers: tuple[int, ...], attempt: str, *, registering: bool = False, before_publication: CandidateFamilyEvidence | None = None, require_open: bool = False) -> _Work:
         if not numbers or tuple(sorted(set(numbers))) != numbers or any(type(n) is not int or n <= 0 for n in numbers):
             raise ValueError("Specify sorted, unique positive implementation Issue numbers")
         pair = self.pairs.read(self.repository, numbers[0], attempt)
@@ -114,7 +126,7 @@ class SpecificationCandidateService:
             if attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX) or self.family_authority.store.for_issue(self.repository, numbers[0]):
                 raise FamilyDeferred("The managed publication has no verifiable implementation/specification pair")
             raise ValueError("The implementation Issue has no recorded repository pair")
-        family = family_evidence(self.family_authority, self.repository, numbers, attempt, pair, self.publisher, self.specification_checkout, registering=registering)
+        family = family_evidence(self.family_authority, self.repository, numbers, attempt, pair, self.publisher, self.specification_checkout, registering=registering, before_publication=before_publication, require_open=require_open)
         if family:
             if any(self.pairs.read(self.repository, n, attempt, pair.implementation.repository_id) != pair for n in numbers):
                 raise FamilyBlocked("The recorded specification pair differs among the selected members")
@@ -268,7 +280,7 @@ class SpecificationCandidateService:
                 selection=selected.option if selected else None,
                 prompt_runner=self.prompt_runner,
             )
-        except CandidateInputTooLarge as exc:
+        except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
             return CandidateResult("deferred", str(exc))
         try:
             current = self._draft_inputs(numbers, attempt)
@@ -297,7 +309,7 @@ class SpecificationCandidateService:
         draft = self._draft_inputs(numbers, attempt)
         return self.state.choose_draft(request_id, draft.digest, option, owner_source)
 
-    def _review(self, engine: AutomationEngine, observation: PlanningPrObservation) -> _Review:
+    def _review(self, engine: AutomationEngine, observation: PlanningPrObservation, *, published: PublishedPass | None = None, require_open: bool = False) -> _Review:
         if observation not in engine.current_planning_pr_observations(self.repository, "specification"):
             raise ValueError("Specification PR occurrence is no longer current")
         if observation.role != "specification" or observation.implementation_repository != self.repository or observation.state != "open" or observation.merged:
@@ -306,7 +318,7 @@ class SpecificationCandidateService:
         binding = record.binding
         if record.disposition is not WorkflowBindingDisposition.CONFIRMED or not binding or binding.binding_id != observation.binding_id or binding.purpose != observation.role:
             raise ValueError("No confirmed specification role for the observed PR")
-        work = self._work(binding.members, binding.publication_attempt)
+        work = self._work(binding.members, binding.publication_attempt, before_publication=published.review.work.family if published else None, require_open=require_open)
         if work.family and work.family.unconfirmed_siblings:
             raise FamilyDeferred(f"Awaiting a qualified specification PR for siblings {work.family.unconfirmed_siblings}")
         target = work.pair.specification
@@ -340,7 +352,7 @@ class SpecificationCandidateService:
             work.family.digest() if work.family else "",
             _digest(tuple(asdict(source) for source in work.submitted_issues)),
         )
-        return _Review(work, binding, observation, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity))
+        return _Review(work, binding, observation, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity, predecessor=published.review.ticket if published else None))
 
     def confirm_review_sources(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, ticket: CandidateTicket) -> None:
         """Verify the reviewed original Issue and family evidence after native merge."""
@@ -362,14 +374,17 @@ class SpecificationCandidateService:
         if _digest(tuple(asdict(source) for source in sources)) != ticket.identity.submitted_issues_digest:
             raise FamilyDeferred("The complete original Issue evidence differs from the passing review")
 
-    async def _refresh(self, engine: AutomationEngine, binding_id: str) -> _Review:
-        await engine._reconcile_registered_planning_prs(self.repository)
+    async def _refresh(self, engine: AutomationEngine, binding_id: str, *, published: PublishedPass | None = None, require_open: bool = False) -> _Review:
+        if published:
+            await engine._reconcile_registered_planning_prs(self.repository, binding_id=binding_id)
+        else:
+            await engine._reconcile_registered_planning_prs(self.repository)
         fresh = next((item for item in engine.current_planning_pr_observations(self.repository, "specification") if item.binding_id == binding_id), None)
         if fresh is None:
             self.state.invalidate(binding_id)
             raise ValueError("The registered specification PR is unavailable for a current decision")
         try:
-            return await asyncio.to_thread(self._review, engine, fresh)
+            return await asyncio.to_thread(self._review, engine, fresh, published=published, require_open=require_open)
         except (FamilyBlocked, FamilyDeferred, CandidateIdentityError) as exc:
             self.state.invalidate(binding_id, family_conflict=not isinstance(exc, FamilyDeferred))
             raise
@@ -377,7 +392,7 @@ class SpecificationCandidateService:
     async def ready_for_adoption(self, engine: AutomationEngine, ticket: CandidateTicket) -> bool:
         """Return readiness only with a successful fresh read of the exact reviewed occurrence."""
         try:
-            current = await self._refresh(engine, ticket.identity.binding_id)
+            current = await self._refresh(engine, ticket.identity.binding_id, require_open=True)
             return current.ticket == ticket and self.state.ready(ticket)
         except (OSError, RuntimeError, ValueError):
             return False
@@ -434,7 +449,38 @@ class SpecificationCandidateService:
         return CandidateResult("repaired", detail, bound)
 
     async def assess(self, engine: AutomationEngine, observation: PlanningPrObservation) -> CandidateResult:
-        """Assess one registered handoff; adoption and native merge are later stages."""
+        """Assess one registered handoff independently of native merge."""
+        result = await self._assess(engine, observation, inline_merge=False)
+        assert isinstance(result, CandidateResult)
+        return result
+
+    async def assess_for_merge(self, engine: AutomationEngine, observation: PlanningPrObservation) -> CandidateResult | PublishedPass:
+        """Let the reserved sender complete the final read of a freshly published pass."""
+        return await self._assess(engine, observation, inline_merge=True)
+
+    async def confirm_published(self, engine: AutomationEngine, published: PublishedPass) -> _Review:
+        """Bind only this publisher's authenticated finding to the exact reviewed inputs."""
+        prior = published.review
+        fresh = await self._refresh(engine, prior.binding.binding_id, published=published, require_open=True)
+        seen = fresh.observation
+        matching = tuple(item for item in seen.reviews if item.get("id") == published.finding_id)
+        expected_body = self.publisher.findings_body(prior.binding, seen.head_sha, published.body)
+        if len(matching) != 1 or matching[0].get("commit_id") != seen.head_sha or matching[0].get("state") != "COMMENTED" or matching[0].get("body") != expected_body or not await asyncio.to_thread(self.publisher.is_own_finding, prior.binding, matching[0]):
+            raise ValueError("The published review is not confirmed on the reviewed head")
+        original = prior.observation
+        remaining = tuple(item for item in seen.reviews if item.get("id") != published.finding_id)
+        if fresh.ticket != prior.ticket and (seen.reviews == original.reviews or remaining != original.reviews):
+            raise ValueError("Other reviews changed while publishing the passing review")
+        expected = replace(prior.ticket.identity, observation_revision=seen.revision, delivery_id=seen.delivery_id)
+        if fresh.binding != prior.binding or fresh.ticket.identity != expected or seen.checks != original.checks or seen.conversation != original.conversation or fresh.invalid_contracts:
+            raise ValueError("Candidate inputs changed during findings publication")
+        if seen not in engine.current_planning_pr_observations(self.repository, "specification"):
+            raise ValueError("Review publication was superseded during verification")
+        if not self.state.record(fresh.ticket, "ready", published.detail, family=published.receipt):
+            raise ValueError("A different assessment already settled this occurrence")
+        return fresh
+
+    async def _assess(self, engine: AutomationEngine, observation: PlanningPrObservation, *, inline_merge: bool) -> CandidateResult | PublishedPass:
         try:
             review = await asyncio.to_thread(self._review, engine, observation)
         except (FamilyBlocked, FamilyDeferred, CandidateIdentityError) as exc:
@@ -488,7 +534,7 @@ class SpecificationCandidateService:
         else:
             try:
                 result = await asyncio.to_thread(self._evaluate, "review", review, review.invalid_contracts + feedback.blockers + feedback.comments, selected)
-            except CandidateInputTooLarge as exc:
+            except (CandidateInputTooLarge, CandidateTransportUnavailable, ProductSourceUnavailable) as exc:
                 return CandidateResult("deferred", str(exc), review.binding, ticket)
             except ValueError as exc:
                 if not work.family:
@@ -502,7 +548,7 @@ class SpecificationCandidateService:
             if status == "repair":
                 try:
                     repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
-                except CandidateInputTooLarge as exc:
+                except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
                     return CandidateResult("deferred", str(exc), review.binding, ticket)
                 if repair.status == "decision":
                     result = repair
@@ -514,9 +560,12 @@ class SpecificationCandidateService:
             raise ValueError("Unexpected specification review response")
         detail = "\n".join((*findings, *options))
         body = "Specification candidate review (" + status + ")." + ("\n\n" + detail if detail else "")
-        if (await self._refresh(engine, observation.binding_id)).ticket != ticket:
+        before = await self._refresh(engine, observation.binding_id, require_open=inline_merge and status == "ready")
+        if before.ticket != ticket:
             return CandidateResult("deferred", "Candidate changed during review")
         posted = await asyncio.to_thread(self.publisher.publish_findings, review.binding, observation.head_sha, body)
+        if inline_merge and status == "ready" and before.work.family and family_receipt:
+            return PublishedPass(before, posted, body, detail, family_receipt)
         fresh = await self._refresh(engine, observation.binding_id)
         # Only our authenticated finding may advance the native observation
         # while its result is being published. Other transitions require review.

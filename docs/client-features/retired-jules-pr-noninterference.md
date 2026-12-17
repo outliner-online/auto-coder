@@ -19,6 +19,19 @@ ingress and immediately before merge. An exact historical provider-bot author
 may therefore trigger conservative fence evaluation, but it does not create an
 active session, repair route, body-link authority, or local ownership.
 
+The independent origin recognizer also consumes an exact settled manual Issue
+publication recovery, documented in
+[Exact manual Issue publication recovery](exact-manual-issue-publication-recovery.md).
+Its completed operator authority must be corroborated by the authenticated local
+result, completed publication association and the current managed assignment and
+native PR identity. It is not native provider publication proof. Later correction
+heads need fresh native ancestry from the original recovery and the same current
+managed assignment; the original receipt is never rewritten. Missing or stale
+proof stays Unknown, and explicit historical Jules ownership still fences the PR.
+`tests/test_issue_publication_recovery_ingress.py` drives the production CLI,
+reopened stores, real resolver and classifier across this boundary with controlled
+native product evidence and no external calls.
+
 Removing the Jules wait and repair stages is observability-neutral for the
 remaining routes: no replacement stage or outcome is emitted. Existing Codex,
 Claude, local, dependency-bot, CI, review, and merge events retain their schemas;

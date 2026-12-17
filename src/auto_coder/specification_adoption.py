@@ -11,7 +11,7 @@ from .merge_operation_state import ConfirmationSource, EffectName, EffectReceipt
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
 from .specification_candidate_publication import _checkout_objects, _sha
 from .specification_candidate_state import CandidateTicket
-from .specification_candidates import SpecificationCandidateService
+from .specification_candidates import PublishedPass, SpecificationCandidateService
 from .specification_repository import specification_pair_identity
 from .specification_work_state import AdoptedRevision, SpecificationMergeAttempt, SpecOperation, WorkStateStore
 from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrPurpose
@@ -71,6 +71,16 @@ class SpecificationAdoptionService:
         except Exception as exc:
             return AdoptionOutcome("pending", binding_id, f"{reason}; could not retain pending diagnostic: {exc}")
         return AdoptionOutcome("pending", binding_id, reason)
+
+    async def authorize_published(self, engine: AutomationEngine, published: PublishedPass) -> CandidateTicket:
+        """Freeze the same immutable bytes checked in the reserved attempt's final review."""
+        fresh = await self.candidates.confirm_published(engine, published)
+        ticket = fresh.ticket
+        operation = self.store.specification(ticket.identity.binding_id)
+        if operation is None or self._confirmed(operation, ticket) != fresh.binding or not self.candidates.state.ready(ticket):
+            raise ValueError("The passing candidate no longer owns this specification")
+        self.store.authorize(fresh.binding.binding_id, ticket, {n: _digest(text) for n, text in fresh.documents.items()})
+        return ticket
 
     async def authorize(self, engine: AutomationEngine, ticket: CandidateTicket) -> AdoptionOutcome:
         """Retain an exact passing ticket and every approved member digest while the PR is open."""

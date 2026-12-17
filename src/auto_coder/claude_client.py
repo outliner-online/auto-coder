@@ -104,6 +104,8 @@ def restore_claude_config_if_needed() -> bool:
 class ClaudeClient(LLMClientBase):
     """Claude CLI client for analyzing issues and generating solutions."""
 
+    supports_non_argv_prompt = True
+
     def __init__(
         self,
         backend_name: Optional[str] = None,

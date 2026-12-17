@@ -42,7 +42,7 @@ version, embedded revision, origin, availability, reason).
   deterministic check used), each with `mode`, exact ordered IDs, per-entry
   requirement-text SHA-256, `count`, and `identity_sha256` over the versioned
   (`requirement-manifest-v1`) JSON `{"version", "entries":[[id,text],...]}`.
-  Spelling/qualification is preserved; no alias repair.
+  Both manifests preserve the canonical spelling and qualification.
 * **responses** (`r1`, `r2`, ...): one per semantic response consumed by the
   parser, with `stage` (`initial`, `target_correction`,
   `target_selection_correction`, `dynamic_check_followup`,
@@ -61,7 +61,7 @@ version, embedded revision, origin, availability, reason).
   successful coverage set.
 * **coverage_checks**: each deterministic interpretation bound to one
   `response_id`, with expected/returned/missing/duplicate/unknown IDs and counts
-  (returned evidence, never acceptance), `verdict_before` (parsed) and
+  (returned evidence, never acceptance). Response rows preserve the submitted IDs, while checks use resolved IDs for unique short references. Checks record `verdict_before` (parsed) and
   `verdict_after` (controller), and the diagnostic category/reason. A branch that
   does not check records `performed: false` with `not_performed_reason`.
 * **verification_execution**: the latest controller-observed metadata-only

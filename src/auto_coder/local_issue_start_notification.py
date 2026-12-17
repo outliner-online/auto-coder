@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from typing import AbstractSet, Iterator, Protocol
 
+from .github_request_governor import GitHubRequestDeferred
 from .local_job_handoff import LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore, LocalStartNotification, StartNotificationState
 from .local_llm_observability import bind_local_llm_start_callback, reset_local_llm_start_callback
 from .logger_config import get_logger
@@ -106,11 +107,20 @@ class LocalIssueStartNotifier:
 
     def _reconcile(self, notification: LocalStartNotification) -> None:
         try:
+            if not self._store.claim_start_notification_readback(notification.job_id):
+                return
+        except Exception as exc:
+            logger.warning("Local Issue start notification readback claim failed for {}: {}", notification.job_id, type(exc).__name__)
+            return
+        try:
             comments = self._github.get_issue_comments_strict(notification.repository, notification.issue_number)
         except Exception as exc:
             logger.warning("Local Issue start comment reconciliation unavailable for {}: {}", notification.job_id, type(exc).__name__)
+            self._store.defer_start_notification_readback(notification.job_id, exc.retry_at if isinstance(exc, GitHubRequestDeferred) else 0.0)
             return
         found = any(isinstance(comment, dict) and notification.marker in str(comment.get("body", "")) for comment in comments)
+        if not found:
+            self._store.defer_start_notification_readback(notification.job_id)
         if found:
             try:
                 confirmed = self._store.set_start_notification_state(notification.job_id, StartNotificationState.INDETERMINATE, StartNotificationState.CONFIRMED)

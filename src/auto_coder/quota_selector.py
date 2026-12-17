@@ -108,7 +108,7 @@ def evaluate_backend_quota(
             backend_type = getattr(b_cfg, "backend_type", None) or backend_name
 
     # Codex Cloud evaluation
-    if backend_type == "codex-cloud" or (backend_type == "codex" and backend_name == "codex-cloud"):
+    if backend_type in {"codex-cloud", "codex-exec-cloud"} or (backend_type == "codex" and backend_name == "codex-cloud"):
         from .codex_usage_checker import get_codex_weekly_usage
 
         usage = get_codex_weekly_usage(now=current_time)
