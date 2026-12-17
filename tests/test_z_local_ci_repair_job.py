@@ -88,6 +88,7 @@ def snapshot(head: str, conclusion: CIConclusion = CIConclusion.FAILURE) -> CIOb
 def metadata(head: str, base: str, *, number: int = 17) -> dict[str, object]:
     return {
         "number": number,
+        "user": {"login": "alice", "id": 42, "type": "User"},
         "state": "open",
         "merged_at": None,
         "head": {"ref": "feature", "sha": head, "repo": {"full_name": "owner/repo"}},
