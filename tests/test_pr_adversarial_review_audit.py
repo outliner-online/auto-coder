@@ -576,7 +576,7 @@ for line in sys.stdin:
         assert record.native_report is not None
         assert len(record.native_report["findings"]) == 1
         finding = record.native_report["findings"][0]
-        assert finding["violated_requirement"] == "greet() returns the string hello"
+        assert finding["violated_requirement"] == finding["requirement_text"] == "greet() returns the string hello."
         assert finding["counterexample"] == "Calling greet() returns 'hell0' instead of 'hello'"
         assert finding["evidence_classification"] == "DEMONSTRATED"
         assert not any("Successfully merged" in action for action in actions)

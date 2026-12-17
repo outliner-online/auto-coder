@@ -5,6 +5,8 @@ import math
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -1185,6 +1187,17 @@ class DurableInvalidationQueue:
                 (_PRODUCT_APPROVAL_RECHECK_REQUESTED, identity.repository, identity.entity_type, identity.number, claim.generation),
             )
             return cursor.rowcount == 1
+
+    @contextmanager
+    def latest_processing_claim(self, claim: ClaimedInvalidation) -> Iterator[bool]:
+        """Fence newer deliveries across a short local decision, never a network read."""
+        identity = claim.identity
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            yield self._connection.execute(
+                "SELECT 1 FROM entity_invalidations WHERE repository=? AND entity_type=? AND entity_number=? " "AND state='processing' AND claimed_generation=? AND generation=?",
+                (identity.repository, identity.entity_type, identity.number, claim.generation, claim.generation),
+            ).fetchone() is not None
 
     def complete(self, claim: ClaimedInvalidation) -> bool:
         """Complete evaluated generation; return True when a later generation remains."""

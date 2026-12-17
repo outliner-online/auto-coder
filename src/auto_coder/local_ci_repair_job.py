@@ -109,10 +109,10 @@ class LocalCIRepairJobAdapter:
                 exact_base = base_repo == retained.base_repository and base.get("ref") == retained.base_ref and (base.get("sha") or base.get("identity")) == retained.base_identity
                 exact_head = (head.get("repo") or {}).get("full_name") == retained.head_repository and head.get("ref") == retained.head_ref and head.get("sha") == retained.head_sha
                 open_pr = metadata.get("state") == "open" and not metadata.get("merged_at") and not metadata.get("merged")
-                routed = self._ports.local_route(job, metadata)
+                routed = exact_head and exact_base and open_pr and self._ports.local_route(job, metadata)
             except Exception as exc:
                 raise LocalJobProviderEntryRefused(f"fresh PR route read unavailable: {exc}") from exc
-            if not exact_head or not exact_base or not open_pr or not routed:
+            if not routed:
                 raise LocalJobProviderEntryRefused("PR head, base, open state, or local repair route changed")
             if not checkpoint():
                 raise LocalJobProviderEntryRefused("provider-entry checkpoint failed")
