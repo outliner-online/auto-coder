@@ -179,6 +179,7 @@ async def _run_process_issues_daemon(
 )
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
+@click.option("--outliner-admitted-head", hidden=True, help="Internal exact-head development supervisor admission.")
 @click.option("--review-after-ci-recovery", help="Outliner review only after same-workflow recovery; failed HEAD:WORKFLOW_ID:RUN:ATTEMPT:PATH baseline. Requires --review-without-merge.")
 @click.option("--review-recovery-receipt", type=click.Path(dir_okay=False, path_type=Path), help="Durable supervisor recovery attempt.json; required with --review-after-ci-recovery.")
 @click.option(
@@ -217,6 +218,7 @@ def process_issues(
     retry: bool = False,
     resume: bool = False,
     review_without_merge: bool = False,
+    outliner_admitted_head: Optional[str] = None,
     review_after_ci_recovery: Optional[str] = None,
     review_recovery_receipt: Optional[Path] = None,
 ) -> None:
@@ -236,6 +238,29 @@ def process_issues(
             raise click.UsageError(str(exc)) from exc
         if not review_without_merge:
             raise click.UsageError("--review-after-ci-recovery requires --review-without-merge")
+
+    development_admission = None
+    if outliner_admitted_head is not None:
+        from .development_pr_admission import REPOSITORY, DevelopmentPRAdmission
+
+        match = re.fullmatch(r"https://github\.com/outliner-online/outliner/pull/([1-9][0-9]*)", only_target or "")
+        if (
+            not match
+            or repo != REPOSITORY
+            or not auto_merge
+            or review_without_merge
+            or operator_force
+            or retry
+            or resume
+            or force_clean_before_checkout
+            or enable_webhook
+            or not ignore_dependabot_prs
+            or auto_merge_dependabot_prs
+            or click.get_current_context().meta.get("process_issues_only_count", int(only_target is not None)) != 1
+            or re.fullmatch(r"[0-9a-f]{40}", outliner_admitted_head) is None
+        ):
+            raise click.UsageError("--outliner-admitted-head requires one canonical Outliner PR, auto-merge, disabled webhook and no force/retry/resume")
+        development_admission = DevelopmentPRAdmission(int(match[1]), outliner_admitted_head)
 
     if review_without_merge:
         if operator_force or retry or resume or auto_merge or force_clean_before_checkout:
@@ -415,6 +440,7 @@ def process_issues(
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
     engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
+    engine_config.development_pr_admission = development_admission
     engine_config.review_after_ci_recovery = review_after_ci_recovery
     engine_config.review_recovery_receipt = review_recovery_receipt
     engine_config.AUTO_MERGE_DEPENDABOT_PRS = bool(auto_merge_dependabot_prs)

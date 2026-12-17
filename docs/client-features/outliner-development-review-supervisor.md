@@ -84,10 +84,56 @@ Each child uses exactly native `process-issues --repo outliner-online/outliner
 private result/log paths. The existing native review gate, auth, lock layers,
 adoption, repair ownership and unknown-delivery rules remain authoritative.
 Native local CI evidence is placed beside the PR receipts; no CI implementation
-is copied into the scheduler. Optional subsequent ordinary closure is deliberately
-not enabled: review attempts remain one-shot per PR/head, including after
-Strong FINDINGS or uncertain delivery. A confirmed CI repair evaluation has the
-separate first-review recovery described below.
+is copied into the scheduler. In default mode, subsequent ordinary closure is
+not enabled. Review attempts remain one-shot per PR/head, including after
+Strong FINDINGS or uncertain delivery. In review-only mode a confirmed CI repair
+evaluation has the separate first-review recovery described below.
+
+## Explicit native auto-merge opt-in
+
+The default command above remains review without merge. At an authorized startup,
+append `--auto-merge` to opt this development supervisor into ordinary native
+auto-merge. For the all-eligible-PR supervisor, retain the existing command's
+source, interpreter, workspace, state, HOME and migration arguments, and leave
+`--only` absent. Each eligible child then uses the same canonical exact-PR command
+above with `--auto-merge` in place of **both** `--review-without-merge` and
+`--no-auto-merge`. Auto-merge mode also adds the existing native
+`--ignore-dependabot-prs` exclusion: `--no-auto-merge-dependabot-prs` alone allows
+ordinary dependency-bot processing and is not a merge prohibition. It retains
+`--no-auto-merge-dependabot-prs`, no-force checkout,
+skip-main-update and disabled webhook. This is startup permission, not a merge
+result, a general Issue worker, a new backend route or a new reviewer role.
+Existing ordinary backend restrictions and probe-off preflight still apply.
+
+Native CI, adopted specification, exact-head ordinary review, Strong Audit,
+adjudication, policy, protection and durable merge-delivery gates remain the
+only merge authority. No approval is inferred from a scheduler receipt, COMMENT,
+exit zero or enabled configuration. In auto-merge mode, existing receipt directories and legacy
+fences still suppress every same-head attempt. The separate first-review CI
+recovery capability is available only in review-only mode; explicit historical
+recovery cannot be combined with `--auto-merge`. There is no merge-only continuation
+for previously handled heads, no automatic retry of failures/unknown writes,
+and no reset or resend of prior repair. In particular, the operator-reported
+old #6129 supervisor receipt is uncertain; the independent dot COMMENT does not
+establish a latest native reviewer pass. Retain that receipt unchanged.
+
+`attempt.json` and local cycle status record `auto_merge`. After a child returns,
+`merge_observed` requires a fresh repository-bound GitHub PR readback showing the
+admitted PR number and exact head, `main` base, closed state, `merged=true` and
+a full merge commit SHA. An open PR, stale/foreign head, unknown merge state,
+missing SHA or unreadable response cannot report a merge. Readback may prove
+integration even after a nonzero exit or missing native result; it does not prove
+which actor merged, nor replace native product verification. Other outcomes retain
+their existing review/repair/uncertain meanings. `outcome.json` retains the observed
+`merge_commit_sha`. Auto-merge mode never retries the child.
+
+Rollback is an operator restart using the previous default command without
+`--auto-merge`, retaining the same locks and receipt history and allowing any
+in-flight child to finish through the existing handoff procedure. Removing the
+flag cannot revoke an already-running child's permission or undo a merge.
+Staging/installing it alone neither changes a running supervisor nor completes
+any PR merge. Installation, restart and live verification are separate operator
+steps; no daemon or GitHub write is part of source verification.
 
 ## Migration from a previous single-PR supervisor
 
@@ -184,8 +230,8 @@ An already-green primary workflow cannot stand in for a failed sibling. Broad
 discovery holds configured failures; ordinary native processing still owns the
 complete CI gate for every workflow/check, including those outside this pair.
 
-A retained repair attempt can release only its unstarted independent review
-slot. The bound native invocation result must contain controller-produced
+In review-only mode, a retained repair attempt can release only its unstarted
+independent review slot. The bound native invocation result must contain controller-produced
 `independent_review={repository, number, head, state: "not_started"}` and a
 confirmed pre-review repair disposition. Native processing emits this typed fact
 on the failed-CI branch before repair, and records `entered` on review entry.

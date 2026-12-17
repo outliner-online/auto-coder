@@ -43,6 +43,7 @@ class Settings:
     legacy_pr: int | None = None
     legacy_heads: tuple[str, ...] = ()
     expected_head: str | None = None
+    auto_merge: bool = False
     recovery_baseline: str | None = None
 
 
@@ -220,14 +221,26 @@ class GitHub:
         return None
 
 
-def target(pr: dict) -> tuple[int, str] | None:
+def pr_identity(pr: dict) -> tuple[int, str] | None:
+    """Validate the fixed repository/base/URL scope for open or merged readbacks."""
     number = pr["number"]
     head = pr["head"]["sha"]
     if type(number) is not int or number <= 0 or not isinstance(head, str) or not SHA.fullmatch(head):
         raise ValueError("invalid_target")
-    if pr["base"]["repo"]["full_name"] != REPO or pr["base"]["ref"] != "main" or pr["html_url"] != f"https://github.com/{REPO}/pull/{number}" or pr["state"] != "open" or pr.get("merged", False) or pr["draft"] is not False:
+    if pr["base"]["repo"]["full_name"] != REPO or pr["base"]["ref"] != "main" or pr["html_url"] != f"https://github.com/{REPO}/pull/{number}" or pr["draft"] is not False:
         return None
     return number, head
+
+
+def target(pr: dict) -> tuple[int, str] | None:
+    identity = pr_identity(pr)
+    return identity if pr["state"] == "open" and not pr.get("merged", False) else None
+
+
+def merged_head(pr: dict, admitted: tuple[int, str]) -> bool:
+    """Observe integration, never infer it from native exit/result text."""
+    merge_sha = pr.get("merge_commit_sha")
+    return pr_identity(pr) == admitted and pr["state"] == "closed" and pr.get("merged") is True and isinstance(merge_sha, str) and SHA.fullmatch(merge_sha) is not None
 
 
 def recovery_baseline(value: str) -> tuple[str, int, int, int, str]:
@@ -409,7 +422,9 @@ def preflight(settings: Settings, evidence: Path) -> dict[str, str]:
     return env
 
 
-def run_child(settings: Settings, number: int, attempt: Path, env: dict[str, str], descriptors: tuple[int, ...]) -> int:
+def run_child(settings: Settings, number: int, attempt: Path, env: dict[str, str], descriptors: tuple[int, ...], admitted_head: str | None = None) -> int:
+    if settings.auto_merge and (admitted_head is None or not SHA.fullmatch(admitted_head)):
+        raise ValueError("missing_admitted_head")
     command = [
         str(settings.python),
         "-B",
@@ -420,8 +435,8 @@ def run_child(settings: Settings, number: int, attempt: Path, env: dict[str, str
         REPO,
         "--only",
         f"https://github.com/{REPO}/pull/{number}",
-        "--review-without-merge",
-        "--no-auto-merge",
+        *(["--auto-merge", "--ignore-dependabot-prs"] if settings.auto_merge else ["--review-without-merge", "--no-auto-merge"]),
+        *(["--outliner-admitted-head", admitted_head or ""] if settings.auto_merge else []),
         "--no-auto-merge-dependabot-prs",
         "--skip-main-update",
         "--no-force-clean-before-checkout",
@@ -435,6 +450,8 @@ def run_child(settings: Settings, number: int, attempt: Path, env: dict[str, str
     ]
     reservation = json.loads((attempt / "attempt.json").read_text())
     if reservation.get("recovery_baseline"):
+        if settings.auto_merge:
+            raise ValueError("recovery_requires_review_only")
         command.extend(["--review-after-ci-recovery", reservation["recovery_baseline"], "--review-recovery-receipt", str(attempt / "attempt.json")])
     return subprocess.run(command, cwd=settings.workspace, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=descriptors).returncode
 
@@ -466,7 +483,7 @@ class Supervisor:
         if settings.legacy_exit is not None and not settings.legacy_exit.is_file():
             return "legacy_in_flight"
         candidates = [candidate for pr in github.candidates(settings.only) if (candidate := target(pr)) is not None]
-        self.details = {"eligible": len(candidates), "observed": []}
+        self.details = {"eligible": len(candidates), "observed": [], "auto_merge": settings.auto_merge}
         observations = self.details["observed"]
         for admitted in candidates:
             number, head = admitted
@@ -481,6 +498,9 @@ class Supervisor:
             recovery = False
             if number == settings.legacy_pr and settings.legacy_root is not None and (head in settings.legacy_heads or (settings.legacy_root / head).exists()):
                 reason = "legacy_receipt"
+            elif receipt.exists() and settings.auto_merge:
+                # Auto-merge never reopens an existing head reservation.
+                reason = "existing_receipt"
             elif receipt.exists():
                 baseline = repair_baseline(receipt, number, head, settings.recovery_baseline)
                 if baseline is None or (receipt / "recovered-review").exists() or not independent_review_absent(number, head):
@@ -553,6 +573,7 @@ class Supervisor:
                     "head": head,
                     "state": "uncertain",
                     "route": "native_repair" if repair else "native_review",
+                    "auto_merge": settings.auto_merge,
                     "ci_run_id": ci.run_id,
                     "ci_attempt": ci.attempt,
                     **({"failure_baseline": failure_baseline} if repair else {}),
@@ -567,9 +588,14 @@ class Supervisor:
             self.details.update(number=number, head=head)
             self.status("running")
             logger.info("running PR {}", number)
-            code = run_child(settings, number, receipt, env, self.descriptors)
+            code = run_child(settings, number, receipt, env, self.descriptors, **({"admitted_head": head} if settings.auto_merge else {}))
             outcome = "uncertain"
             try:
+                current = github.current(number) if settings.auto_merge else None
+                if current is not None and merged_head(current, admitted):
+                    # Readback proves integration, not which actor caused it. Even
+                    # a lost/nonzero child response cannot undo that observation.
+                    outcome = "merge_observed"
                 result = json.loads((receipt / "result.json").read_text())
                 bound = (
                     result["schema_version"] == 1
@@ -580,7 +606,7 @@ class Supervisor:
                     and result["execution_origin"] == "ordinary-explicit-process-issues"
                     and result["target_outcome"] in {"success", "deferred"}
                 )
-                if code == 0 and bound and target(github.current(number)) == admitted:
+                if outcome != "merge_observed" and code == 0 and bound and target(current if current is not None else github.current(number)) == admitted:
                     if repair:
                         outcome = "native_repair_evaluated"
                     elif github.reviewed(number, head, published=True):
@@ -588,7 +614,7 @@ class Supervisor:
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             observations[-1]["state"] = outcome
-            write_json(receipt / "outcome.json", {"exit": code, "state": outcome})
+            write_json(receipt / "outcome.json", {"exit": code, "state": outcome, **({"merge_commit_sha": current["merge_commit_sha"]} if outcome == "merge_observed" and current is not None else {})})
             return outcome
         return "idle"
 
@@ -606,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--failed-attempt", type=int)
     parser.add_argument("--interval", type=int, default=150)
     parser.add_argument("--once", action="store_true", help="one bounded cycle, at most one child")
+    parser.add_argument("--auto-merge", action="store_true", help="opt in to ordinary native exact-PR merge gates; retained heads are never retried")
     migration = parser.add_mutually_exclusive_group(required=True)
     migration.add_argument("--fresh-start", action="store_true")
     migration.add_argument("--legacy-root", type=Path)
@@ -620,6 +647,8 @@ def main(argv: list[str] | None = None) -> int:
     explicit_recovery = any(value is not None for value in (args.recover_workflow, args.workflow_id, args.failed_run, args.failed_attempt))
     if explicit_recovery and (not args.recover_workflow or args.only is None or args.expected_head is None or not args.once or any(type(value) is not int or value <= 0 for value in (args.workflow_id, args.failed_run, args.failed_attempt))):
         parser.error("historical recovery requires --only, --expected-head, --once, --recover-workflow, --workflow-id, --failed-run and --failed-attempt")
+    if explicit_recovery and args.auto_merge:
+        parser.error("historical recovery requires review-only mode (omit --auto-merge)")
     has_legacy_args = bool(args.legacy_exit or args.legacy_pr is not None or args.legacy_head)
     if args.legacy_root and (args.legacy_exit is None or args.legacy_pr is None or args.legacy_pr <= 0):
         parser.error("legacy-root requires legacy-exit and a positive legacy-pr")
@@ -642,7 +671,8 @@ def main(argv: list[str] | None = None) -> int:
         args.legacy_pr,
         tuple(args.legacy_head),
         args.expected_head,
-        f"{args.expected_head}:{args.workflow_id}:{args.failed_run}:{args.failed_attempt}:{args.recover_workflow}" if explicit_recovery else None,
+        auto_merge=args.auto_merge,
+        recovery_baseline=f"{args.expected_head}:{args.workflow_id}:{args.failed_run}:{args.failed_attempt}:{args.recover_workflow}" if explicit_recovery else None,
     )
     # Fixed per-repository ownership, independent of the selected receipt directory.
     singleton = Path.home() / ".auto-coder/outliner-development"

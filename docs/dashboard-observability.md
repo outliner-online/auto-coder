@@ -8,6 +8,19 @@ operator state, not dashboard success. The dashboard projection is therefore
 unchanged. Run `bash scripts/test.sh --ci-tests-only
 tests/test_development_review_supervisor.py -q` for scheduler admission, durable
 replay fences and outcome controls. See the [operator contract](client-features/outliner-development-review-supervisor.md).
+The startup `--auto-merge` opt-in uses that same ordinary exact-PR entry point,
+including its existing native `pr.merge-gate`, `pr.merge-delivery` and refusal
+events. Default review-without-merge still reaches the blocked merge gate.
+No production origin, provider routing, durable resumption path or event schema
+changes: existing head receipts continue to block rescheduling in either mode.
+Local `auto_merge` permission and GitHub-readback `merge_observed` status are
+operator receipts, not dashboard completion or native product verification.
+The dashboard projection and its native merge event owners therefore remain
+unchanged. The scheduler test file above covers both command modes, immutable
+uncertain receipts, exact scope and authoritative readback. Run
+`bash scripts/test.sh --ci-tests-only tests/test_native_merge_attempt_authority.py
+tests/test_controller_merge_permissions.py -q` for offline production sender
+authorization, forbidden/uncertain receipt retention and exact-head reconciliation.
 Explicit `--only` terminal-failure admission now reaches those same native
 producers; broad discovery retains its green-CI requirement. The local
 `native_repair_evaluated` outcome establishes only a bound native evaluation,
