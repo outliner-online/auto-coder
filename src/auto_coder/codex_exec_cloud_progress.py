@@ -133,6 +133,11 @@ def _invalid_constant(value: str) -> None:
     raise ValueError("Non-finite JSON number")
 
 
+def cloud_disconnect(stderr: str) -> bool:
+    last = stderr.strip().split("\n")[-1]
+    return last.removeprefix("Error: ") == "app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect."
+
+
 class CloudStartObserver:
     """Frame only complete stdout JSONL lines; retain no transcript in state.
 
@@ -140,10 +145,12 @@ class CloudStartObserver:
     surfaced by the client before accepting a completed response.
     """
 
-    def __init__(self, store: CloudProgressStore, identity: CloudInvocationIdentity) -> None:
+    def __init__(self, store: CloudProgressStore, identity: CloudInvocationIdentity, *, allow_recovery: bool = False) -> None:
         self.store = store
         self.identity = identity
         self.buffer = b""
+        self.allow_recovery = allow_recovery
+        self.settled_disconnect = False
         self.seen = False
         self.invalid = False
         self.error = False
