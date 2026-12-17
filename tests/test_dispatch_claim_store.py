@@ -8,6 +8,7 @@ rejection may retry, AS-006 a new head SHA is a new identity, AS-007 claim
 storage uncertainty prevents dispatch, AS-008 the legacy label is irrelevant.
 """
 
+import sqlite3
 import tempfile
 import threading
 from pathlib import Path
@@ -105,8 +106,12 @@ class TestClaimAcquisition:
         assert store.record_outcome(identity, DispatchOutcome.REJECTED, first.holder_id)
         second = store.try_acquire_claim(identity)
 
-        assert store.record_outcome(identity, DispatchOutcome.ACCEPTED, first.holder_id) is False
-        assert store.record_outcome(identity, DispatchOutcome.ACCEPTED, second.holder_id) is True
+        assert store.record_outcome(identity, DispatchOutcome.ACCEPTED, first.holder_id, workflow_run_id=10) is False
+        assert store.accepted_run_id(identity) is None
+        assert store.record_outcome(identity, DispatchOutcome.ACCEPTED, second.holder_id, workflow_run_id=11) is True
+        assert store.accepted_run_id(identity) == 11
+        assert store.record_outcome(identity, DispatchOutcome.ACCEPTED, first.holder_id, workflow_run_id=10) is False
+        assert store.accepted_run_id(identity) == 11
 
     def test_new_head_sha_is_a_new_identity(self, store, identity):
         """AS-006: a claim for SHA A does not block an otherwise eligible SHA B."""
@@ -157,3 +162,17 @@ class TestClaimAcquisition:
 class TestDefaultStore:
     def test_get_dispatch_claim_store_returns_singleton(self):
         assert get_dispatch_claim_store() is get_dispatch_claim_store()
+
+
+def test_legacy_claim_stays_suppressing_without_run_receipt(tmp_path, store, identity):
+    claim = store.try_acquire_claim(identity)
+    assert claim.acquired
+    assert store.record_outcome(identity, DispatchOutcome.ACCEPTED, claim.holder_id)
+    path = tmp_path / "dispatch_claims.db"
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE dispatch_claims DROP COLUMN workflow_run_id")
+    reopened = DispatchClaimStore(path)
+    assert reopened.accepted_run_id(identity) is None
+    assert not reopened.try_acquire_claim(identity).acquired
+    assert reopened.get_outcome(identity) is DispatchOutcome.ACCEPTED
+    assert reopened.accepted_run_id(identity) is None

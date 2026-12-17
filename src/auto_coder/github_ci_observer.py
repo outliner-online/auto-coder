@@ -196,7 +196,15 @@ def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[Che
                     explicit_targets = item.get("executed_test_targets")
                     successful_targets = tuple(target for target in explicit_targets if isinstance(target, str)) if isinstance(explicit_targets, list) else ()
                     facts.append(
-                        WorkflowObservation(WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or ""), str(item.get("status") or "").lower() == "waiting", workflow_path, successful_targets)
+                        WorkflowObservation(
+                            WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt),
+                            _conclusion(str(item.get("status") or ""), item.get("conclusion")),
+                            str(item.get("name") or ""),
+                            str(item.get("status") or "").lower() == "waiting",
+                            workflow_path,
+                            successful_targets,
+                            completed_dispatch=item.get("event") == "workflow_dispatch" and item.get("status") == "completed",
+                        )
                     )
                 else:
                     deferred_checks.append(item)
