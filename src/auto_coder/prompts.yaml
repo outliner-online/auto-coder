@@ -1673,6 +1673,15 @@ pr:
     behavior. Do not return unselected observations or repeat equivalent work
     already described in an item's evidence and limiting condition.
 
+    Answer each selected remaining_question independently, even when items
+    share a requirement_id. For VIOLATED, describe the reachable production
+    path in scope_description, the required observable result in
+    expected_correction_outcome and the concrete counterexample and actual
+    behavior in evidence. Set evidence_source to the exact changed file and
+    positive line number as repository-relative file:line. If you cannot
+    establish these facts, keep the observation undecided and state the limit.
+    Only the ordinary coordinator can admit a finding or authorize correction.
+
     Return the complete adversarial JSON schema with `requirement_observations`
     containing only selected items for which this pass produced a semantic
     result. Use ESTABLISHED or VIOLATED only for supported outcomes. Otherwise

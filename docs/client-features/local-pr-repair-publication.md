@@ -30,3 +30,59 @@ This boundary introduces no dashboard-facing event or outcome schema. Its wake
 feeds the existing new-head processing path, so the dashboard observability contract
 continues to observe the independently evaluated PR/CI lifecycle rather than an
 additional publication status.
+
+## Controller App commit identity
+
+Before recording a new commit intent, the finalizer resolves the repository's
+Controller App with Contents write access and verifies the bot account. It
+checks both `GIT_AUTHOR_IDENT` and `GIT_COMMITTER_IDENT` with `git var` in the
+repair workspace. The strict commit uses the same command environment.
+By default both roles use the bot login and account-ID noreply address. No personal token lookup or Git
+configuration change is needed. Staging and authenticated tree checks still
+run before the commit.
+
+### Repository attribution override
+
+To change both roles for durable CI and conflict repairs, place the following
+table in the controller runtime user's `~/.auto-coder/<owner>/<repo>/config.toml`.
+Use the exact GitHub owner and repository and preserve other settings.
+
+```toml
+[pr-repair.git-identity]
+name = "Repair Publisher"
+email = "publisher@example.com"
+```
+
+The pair is atomic and repository-only. The loader ignores attribution in
+the base file, checkout and environment-selected configuration. Use a regular
+file without symlinks in the override path. Omitting the table selects the
+verified default. A malformed table, missing or extra key, non-string value,
+blank name, control character, angle bracket or invalid email defers publication.
+Attribution grants no access. The same Controller App and repository checks
+remain mandatory with an override. Only the local identity probes and strict
+commit receive the selected values. Push authentication is unchanged.
+
+To validate metadata without contacting GitHub, run the installed controller's
+Python as its runtime user, substituting the repository and expected values.
+
+```sh
+python -c 'from auto_coder.controller_git_identity import GitCommitMetadata, load_pr_repair_git_identity as load; raise SystemExit(load("owner/repo") != GitCommitMetadata("Repair Publisher", "publisher@example.com"))'
+```
+
+Exit status zero confirms the explicit pair. This does not verify App access.
+
+### Recovery
+
+A pre-intent identity failure logs a deferral and returns pending. Restore the
+repository's Controller App configuration, attribution override, access or local Git environment.
+Ordinary pending-work recovery revalidates the retained result, current PR
+and publication authority without another editor call. An existing commit
+or push intent still requires reconciliation. Restoring identity never
+authorizes replay of an ambiguous effect.
+
+`tests/test_pr_repair_finalizer.py` exercises missing App configuration,
+override isolation and validation, Git attribution, restart and ambiguous intent with
+synthetic Git repositories. `tests/test_controller_git_identity.py` covers
+the authority checks. These tests do not verify live installation access.
+The existing pending outcome, scheduler identity and new-head wake are
+unchanged, so this diagnostic adds no dashboard event or transition.

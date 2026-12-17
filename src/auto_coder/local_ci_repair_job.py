@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from contextlib import AbstractContextManager, nullcontext
-from dataclasses import asdict, dataclass
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from .ci_repair_authority import CIRepairAuthority
 from .local_ci_repair_execution import (
@@ -17,7 +17,7 @@ from .local_ci_repair_execution import (
 )
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobStore
 from .local_job_runner import LocalJobExecutionResult, LocalJobProviderEntryRefused
-from .managed_implementation_contract import ManagedImplementationContracts
+from .managed_implementation_contract import ManagedImplementationContracts, reuse_verified_implementation_artifacts
 from .muse_background_observation import bind_muse_job_observation
 from .pr_processing_evidence import begin_invocation_observation, observed_invocations
 from .pr_repair_workspace import PreparedPRRepairWorkspace, PRRepairSource, PRRepairWorkspaceProducer
@@ -33,6 +33,14 @@ class DurableCICorrection:
     ports: CorrectionPorts
     extract_failed_tests: Callable[[str], list[str]]
     execution_context: Callable[[], AbstractContextManager[object]] = nullcontext
+    initial_reads: ExitStack = field(default_factory=ExitStack)
+
+    @contextmanager
+    def entry_reads(self) -> Iterator[None]:
+        """Close on refusal or at initial rendering, whichever comes first."""
+        with self.initial_reads:
+            self.initial_reads.enter_context(reuse_verified_implementation_artifacts())
+            yield
 
 
 @dataclass(frozen=True)
@@ -89,7 +97,7 @@ class LocalCIRepairJobAdapter:
         if correction is None or github is None or correction.request.expected_head != retained.head_sha:
             raise LocalJobProviderEntryRefused("captured backend or correction inputs are unavailable")
 
-        with self._ports.authority(github, job.repository, job.target_number, retained.head_sha) as authority:
+        with self._ports.authority(github, job.repository, job.target_number, retained.head_sha) as authority, correction.entry_reads():
             if not authority.allowed or authority.failure_identities != retained.failed_check_identities:
                 raise LocalJobProviderEntryRefused(authority.reason or "selected CI failure generation changed")
             try:

@@ -66,6 +66,7 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
     authority = SimpleNamespace(allowed=True, failure_identities=("new" if case == "generation" else "failure",), reason="")
     monkeypatch.setattr(ci_repair_authority, "current_ci_failure_authority", Mock(return_value=nullcontext(authority)))
     correction = Mock()
+    correction.entry_reads.side_effect = nullcontext
     correction.request.expected_head = head
     monkeypatch.setattr(pr_processor, "build_durable_ci_correction", Mock(return_value=correction))
     adapter = pr_local_job_runtime.build_pr_local_job_adapters(github, SimpleNamespace(), store, repository_path=tmp_path)[LocalJobKind.PR_CI_FAILURE]

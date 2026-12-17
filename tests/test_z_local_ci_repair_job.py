@@ -340,7 +340,8 @@ def test_production_runner_decodes_failed_checks_captured_by_handler(tmp_path: P
     job_id = harness.offer_from_pr_handler()
     captured_checks: list[object] = []
 
-    def correction_ports(_repo, _pr, _config, *, captured_manager, workspace_root):  # type: ignore[no-untyped-def]
+    def correction_ports(_repo, _pr, _config, *, github_client, adopted_specification_id, initial_reads, captured_manager, workspace_root):  # type: ignore[no-untyped-def]
+        assert github_client is harness.github and adopted_specification_id == ""
         assert captured_manager is manager
         correction = harness.correction(MagicMock(), MagicMock(workspace=Path(workspace_root)))
 

@@ -93,12 +93,15 @@ The existing same-task recovery control still reports `ACCEPTED_HANDOFF` only
 after a fresh authorized delivery. This strengthens the persistence guard without
 changing events, processing origins, provider routes or dashboard rendering.
 
-Observation-sized adversarial-review progress is durable controller input but
-does not add a dashboard event or change the existing
-`pr.adversarial-validation` outcome. Accepted facts are projected into the next
-ordinary review across provider-session changes; requirement coverage, findings,
-effective verdicts, and merge events remain the observable authorities. Focused
-codec/store coverage lives in `tests/test_requirement_observation_progress.py`.
+The existing `pr.adversarial-validation` producer reports the final ordinary
+decision after bounded observation completion. A provisional INCONCLUSIVE
+does not emit a separate hold or publication. The existing
+`requirement_observation_completion` evidence phase records the focused turn.
+Only an actionable decision can enter correction. An approval can still be
+blocked by independent merge gates. The stage schema and renderer are unchanged.
+
+    INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_effective_decision_pr_flow.py::test_initial_hold_is_resolved_before_publication tests/test_dashboard_observability.py::TestNewOriginCoverage::test_asynchronous_pr_adversarial_validation_origin_is_recorded tests/test_requirement_observation_progress.py
+
 When that evidence narrows a bounded repair, the existing
 `pr.repair-delegation` outcome remains authoritative: only currently demonstrated
 owned concerns enter the payload, and verification-only or uncertain progress
