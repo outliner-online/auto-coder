@@ -3990,6 +3990,26 @@ unavailable/incomplete reads and concurrent runner ownership; neither admits a
 replacement. `test_explicit_pending_reason_includes_preparation_failure` verifies
 that the explicit result preserves the runner's operational diagnostic.
 
+For ordinary CI supersession (#3246), the durable invalidation worker emits
+`pr.repair-delegation` with `admission_status=superseded`, `prior_state`,
+`prior_head`, `current_head`, the old job ID and `provider_started=false` after
+the matching release. The facts table distinguishes this deferred old job from
+the current head's review. If the runner refuses entry before retirement, the
+single successful retry reports `prior_state=pending` and the original job ID.
+The failed RUNNING comparison emits no supersession event.
+If provider entry wins, `pr.implementation-admission`
+defers without a supersession event. Release replay does not report another
+repair. Run `test_ordinary_webhook_races_workspace_entry` and
+`test_ordinary_ci_retirement_restart` in the recovery file below for the
+worker, SQLite checkpoint, slot and restart assertions.
+
+An unavailable CI release journal uses the existing pending startup
+reconciliation obligation. It emits no new supersession or publication event.
+`test_startup_retries_unavailable_ci_release_before_slot_reconciliation` in
+`tests/test_local_pr_repair_recovery.py` covers the retained obligation and
+exact release on recovery. For the separate, logged cleanup failure run
+`bash scripts/test.sh tests/test_local_job_workspace_cleanup.py::test_startup_reclamation_failure_does_not_block_reconciliation`.
+
 Workspace preparation fetches the admitted base SHA even if the remote base
 branch tip has advanced while strict PR metadata still advertises that SHA.
 This is observability-neutral: the retained job, execution, provider routing,

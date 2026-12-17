@@ -88,6 +88,7 @@ def snapshot(head: str, conclusion: CIConclusion = CIConclusion.FAILURE) -> CIOb
 def metadata(head: str, base: str, *, number: int = 17) -> dict[str, object]:
     return {
         "number": number,
+        "user": {"login": "alice", "id": 42, "type": "User"},
         "state": "open",
         "merged_at": None,
         "head": {"ref": "feature", "sha": head, "repo": {"full_name": "owner/repo"}},
@@ -339,7 +340,8 @@ def test_production_runner_decodes_failed_checks_captured_by_handler(tmp_path: P
     job_id = harness.offer_from_pr_handler()
     captured_checks: list[object] = []
 
-    def correction_ports(_repo, _pr, _config, *, captured_manager, workspace_root):  # type: ignore[no-untyped-def]
+    def correction_ports(_repo, _pr, _config, *, github_client, adopted_specification_id, initial_reads, captured_manager, workspace_root):  # type: ignore[no-untyped-def]
+        assert github_client is harness.github and adopted_specification_id == ""
         assert captured_manager is manager
         correction = harness.correction(MagicMock(), MagicMock(workspace=Path(workspace_root)))
 
@@ -430,6 +432,46 @@ def test_explicit_checked_out_jules_authority_survives_into_production_runner(tm
     assert completed is not None and completed.invocation_outcome is InvocationOutcome.COMPLETED
     assert harness.editor_calls == 1
     runner.close()
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["absent", "unowned"])
+def test_ownership_failure_before_publication(tmp_path: Path, monkeypatch, existing: bool, _use_real_commands) -> None:
+    from auto_coder import workspace_ownership
+    from auto_coder.local_job_runner import LocalJobProviderEntryRefused
+
+    harness = Harness.create(tmp_path)
+    job_id = harness.offer_from_production_selection()
+    claim = harness.store.claim(job_id, "runner")
+    assert claim is not None and claim.acquired
+    record = claim.record
+    destination = tmp_path / "workspaces" / job_id / record.execution_incarnation
+    sentinel = destination / "foreign"
+    if existing:
+        destination.mkdir(parents=True)
+        sentinel.write_bytes(b"untouched")
+        original = destination.stat()
+
+    failure = OSError("ownership creation failed before publication")
+
+    def fail_creation(root, target, job, incarnation):
+        assert (root, target, job, incarnation) == (tmp_path / "workspaces", destination, job_id, record.execution_incarnation)
+        raise failure
+
+    monkeypatch.setattr(workspace_ownership, "create_owned_workspace", fail_creation)
+    with pytest.raises(LocalJobProviderEntryRefused, match="CI repair preparation unavailable") as refusal:
+        harness.adapter().invoke_at_provider_entry(record, lambda: pytest.fail("unexpected provider checkpoint"))
+
+    assert harness.store.get(job_id) == record
+    assert record.workspace_path == "" and not record.provider_entered
+    assert harness.store.get_workspace_ownership_anchor(job_id, record.execution_incarnation, str(destination)) == ""
+    assert harness.editor_calls == 0
+    if existing:
+        assert destination.stat() == original
+        assert list(destination.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"untouched"
+    else:
+        assert not destination.exists() and not destination.is_symlink()
+    assert refusal.value.__cause__.__cause__ is failure
 
 
 def test_repeated_pre_entry_refusals_do_not_accumulate_workspaces(tmp_path: Path, _use_real_commands) -> None:

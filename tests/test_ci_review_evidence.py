@@ -226,6 +226,46 @@ def test_log_excerpts_are_redacted_and_explicitly_truncated(tmp_path: Path) -> N
     assert "ghp_secretforredaction" not in prompt
 
 
+@pytest.mark.parametrize(
+    "report,conclusion",
+    [
+        ("tests/test_environment.py::test_dependency_acquisition PASSED", "success"),
+        ("tests/test_environment.py::test_dependency_acquisition FAILED", "failure"),
+        ("tests/test_environment.py::test_unrelated PASSED", "success"),
+        ("tests/test_environment.py::test_dependency_acquisition SKIPPED", "success"),
+        ("................................. 33 passed", "success"),
+    ],
+)
+def test_ordinary_review_scopes_execution_and_remaining_uncertainty(tmp_path, report, conclusion):
+    api = NativeCI()
+    api.run["conclusion"] = api.jobs[0]["conclusion"] = conclusion
+    api.log = report
+    with patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check") as replay:
+        result, prompt, _ = _review(api, tmp_path)
+    payload = _payload(prompt)
+    run = payload["job_execution_evidence"]["runs"][0]
+    assert run["checkout_provenance"].startswith("UNKNOWN")
+    assert (run["run_id"], run["run_attempt"]) == ("10", 1)
+    (job,) = run["jobs"]
+    assert (job["job_id"], job["status"], job["conclusion"], job["log"]) == (100, "completed", conclusion, report)
+    assert payload["provider_facts"][0]["successful_test_targets"] == []
+    assert api.downloads == [100]
+    policy = " ".join(prompt.split())
+    assert "Reuse proven success for the exact suite or named case" in policy
+    assert "trusted evidence establishes the same tested content. Keep its merge attribution" in policy
+    assert "Missing local tools or a merge checkout alone do not justify replay" in policy
+    assert "Dots and totals preserve the reported suite outcome but cannot identify a case" in policy
+    assert "report execution as unconfirmed, not unexecuted" in policy
+    assert "exhaust useful inspection within the existing recovery budget" in policy
+    assert "exact Requirement ID and subbehavior" in policy
+    assert "assertions and current CI inspected, why they leave a decision-critical gap and the smallest verification" in policy
+    assert "Uncertainty alone proves neither a defect nor a material test-oracle gap" in policy
+    replay.assert_not_called()
+    assert result.result == "INCONCLUSIVE"
+    assert not result.is_pass
+    assert result.findings == []
+
+
 def test_target_correction_recollects_new_observation_and_attempt(tmp_path: Path) -> None:
     api = NativeCI()
     requested = json.loads(RESPONSE)
@@ -234,6 +274,11 @@ def test_target_correction_recollects_new_observation_and_attempt(tmp_path: Path
     correction_prompt = manager.continue_session.call_args.args[1]
     initial = _payload(prompt)["job_execution_evidence"]
     corrected = _payload(correction_prompt, correction=True)["job_execution_evidence"]
+    policy = " ".join(correction_prompt.split())
+    assert "including a proven same-content merge checkout" in policy
+    assert "Anonymous totals cannot identify a case" in policy
+    assert "Avoid replay unless a concrete question remains" in policy
+    assert "why current assertions and CI fall short, and the smallest useful check" in policy
     assert initial["runs"][0]["run_attempt"] == 1
     assert corrected["runs"][0]["run_attempt"] == 2
     assert corrected["observation_cycle"] != initial["observation_cycle"]

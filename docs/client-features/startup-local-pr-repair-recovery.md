@@ -20,6 +20,14 @@ being interpreted as an empty repository. The same pending-work controller
 retries that repository scan, and fresh provider polling and ordinary workers
 remain closed until a successful enumeration completes.
 
+Before reconciling implementation slots, startup checks for interrupted CI
+repair releases. A storage failure while listing, verifying or acknowledging a
+release keeps the startup obligation pending. On retry, only the recorded
+execution under its original owner incarnation can be released. If the slot
+write already succeeded, retry can acknowledge it without touching another
+execution. A workspace cleanup failure later in startup is logged separately
+and leaves independent reconciliation free to continue.
+
 Unfinished CI/conflict publication is represented by a stable pending-work
 identity containing the local job and execution incarnation. Repeated runner
 notifications and restart scans only ensure that identity exists: they do not

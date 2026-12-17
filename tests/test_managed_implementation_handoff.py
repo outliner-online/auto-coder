@@ -37,6 +37,15 @@ def provider_receipt(env):
     return dict(managed_contract=contract, implementation_attempt=attempt, implementation_incarnation=incarnation)
 
 
+def _assert_named_test_reporting(prompt: str) -> None:
+    assert prompt.count("stable, descriptive native test name or ID") == 1
+    assert "existing CI command or reporter records each name and actual outcome (passed, failed or skipped)" in prompt
+    assert "searchable output or already supplied structured results" in prompt
+    assert "never print or echo claims" in prompt
+    assert "Preserve exit status and gates" in prompt
+    assert "Do not add reruns, API calls or downloads" in prompt
+
+
 @pytest.mark.asyncio
 async def test_local_offer_and_reopened_job_receive_the_qualified_late_requirement(tmp_path, monkeypatch):
     env, integrated, document, late = await adopt(tmp_path, monkeypatch)
@@ -52,6 +61,7 @@ async def test_local_offer_and_reopened_job_receive_the_qualified_late_requireme
     job = LocalJobStore(store.path).get(result.result.provider_reference)
     contract = current_job_contract(env.github, job)
     assert contract.adoption.adoption_id == job.adopted_specification_id
+    _assert_named_test_reporting(job.invocation_input)
     assert document.index(late) > 10_000 and document in job.invocation_input
     assert "Delete every job" not in job.invocation_input
     assert f"https://github.com/{SPEC}/blob/{integrated}/changes/17.md" in job.invocation_input
@@ -148,6 +158,7 @@ async def test_remote_agent_receives_full_adopted_contract_on_actual_submission(
         _process_issue_claude_routine_mode(PRODUCT, issue, config, env.github, provider, specification_pair=PAIR, **receipt)
         submitted = client.fire_routine.call_args
     assert submitted.kwargs["repo_name"] == PRODUCT and submitted.kwargs["base_branch"] == "main"
+    _assert_named_test_reporting(submitted.args[0])
     assert document in submitted.args[0] and late in submitted.args[0]
     assert f"https://github.com/{SPEC}/blob/{integrated}/changes/17.md" in submitted.args[0]
     assert "Delete every job" not in submitted.args[0]
