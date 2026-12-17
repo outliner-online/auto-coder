@@ -1285,3 +1285,325 @@ def test_newer_ordinary_pass_supersedes_invalidation_before_ledger_commit(flow_e
     blocker = restored.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0]
     assert blocker.disposition is BlockerDisposition.VERIFIED_CORRECTION
     assert blocker.transitions == local.transitions
+
+
+def _accepted_error_pass_flow(flow_env: Env, monkeypatch: pytest.MonkeyPatch, barrier: str):
+    import auto_coder.pr_processor as processor
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+    from tests.test_adversarial_validator import _demonstrated_finding_with_anchor
+
+    flow = _repaired_flow(flow_env, monkeypatch, 7468, resolve_on_approve=True)
+    flow.production_thread_collection = True
+    flow.auto_status = True
+    flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
+    script = ClosureScript(status="FIXED")
+    calls = flow.model_calls
+    with patch.object(processor, "_consume_pending_two_tier_publication", return_value=(False, "publication lookup unavailable")):
+        flow.run(closure=script)
+    accepted = flow_env.cycle.snapshot(flow.pr).accepted_closure
+    assert accepted is not None and accepted.publication_status == "PENDING"
+    source = OrdinaryClosureEvidenceRepository(REPO).inspect(accepted.source_identity).record
+    assert source is not None and source.state is EvidenceState.ACCEPTED
+    assert flow.model_calls == calls + 1
+    clean = {**json.loads(ADDRESSED), "thread_dispositions": []}
+    observation = {"requirement_id": "#2401/REQ-001", "observation_id": "obs_00000000000000000000", "scope": "restart", "outcome": "ESTABLISHED", "evidence": "Restart preserved state.", "evidence_source": "production test"}
+    error = {**clean, "requirement_observations": [observation]}
+    if barrier == "finding":
+        finding = {**_demonstrated_finding_with_anchor(40), "requirement_id": "#2401/REQ-001"}
+        error.update(result="NEEDS_FIX", findings=[finding], requirement_coverage=[{"requirement_id": "#2401/REQ-001", "status": "VIOLATED", "evidence": finding["counterexample"]}])
+    flow.model_responses = [json.dumps(error)]
+
+    def execution_error():
+        raise ConnectionError("review transport unavailable")
+
+    failed = flow.run(force=True, closure=script, on_review=execution_error if barrier == "execution" else None)
+    assert flow.model_calls == calls + 2, failed
+    category = "validation_execution_error" if barrier == "execution" else "requirement_observation_admission_failed"
+    assert category in flow.reviews[-1]["body"], failed
+    flow.model_responses = [json.dumps(clean)]
+    passed = flow.run(force=True, closure=script)
+    assert flow.model_calls == calls + 3, passed
+    assert flow.reviews[-1]["event"] == ("COMMENT" if barrier == "finding" else "APPROVE"), passed
+    assert flow.merge.call_count == 0
+    assert not [r for r in flow.reviews if "Ordinary closure evidence" in r["body"]]
+    _reconstruct_flow_stores(flow)
+    attempts = AdversarialValidationAttemptRepository(REPO)
+    state = json.loads(attempts.storage_path.read_text())
+    history = [item for item in state["attempts"] if item["pr_number"] == flow.pr and item["head_sha"] == flow.h2]
+    assert [item["status"] for item in history] == ["NEEDS_TESTS", "ERROR", "PASS"]
+    assert history[0]["id"] == source.attempt_id and len({item["id"] for item in history}) == 3
+    return flow, script, calls, source, attempts, state, history
+
+
+@pytest.mark.parametrize("barrier", ["none", "execution", "running", "later_error", "finding", "base", "strong", "unconfirmed", "status_only", "missing_error_proof", "revision", "overlap"])
+def test_terminal_error_then_verified_pass_resumes_accepted_publication(flow_env: Env, monkeypatch: pytest.MonkeyPatch, barrier: str) -> None:
+    import auto_coder.pr_processor as processor
+    from auto_coder.pr_review_cycle import RoundProvenance
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+    from tests.test_accepted_finding_bridge import CONTRACT, POLICY
+
+    flow, script, calls, source, attempts, state, history = _accepted_error_pass_flow(flow_env, monkeypatch, barrier)
+    if barrier == "finding":
+        assert "closure_review" not in history[1]
+        assert flow.env.cycle.snapshot(flow.pr).accepted_closure.publication_status == "PENDING"
+        return
+    if barrier in {"running", "later_error"}:
+        later = attempts.start(flow.pr, flow.h2)
+        if barrier == "later_error":
+            attempts.finish(later.attempt_id, "ERROR")
+    elif barrier == "base":
+        flow.current_base = "d" * 40
+    elif barrier == "strong":
+        flow.env.cycle.claim_strong_audit(flow.pr, RoundProvenance(flow.h2, flow.env.base), CONTRACT, POLICY)
+    elif barrier == "unconfirmed":
+        flow.router.review_failure = ConnectionError("publication response lost")
+    elif barrier in {"status_only", "missing_error_proof", "revision", "overlap"}:
+        if barrier == "revision":
+            history[2]["closure_review"]["target"]["finding_set_revision"] += 1
+        elif barrier == "overlap":
+            history[1]["next_sequence_at_finish"] = history[2]["sequence"] + 1
+        else:
+            del history[2 if barrier == "status_only" else 1]["closure_review"]
+        attempts.storage_path.write_text(json.dumps(state))
+
+    flow.post_ci = GitHubActionsStatusResult(success=True, in_progress=False, ids=[2])
+    with patch.object(processor, "_record_pr_stage", wraps=_record_pr_stage) as stages:
+        resumed = flow.run(closure=script)
+    assert flow.model_calls == calls + 3 and script.closure_only_calls == [], resumed
+    posts = [r for r in flow.reviews if "Ordinary closure evidence" in r["body"]]
+    current = flow.env.cycle.snapshot(flow.pr).accepted_closure
+    assert current is not None and current.source_identity == source.source_id
+    if barrier not in {"none", "execution"}:
+        assert flow.merge.call_count == 0 and current.publication_status == "PENDING", resumed
+        assert len(posts) == int(barrier == "unconfirmed"), resumed
+        return
+    assert current.publication_status == "ACKNOWLEDGED", resumed
+    assert len(posts) == 1 and source.attempt_id in posts[0]["body"]
+    assert any(call.args[1] == "pr.two-tier-review-effect" and "confirmed authenticated ORDINARY_CLOSURE" in call.args[4]["reason"] for call in stages.call_args_list)
+    assert flow.merge.call_count == 1, resumed
+
+
+@pytest.mark.parametrize("change", ["intact", "missing", "duplicate", "finding", "wrong_app", "dismissed", "refused", "overlap", "unconfirmed", "policy", "wrong_category", "wrong_head", "changed_pass", "truncated", "unavailable"])
+def test_historical_error_pass_requires_original_native_evidence(flow_env: Env, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    from dataclasses import replace
+
+    from auto_coder.effective_decision_application import PUBLICATION_PENDING, EffectiveDecisionStore
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+
+    flow, script, calls, source, attempts, state, history = _accepted_error_pass_flow(flow_env, monkeypatch, "none")
+    for entry in history:
+        entry.pop("closure_review", None)
+        entry.pop("next_sequence_at_finish", None)
+    reviews = flow.router.review_records
+    error, approval = reviews[-2:]
+    if change == "missing":
+        reviews.remove(error)
+    elif change == "duplicate":
+        reviews.append(dict(error))
+    elif change == "finding":
+        error["body"] += "\n\n1 actionable finding(s) remain represented by existing review threads."
+    elif change == "wrong_category":
+        error["body"] = error["body"].replace("requirement_observation_admission_failed", "effective_decision_failure")
+    elif change == "wrong_head":
+        approval["commit_id"] = "a" * 40
+    elif change == "changed_pass":
+        approval["body"] = approval["body"].replace("VERIFIED: 1", "UNVERIFIED: 1")
+    elif change == "truncated":
+        error["body"] += "\n\n_Comment truncated by Auto-Coder; the complete response remains in the structured LLM interaction log._"
+    elif change == "wrong_app":
+        error["user"] = {"login": "unrelated[bot]"}
+    elif change == "dismissed":
+        approval["state"] = "DISMISSED"
+    elif change == "refused":
+        history[1]["status"] = "NEEDS_FIX"
+    elif change == "overlap":
+        history[1]["finished_at"] = history[2]["started_at"] + 1
+    elif change in {"policy", "unconfirmed"}:
+        store = EffectiveDecisionStore(REPO)
+        ordinary = store.load(flow.pr).ordinary_correction
+        if change == "policy":
+            store.update(flow.pr, ordinary_correction=replace(ordinary, policy_identity="other-policy"))
+        else:
+            store.update(flow.pr, publication=PUBLICATION_PENDING)
+    attempts.storage_path.write_text(json.dumps(state))
+    before = attempts.storage_path.read_bytes()
+
+    def read_native_reviews(repository, pr_number, *, require_complete=False):
+        assert (repository, pr_number, require_complete) == (REPO, flow.pr, True)
+        if change == "unavailable":
+            raise ConnectionError("incomplete native review listing")
+        return list(reviews)
+
+    flow.client.get_pr_reviews_strict.side_effect = read_native_reviews
+    _reconstruct_flow_stores(flow)
+    flow.post_ci = GitHubActionsStatusResult(success=True, in_progress=False, ids=[2])
+    resumed = flow.run(closure=script)
+    current = flow.env.cycle.snapshot(flow.pr).accepted_closure
+    assert current.source_identity == source.source_id
+    assert attempts.storage_path.read_bytes() == before
+    assert flow.model_calls == calls + 3 and not script.closure_only_calls, resumed
+    posts = [r for r in flow.reviews if "Ordinary closure evidence" in r["body"]]
+    if change == "intact":
+        assert current.publication_status == "ACKNOWLEDGED", resumed
+        assert len(posts) == 1 and source.attempt_id in posts[0]["body"]
+        assert flow.merge.call_count == 1, resumed
+    else:
+        assert current.publication_status == "PENDING" and posts == [], resumed
+        assert flow.merge.call_count == 0
+
+
+@pytest.mark.parametrize("change", ["intact", "two_passes", "missing_row", "missing_old", "missing_new", "finding", "coverage", "target", "missing_binding", "overlap", "unfinished", "later_error", "refusal", "race", "stale_head", "lost_ack"])
+def test_mixed_legacy_pair_followed_by_current_approval(flow_env: Env, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+
+    flow, script, calls, source, attempts, state, history = _accepted_error_pass_flow(flow_env, monkeypatch, "none")
+    for row in history:
+        row.pop("closure_review", None)
+        row.pop("next_sequence_at_finish", None)
+    attempts.storage_path.write_text(json.dumps(state))
+    reviews = flow.router.review_records
+    old = reviews[-1]
+    count = 2 if change == "two_passes" else 1
+    for _ in range(count):
+        flow.model_responses = [json.dumps({**json.loads(ADDRESSED), "summary": "Independent successor approval.", "thread_dispositions": []})]
+        flow.run(force=True, closure=script)
+        assert reviews[-1]["state"] == "APPROVED"
+    assert flow.model_calls == calls + 3 + count
+    state = json.loads(attempts.storage_path.read_text())
+    later = [row for row in state["attempts"] if row["sequence"] > source.attempt_sequence]
+    assert [row["status"] for row in later] == ["ERROR", "PASS"] + ["PASS"] * count
+    modern = later[2]
+    assert modern["closure_review"]["id"] == modern["id"]
+    assert modern["next_sequence_at_finish"] == modern["sequence"] + 1
+    if change == "missing_row":
+        state["attempts"].remove(later[0])
+    elif change == "missing_old":
+        reviews.remove(old)
+    elif change == "missing_new":
+        reviews.pop()
+    elif change == "finding":
+        old["body"] += "\n\n1 actionable finding(s) remain represented by existing review threads."
+    elif change == "coverage":
+        old["body"] = old["body"].replace("VERIFIED: 1", "UNVERIFIED: 1")
+    elif change == "target":
+        modern["closure_review"]["target"]["base_sha"] = "d" * 40
+    elif change == "missing_binding":
+        del modern["closure_review"]
+    elif change == "overlap":
+        modern["started_at"] = later[1]["finished_at"] - 1
+    elif change == "unfinished":
+        del modern["next_sequence_at_finish"]
+    elif change == "refusal":
+        later[1]["status"] = "NEEDS_FIX"
+    elif change == "stale_head":
+        flow.live_head = "e" * 40
+    elif change == "lost_ack":
+        flow.router.review_failure = ConnectionError("publication response lost")
+    attempts.storage_path.write_text(json.dumps(state))
+    if change == "later_error":
+        attempts.finish(attempts.start(flow.pr, flow.h2).attempt_id, "ERROR")
+    raced = False
+
+    def observe(repository, pr_number, *, require_complete=False):
+        nonlocal raced
+        assert (repository, pr_number, require_complete) == (REPO, flow.pr, True)
+        if change == "race" and not raced:
+            raced = True
+            attempts.start(flow.pr, flow.h2)
+        return list(reviews)
+
+    flow.client.get_pr_reviews_strict.side_effect = observe
+    _reconstruct_flow_stores(flow)
+    flow.post_ci = GitHubActionsStatusResult(success=True, in_progress=False, ids=[2])
+    resumed = flow.run(closure=script)
+    current = flow.env.cycle.snapshot(flow.pr).accepted_closure
+    assert current.source_identity == source.source_id
+    assert flow.model_calls == calls + 3 + count and not script.closure_only_calls, resumed
+    assert raced == (change == "race")
+    posts = [r for r in flow.reviews if "Ordinary closure evidence" in r["body"]]
+    if change in {"intact", "two_passes"}:
+        assert current.publication_status == "ACKNOWLEDGED", resumed
+        assert len(posts) == 1 and source.attempt_id in posts[0]["body"]
+        assert flow.merge.call_count == 1, resumed
+        assert json.loads(attempts.storage_path.read_text()) == state
+    else:
+        assert current.publication_status == "PENDING" and len(posts) == int(change == "lost_ack"), resumed
+        assert flow.merge.call_count == 0
+
+
+def test_recovered_closure_reconciles_lost_response_once_across_restart(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from auto_coder.pr_review_effects import ReviewEffectRepository
+    from auto_coder.util.github_action import GitHubActionsStatusResult
+
+    flow, script, calls, source, *_ = _accepted_error_pass_flow(flow_env, monkeypatch, "none")
+    request = flow.router.request
+
+    def lose_response(method, url, **kwargs):
+        response = request(method, url, **kwargs)
+        if method == "POST" and "Ordinary closure evidence" in kwargs.get("json", {}).get("body", ""):
+            raise ConnectionError("lost response after native acceptance")
+        return response
+
+    flow.post_ci = GitHubActionsStatusResult(success=True, in_progress=False, ids=[2])
+    with patch.object(flow.router, "request", side_effect=lose_response):
+        pending = flow.run(closure=script)
+    assert flow.merge.call_count == 0, pending
+    assert flow.env.cycle.snapshot(flow.pr).accepted_closure.publication_status == "PENDING"
+    effects = json.loads(ReviewEffectRepository(REPO).storage_path.read_text())["operations"]
+    (operation,) = [op for op in effects.values() if op["mode"] == "ORDINARY_CLOSURE" and op["purpose"] == "review-publication"]
+    assert operation["status"] == "UNCERTAIN" and not operation["receipt"]
+    (native,) = [r for r in flow.router.review_records if "Ordinary closure evidence" in r["body"]]
+    assert source.attempt_id in native["body"]
+
+    _reconstruct_flow_stores(flow)
+    # A confirmed publication alone cannot bypass the post-validation CI gate.
+    flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
+    reconciled = flow.run(closure=script)
+    settled = ReviewEffectRepository(REPO).get(operation["operation_id"])
+    assert settled.status == "CONFIRMED" and settled.receipt == str(native["id"]), reconciled
+    assert flow.env.cycle.snapshot(flow.pr).accepted_closure.publication_status == "ACKNOWLEDGED"
+    assert flow.merge.call_count == 0 and any("post-validation CI" in action for action in reconciled)
+
+    _reconstruct_flow_stores(flow)
+    flow.post_ci = GitHubActionsStatusResult(success=True, in_progress=False, ids=[2])
+    resumed = flow.run(closure=script)
+    assert flow.merge.call_count == 1, resumed
+    assert flow.model_calls == calls + 3 and not script.closure_only_calls
+    assert [r["body"] for r in flow.reviews if "Ordinary closure evidence" in r["body"]] == [native["body"]]
+    assert ReviewEffectRepository(REPO).get(operation["operation_id"]) == settled
+
+
+def test_recovered_closure_rechecks_attempt_after_post_validation_ci(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    flow, script, calls, source, attempts, *_ = _accepted_error_pass_flow(flow_env, monkeypatch, "none")
+    flow.post_ci = None
+    read_ci = flow._ci_results()
+
+    def start_during_ci(*args, **kwargs):
+        result = read_ci(*args, **kwargs)
+        if flow.env.cycle.snapshot(flow.pr).accepted_closure.publication_status == "ACKNOWLEDGED":
+            attempts.start(flow.pr, flow.h2)
+        return result
+
+    monkeypatch.setattr(flow, "_ci_results", lambda: start_during_ci)
+    resumed = flow.run(closure=script)
+    assert attempts.latest_sequence(flow.pr, flow.h2) == source.attempt_sequence + 3
+    assert flow.merge.call_count == 0, resumed
+    assert flow.model_calls == calls + 3 and not script.closure_only_calls
+
+
+def test_recovered_closure_rechecks_attempt_before_send(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    flow, script, calls, source, attempts, *_ = _accepted_error_pass_flow(flow_env, monkeypatch, "none")
+    request = flow.router.request
+
+    def start_during_head_read(method, url, **kwargs):
+        response = request(method, url, **kwargs)
+        if method == "GET" and url.endswith(f"/pulls/{flow.pr}"):
+            attempts.start(flow.pr, flow.h2)
+        return response
+
+    with patch.object(flow.router, "request", side_effect=start_during_head_read):
+        resumed = flow.run(closure=script)
+    assert attempts.latest_sequence(flow.pr, flow.h2) == source.attempt_sequence + 3
+    assert not [r for r in flow.reviews if "Ordinary closure evidence" in r["body"]], resumed
+    assert flow.env.cycle.snapshot(flow.pr).accepted_closure.publication_status == "PENDING"
+    assert flow.merge.call_count == 0 and flow.model_calls == calls + 3
