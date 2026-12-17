@@ -104,7 +104,8 @@ An `attempt` carries (typed allowlist only):
   mode, ordered IDs, per-entry text digests, counts and identity digest; per
   response its stage, prompt/response fingerprints, backend/model provenance (only
   what was verified), parse state, model verdict and the returned `id/status`
-  entries exactly as parsed; per check the expected/returned/missing/duplicate/
+  entries as submitted. Checks show unique short references as qualified IDs
+  and include expected/returned/missing/duplicate/
   unknown IDs, `verdict_before`/`verdict_after` and diagnostic category/reason,
   bound to its `response_id`; `final` with the result and `source_response_id`.
 * `effects` and `reuse_observations`, attributed to their own review rows.

@@ -669,3 +669,24 @@ def test_pass_with_findings_and_duplicate_finding_ids_are_rejected(tmp_path):
         repo.record_strong_result(1, claim.claim_id, VERDICT_PASS, "codex/strong-1", [finding])
     with pytest.raises(ValueError, match="unique"):
         repo.record_strong_result(1, claim.claim_id, VERDICT_FINDINGS, "codex/strong-1", [finding, finding])
+
+
+def test_projection_guard_excludes_changed_pass_until_commit(tmp_path):
+    owner = PrReviewCycleRepository("owner/repo", tmp_path / "state.json")
+    other = PrReviewCycleRepository("owner/repo", owner.storage_path)
+    current = owner.record_ordinary_pass(1, RoundProvenance("head-a", "base-a"), _contract())
+    started = Event()
+
+    def change_target():
+        started.set()
+        return other.record_ordinary_pass(1, RoundProvenance("head-b", "base-b"), _contract())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with owner.guard_projection(1, current.transition_version):
+            writer = pool.submit(change_target)
+            assert started.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                writer.result(timeout=0.1)
+        assert writer.result(timeout=5).ordinary_pass_head_sha == "head-b"
+    with pytest.raises(StaleTransitionError), owner.guard_projection(1, current.transition_version):
+        pytest.fail("A superseded projection reached the write boundary")

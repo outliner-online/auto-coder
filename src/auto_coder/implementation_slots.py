@@ -975,6 +975,36 @@ class ImplementationSlotRepository:
                 self._increment_activity_revision(record)
         return tuple(removed)
 
+    def release_superseded_ci_execution(self, owner: ImplementationOwner, incarnation: str, number: int, execution_id: str, job_id: str, settle: Optional[Callable[[], bool]] = None) -> bool:
+        """Hold the slot stable through SQLite settlement. Replay only the recorded release."""
+        with self._state_lock():
+            owners = self._read()
+            matches = [key for key, value in owners.items() for execution in self._execution_snapshots(value, key) if execution.execution_id == execution_id]
+            if not matches:
+                return settle is None
+            record = owners.get(owner.key)
+            if matches != [owner.key] or record is None or not incarnation or record.get("incarnation") != incarnation:
+                return False
+            if owner.kind == "pr":
+                if owner.number != number:
+                    return False
+            elif owner.kind != "issue" or number not in self._positive_integer_list(record, "implementation_prs", owner.key):
+                return False
+            executions = record["executions"]
+            if not isinstance(executions, list) or len(executions) != 1 or executions[0].get("local_job_id", job_id) != job_id or self._string_list(record, "provider_sessions", owner.key):
+                return False
+            if settle is not None and not settle():
+                return False
+            record["executions"] = []
+            self._increment_activity_revision(record)
+            if record.get("admission_pending", False):
+                record["admission_established"] = True
+            self._write(owners)
+        active = getattr(self._execution_context, "owners", {})
+        if active.get(owner.key) == execution_id:
+            active.pop(owner.key, None)
+        return True
+
     def restore_local_pr_repair_execution(self, job: "LocalJobRecord", owner: ImplementationOwner) -> bool:
         """Reattach a never-started PR job to its existing idle lifecycle owner."""
         from .local_job_handoff import LocalJobKind, LocalJobState

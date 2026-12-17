@@ -136,13 +136,13 @@ def _record_settled_observation(store, record, workspace: Path, executor: str) -
     assert persist_muse_observation(store, record.job_id, executor, observation)
 
 
-def test_startup_reclamation_failure_does_not_block_reconciliation(monkeypatch) -> None:
+def test_startup_reclamation_failure_does_not_block_reconciliation(tmp_path: Path, monkeypatch) -> None:
     engine = AutomationEngine(MagicMock(), AutomationConfig())
     engine._pr_local_job_runner = None
     slots = MagicMock()
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
     monkeypatch.setattr(engine, "_resume_local_issue_publications", lambda *_: None)
-    monkeypatch.setattr(engine, "_get_local_job_store", lambda: object())
+    engine.local_job_store = LocalJobStore(tmp_path / "jobs.sqlite3")
     monkeypatch.setattr(engine, "_reconcile_open_github_entities", AsyncMock())
     monkeypatch.setattr(engine, "_recover_issue_review_reruns", MagicMock())
     recover = MagicMock()
