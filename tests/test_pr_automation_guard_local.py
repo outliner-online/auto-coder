@@ -181,7 +181,7 @@ def test_explicit_resume_acknowledges_only_recorded_local_revert(tmp_path: Path,
     push.assert_not_called()
 
 
-def test_finalizer_excludes_proven_base_revert_but_retains_outgoing_pr_revert(tmp_path: Path) -> None:
+def test_finalizer_excludes_proven_base_revert_but_retains_outgoing_pr_revert(tmp_path: Path, repair_controller_identity) -> None:
     source, remote, head, _old_base = repository(tmp_path)
     _git(source, "switch", "main")
     (source / "shared.txt").write_text("Unrelated base change\n", encoding="utf-8")

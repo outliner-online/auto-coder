@@ -328,10 +328,11 @@ def collect_ci_review_evidence(
     # name retrieval weight. Display-name similarity cannot supply identity,
     # and unresolved/older attempts must retain deterministic path fallback.
     check_priorities: dict[tuple[str, str, int | None], int] = {}
+    retrieval = dict(observation.retrieval_executions)
     for check in observation.facts:
         if not isinstance(check, CheckObservation):
             continue
-        execution = check.retrieval_execution or check.execution
+        execution = retrieval.get(check.execution) or check.execution
         workflow = latest.get((execution.workflow_id or "", execution.run_id or ""))
         if workflow is None or execution.attempt is None or execution.attempt != workflow.execution.attempt:
             continue

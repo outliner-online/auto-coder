@@ -9,7 +9,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
+from loguru import logger
+
 from .checkout_lock import checkout_lock
+from .controller_git_identity import ControllerGitIdentity, ControllerGitIdentityError, load_pr_repair_git_identity, resolve_controller_git_identity
 from .git_branch import git_commit_with_retry
 from .git_commit import git_push
 from .local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobRecord, LocalJobState, LocalJobStore
@@ -152,6 +155,10 @@ class PRRepairJobFinalizer:
                     return self._result(job_id, PRRepairPublicationDisposition.PUBLISHED, candidate)
                 with checkout_lock(record.workspace_path):
                     return self._finalize_locked(job_id)
+        except ControllerGitIdentityError as exc:
+            diagnostic = f"Repair publication deferred before commit intent. Check Controller App authority and repository Git identity, then retry finalization. {exc}"
+            logger.warning("Job {}: {}", job_id, diagnostic)
+            return self._result(job_id, PRRepairPublicationDisposition.PENDING, diagnostic=diagnostic)
         except Exception as exc:
             return self._result(job_id, PRRepairPublicationDisposition.PENDING, diagnostic=str(exc), error=exc)
 
@@ -314,6 +321,23 @@ class PRRepairJobFinalizer:
             return ""
         return self._git(Path(record.workspace_path), "rev-parse", "HEAD")
 
+    @staticmethod
+    def _commit_environment(repository: str, workspace: Path) -> dict[str, str]:
+        metadata = load_pr_repair_git_identity(repository, workspace=workspace)
+        identity = resolve_controller_git_identity(repository)
+        if not isinstance(identity, ControllerGitIdentity) or identity.repository != repository:
+            raise ControllerGitIdentityError("No verified identity for the repair repository")
+        env = metadata.env() if metadata else identity.env()
+        expected = f"{metadata.name} <{metadata.email}>" if metadata else f"{identity.login} <{identity.email}>"
+        for role in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+            try:
+                result = subprocess.run(["git", "var", role], cwd=workspace, env=env, capture_output=True, text=True)
+            except (OSError, UnicodeError):
+                raise ControllerGitIdentityError(f"Cannot inspect {role}") from None
+            if result.returncode or result.stdout.strip().rsplit(" ", 2)[0] != expected:
+                raise ControllerGitIdentityError(f"Git did not confirm repair attribution for {role}")
+        return env
+
     def _commit(self, claim: LocalJobClaim, manifest: PRRepairResultManifest, artifact_id: str) -> str:
         workspace = Path(manifest.workspace)
         changed = [name for name, _identity in manifest.changed_files]
@@ -336,16 +360,14 @@ class PRRepairJobFinalizer:
             if manifest.merge_head != manifest.base_sha:
                 raise PRRepairWorkspaceError("merge artifact lost retained base lineage")
             parents.append(manifest.base_sha)
+        # Only the authenticated candidate recovery above can reconcile a
+        # previous attempt. Restoring identity never authorizes a replay.
+        if self._store.get_effect_strict(claim.record.job_id, claim.record.execution_incarnation, "commit") is not None:
+            raise PRRepairWorkspaceError("commit intent is ambiguous and cannot be replayed")
+        commit_env = self._commit_environment(claim.record.repository, workspace)
         intent_evidence = self._evidence(artifact_id=artifact_id, expected_parents=parents, changed_files=changed, head_ref=manifest.head_ref)
         intent = self._store.claim_effect_intent_if_absent(claim, "commit", intent_evidence)
         if not intent.inserted:
-            # A commit may have completed before its receipt.  Recover only the
-            # exact current commit with the intended ancestry and unchanged files.
-            head = self._git(workspace, "rev-parse", "HEAD")
-            actual_parents = self._git(workspace, "show", "-s", "--format=%P", head).split()
-            if actual_parents == parents and tuple(sorted(self._workspace._files(workspace).items())) == manifest.workspace_files:
-                self._store.record_effect(claim, "commit", "completed", self._evidence(candidate_sha=head, artifact_id=artifact_id, expected_parents=parents))
-                return head
             raise PRRepairWorkspaceError("commit intent is ambiguous and cannot be replayed")
         # A mixed reset destroys authenticated MERGE_HEAD. CI output has no merge
         # metadata, so only that path sanitizes the possibly model-touched index.
@@ -356,7 +378,7 @@ class PRRepairJobFinalizer:
         staged_tree = self._git(workspace, "write-tree")
         if self._workspace._commit_files(workspace, staged_tree) != dict(manifest.workspace_files):
             raise PRRepairWorkspaceError("staged tree does not match authenticated output")
-        result = git_commit_with_retry(f"Auto-Coder: repair PR #{manifest.pr_number}", cwd=str(workspace), max_retries=0, allow_repair=False)
+        result = git_commit_with_retry(f"Auto-Coder: repair PR #{manifest.pr_number}", cwd=str(workspace), max_retries=0, allow_repair=False, commit_env=commit_env)
         if not result.success:
             raise PRRepairWorkspaceError(result.stderr or "strict repair commit failed")
         candidate = self._git(workspace, "rev-parse", "HEAD")

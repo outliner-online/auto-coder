@@ -202,6 +202,11 @@ class RetainedPRRepairClaim:
     upstream_incarnation: str
     failed_check_identities: tuple[str, ...] = ()
 
+    @property
+    def workspace_source_ref(self) -> str:
+        """Keep both admitted revisions in the workspace binding."""
+        return f"{self.head_ref}@{self.head_sha};{self.base_ref}@{self.base_identity}"
+
 
 @dataclass(frozen=True)
 class LocalJobRecord:
@@ -236,6 +241,7 @@ class LocalJobRecord:
     workspace_device: int = 0
     workspace_inode: int = 0
     adopted_specification_id: str = ""
+    cloud_edit_transport: str = "patch"
 
 
 @dataclass(frozen=True)
@@ -345,8 +351,16 @@ class LocalJobStore:
                 specification_pair_identity TEXT NOT NULL DEFAULT '', 
                 workspace_device INTEGER NOT NULL DEFAULT 0,
                 workspace_inode INTEGER NOT NULL DEFAULT 0,
+                cloud_edit_transport TEXT NOT NULL DEFAULT 'patch',
                 UNIQUE(kind, repository, target_number, upstream_attempt))""")
             columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(local_jobs)")}
+            # Pre-cutover rows and old writers must retain the patch contract.
+            # Replaying or claiming an offer never upgrades its transport.
+            if "cloud_edit_transport" not in columns:
+                connection.execute("BEGIN IMMEDIATE")
+                if not any(row[1] == "cloud_edit_transport" for row in connection.execute("PRAGMA table_info(local_jobs)")):
+                    connection.execute("ALTER TABLE local_jobs ADD COLUMN cloud_edit_transport TEXT NOT NULL DEFAULT 'patch'")
+                connection.commit()
             if "provider_entered" not in columns:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN provider_entered INTEGER NOT NULL DEFAULT 0")
             if "runner_owner" not in columns:
@@ -614,6 +628,7 @@ class LocalJobStore:
             adopted_specification_id=str(row["adopted_specification_id"]),
             workspace_device=int(row["workspace_device"]),
             workspace_inode=int(row["workspace_inode"]),
+            cloud_edit_transport=str(row["cloud_edit_transport"]),
         )
 
     @staticmethod
@@ -641,8 +656,8 @@ class LocalJobStore:
             "(job_id, kind, repository, target_number, upstream_attempt, upstream_incarnation, "
             "backend_name, input_identity, invocation_input, state, execution_incarnation, "
             "invocation_outcome, result_reference, diagnostic, implementation_execution_id, "
-            "specification_repository, specification_branch, implementation_target_branch, specification_pair_identity, adopted_specification_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?)",
+            "specification_repository, specification_branch, implementation_target_branch, specification_pair_identity, adopted_specification_id, cloud_edit_transport, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 offer.job_id,
                 offer.kind.value,
@@ -660,6 +675,7 @@ class LocalJobStore:
                 offer.implementation_target_branch,
                 offer.specification_pair_identity,
                 offer.adopted_specification_id,
+                "push" if offer.kind in {LocalJobKind.ISSUE_IMPLEMENTATION, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_CI_FAILURE} else "patch",
                 now,
                 now,
             ),

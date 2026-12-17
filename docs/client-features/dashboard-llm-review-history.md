@@ -1,5 +1,9 @@
 # Dashboard LLM review history
 
+Focused requirement verification belongs to the current ordinary review
+attempt. The dashboard shows the coordinator's final outcome after that
+verification. A preliminary hold is not a second published decision or retry.
+
 Native environment recovery appears in the existing adversarial-validation
 Decision Log. A scheduled recheck shows its original deadline and attempt; a
 reserved or spent hold shows why automatic work cannot continue. A successful
@@ -80,6 +84,12 @@ Repeated unchanged processing and reconstructed processing reuse that evidence
 without adding reviewer or provider effects. Publication receipts and identical
 observation bookkeeping do not create new review eligibility; genuine applicable
 authority or target changes retain their normal next action.
+
+One ordinary review can validate several previously resolved Strong roots.
+The `pr.review-thread-closure` entry counts confirmed and unfinished roots
+separately from reviewer invocations. An unavailable discussion read leaves
+the effect pending. Resuming the same proof after CI or readback recovers
+does not add another model invocation. The final merge has its own event.
 
 Recovery of a previously published BLOCKED decision records reuse of its
 producing ordinary attempt. The repair-delegation event carries
@@ -487,3 +497,12 @@ delivery and every older unknown remain pending. A verdict creates no completion
 event.
 No private comparison content is projected. Production captured transport and
 trace regressions are in `tests/test_ordinary_pair_admission.py`.
+
+A bounded ordinary closure can show a confirmed native resolution followed
+by a reconciliation wait while the controller verifies the discussion.
+Resuming the accepted assessment reuses its attempt. A deferred effect adds
+no reviewer execution. The approval and the later merge remain separate events.
+
+If the closure publication lookup fails after acceptance, the deferred
+ordinary review shows the lookup reason. Resuming the unchanged assessment
+does not add a reviewer invocation.

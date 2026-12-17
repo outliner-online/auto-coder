@@ -14,11 +14,13 @@ from uuid import uuid4
 
 from .codex_exec_cloud_edits import apply_cloud_edit
 from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, CloudStartObserver, CloudStartReceipt
+from .codex_exec_cloud_push import CloudDelivery
 from .exceptions import LocalWriterSettlementError
 from .git_info import parse_github_repo_from_url
 from .llm_backend_config import get_llm_config
 from .llm_client_base import LLMClientBase
 from .local_execution_boundary import get_current_local_execution_boundary
+from .local_job_handoff import LocalJobKind
 from .local_session_continuation import LocalContinuationError
 from .logger_config import get_logger
 from .muse_background_observation import current_muse_job_observation
@@ -112,6 +114,7 @@ class CloudSession:
     base: str
     tree: str
     has_edit_result: bool = False
+    edit_transport: str = "patch"
 
 
 class CodexExecCloudClient(LLMClientBase):
@@ -124,6 +127,7 @@ class CodexExecCloudClient(LLMClientBase):
     def __init__(self, backend_name: str = "codex-exec-cloud", use_noedit_options: bool = False) -> None:
         super().__init__()
         config = get_llm_config().get_backend_config(backend_name)
+        self.backend_name = backend_name
         self.config_backend = config
         self.use_noedit_options = use_noedit_options
         self.model_name = config.model if config else None
@@ -153,6 +157,8 @@ class CodexExecCloudClient(LLMClientBase):
             raise LocalContinuationError("Codex Cloud continuation requires its retained controller-owned workspace")
         if state.invocation_id != binding.invocation_id or state.workspace != binding.workspace or state.base != binding.initial_commit:
             raise LocalContinuationError("Codex Cloud session does not match the retained workspace")
+        if state.edit_transport == "push" and not (is_noedit or self.use_noedit_options):
+            raise LocalContinuationError("Editable Cloud push resumes are unsupported")
         # A failed submission may already have changed the remote thread. Do
         # not reuse its last accepted tree or automatically submit another turn.
         del self._sessions[session_id]
@@ -167,6 +173,20 @@ class CodexExecCloudClient(LLMClientBase):
         config = self.config_backend
         if self.consume_extra_args() or (config and (config.options or config.options_for_noedit or config.options_for_resume or config.attempts != 1)):
             raise ValueError("codex-exec-cloud supports environment_id, model and timeout, not extra CLI options or multiple attempts")
+        managed = current_muse_job_observation()
+        transport = state.edit_transport if state else managed.job.cloud_edit_transport if managed else "patch"
+        if not noedit and transport not in {"patch", "push"}:
+            raise RuntimeError("Unknown Cloud edit transport")
+        if not noedit and transport == "push":
+            if not managed or managed.job.kind not in {LocalJobKind.ISSUE_IMPLEMENTATION, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_CI_FAILURE}:
+                raise RuntimeError("Cloud push requires an admitted editable job")
+            job = managed.job
+            if not config or self.backend_name != job.backend_name or config.environment_repository != job.repository or not isinstance(self.environment_id, str) or not self.environment_id.strip() or self.environment_id != self.environment_id.strip():
+                raise ValueError("Managed Cloud push requires an explicit repository-specific environment_id")
+            scoped = get_llm_config(repo_name=job.repository)
+            selected = scoped.get_backend_config(job.backend_name)
+            if not selected or not selected.enabled or selected.environment_repository != job.repository or selected.environment_id != self.environment_id or scoped.resolve_backend_type(job.backend_name) != "codex-exec-cloud":
+                raise ValueError("Managed Cloud push lost its repository-specific environment_id or backend binding")
         cmd = shlex.split(os.environ.get("AUTOCODER_CODEX_CLI") or "codex")
         cmd.extend(["exec", "--cloud", "--json"])
         overrides = {}
@@ -183,14 +203,7 @@ class CodexExecCloudClient(LLMClientBase):
         mode = "noedit" if noedit else "edit"
         base = state.base if state else binding.initial_commit if binding else ""
         continuing_result = session_id is not None and (noedit or (state is not None and state.has_edit_result))
-        payload = render_prompt(
-            f"codex_exec_cloud.{mode}_resume" if continuing_result else f"codex_exec_cloud.{mode}",
-            include_header=False,
-            task_prompt=prompt,
-            base=base,
-        )
         boundary = get_current_local_execution_boundary()
-        managed = current_muse_job_observation()
         store = CloudProgressStore.for_job_store(managed.store) if managed else CloudProgressStore()
         identity = CloudInvocationIdentity(
             execution_id=boundary.turn_id if boundary else uuid4().hex,
@@ -203,6 +216,20 @@ class CodexExecCloudClient(LLMClientBase):
             executor_token=managed.executor_token if managed else "",
             requested_thread=session_id or "",
         )
+        delivery = None
+        if not noedit and transport == "push":
+            assert binding is not None and managed is not None
+            delivery = CloudDelivery.prepare(managed, binding, identity.execution_id)
+            check_key = "codex_exec_cloud.issue_source" if managed.job.kind == LocalJobKind.ISSUE_IMPLEMENTATION else "codex_exec_cloud.exact_source"
+            source_check = render_prompt(check_key, include_header=False, base=base)
+            payload = render_prompt("codex_exec_cloud.push", source_check=source_check, include_header=False, task_prompt=prompt, base=base, repository=identity.repository, source_ref=shlex.quote(delivery.source), ref=delivery.ref)
+        else:
+            payload = render_prompt(
+                f"codex_exec_cloud.{mode}_resume" if continuing_result else f"codex_exec_cloud.{mode}",
+                include_header=False,
+                task_prompt=prompt,
+                base=base,
+            )
         observer = CloudStartObserver(store, identity)
         self._progress = store, identity.execution_id
         result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides, stdout_observer=observer)
@@ -229,11 +256,17 @@ class CodexExecCloudClient(LLMClientBase):
         has_edit_result = state.has_edit_result if state else False
         if not noedit:
             assert binding is not None
-            edit = apply_cloud_edit(binding.workspace, base, turn.message, previous_tree=state.tree if state else None)
+            pushed = None
+            if delivery:
+                if turn.message != "CANNOT_FIX":
+                    pushed = delivery.fetch(turn.message)
+                if store.read(identity.execution_id, owner=identity) != receipt:
+                    raise RuntimeError("Cloud delivery lost its start receipt")
+            edit = apply_cloud_edit(binding.workspace, base, turn.message, previous_tree=state.tree if state else None, pushed=pushed)
             answer, accepted_tree = edit.summary, edit.tree
             has_edit_result = has_edit_result or answer != "CANNOT_FIX"
         if binding is not None:
-            self._sessions[turn.thread_id] = CloudSession(binding.invocation_id, binding.workspace, base, accepted_tree, has_edit_result)
+            self._sessions[turn.thread_id] = CloudSession(binding.invocation_id, binding.workspace, base, accepted_tree, has_edit_result, transport)
         self._last_session_id = turn.thread_id
         logger.info("Completed codex exec --cloud {}thread {}", "resumed " if session_id else "", turn.thread_id)
         return answer

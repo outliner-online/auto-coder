@@ -88,6 +88,7 @@ def snapshot(head: str, conclusion: CIConclusion = CIConclusion.FAILURE) -> CIOb
 def metadata(head: str, base: str, *, number: int = 17) -> dict[str, object]:
     return {
         "number": number,
+        "user": {"login": "alice", "id": 42, "type": "User"},
         "state": "open",
         "merged_at": None,
         "head": {"ref": "feature", "sha": head, "repo": {"full_name": "owner/repo"}},
@@ -156,7 +157,7 @@ class Harness:
         assert result is not None and result.disposition is RepairDisposition.DEFERRED
         return result.receipt
 
-    def offer_from_pr_handler(self) -> str:
+    def offer_from_pr_handler(self, backend_name: str = "codex") -> str:
         """Drive the supported PR-processing origin through durable admission."""
         from auto_coder import local_pr_repair_job
 
@@ -175,7 +176,7 @@ class Harness:
                 "get_detailed_checks_from_history",
                 return_value=MagicMock(spec=DetailedChecksResult, success=False, failed_checks=[{"id": 1, "name": "tests", "conclusion": "failure"}]),
             ),
-            patch.object(pr_processor, "_selected_local_backend_name", return_value="codex"),
+            patch.object(pr_processor, "_selected_local_backend_name", return_value=backend_name),
             patch.object(pr_processor, "check_pr_repair_exhaustion", return_value=None),
             patch.object(local_pr_repair_job, "LocalJobStore", return_value=self.store),
         ):
@@ -339,7 +340,8 @@ def test_production_runner_decodes_failed_checks_captured_by_handler(tmp_path: P
     job_id = harness.offer_from_pr_handler()
     captured_checks: list[object] = []
 
-    def correction_ports(_repo, _pr, _config, *, captured_manager, workspace_root):  # type: ignore[no-untyped-def]
+    def correction_ports(_repo, _pr, _config, *, github_client, adopted_specification_id, initial_reads, captured_manager, workspace_root):  # type: ignore[no-untyped-def]
+        assert github_client is harness.github and adopted_specification_id == ""
         assert captured_manager is manager
         correction = harness.correction(MagicMock(), MagicMock(workspace=Path(workspace_root)))
 

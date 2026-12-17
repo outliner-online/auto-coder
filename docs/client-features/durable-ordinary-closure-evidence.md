@@ -70,11 +70,43 @@ or when a local acknowledgement is lost) only finishes the outstanding local
 transition and never creates a second closure. `reconcile()` resumes all
 retained sources for a PR. A committed closure is not reopened by a later
 attempt, but `dependent_effects_allowed()` refuses subsequent effects once a
-newer ordinary attempt is still running or ended without a clean PASS (a newer
-clean PASS leaves the closed findings closed), or the target changed, a newer
+newer ordinary attempt is still running or has an unresolved outcome, the
+target changed, a newer
 strong claim/round exists, or the finding set changed. Production consults it
 before sending or reconciling the closure publication and before reusing the
 closure completion as merge authority.
+
+## Historical execution errors
+
+For a previously accepted closure followed by an old-format ERROR and PASS,
+the controller checks both completed, published attempts in start order.
+The ERROR must have finished before the PASS began. The retained effective
+decision must identify the latest clean PASS, the current contract and policy,
+base, head, epoch, Strong round, finding revision and accepted sources.
+The restored result must independently clear all requirements.
+
+Further modern PASS attempts can follow the old pair. Each must start
+after its predecessor finishes, carry a confirmed publication and bind
+the same review target. Missing attempt rows or an intervening blocker
+prevent recovery. A historical error does not waive a subsequent failure.
+
+Only then does the observer read the complete native review listing. All
+attempt markers must identify unique reviews by the bound reviewer App
+on this commit. The latest APPROVED body must match the retained result.
+Earlier approvals must end with complete verified or irrelevant coverage
+for the same requirement count, with no appended blocker. The
+COMMENTED error must end in the controller's execution or observation
+admission diagnostic. The publisher appends actionable findings, open gaps
+and unresolved dispositions after that diagnostic, even for existing roots.
+Such a suffix disqualifies the error. Missing or ambiguous evidence leaves
+publication pending. Diagnostic audit logs provide no authorization.
+
+The controller rechecks the history under the transition lock. A newer
+start during publication preflight or final CI blocks the dependent action.
+An uncertain submission resumes by looking up the original receipt. It
+does not backfill old records or substitute the later approval as the closure
+source. See `test_historical_error_pass_requires_original_native_evidence`
+in `tests/test_single_review_ordinary_closure_flow.py`.
 
 ## Boundaries
 
@@ -108,3 +140,12 @@ correction once across repeated polling and reconstructed stores. The historical
 source stays open; no APPROVE or merge is authorized. Saved-payload recovery,
 legacy one-time admission, lost review/provider responses, supersession and
 authority changes are tested at their real controller boundaries.
+
+### Ordinary publication during settlement
+
+Older producers could publish their ordinary approval while the accepted
+closure still awaited publication. Recovery of those histories does not
+change the current ordering. If a publication lookup fails after durable
+acceptance, the pending closure still holds the ordinary approval. The wait
+includes the failure reason. Unchanged discussion and current authority
+allow the original effect to resume without another ordinary assessment.

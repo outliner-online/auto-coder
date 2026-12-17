@@ -4,7 +4,7 @@ Select `codex-exec-cloud` in the ordinary backend pool for hosted work that
 returns to Auto-Coder's checkout. Ordinary requests run a fresh
 `codex exec --cloud --json -` process. Explicit continuation runs
 `codex exec --cloud --json resume <thread-id> -`. Both wait for the result.
-Auto-Coder owns review, commits and PR publication.
+Auto-Coder owns review, final publication commits and PR publication.
 
 ## Setup
 
@@ -30,11 +30,23 @@ order = ["hosted"]
 [backends.hosted]
 backend_type = "codex-exec-cloud"
 timeout = 1800
-# environment_id = "asenvcfg_..."  # Optional saved Cloud environment for this project
 # model = "..."                     # Optional model supported by Cloud
 ```
 
-With no saved environment, the CLI infers the GitHub project from the
+For managed staging pushes, explicitly set the environment for the admitted
+backend in `~/.auto-coder/<owner>/<repo>/llm_config.toml`, for example
+
+```toml
+[backends.hosted]
+environment_id = "asenvcfg_..."
+```
+
+The client checks the current repository override before preparing delivery
+and passes the saved ID via `--env`. Global defaults, another repository or
+alias, and blank or stale bindings cannot authorize a push.
+
+For standalone and historical patch submissions without a saved environment,
+the CLI infers the GitHub project from the
 caller's origin. Auto-Coder supplies a temporary Git URL rewrite inside
 the supervised process because the private clone normally points at a
 local path. Neither checkout's remote is changed. Use a saved environment
@@ -57,7 +69,80 @@ thread ID identifies the accepted Cloud session. Ordinary invocations still
 start fresh, including after a failed or interrupted call. A local timeout does not establish remote
 cancellation. Inspect the Cloud thread before manually retrying uncertain work.
 
-A Cloud checkout does not include uncommitted local files. For edits,
+### Managed Git delivery
+
+New durable Issue implementations, review corrections and CI corrections use the existing GitHub connection.
+The controller checks the bound repository, workspace, owner and current
+source branch. An Issue's final work branch must still be absent. The agent
+must create one commit directly on the supplied source and push it once,
+to a new `refs/heads/auto-coder/staging/<digest>` branch.
+The digest binds the job, incarnation and execution ID from the start receipt.
+The controller checks absence before submission. The agent must also check
+absence before pushing. These checks are advisory for concurrency. The single
+push uses `--force-with-lease=<reserved-ref>:` with an empty expected value,
+so the server must create the ref from absence. Only a new-ref porcelain
+result qualifies for a receipt. Refuse collisions and up-to-date results
+without retrying.
+
+Controller checks authenticate acceptance of the staged result. They cannot
+constrain arbitrary writes by the Cloud actor or prove which actor sent a
+push. Deployment must already scope that actor's permissions appropriately.
+This transport changes no permissions, credentials or branch rules.
+
+Every managed Cloud edit starts by creating and entering a fresh scratch
+directory before the first Git command. The agent leaves the initial Cloud
+checkout and its remotes untouched and unread, even when that checkout
+appears to match. It initializes Git in scratch and adds only the controller's
+canonical `https://github.com/<owner>/<repository>.git` origin. Both fetch
+and push URLs must match it exactly, including the suffix. The agent
+fetches only the named `refs/heads/...`. For an Issue implementation, the
+fetch must prove that the bound commit equals or is an ancestor of
+`FETCH_HEAD`. A fast-forward after dispatch therefore permits setup at the
+original commit. CI and review corrections still require the exact fetched
+tip. In all cases the agent verifies detached HEAD against the bound SHA
+before editing. Later commands stay in that scratch checkout.
+Mismatch or denial stops the turn
+without retry, alternate transport, credential inspection or auth changes.
+
+Issues use the admitted implementation target.
+CI and review corrections use the admitted PR head. CI's combined head and
+base evidence and the Issue's remote-tracking ref stay in controller storage.
+
+The final answer contains only `PUSHED_COMMIT` and `ACTION_SUMMARY` lines,
+or `CANNOT_FIX` on refusal. Before dispatch the source tip must equal the
+bound SHA. After the push the controller fetches the exact staging ref
+into the private clone and verifies the reported SHA and sole parent.
+For Issues only, the same fetch brings the named source into a separate
+private ref. An advanced tip must descend from the bound SHA and must
+not already contain the staged commit. The controller reads back the
+source and staging refs together and rechecks ownership. Both tips must
+match the fetch, and the Issue work branch must still be absent. A
+missing ref, failed proof or further movement stops handoff without retry.
+CI and review still require the exact admitted source at readback.
+
+Only the verified staging tree enters the existing file checks and
+workspace handoff. The controller
+keeps its original HEAD and index, publication locks, final branch checks,
+validation and PR duties. A staging branch never counts as publication.
+It is retained for inspection. This path adds no deletion authority.
+
+A missing result, access denial or mismatched ref stops delivery. Managed
+CI must not turn such a refusal into a follow-up edit. Never retry the push
+or substitute another writer. Inspect uncertain results using the execution
+receipt and remote branch. A failed CLI exit cannot authorize ingestion,
+even if a staging ref exists.
+
+The local job store pins the Cloud edit transport at admission. Existing
+rows and offers written by older controllers default to `patch`. Reopening,
+claiming or replaying a job preserves that choice. A retained session keeps
+its transport across read-only turns and changes in job context. An accepted
+patch session continues with cumulative patches. A push session allows
+read-only continuation, but an editable resume is rejected before CLI
+submission so earlier edits cannot be replaced by a fresh base checkout.
+
+### Standalone edits and previous patch turns
+
+A Cloud checkout does not include uncommitted local files. For unmanaged edits,
 Auto-Coder asks the agent to work from the exact source commit and return
 a Git patch and a one-line summary in its final message. The adapter checks
 the base and tests the patch in a temporary index, applies it to the private
@@ -108,7 +193,7 @@ checks as a fresh turn. Resume submits a new turn; it is not a reconnect or
 result-recovery operation. A failed or uncertain continuation invalidates the
 adapter's reusable state and never falls back to a fresh task or resends it.
 
-For editable continuation, the agent returns a cumulative patch against the
+For standalone editable continuation, the agent returns a cumulative patch against the
 thread's original source commit. Auto-Coder reconstructs the desired Git
 tree and compares it with the last accepted tree, importing only their
 difference. Earlier edits and additions are not applied twice. An unchanged
@@ -119,8 +204,8 @@ remain untouched, and handoff preserves the caller's HEAD and index.
 
 Use `is_noedit=True` on `continue_session` for a read-only follow-up. It
 returns the answer without importing a patch or changing the last accepted
-edit tree. No-edit and editable turns can alternate under the same retained
-session checks. Dedicated sandboxed-review eligibility remains unchanged.
+edit tree. Patch sessions can alternate read-only and editable turns under the same
+retained session checks. Dedicated sandboxed-review eligibility remains unchanged.
 
 ## Early thread receipts
 
@@ -153,7 +238,7 @@ events, duplicate/conflicting starts and a resume UUID disagreement are rejected
 identities withdraw the UUID from usable diagnostic evidence. Receipt write
 errors also refuse successful acceptance. A completed response must have a
 durable `observed` receipt for its exact invocation and completed UUID before
-session acceptance or patch import. Buffered stdout alone cannot satisfy that
+session acceptance or import. Buffered stdout alone cannot satisfy that
 gate, including when the output reader has not finished persisting the event.
 These records never update the
 accepted session, continuation authorization or runtime outcome.

@@ -80,12 +80,15 @@ The existing same-task recovery control still reports `ACCEPTED_HANDOFF` only
 after a fresh authorized delivery. This strengthens the persistence guard without
 changing events, processing origins, provider routes or dashboard rendering.
 
-Observation-sized adversarial-review progress is durable controller input but
-does not add a dashboard event or change the existing
-`pr.adversarial-validation` outcome. Accepted facts are projected into the next
-ordinary review across provider-session changes; requirement coverage, findings,
-effective verdicts, and merge events remain the observable authorities. Focused
-codec/store coverage lives in `tests/test_requirement_observation_progress.py`.
+The existing `pr.adversarial-validation` producer reports the final ordinary
+decision after bounded observation completion. A provisional INCONCLUSIVE
+does not emit a separate hold or publication. The existing
+`requirement_observation_completion` evidence phase records the focused turn.
+Only an actionable decision can enter correction. An approval can still be
+blocked by independent merge gates. The stage schema and renderer are unchanged.
+
+    INSIDE_TARGET_EXECUTION=true bash scripts/test.sh --ci-tests-only tests/test_effective_decision_pr_flow.py::test_initial_hold_is_resolved_before_publication tests/test_dashboard_observability.py::TestNewOriginCoverage::test_asynchronous_pr_adversarial_validation_origin_is_recorded tests/test_requirement_observation_progress.py
+
 When that evidence narrows a bounded repair, the existing
 `pr.repair-delegation` outcome remains authoritative: only currently demonstrated
 owned concerns enter the payload, and verification-only or uncertain progress
@@ -654,6 +657,10 @@ trace. Accepted resumptions retain the stored operation repository in the
 `merge-operation-resumption` execution, strict GitHub refresh and normal candidate
 handoff. Escaping refresh errors remain `FAILED`; handled GitHub request errors
 remain `DEFERRED`. Neither retry pacing nor a 404 produces merge completion.
+For confirmed merges with pending linked Issues, the same execution records
+`pr.merge-operation-resume-refresh` as `DEFERRED` while closure remains uncertain
+or `COMPLETED` when settled. This describes closure recovery only. Run
+`bash scripts/test.sh tests/test_controller_merge_permissions.py::test_worker_recovers_only_journaled_closure_after_restart`.
 No event schema or renderer change is needed. Run
 `bash scripts/test.sh tests/test_merge_operation_resumption_isolation.py tests/test_dashboard_observability.py`.
 The shared-store collision test checks retained repository attribution through the
@@ -819,6 +826,20 @@ the alias, invocation and phase in the mounted detail view. The legacy
 `bash scripts/test.sh tests/test_codex_exec_cloud_routing.py tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
 to exercise the dispatch and detail-view boundaries.
 
+Managed Git delivery, including the fresh scratch checkout on every edit, stays
+inside the same supervised CLI invocation. The admission-time transport
+choice is stored on the job and does not change the selected backend.
+A staging push has no publication or review outcome of its own. For an
+Issue, proof that the fetched source still descends from the pinned base
+and joint readback of the fetched tips run inside this same invocation.
+Failure stops handoff before backend success. Receipt,
+remote and tree checks finish before backend success, so the existing
+`llm.local-execution` outcome and mounted detail projection remain valid
+without a new event or schema. Run
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_push.py tests/test_pr_correction_job.py`
+to check delivery refusal, failed CLI exits and the separate correction
+publication gate.
+
 Issue #2285 refines that same admission gate: an issue-level `cloud.csv`
 binding with no matching CloudRun for the requesting attempt is now first
 resolved against every other attempt's durable `REMOTE_ACCEPTED` handoff
@@ -963,6 +984,20 @@ Retained evidence waiting on an unavailable observation is a deferred
 admission gate or dashboard projection is added; production-to-view coverage is
 `tests/test_single_review_ordinary_closure_flow.py` and
 `tests/test_effective_decision_pr_flow.py`.
+
+For #3244, `tests/test_single_review_ordinary_closure_flow.py::test_terminal_error_then_verified_pass_resumes_accepted_publication`
+drives `_handle_pr_merge` after reopening the stores. It checks the existing
+`pr.two-tier-review-effect` confirmation against the actual closure POST,
+original source, acknowledgement, reviewer count and merge entry. A failed
+transport leaves the effect pending. Historical ERROR remains in the attempt
+registry. The timeline continues to report the original publication and its
+outcome through the existing reason field. The companion regression
+`test_historical_error_pass_requires_original_native_evidence` covers the
+same effect after observing pre-upgrade attempts and native receipts.
+`test_mixed_legacy_pair_followed_by_current_approval` covers later approvals
+and concurrent starts. `test_recovered_closure_reconciles_lost_response_once_across_restart`
+checks that an uncertain effect becomes confirmed with the same operation
+and native receipt before the independent CI gate permits merge.
 
 Issue #2678 also checks the producing discussion at the ordinary closure target
 observer before cycle acceptance and during retained-source recovery. Its
@@ -1191,6 +1226,31 @@ drives real cycle acceptance and durable effect consumption, asserts production
 trace emissions and unrelated-root preservation, and covers reply/mutation
 failures, response-loss reconciliation, missing/untrusted roots and head-change
 rollback before successful retry.
+
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py`
+for the three-root producer and resumed merge regression. The
+`test_first_closure_binds_resolved_strong_discussion` case checks a single
+completed accepted-ordinary-closure event with three confirmations and zero
+unfinished roots. CI can still defer merge after this event.
+
+A failed publication lookup after durable closure acceptance keeps
+`pr.adversarial-validation` deferred with the reconciliation reason. Run
+`bash scripts/test.sh tests/test_single_review_ordinary_closure_flow.py::test_pending_closure_lookup_failure_holds_approval_and_resumes`
+to check the wait and subsequent reuse of the accepted source.
+
+For a verified root still awaiting bounded closure, inspect
+`pr.review-thread-closure` for the accepted ordinary effect and
+`pr.adversarial-validation` for a deferred reconciliation wait. A retained
+marker with current proof should produce no new discussion reassessment.
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py`.
+The cases `test_verified_root_settlement` and
+`test_confirmed_resolve_with_retained_marker` check model and native
+effect counts through restart, including a readback outage. A concurrent
+decision change during marker verification emits the existing deferred
+reconciliation wait on `pr.adversarial-validation` and stops admission.
+`test_omitted_root_callbacks_merge_only_for_the_same_producer` checks that
+concurrent omissions retain every required discussion input. Marker addition
+is bookkeeping and emits no reviewer or completion event.
 
 Ledger-ahead recovery keeps `pr.adversarial-validation` nonapproving until
 independent lifecycle closure. It reuses `pr.ordinary-closure` and, when audit
@@ -1712,6 +1772,22 @@ Mermaid node map is not sufficient: none proves that a real producer still emits
 the evidence. The renderer is generic, so a valid new production-emitted stage and
 repeated stage occurrences require no static graph edit. Display-text-only changes
 likewise do not require meaningless producer changes.
+
+An unchanged periodic CI watch (#3231) emits the existing `pr.ci-observation`
+diagnostic outside ordinary PR execution. Its completion describes the CI read
+only. There is no worker outcome, provider attempt, publication or merge to
+display. Changed evidence or an unassociated fallback enters the existing
+durable worker trace. A stored dispatch run ID only correlates the watch.
+It adds no new stage or outcome to the manual dispatch trace. Run
+`bash scripts/test.sh --ci-tests-only tests/test_ci_watch_recovery.py tests/test_pr_worker_observation_status.py`
+to check the admission boundary and worker outcome projection.
+The adjacent SQLite comparison file adds no dashboard event or authority.
+A stale clock returns to the existing admission path. The deployed writer and
+blocked-reader cases in the same selection exercise both transitions.
+Setup and runtime failure tests verify that timer, webhook and approval
+work remains on that same worker trace. The native comparison token and
+saved watchdog are internal eligibility checks. Neither emits a provider
+attempt or supplies a new dashboard outcome.
 
 Terminal PR CI-watch retirement is observability-neutral: it changes the durable
 producer's eligibility for future periodic invalidations, not a processing

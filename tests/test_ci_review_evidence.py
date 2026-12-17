@@ -20,7 +20,7 @@ from auto_coder.ci_repair_feedback import build_ci_repair_feedback
 from auto_coder.ci_review_evidence import CIReviewEvidenceLimits, collect_ci_review_evidence
 from auto_coder.github_ci_observer import ci_read_phase, end_ci_read_phase
 from auto_coder.reviewer_session_registry import ReviewerSessionRegistry
-from auto_coder.util.github_action import _check_github_actions_status
+from auto_coder.util.github_action import _check_github_actions_status, ci_watch_fingerprint
 from auto_coder.utils import CommandResult
 
 REPOSITORY = "owner/repo"
@@ -230,6 +230,46 @@ def test_log_excerpts_are_redacted_and_explicitly_truncated(tmp_path: Path) -> N
     assert "ghp_secretforredaction" not in prompt
 
 
+@pytest.mark.parametrize(
+    "report,conclusion",
+    [
+        ("tests/test_environment.py::test_dependency_acquisition PASSED", "success"),
+        ("tests/test_environment.py::test_dependency_acquisition FAILED", "failure"),
+        ("tests/test_environment.py::test_unrelated PASSED", "success"),
+        ("tests/test_environment.py::test_dependency_acquisition SKIPPED", "success"),
+        ("................................. 33 passed", "success"),
+    ],
+)
+def test_ordinary_review_scopes_execution_and_remaining_uncertainty(tmp_path, report, conclusion):
+    api = NativeCI()
+    api.run["conclusion"] = api.jobs[0]["conclusion"] = conclusion
+    api.log = report
+    with patch("auto_coder.adversarial_validator.run_exact_head_dynamic_check") as replay:
+        result, prompt, _ = _review(api, tmp_path)
+    payload = _payload(prompt)
+    run = payload["job_execution_evidence"]["runs"][0]
+    assert run["checkout_provenance"].startswith("UNKNOWN")
+    assert (run["run_id"], run["run_attempt"]) == ("10", 1)
+    (job,) = run["jobs"]
+    assert (job["job_id"], job["status"], job["conclusion"], job["log"]) == (100, "completed", conclusion, report)
+    assert payload["provider_facts"][0]["successful_test_targets"] == []
+    assert api.downloads == [100]
+    policy = " ".join(prompt.split())
+    assert "Reuse proven success for the exact suite or named case" in policy
+    assert "trusted evidence establishes the same tested content. Keep its merge attribution" in policy
+    assert "Missing local tools or a merge checkout alone do not justify replay" in policy
+    assert "Dots and totals preserve the reported suite outcome but cannot identify a case" in policy
+    assert "report execution as unconfirmed, not unexecuted" in policy
+    assert "exhaust useful inspection within the existing recovery budget" in policy
+    assert "exact Requirement ID and subbehavior" in policy
+    assert "assertions and current CI inspected, why they leave a decision-critical gap and the smallest verification" in policy
+    assert "Uncertainty alone proves neither a defect nor a material test-oracle gap" in policy
+    replay.assert_not_called()
+    assert result.result == "INCONCLUSIVE"
+    assert not result.is_pass
+    assert result.findings == []
+
+
 def test_target_correction_recollects_new_observation_and_attempt(tmp_path: Path) -> None:
     api = NativeCI()
     requested = json.loads(RESPONSE)
@@ -238,6 +278,11 @@ def test_target_correction_recollects_new_observation_and_attempt(tmp_path: Path
     correction_prompt = manager.continue_session.call_args.args[1]
     initial = _payload(prompt)["job_execution_evidence"]
     corrected = _payload(correction_prompt, correction=True)["job_execution_evidence"]
+    policy = " ".join(correction_prompt.split())
+    assert "including a proven same-content merge checkout" in policy
+    assert "Anonymous totals cannot identify a case" in policy
+    assert "Avoid replay unless a concrete question remains" in policy
+    assert "why current assertions and CI fall short, and the smallest useful check" in policy
     assert initial["runs"][0]["run_attempt"] == 1
     assert corrected["runs"][0]["run_attempt"] == 2
     assert corrected["observation_cycle"] != initial["observation_cycle"]
@@ -483,9 +528,9 @@ def test_ordinary_review_prioritizes_attributable_execution_with_fixed_budgets(t
     for check in (fact for fact in snapshot.facts if isinstance(fact, CheckObservation)):
         assert check.execution == CheckExecutionIdentity("99999" if association == "forged-app" else "15368", check.execution.check_id)
         assert check.repair_trigger is check.timeout_job_id is check.job_timeout_seconds is None
-        assert check.retrieval_execution == (WorkflowExecutionIdentity("219345642", "49327432897", 1) if association in {"current", "renamed-check", "invalidated"} else None)
+        assert dict(snapshot.retrieval_executions).get(check.execution) == (WorkflowExecutionIdentity("219345642", "49327432897", 1) if association in {"current", "renamed-check", "invalidated"} else None)
     if association not in {"wrong-head", "invalidated"}:
-        stripped = replace(status, observation=replace(snapshot, facts=tuple(replace(fact, retrieval_execution=None) if isinstance(fact, CheckObservation) else fact for fact in snapshot.facts)))
+        stripped = replace(status, observation=replace(snapshot, retrieval_executions=()))
         assert _ci_decision_evidence_equivalent(status, stripped)
         assert format_ci_execution_evidence(status) == format_ci_execution_evidence(stripped)
     assert api.requests.count("workflows") == api.requests.count("checks") == 1
@@ -539,6 +584,11 @@ def test_raw_native_retrieval_ties_leave_gate_and_repair_facts_identical(conclus
         with ci_read_phase(f"native-retrieval-gate-neutral-{trusted}"):
             statuses.append(_check_github_actions_status(REPOSITORY, PR, AutomationConfig(), api))
     before, after = statuses
+    if conclusion in {"success", "skipped"}:
+        pr = {**PR, "id": 7, "state": "open", "merged": False, "draft": False, "base": {**PR["base"], "repo": {"full_name": REPOSITORY}, "ref": "main"}}
+        fingerprint = ci_watch_fingerprint(REPOSITORY, pr, before)
+        assert fingerprint is not None
+        assert fingerprint == ci_watch_fingerprint(REPOSITORY, pr, after)
     assert (before.success, before.in_progress, before.error, before.ids, before.waiting_runs) == (conclusion in {"success", "skipped"}, conclusion == "pending", None, [20, 21, 22, 23, 49327432897], [])
     assert (after.success, after.in_progress, after.error, after.ids, after.waiting_runs) == (before.success, before.in_progress, before.error, before.ids, before.waiting_runs)
     assert _ci_decision_evidence_equivalent(before, after)
@@ -548,10 +598,8 @@ def test_raw_native_retrieval_ties_leave_gate_and_repair_facts_identical(conclus
     assert evaluate_ci_repair_snapshot(before.observation) == evaluate_ci_repair_snapshot(after.observation)
     if conclusion == "failure":
         assert build_ci_repair_feedback(CIRepairAuthority(True, "current exact-head CI failure", HEAD, before.observation)) == build_ci_repair_feedback(CIRepairAuthority(True, "current exact-head CI failure", HEAD, after.observation))
-    before_checks = [fact for fact in before.observation.facts if isinstance(fact, CheckObservation)]
-    after_checks = [fact for fact in after.observation.facts if isinstance(fact, CheckObservation)]
-    assert [check.retrieval_execution for check in before_checks] == [WorkflowExecutionIdentity("219345642", "49327432897", 1)] * 2
-    assert [check.retrieval_execution for check in after_checks] == [None, None]
+    assert dict(before.observation.retrieval_executions) == {CheckExecutionIdentity("15368", job): WorkflowExecutionIdentity("219345642", "49327432897", 1) for job in ("151788440709", "151788608591")}
+    assert after.observation.retrieval_executions == ()
     assert api.requests == ["workflows", "checks", "workflows", "checks"]
     assert api.downloads == []
 

@@ -77,7 +77,9 @@ native check-list response does not identify their attempt; a suite alone cannot
 prove the latest attempt. Missing, duplicate, foreign or inconsistent provenance
 also retains fallback without new reads.
 
-These ties live only in `CheckObservation.retrieval_execution`; the ordinary
+These ties live in `CIObservationSnapshot.retrieval_executions`, outside the
+facts serialized for durable CI watch fingerprints and product gates. A change
+in retrieval priority alone cannot wake ordinary review. The ordinary
 check execution identity, conclusion, repair classification, fact equality and
 representation used by gate-evidence equivalence remain unchanged. The metadata
 does not enter the reviewer provider-fact gate projection. A same-head check name

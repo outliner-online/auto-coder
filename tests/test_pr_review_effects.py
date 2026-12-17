@@ -8,9 +8,11 @@ import pytest
 
 from auto_coder import pr_processor
 from auto_coder.accepted_finding_bridge import ObservedRoot, RootObservation
+from auto_coder.adversarial_validator import parse_adversarial_validation_response
 from auto_coder.controller_identity_history import ControllerIdentityHistoryError, controller_authority_scope
 from auto_coder.github_app_reviewer import ReviewerAppIdentity, ReviewPublicationResult
 from auto_coder.github_controller_auth import ControllerIdentity
+from auto_coder.ordinary_closure_evidence import ApplicationStatus, EvidenceState, restore_ordinary_result
 from auto_coder.pr_review_cycle import (
     PUBLICATION_ACKNOWLEDGED,
     ContractSnapshot,
@@ -31,6 +33,7 @@ from auto_coder.pr_review_effects import (
     ReviewEffectExecutor,
     ReviewEffectRepository,
 )
+from auto_coder.pr_review_execution import ReviewExecutionInput, ReviewMode
 from auto_coder.review_thread_validation import substantive_discussion_digest
 from auto_coder.two_tier_pr_gate import TwoTierPrGate
 from auto_coder.util.gh_cache import ReviewThread, ReviewThreadComment
@@ -459,11 +462,10 @@ def test_production_consumer_recovers_with_a_new_executor(tmp_path, monkeypatch,
     assert "publication uncertain" in reason if remote_state == "unavailable" else "receipt receipt" in reason
 
 
-@pytest.mark.parametrize("disposition", ["FIXED", "INVALID"])
-@pytest.mark.parametrize("failure", ["none", "reply", "resolve", "lost_response", "changed_head", "reply_changed_head", "reply_discussion", "stale_head", "missing_root", "untrusted_root", "truncated_thread"])
-def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tmp_path, monkeypatch, disposition, failure):
+@pytest.fixture
+def published_strong_finding(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    contract = ContractSnapshot(("#2209",), "REQ-001: Preserve the accepted payload.")
+    contract = ContractSnapshot(("#2209",), "Issue #2209 REQ-002: Publish every finding.")
     policy = StrongPolicyIdentity("strong-route", "options", "v1")
     cycle = PrReviewCycleRepository("owner/repo", tmp_path / "cycle.json")
     cycle.record_ordinary_pass(42, RoundProvenance("head-a", "base-a"), contract)
@@ -475,7 +477,6 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
     publications = []
     calls = []
     stages = []
-    active_failure = "none"
 
     class Reviewer:
         def __init__(self, config):
@@ -490,12 +491,16 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
 
         def observe_authenticated_review_roots(self, repo, number, head):
             assert head == strong.head_sha
-            return RootObservation(tuple(replace(root, authenticated=active_failure != "untrusted_root") for root in roots), True)
+            return RootObservation(tuple(replace(root, authenticated=client.failure != "untrusted_root") for root in roots), True)
 
     class Client:
+        failure = "none"
         head = "head-b"
         resolved = False
         replies = []
+
+        def get_pull_request_metadata_strict(self, repo, number):
+            return {"number": number, "state": "open", "head": {"sha": self.head}, "base": {"sha": "base-a"}}
 
         def get_pull_request_head_sha_strict(self, repo, number):
             return self.head
@@ -504,10 +509,10 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
             return "controller[bot]"
 
         def get_pr_review_threads_strict(self, repo, number):
-            if active_failure == "missing_root":
+            if self.failure == "missing_root":
                 return []
             return [
-                ReviewThread(id="finding-thread", is_resolved=self.resolved, comments=[ReviewThreadComment(database_id=12, author_id=4765828, author_login="reviewer[bot]", body=roots[0].body), *self.replies], comments_truncated=active_failure == "truncated_thread"),
+                ReviewThread(id="finding-thread", is_resolved=self.resolved, comments=[ReviewThreadComment(database_id=12, author_id=4765828, author_login="reviewer[bot]", body=roots[0].body), *self.replies], comments_truncated=self.failure == "truncated_thread"),
                 ReviewThread(id="human-thread", is_resolved=False, comments=[ReviewThreadComment(database_id=13, author_id=99, author_login="human", body="Unrelated human finding")]),
             ]
 
@@ -515,12 +520,12 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
             assert root == 12
             assert "auto-coder-review-thread-closure:v1" in body and "head-b" in body and "Verified correction evidence" in body
             calls.append("reply")
-            if active_failure == "reply":
+            if self.failure == "reply":
                 raise RuntimeError("reply unavailable")
             self.replies.append(ReviewThreadComment(database_id=14, author_id=42, author_login="controller[bot]", body=body, in_reply_to_id=root))
-            if active_failure == "reply_changed_head":
+            if self.failure == "reply_changed_head":
                 self.head = "head-c"
-            if active_failure == "reply_discussion":
+            if self.failure == "reply_discussion":
                 self.replies.append(ReviewThreadComment(database_id=15, author_id=88, author_login="reviewer", body="New counterexample", in_reply_to_id=root))
 
         def update_review_thread_comment(self, repo, comment_id, body):
@@ -530,12 +535,12 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
         def resolve_review_thread(self, thread):
             assert thread == "finding-thread"
             calls.append("resolve")
-            if active_failure == "resolve":
+            if self.failure == "resolve":
                 raise RuntimeError("mutation unavailable")
             self.resolved = True
-            if active_failure == "changed_head":
+            if self.failure == "changed_head":
                 self.head = "head-c"
-            if active_failure == "lost_response":
+            if self.failure == "lost_response":
                 raise RuntimeError("mutation response lost")
 
         def unresolve_review_thread(self, thread):
@@ -545,24 +550,78 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
 
     client = Client()
     install_pr_history(client, lambda *_: client.head)
-    original_closure_payload = AcceptedReviewPayload.closure
-
-    def closure_payload(*args, **kwargs):
-        payload = original_closure_payload(*args, **kwargs)
-        return replace(payload, discussion_evidence=(("finding-thread", validated_digest),))
-
-    monkeypatch.setattr(AcceptedReviewPayload, "closure", staticmethod(closure_payload))
     monkeypatch.setattr(pr_processor, "load_reviewer_app_config", lambda repo_name: object())
     monkeypatch.setattr(pr_processor, "GitHubAppReviewer", Reviewer)
     monkeypatch.setattr(pr_processor.GitHubClient, "get_instance", lambda: client)
     monkeypatch.setattr(pr_processor, "_record_pr_stage", lambda *args: stages.append(args))
     assert pr_processor._consume_pending_two_tier_publication("owner/repo", 42, inputs)[0] is True
     assert calls == []  # OPEN findings never authorize resolution.
-    validated_digest = substantive_discussion_digest(client.get_pr_review_threads_strict("owner/repo", 42)[0], "controller[bot]")
-    snapshot = cycle.record_ordinary_pass(42, RoundProvenance("head-b", "base-a"), contract)
-    cycle.certify_closure(42, RoundProvenance("head-b", "base-a"), contract, policy, strong.round_id, snapshot.finding_set_revision, [FindingDisposition(finding.finding_id, disposition, "Verified correction evidence", "head-b")], bounded=True, bounded_evidence="Only the finding was corrected")
-    inputs = replace(inputs, head_sha="head-b")
-    active_failure = failure
+    inputs = replace(inputs, head_sha=client.head)
+    monkeypatch.setattr(pr_processor, "_two_tier_gate_inputs", lambda github, repo, metadata: replace(inputs, head_sha=metadata["head"]["sha"], base_sha=metadata["base"]["sha"]))
+    return inputs, client, calls, publications, stages
+
+
+@pytest.mark.parametrize("disposition", ["FIXED", "INVALID"])
+@pytest.mark.parametrize("failure", ["none", "reply", "resolve", "lost_response", "changed_head", "reply_changed_head", "reply_discussion", "stale_head", "missing_root", "untrusted_root", "truncated_thread"])
+def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(published_strong_finding, disposition, failure):
+    inputs, client, calls, publications, stages = published_strong_finding
+    cycle = inputs.gate.state
+    snapshot = cycle.snapshot(42)
+    strong = snapshot.accepted_strong_round
+    (finding,) = snapshot.open_findings
+    evidence = inputs.gate.closure_evidence()
+    attempt = evidence.attempts.start(42, inputs.head_sha)
+    review = ReviewExecutionInput(
+        mode=ReviewMode.ORDINARY_CLOSURE,
+        repository="owner/repo",
+        pr_number=42,
+        open_epoch=snapshot.open_epoch,
+        round_id=strong.round_id,
+        audited_head_sha=strong.head_sha,
+        attempt_id=attempt.attempt_id,
+        attempt_sequence=attempt.sequence,
+        head_sha=inputs.head_sha,
+        base_sha=inputs.base_sha,
+        contract=inputs.contract,
+        policy=inputs.policy,
+        finding_set_revision=snapshot.finding_set_revision,
+        findings=snapshot.open_findings,
+        repository_evidence="Publication code and regression tests",
+        diff_evidence="The repair includes findings without line anchors.",
+    )
+    thread = client.get_pr_review_threads_strict("owner/repo", 42)[0]
+    digest = substantive_discussion_digest(thread, client.get_authenticated_user_login())
+    response = {
+        "result": "PASS",
+        "summary": "All findings are published.",
+        "findings": [],
+        "requirement_coverage": [{"requirement_id": "#2209/REQ-002", "status": "VERIFIED", "evidence": "The accepted payload retains the unanchored finding."}],
+        "thread_dispositions": [{"thread_id": thread.id, "status": "ADDRESSED", "rationale": "The finding is included.", "evidence": "The regression checks the complete payload."}],
+        "closure_assessment": {
+            "result": "PASS",
+            "findings": [],
+            "dispositions": [{"finding_id": finding.finding_id, "status": disposition, "evidence": "Verified correction evidence"}],
+            "scope": "BOUNDED",
+            "scope_evidence": "Only the finding was corrected",
+        },
+    }
+    result = parse_adversarial_validation_response(json.dumps(response), closure_input=review, reviewer_provenance="reviewer/ordinary")
+    (answer,) = result.thread_dispositions
+    assert answer.thread_id == thread.id and answer.status == "ADDRESSED" and answer.evidence
+    # Bind the controller's pre-review observation to the parsed answer before retention.
+    result = replace(result, attempt_id=attempt.attempt_id, attempt_sequence=attempt.sequence, thread_dispositions=[replace(answer, discussion_evidence_digest=digest)])
+    view = evidence.retain(result)
+    assert view.state is EvidenceState.RETAINED and view.record is not None, view.reason
+    applied = evidence.apply(view.record.source_id, pr_processor._ClosureTargetObserver(client, "owner/repo", 42, view.record))
+    assert applied.status is ApplicationStatus.ACCEPTED, applied.reason
+    closure = cycle.snapshot(42).accepted_closure
+    assert closure.source_identity == view.record.source_id
+    accepted = inputs.gate.closure_evidence().inspect(closure.source_identity)
+    assert accepted.state is EvidenceState.ACCEPTED and accepted.record is not None
+    assert (accepted.record.attempt_id, accepted.record.attempt_sequence) == (attempt.attempt_id, attempt.sequence)
+    assert restore_ordinary_result(accepted.record).thread_dispositions == result.thread_dispositions
+
+    client.failure = failure
     if failure == "stale_head":
         client.head = "head-c"
 
@@ -579,6 +638,11 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
     else:
         assert cycle.snapshot(42).pending_effect == "CLOSURE_PUBLICATION"
         assert cycle.snapshot(42).accepted_closure.publication_status == "PENDING"
+        if failure == "reply":
+            assert calls == ["reply"] and not client.replies
+        if failure in {"resolve", "lost_response"}:
+            assert calls == ["reply", "resolve"]
+            assert client.resolved is (failure == "lost_response")
         if failure == "changed_head":
             assert calls == ["reply", "resolve", "unresolve"]
             assert client.resolved is False
@@ -595,7 +659,7 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
             assert calls == ["reply"] and not client.resolved
             return
         prior_resolves = calls.count("resolve")
-        active_failure = "none"
+        client.failure = "none"
         client.head = "head-b"
         published, reason = pr_processor._consume_pending_two_tier_publication("owner/repo", 42, inputs)
         assert published is True, reason
@@ -608,6 +672,37 @@ def test_accepted_closure_resolves_only_its_authenticated_finding_and_resumes(tm
     receipt = parse_owned_receipt(client.get_pr_review_threads_strict("owner/repo", 42)[0], "controller[bot]")
     assert receipt is not None and receipt.phase == "RESOLVED"
     assert len(client.replies) == 1
+
+
+def test_legacy_payload_digest_alone_cannot_authorize_resolution(published_strong_finding, monkeypatch):
+    inputs, client, calls, publications, stages = published_strong_finding
+    cycle = inputs.gate.state
+    target = RoundProvenance(inputs.head_sha, inputs.base_sha)
+    snapshot = cycle.record_ordinary_pass(42, target, inputs.contract)
+    (finding,) = snapshot.open_findings
+    cycle.certify_closure(
+        42, target, inputs.contract, inputs.policy, snapshot.accepted_strong_round.round_id, snapshot.finding_set_revision, [FindingDisposition(finding.finding_id, "FIXED", "Verified correction evidence", inputs.head_sha)], bounded=True, bounded_evidence="Only the finding was corrected"
+    )
+    assert not cycle.snapshot(42).accepted_closure.source_identity
+    thread = client.get_pr_review_threads_strict("owner/repo", 42)[0]
+    digest = substantive_discussion_digest(thread, client.get_authenticated_user_login())
+    original = AcceptedReviewPayload.closure
+
+    def payload_only(*args, **kwargs):
+        return replace(original(*args, **kwargs), discussion_evidence=((thread.id, digest),))
+
+    # Even a matching digest in a legacy transport payload supplies no independent answer.
+    monkeypatch.setattr(AcceptedReviewPayload, "closure", staticmethod(payload_only))
+    published, reason = pr_processor._consume_pending_two_tier_publication("owner/repo", 42, inputs)
+    assert not published and reason == "accepted finding thread resolution remains unfinished"
+    assert len(publications) == 2
+    effects = ReviewEffectRepository("owner/repo")
+    (resolution,) = [item for item in json.loads(effects.storage_path.read_text())["operations"].values() if item["purpose"] == "finding-thread-resolution"]
+    assert resolution["status"] == UNCERTAIN
+    assert json.loads(resolution["exact_payload"])["discussion_evidence"] == [[thread.id, digest]]
+    assert stages[-1][-1]["unfinished"] == [{"thread_id": thread.id, "phase": "effect-confirmation", "reason": "Review-thread discussion authority unavailable: Closure target or accepted evidence is unavailable"}]
+    assert calls == [] and not client.replies and not client.resolved
+    assert cycle.snapshot(42).pending_effect == "CLOSURE_PUBLICATION"
 
 
 def test_closure_payload_attribution_is_explicit_and_leaves_legacy_identity_unchanged() -> None:

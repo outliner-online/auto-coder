@@ -838,6 +838,66 @@ def _merge_targeted_observation_results(
     return _merge_requirement_observations(retained, focused)
 
 
+def _adjudicate_focused_hold(
+    result: AdversarialValidationResult,
+    focused: AdversarialValidationResult,
+    context: AdversarialValidationContext,
+    conflicts: set[str],
+) -> None:
+    """Update only the scoped evidence. Ordinary precedence still decides the PR."""
+    resolved: set[str] = set()
+    pending = {gap.requirement_id for gap in focused.decision_critical_evidence_gaps}
+    pending.update(item.requirement_id for item in focused.requirement_coverage if item.status != "VERIFIED")
+    for coverage in result.requirement_coverage:
+        rid = coverage.requirement_id
+        answers = [entry for entry in focused.requirement_observations if entry.requirement_id == rid]
+        if not answers or rid in conflicts:
+            continue
+        siblings = [entry for entry in result.requirement_observations if entry.requirement_id == rid]
+        if coverage.status == "UNVERIFIED" and rid not in pending and siblings and all(entry.outcome == "ESTABLISHED" for entry in siblings):
+            coverage.status = "VERIFIED"
+            coverage.evidence = "\n".join(dict.fromkeys([coverage.evidence, *(entry.evidence for entry in siblings)]))
+            resolved.add(rid)
+        for entry in answers:
+            if entry.outcome != "VIOLATED":
+                continue
+            # Only a demonstrated, locatable counterexample can enter correction.
+            # An unanchored negative remains subject to the ordinary missing-finding gate.
+            path, _, line = entry.evidence_source.rpartition(":")
+            if not entry.scope_description or not entry.expected_correction_outcome or path not in context.all_changed_files or not re.fullmatch(r"[1-9][0-9]*", line):
+                continue
+            admitted = next(item for item in siblings if item.observation_id == entry.observation_id)
+            admitted.owner_concern_id = entry.owner_concern_id or entry.observation_id
+            result.findings.append(
+                AdversarialValidationFinding(
+                    requirement_id=rid,
+                    finding_identity=entry.observation_id,
+                    correction_identity=admitted.owner_concern_id,
+                    violated_requirement=entry.requirement_text,
+                    required_behavior=entry.expected_correction_outcome,
+                    reachability=entry.scope_description,
+                    actual_behavior=entry.evidence,
+                    evidence=entry.evidence,
+                    counterexample=entry.evidence,
+                    anchor_path=path,
+                    anchor_line=int(line),
+                )
+            )
+            coverage.status = "VIOLATED"
+            coverage.evidence = entry.evidence
+            resolved.add(rid)
+    if not resolved:
+        return
+    result.decision_critical_evidence_gaps = [gap for gap in result.decision_critical_evidence_gaps if gap.requirement_id not in resolved]
+    if result.findings:
+        result.summary = "Focused verification demonstrated a requirement violation: " + result.findings[0].evidence
+    elif not result.decision_critical_evidence_gaps and all(item.status in {"VERIFIED", "IRRELEVANT"} for item in result.requirement_coverage):
+        result.result = "PASS"
+        result.summary = "Focused verification established the remaining requirements: " + ", ".join(sorted(resolved))
+    else:
+        result.summary = "Remaining verification: " + "; ".join(f"{gap.requirement_id}: {gap.evidence_needed}" for gap in result.decision_critical_evidence_gaps)
+
+
 def _unfinished_observation_targets(
     observations: Sequence[RequirementObservation],
     retained_observations: Sequence[RequirementObservation],
@@ -882,7 +942,7 @@ def _unfinished_observation_targets(
             entry.assessment_validation_snapshot,
             entry.assessment_requirement_manifest_identity,
         )
-        if entry.outcome in terminal or identity in seen or method_identity in attempted:
+        if entry.outcome in terminal or entry.targeted_verification_status == "EXHAUSTED" or identity in seen or method_identity in attempted:
             continue
         seen.add(identity)
         selected.append(entry)
@@ -911,35 +971,47 @@ def _add_absent_requirement_observations(
     result: AdversarialValidationResult,
     requirements: Sequence[IssueRequirement],
 ) -> None:
-    """Represent authoritative requirements omitted by the reviewer as open work."""
-    represented = {entry.requirement_id for entry in result.requirement_observations}
+    """Give each uncovered decision-critical question its own bounded work item."""
     coverage = {entry.requirement_id: entry for entry in result.requirement_coverage}
+    questions: dict[str, dict[str, str]] = {}
+    for gap in result.decision_critical_evidence_gaps:
+        key = _observation_identity(gap.requirement_id, gap.evidence_needed)
+        questions.setdefault(gap.requirement_id, {})[key] = gap.evidence_needed
+
+    represented = set()
+    for entry in result.requirement_observations:
+        represented.add(entry.requirement_id)
+        # Only an open question can stand in for a gap. A sibling sharing the
+        # requirement ID, or a terminal claim, cannot discharge that obligation.
+        if entry.remaining_question and entry.outcome not in {"ESTABLISHED", "VIOLATED"}:
+            questions.get(entry.requirement_id, {}).pop(_observation_identity(entry.requirement_id, entry.remaining_question), None)
+
     for requirement in requirements:
-        if requirement.requirement_id in represented:
+        rid = requirement.requirement_id
+        record = coverage.get(rid)
+        if record is None or record.status != "UNVERIFIED":
             continue
-        coverage_entry = coverage.get(requirement.requirement_id)
-        # An omitted observation is outstanding only when the ordinary review
-        # itself left the authoritative requirement unverified.  A VERIFIED,
-        # VIOLATED, or IRRELEVANT coverage record is already a semantic
-        # observation at the whole-requirement boundary; manufacturing focused
-        # work for those records repeats completed review work.
-        if coverage_entry is None or coverage_entry.status != "UNVERIFIED":
-            continue
-        scope = f"Authoritative requirement boundary for {requirement.requirement_id}"
-        result.requirement_observations.append(
-            RequirementObservation(
-                observation_id=_observation_identity(requirement.requirement_id, scope),
-                requirement_id=requirement.requirement_id,
-                requirement_text=requirement.text,
-                scope=scope,
-                scope_anchor=scope,
-                outcome="UNINSPECTED",
-                evidence=coverage_entry.evidence if coverage_entry is not None else "",
-                evidence_source="ordinary requirement coverage" if coverage_entry is not None else "",
-                remaining_question=f"What current evidence establishes the required behavior: {requirement.text}",
-                limiting_condition="The admitted ordinary response omitted an observation for this authoritative requirement.",
+        missing = list(questions.get(rid, {}).values())
+        if rid not in represented and not missing:
+            missing.append(f"What current evidence establishes the required behavior: {requirement.text}")
+        for question in missing:
+            # Preserve the existing whole-requirement identity for a single
+            # omitted boundary. Distinct gaps need separately answerable scopes.
+            scope = question if rid in represented or len(missing) > 1 else f"Authoritative requirement boundary for {rid}"
+            result.requirement_observations.append(
+                RequirementObservation(
+                    observation_id=_observation_identity(rid, scope),
+                    requirement_id=rid,
+                    requirement_text=requirement.text,
+                    scope=scope,
+                    scope_anchor=scope,
+                    outcome="UNINSPECTED",
+                    evidence=record.evidence,
+                    evidence_source="ordinary requirement coverage",
+                    remaining_question=question,
+                    limiting_condition="The ordinary review left this question unanswered.",
+                )
             )
-        )
 
 
 def _validate_targeted_observation_results(
@@ -959,6 +1031,8 @@ def _validate_targeted_observation_results(
         seen.add(identity)
         if entry.requirement_text != original.requirement_text or entry.scope != original.scope or (entry.scope_anchor or entry.scope) != (original.scope_anchor or original.scope):
             return f"targeted result changed the selected boundary for {entry.observation_id}"
+        if entry.outcome in {"ESTABLISHED", "VIOLATED"} and (entry.remaining_question or entry.targeted_verification_status):
+            return f"targeted result claimed completion with outstanding work for {entry.observation_id}"
         if entry.outcome in {"PARTIAL", "UNINSPECTED", "UNDECIDED"} and not entry.targeted_verification_status:
             return f"targeted result left unfinished observation {entry.observation_id} without a deferred or exhausted disposition"
     return None
@@ -1111,6 +1185,7 @@ class AdversarialValidationResult:
     diagnostic_reason: Optional[str] = None
     requirement_coverage: List[RequirementCoverageEntry] = field(default_factory=list)
     requirement_observations: List[RequirementObservation] = field(default_factory=list)
+    nonblocking_observation_failure: bool = field(default=False, repr=False)
     evidence_recovery: List[EvidenceRecoveryEntry] = field(default_factory=list)
     decision_critical_evidence_gaps: List[DecisionCriticalEvidenceGap] = field(default_factory=list)
     specification_gaps: List[SpecificationGap] = field(default_factory=list)
@@ -2406,6 +2481,8 @@ def parse_adversarial_validation_response(
     reviewer_provenance: str = "",
     requirements: Sequence[IssueRequirement] = (),
     boundaries: Sequence[RequirementObservation] = (),
+    *,
+    focused: bool = False,
 ) -> AdversarialValidationResult:
     """Parse the strong model's adversarial validation output.
 
@@ -2598,6 +2675,25 @@ def parse_adversarial_validation_response(
                         )
                     )
 
+                if focused and boundaries:
+                    # The controller owns attribution. Reject contradictory echoes
+                    # before parsing discards provider-supplied transport metadata.
+                    target = boundaries[0]
+                    assessment_ids = {
+                        "head_sha": target.assessment_head_sha,
+                        "base_sha": target.assessment_base_sha,
+                        "validation_snapshot": target.assessment_validation_snapshot,
+                        "requirement_manifest_identity": target.assessment_requirement_manifest_identity,
+                    }
+                    assessment_ids.update({"assessment_" + name: value for name, value in assessment_ids.items()})
+
+                    def mismatched_assessment(row: dict) -> bool:
+                        if isinstance(row, _DuplicateAwareDict) and not assessment_ids.keys().isdisjoint(row.duplicate_keys):
+                            return True
+                        return any(row.get(name, value) != value for name, value in assessment_ids.items())
+
+                    if mismatched_assessment(parsed):
+                        return _parse_error(raw_response, "schema_error", "Mismatched focused response", "The response changed the selected assessment")
                 raw_observations = parsed.get("requirement_observations", [])
                 if not isinstance(raw_observations, list):
                     return _parse_error(raw_response, "schema_error", "Malformed requirement observations", "requirement_observations must be a list")
@@ -2607,6 +2703,8 @@ def parse_adversarial_validation_response(
                 for item in raw_observations:
                     if not isinstance(item, dict):
                         return _parse_error(raw_response, "schema_error", "Malformed requirement observation", "requirement observation entries must be objects")
+                    if focused and boundaries and mismatched_assessment(item):
+                        return _parse_error(raw_response, "schema_error", "Mismatched focused observation", "The observation changed the selected assessment")
                     requirement_id = str(item.get("requirement_id", "")).strip()
                     owner_concern_id = str(item.get("owner_concern_id", "")).strip()
                     requirement_text = manifest.get(requirement_id, "")
@@ -4292,7 +4390,7 @@ def _parse_reviewer_response(
 ) -> AdversarialValidationResult:
     """Parse one semantic reviewer response, giving it its own diagnostic identity."""
     with validation_evidence.response_parse(stage, response) as scope:
-        result = parse_adversarial_validation_response(response, recorded_test_oracle_gaps, closure_input, reviewer_provenance, requirements, boundaries)
+        result = parse_adversarial_validation_response(response, recorded_test_oracle_gaps, closure_input, reviewer_provenance, requirements, boundaries, focused=stage == "requirement_observation_completion")
         if scope is not None:
             scope.result = result
     return result
@@ -4936,7 +5034,10 @@ def run_adversarial_validation(
             )
         )
 
+    latest_ci_evidence = ""
+
     def current_ci_review_evidence(status: Optional["GitHubActionsStatusResult"], phase: str) -> str:
+        nonlocal latest_ci_evidence
         observation = status.observation if status else None
         evidence = collect_ci_review_evidence(
             github_client,
@@ -4966,7 +5067,8 @@ def run_adversarial_validation(
             if isinstance(payload.get("observation"), dict):
                 payload["observation"]["availability"] = "superseded"
         payload["job_execution_evidence"] = asdict(evidence)
-        return json.dumps(payload, sort_keys=True)
+        latest_ci_evidence = json.dumps(payload, sort_keys=True)
+        return latest_ci_evidence
 
     def initial_ci_review_evidence() -> str:
         observation = ci_status.observation if ci_status else None
@@ -6108,19 +6210,32 @@ def run_adversarial_validation(
             # this continuation. Independent observation budgets do not reset.
             selected_observations = []
         observation_session_id = getattr(backend_manager, "_last_session_id", None)
-        observation_retained_local = False
-        deferred_continuations = {(entry.requirement_id, entry.observation_id) for entry in retained_observations if entry.targeted_verification_status == "DEFERRED" and not entry.targeted_verification_dispatched and entry.provenance == reviewer_provenance}
-        actionable_result = result.result in {"NEEDS_FIX", "NEEDS_TESTS"}
-        if selected_observations and (actionable_result or (result.result != "PASS" and not any((entry.requirement_id, entry.observation_id) in deferred_continuations for entry in selected_observations))):
+        provisional_hold = (
+            result.result == "INCONCLUSIVE"
+            and result.raw_model_result == "INCONCLUSIVE"
+            and not result.diagnostic_category
+            and not result.findings
+            and not result.open_test_oracle_gaps
+            and not any(item.outcome == "VIOLATED" for item in result.requirement_observations)
+            and not result.dynamic_check_requested
+            and not result.verification_probe
+            and not verification_terminal
+            and bool(context.validation_snapshot and context.requirement_manifest_identity and head_sha and projection_target.base_sha)
+            and bool(result.decision_critical_evidence_gaps)
+            and {item.requirement_id for item in result.requirement_coverage} == {item.requirement_id for item in context.issue_requirements}
+            and all(item.status in {"VERIFIED", "IRRELEVANT", "UNVERIFIED"} for item in result.requirement_coverage)
+            and {gap.requirement_id for gap in result.decision_critical_evidence_gaps} == {item.requirement_id for item in result.requirement_coverage if item.status == "UNVERIFIED"}
+        )
+        deferred = {(item.requirement_id, item.observation_id) for item in retained_observations if item.targeted_verification_status == "DEFERRED" and not item.targeted_verification_dispatched and item.provenance == reviewer_provenance}
+        resume_deferred = result.result == "INCONCLUSIVE" and any((item.requirement_id, item.observation_id) in deferred for item in selected_observations)
+        if selected_observations and (result.findings or result.open_test_oracle_gaps or (result.result != "PASS" and not provisional_hold and not resume_deferred)):
             for entry in selected_observations:
                 entry.targeted_verification_status = "DEFERRED"
                 entry.targeted_verification_detail = "The ordinary review already has a non-passing decision; focused work did not delay its existing disposition."
                 entry.targeted_verification_next_step = "Continue the exact remaining question during an eligible later verification continuation."
             selected_observations = []
         if selected_observations:
-            observation_retained_local = bool(isinstance(observation_session_id, str) and observation_session_id and used_type.lower() not in CLOUD_BACKEND_TYPES and backend_manager.has_retained_local_session(observation_session_id))
-            observation_session_available = bool(isinstance(observation_session_id, str) and observation_session_id and (used_type.lower() in CLOUD_BACKEND_TYPES or observation_retained_local))
-            if not observation_session_available:
+            if not isinstance(observation_session_id, str) or not observation_session_id or (not provisional_hold and used_type.lower() not in CLOUD_BACKEND_TYPES and not backend_manager.has_retained_local_session(observation_session_id)):
                 for entry in selected_observations:
                     entry.targeted_verification_status = "DEFERRED"
                     entry.targeted_verification_detail = "The admitted reviewer session is unavailable for bounded continuation."
@@ -6139,40 +6254,43 @@ def run_adversarial_validation(
                 selected_observations=json.dumps([asdict(entry) for entry in selected_observations], indent=2, sort_keys=True),
                 changed_tests=changed_tests_str,
                 changed_files=changed_files_str,
-                ci_execution_evidence=current_ci_review_evidence(ci_status, "requirement_observation_completion"),
+                ci_execution_evidence=latest_ci_evidence if provisional_hold or resume_deferred else current_ci_review_evidence(ci_status, "requirement_observation_completion"),
             )
-            validation_evidence.observe_prompt("requirement_observation_completion", observation_prompt, _manifest_input(context))
             try:
                 verify_execution_target("requirement observation completion")
                 assert isinstance(observation_session_id, str)
                 for entry in selected_observations:
                     entry.targeted_verification_dispatched = True
-                observation_response = _continue_reviewer_session(
+                observation_response = _run_dynamic_reviewer_followup(
                     backend_manager,
                     observation_session_id,
                     observation_prompt,
-                    retained_local=observation_retained_local,
+                    original_prompt=prompt,
+                    prior_response=result.raw_response,
+                    phase="requirement_observation_completion",
+                    manifest=_manifest_input(context),
+                    followup_includes_manifest=True,
                     response_check=lambda response: check_reviewer_response(response, canonical_recorded_gaps),
                 )
-                check_reviewer_response(observation_response, canonical_recorded_gaps)
                 verify_execution_target("requirement observation completion response")
                 if not validation_snapshot_is_current(repo_name, pr_data, config, github_client, context.validation_snapshot):
                     raise RuntimeError("repository/PR/head/base/Requirements snapshot changed or could not be reconfirmed")
+                focused_provenance = "/".join(part for part in manager_identity() if part) or "unavailable"
                 focused = _parse_reviewer_response(
                     "requirement_observation_completion",
                     observation_response,
                     canonical_recorded_gaps,
                     closure_input,
-                    reviewer_provenance,
+                    focused_provenance,
                     context.issue_requirements,
                     selected_observations,
                 )
                 focused_error = _validate_targeted_observation_results(selected_observations, focused.requirement_observations)
-                if focused.result == "ERROR":
+                if focused.result in {"ERROR", "BLOCKED", "EXHAUSTED"}:
                     focused_error = focused.diagnostic_reason or "focused observation response could not be parsed"
                 if focused.verification_probe is not None or focused.dynamic_check_requested:
                     focused_error = "focused observation completion requested an additional execution"
-                if focused.findings or focused.test_oracle_gaps or focused.thread_dispositions:
+                if focused.findings or focused.test_oracle_gaps or focused.thread_dispositions or focused.specification_gaps or focused.unexplained_changes:
                     focused_error = "focused observation completion attempted to create whole-PR effects"
                 if focused_error is not None:
                     raise RuntimeError(focused_error)
@@ -6187,12 +6305,24 @@ def run_adversarial_validation(
                     base_sha=projection_target.base_sha,
                     validation_snapshot=context.validation_snapshot,
                     manifest_identity=context.requirement_manifest_identity,
-                    provenance=reviewer_provenance,
+                    provenance=focused_provenance,
                     concern_owners=_observation_concern_owners(result, retained_observations),
                 )
                 if focused_bind_error is not None:
                     raise RuntimeError(focused_bind_error)
-                result.requirement_observations = _merge_targeted_observation_results(result.requirement_observations, focused.requirement_observations)
+                # Keep the returned source and counterexample separate from the
+                # merged display text when constructing a correction.
+                result.requirement_observations = _merge_targeted_observation_results(result.requirement_observations, [replace(entry) for entry in focused.requirement_observations])
+                if provisional_hold:
+                    conflicts = _conflicting_current_observation_requirements(
+                        result.requirement_observations,
+                        retained_observations,
+                        head_sha=head_sha,
+                        base_sha=projection_target.base_sha,
+                        validation_snapshot=context.validation_snapshot,
+                        manifest_identity=context.requirement_manifest_identity,
+                    )
+                    _adjudicate_focused_hold(result, focused, context, conflicts)
             except ReviewChangesProduced:
                 raise
             except Exception as exc:
@@ -6269,6 +6399,8 @@ def run_adversarial_validation(
             concern_owners=_observation_concern_owners(result, retained_observations),
         )
     if observation_admission_error is not None:
+        # Preserve negative evidence before discarding the unadmitted observations.
+        result.nonblocking_observation_failure = result.allows_auto_merge and not any(item.outcome == "VIOLATED" for item in result.requirement_observations)
         result.result = "ERROR"
         result.diagnostic_category = "requirement_observation_admission_failed"
         result.diagnostic_reason = observation_admission_error
@@ -6312,6 +6444,8 @@ def run_adversarial_validation(
                 context.requirement_manifest_identity,
             )
         }
+        violated_requirement_ids -= conflicting_observation_requirements
+        violated_requirement_ids -= {rid for finding in result.findings for rid in finding.all_requirement_ids}
         if violated_requirement_ids:
             for coverage in result.requirement_coverage:
                 if coverage.requirement_id in violated_requirement_ids:

@@ -355,10 +355,14 @@ class GitHubAppControllerAuth:
                 self._credential = None
 
 
-def select_controller_auth(repo_name: str, *, provided_token: Optional[str] = None, config_path: Optional[Path] = None, home: Optional[Path] = None, client: Optional[httpx.Client] = None, api_origin: str = "https://api.github.com", clock: Callable[[], float] = time.time) -> ControllerAuthProvider:
-    """Select App mode when configured, otherwise preserve personal-token precedence."""
+def select_controller_auth(
+    repo_name: str, *, require_app: bool = False, provided_token: Optional[str] = None, config_path: Optional[Path] = None, home: Optional[Path] = None, client: Optional[httpx.Client] = None, api_origin: str = "https://api.github.com", clock: Callable[[], float] = time.time
+) -> ControllerAuthProvider:
+    """Select App mode when configured or required, otherwise preserve personal-token precedence."""
     base_home = home or Path.home()
     config = _load_controller_config(repo_name, config_path, base_home)
+    if config is None and require_app:
+        raise ControllerAuthError("configuration", "controller_app_missing")
     transport = instrument_github_client(client or httpx.Client(timeout=30), subsystem="controller-auth", api_origin=api_origin, resolve_boundary_at_send=True)
     if config is not None:
         return GitHubAppControllerAuth(repo_name, config, transport, api_origin, clock)

@@ -116,6 +116,8 @@ class WorkflowObservation:
     successful_test_targets: tuple[str, ...] = ()
     # Repair-only classification; native conclusions remain merge authority.
     repair_trigger: bool | None = None
+    # Native dispatch evidence for CI watch reconciliation only.
+    completed_dispatch: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,9 +130,6 @@ class CheckObservation:
     # A GitHub deadline annotation joined to the current native job/attempt.
     job_timeout_seconds: int | None = None
     timeout_job_id: int | None = None
-    # Retrieval-only provenance; never changes gate/repair identity or evidence
-    # equivalence (which also compares repr). Not named-test execution proof.
-    retrieval_execution: WorkflowExecutionIdentity | None = field(default=None, compare=False, repr=False)
 
 
 CIObservationFact: TypeAlias = WorkflowObservation | CheckObservation
@@ -148,6 +147,8 @@ class CIObservationSnapshot:
     facts: tuple[CIObservationFact, ...] = field(default_factory=tuple)
     unavailable_reason: str | None = None
     diagnostic_facts: tuple[CIObservationFact, ...] = field(default_factory=tuple)
+    # Keep retrieval hints outside facts serialized by CI watches and product gates.
+    retrieval_executions: tuple[tuple[CheckExecutionIdentity, WorkflowExecutionIdentity], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.cycle_id:
