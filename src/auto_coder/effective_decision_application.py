@@ -230,6 +230,18 @@ class RetainedDecision:
     updated_at: float = 0.0
 
     @property
+    def needs_discussion_revalidation(self) -> bool:
+        """A withheld PASS can omit a previously invalidated root without restoring its authority."""
+        if not self.discussion_revalidation_thread_ids:
+            return False
+        if self.ordinary_correction is None or self.discussion_revalidation_preserves_authority:
+            return True
+        if self.status != "PASS" or self.publication != PUBLICATION_PENDING:
+            return False
+        reported = {item.thread_id for item in self.ordinary_correction.restore().thread_dispositions}
+        return not reported.issuperset(self.discussion_revalidation_thread_ids)
+
+    @property
     def has_uncertain_ordinary_publication(self) -> bool:
         return self.ordinary_correction is not None and self.publication == PUBLICATION_PENDING and not (type(self.publication_identity_version) is int and self.publication_identity_version == 1 and type(self.publication_publisher_app_id) is int and self.publication_publisher_app_id == 0)
 
@@ -466,6 +478,28 @@ class EffectiveDecisionStore:
             raise
         except (OSError, ValueError, TypeError) as exc:
             raise DecisionRetentionError("Retained ordinary publisher unsent release could not be persisted") from exc
+
+    def add_pending_discussion_markers(self, expected: RetainedDecision, thread_ids: Sequence[str]) -> bool:
+        """Merge concurrent omissions for one producer without restoring revoked authority."""
+        try:
+            with self._locked():
+                state = self._read()
+                raw = state.get(str(expected.pr_number))
+                if raw is None:
+                    return False
+                current = self._decode(raw)
+                if current.publication_producer != expected.publication_producer:
+                    return False
+                pending = current.discussion_revalidation_thread_ids
+                merged = sorted(set(pending).union(thread_ids))
+                if merged != pending:
+                    raw.update(discussion_revalidation_thread_ids=merged, discussion_revalidation_preserves_authority=not pending or current.discussion_revalidation_preserves_authority, updated_at=time.time())
+                    self._write(state)
+                return True
+        except DecisionRetentionError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise DecisionRetentionError("Pending discussion markers could not be retained") from exc
 
     def clear_verified_discussion_markers(self, expected: RetainedDecision) -> None:
         """Retire only the preserved markers on the exact snapshot verified by admission."""

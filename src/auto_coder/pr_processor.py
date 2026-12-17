@@ -1489,11 +1489,12 @@ def _resume_closure_before_admission(
                 selected = tuple(item.thread_id for item in prior.thread_dispositions if item.status == "ADDRESSED")
                 _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)
                 return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=selected, reason="the retained ordinary discussion changed"), False
+        needs_revalidation = retained.needs_discussion_revalidation
     except Exception as exc:
         reason = f"retained ordinary discussion is unavailable: {exc}"
         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
         return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
-    if retained is not None and retained.discussion_revalidation_thread_ids and (retained.ordinary_correction is None or retained.discussion_revalidation_preserves_authority):
+    if needs_revalidation:
         try:
             if _confirmed_marker_binding(github_client, retained):
                 EffectiveDecisionStore(repo_name).clear_verified_discussion_markers(retained)
@@ -1681,15 +1682,15 @@ def _invalidate_retained_discussion_authority(repo_name: str, pr_number: int, th
     )
 
 
-def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str]) -> bool:
+def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str], *, producer: AdversarialValidationAttempt) -> bool:
     """Record bounded follow-up inputs without revoking their producing binding."""
     store = EffectiveDecisionStore(repo_name)
     retained = store.load(pr_number)
     if retained is None:
         return False
-    pending = sorted(set(retained.discussion_revalidation_thread_ids).union(thread_ids))
-    store.update(pr_number, discussion_revalidation_thread_ids=pending, discussion_revalidation_preserves_authority=True)
-    return True
+    if not producer.attempt_id or (retained.attempt_id, retained.attempt_sequence) != (producer.attempt_id, producer.sequence):
+        return False
+    return store.add_pending_discussion_markers(retained, thread_ids)
 
 
 def _repair_strong_findings_before_validation(
@@ -1931,7 +1932,8 @@ class _GitHubClosureThreadTransport:
                 _invalidate_retained_discussion_authority(self.payload.repository, self.payload.pr_number, (self.thread.id,))
             else:
                 # An omitted root does not disprove its siblings' retained evidence.
-                _retain_pending_discussion_revalidation(self.payload.repository, self.payload.pr_number, (self.thread.id,))
+                producer = AdversarialValidationAttempt(self.payload.ordinary_attempt_id, self.payload.ordinary_attempt_sequence)
+                _retain_pending_discussion_revalidation(self.payload.repository, self.payload.pr_number, (self.thread.id,), producer=producer)
         except DecisionRetentionError as exc:
             return EffectAttempt(UNCERTAIN, reason=str(exc))
         return EffectAttempt(UNCERTAIN, reason="Validated review-thread discussion is missing or changed")
@@ -8797,6 +8799,12 @@ def _coordinate_pr_review(
                                 processing_status.outcome = PRProcessingOutcome.FAILED
                             return actions
                         val_result = effective_application.result
+                        # The first closure effect runs before its decision is retained.
+                        # Record omissions on that producer, never on its predecessor.
+                        if pending_closure and discussion_only:
+                            omitted = discussion_only.difference(item.thread_id for item in val_result.thread_dispositions if item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest)
+                            if omitted:
+                                _retain_pending_discussion_revalidation(repo_name, pr_number, sorted(omitted), producer=attempt)
                     # Keep the full observed scope for approval and provenance checks.
                     settlement_threads = tuple(thread for thread in claimed_review_threads if thread.thread_id not in discussion_only)
                     resolved_thread_ids: List[str] = []
@@ -8971,7 +8979,7 @@ def _coordinate_pr_review(
                             # not prove that the producing discussion binding is
                             # stale.  Preserve it while retaining the inputs for
                             # the existing one-shot reconciliation admission.
-                            _retain_pending_discussion_revalidation(repo_name, pr_number, missing_thread_ids)
+                            _retain_pending_discussion_revalidation(repo_name, pr_number, missing_thread_ids, producer=attempt)
                         if processing_status is not None:
                             processing_status.error = reason
                             processing_status.outcome = PRProcessingOutcome.FAILED

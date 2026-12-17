@@ -31,7 +31,9 @@ def _completed_review_without_binding(flow_env, monkeypatch):
     assert json.loads(operations[0]["exact_payload"])["discussion_evidence"] == []
     retained_after_withholding = flow.retained()
     assert retained_after_withholding.discussion_revalidation_thread_ids == [flow.thread_id], (first, retained_after_withholding)
-    assert retained_after_withholding.discussion_revalidation_preserves_authority is True
+    # The earlier correction was invalidated at repair-head admission.
+    # An omitted disposition cannot restore its discussion authority.
+    assert retained_after_withholding.discussion_revalidation_preserves_authority is False
 
     flow.model_responses = [ordinary_response(flow.thread_id, status="ADDRESSED", evidence="tests/test_state.py independently evaluates the complete current root")]
     with patch("auto_coder.pr_processor._consume_pending_two_tier_publication", return_value=(False, "retained effect awaits reconciliation")):
@@ -344,7 +346,7 @@ def test_first_closure_binds_resolved_strong_discussion(flow_env, monkeypatch, c
 
 @pytest.mark.parametrize("change", ["same", "reply", "missing", "outage", "provenance", "base", "policy", "contract", "head"])
 def test_verified_root_settlement(flow_env, monkeypatch, change):
-    from auto_coder.pr_processor import _GitHubClosureThreadTransport, _retain_pending_discussion_revalidation
+    from auto_coder.pr_processor import _GitHubClosureThreadTransport
     from auto_coder.util.gh_cache import ReviewThreadComment
     from tests.test_effective_decision_pr_flow import BlockerDisposition, _repair_to, make_flow
 
@@ -370,7 +372,7 @@ def test_verified_root_settlement(flow_env, monkeypatch, change):
     if change == "missing":
         assert retained.discussion_revalidation_thread_ids == [flow.thread_id]
         return
-    assert _retain_pending_discussion_revalidation(REPO, flow.pr, [flow.thread_id])
+    assert EffectiveDecisionStore(REPO).add_pending_discussion_markers(flow.retained(), [flow.thread_id])
     _reconstruct_flow_stores(flow)
     if change == "reply":
         flow.thread_replies.append(ReviewThreadComment(database_id=flow.root_id + 201, author_login="human", body="New counterexample", in_reply_to_id=flow.root_id))
@@ -425,7 +427,7 @@ def test_verified_root_settlement(flow_env, monkeypatch, change):
 @pytest.mark.parametrize("published,interleave", [(False, None), (True, None), (False, "marker"), (False, "publisher"), (False, "decision")])
 def test_confirmed_resolve_with_retained_marker(flow_env, monkeypatch, published, interleave):
     from auto_coder import pr_processor
-    from auto_coder.pr_processor import _GitHubClosureThreadTransport, _retain_pending_discussion_revalidation
+    from auto_coder.pr_processor import _GitHubClosureThreadTransport
     from auto_coder.util.github_action import GitHubActionsStatusResult
 
     flow = _repaired_flow(flow_env, monkeypatch, 7492, resolve_on_approve=True)
@@ -449,7 +451,7 @@ def test_confirmed_resolve_with_retained_marker(flow_env, monkeypatch, published
     attempt = flow.retained().ordinary_correction.attempt_id
     if published:
         assert AdversarialValidationAttemptRepository(REPO).get(attempt).status == "PASS"
-    assert _retain_pending_discussion_revalidation(REPO, flow.pr, [flow.thread_id])
+    assert EffectiveDecisionStore(REPO).add_pending_discussion_markers(flow.retained(), [flow.thread_id])
     _reconstruct_flow_stores(flow)
     flow.post_ci = None
     competing = []
@@ -463,7 +465,7 @@ def test_confirmed_resolve_with_retained_marker(flow_env, monkeypatch, published
                 if interleave == "publisher":
                     writer.pin_publication_publisher(retained, 4765828)
                 elif interleave == "marker":
-                    _retain_pending_discussion_revalidation(REPO, flow.pr, ["PRRT_other"])
+                    writer.add_pending_discussion_markers(retained, ["PRRT_other"])
                 else:
                     writer.update(flow.pr, status="BLOCKED", next_action="RECONCILIATION")
                 competing.append(writer.load(flow.pr))
@@ -495,3 +497,55 @@ def test_confirmed_resolve_with_retained_marker(flow_env, monkeypatch, published
     flow.client.resolve_review_thread.assert_called_once_with(flow.thread_id)
     assert flow.client.reply_to_review_thread.call_count == flow.client.update_review_thread_comment.call_count == 1
     flow.client.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("interleave", ["sibling", "producer", "invalidated"])
+def test_omitted_root_callbacks_merge_only_for_the_same_producer(tmp_path, monkeypatch, interleave):
+    from auto_coder.effective_decision_application import RetainedDecision
+    from auto_coder.pr_processor import _GitHubClosureThreadTransport
+    from auto_coder.pr_review_effects import UNCERTAIN
+    from auto_coder.util.gh_cache import ReviewThread
+    from tests.test_pr_review_effects import _payload
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    payload = replace(_payload(), mode="ORDINARY_CLOSURE", ordinary_attempt_id="a", ordinary_attempt_sequence=1)
+    store = EffectiveDecisionStore(payload.repository)
+    original = store.save(RetainedDecision(repository=payload.repository, pr_number=payload.pr_number, head_sha=payload.target_head, base_sha=payload.base_sha, attempt_id="a", attempt_sequence=1, discussion_revalidation_thread_ids=["X"], discussion_revalidation_preserves_authority=True))
+
+    def omitted(root):
+        transport = _GitHubClosureThreadTransport(None, payload, ReviewThread(id=root, is_resolved=True), payload.findings[0], "", lambda: True)
+        monkeypatch.setattr(transport, "_discussion_is_current", lambda: False)
+        return transport._discussion_refusal()
+
+    # Suspend Z after the initial producer read, outside the store lock.
+    load = EffectiveDecisionStore.load
+    competing = []
+
+    def interleaved_load(reader, number):
+        snapshot = load(reader, number)
+        monkeypatch.setattr(EffectiveDecisionStore, "load", load)
+        if interleave == "producer":
+            store.save(replace(original, attempt_id="b", attempt_sequence=2, discussion_revalidation_thread_ids=["Y"]))
+        else:
+            if interleave == "invalidated":
+                store.update(number, discussion_revalidation_preserves_authority=False)
+            assert omitted("Y").status == UNCERTAIN
+        competing.append(store.load(number))
+        return snapshot
+
+    monkeypatch.setattr(EffectiveDecisionStore, "load", interleaved_load)
+    assert omitted("Z").status == UNCERTAIN
+    (other,) = competing
+    retained = store.load(payload.pr_number)
+    if interleave == "producer":
+        assert retained == other
+        # A late callback must not adopt the newer producer as its own.
+        assert omitted("Z").status == UNCERTAIN
+        assert store.load(payload.pr_number) == other
+        return
+    assert other.discussion_revalidation_thread_ids == ["X", "Y"]
+    assert other.discussion_revalidation_preserves_authority is (interleave != "invalidated")
+    assert retained.discussion_revalidation_thread_ids == ["X", "Y", "Z"]
+    assert retained.discussion_revalidation_preserves_authority is (interleave != "invalidated")
+    assert omitted("Z").status == UNCERTAIN
+    assert store.load(payload.pr_number) == retained

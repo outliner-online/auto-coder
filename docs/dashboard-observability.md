@@ -1208,6 +1208,9 @@ The cases `test_verified_root_settlement` and
 effect counts through restart, including a readback outage. A concurrent
 decision change during marker verification emits the existing deferred
 reconciliation wait on `pr.adversarial-validation` and stops admission.
+`test_omitted_root_callbacks_merge_only_for_the_same_producer` checks that
+concurrent omissions retain every required discussion input. Marker addition
+is bookkeeping and emits no reviewer or completion event.
 
 Ledger-ahead recovery keeps `pr.adversarial-validation` nonapproving until
 independent lifecycle closure. It reuses `pr.ordinary-closure` and, when audit

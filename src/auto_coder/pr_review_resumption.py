@@ -408,17 +408,14 @@ def assess_saved_review_state(ports, repo_name: str, pr_data: Dict[str, Any], he
     if saved_status not in {"PASS", "BLOCKED", "NEEDS_FIX", "NEEDS_TESTS"}:
         try:
             pending = ports.EffectiveDecisionStore(repo_name).load(int(pr_data["number"]))
+            if pending is None or not pending.needs_discussion_revalidation:
+                return SavedReviewAssessment()
         except (ports.DecisionRetentionError, RuntimeError, ValueError, OSError) as exc:
             return SavedReviewAssessment(ports.SAVED_REVIEW_WAIT, f"retained discussion recovery state is unreadable: {exc}")
         # A failed recovery must retain its spent allowance even when ERROR is
         # otherwise eligible for an ordinary retry. New discussion still gets
         # its own evidence-bound assessment below.
-        if (
-            pending is None
-            or not pending.discussion_revalidation_thread_ids
-            or (pending.ordinary_correction is None and not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts))
-            or (pending.ordinary_correction is not None and not pending.discussion_revalidation_preserves_authority)
-        ):
+        if pending.ordinary_correction is None and not any(key.startswith("discussion-binding-recovery-v1:") for key in pending.reconciliation_attempts):
             return SavedReviewAssessment()
     try:
         bridge, target = ports._accepted_state_inputs(repo_name, pr_data, head_sha)

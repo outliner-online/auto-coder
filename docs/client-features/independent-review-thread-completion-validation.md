@@ -408,6 +408,12 @@ decision or publisher change leaves the new record intact and defers admission
 until the next authoritative read. An invalidated binding still requires
 independent assessment.
 
+Concurrent closure callbacks add omitted roots to the current marker set
+under the decision store lock. A late callback cannot attach its markers
+to another producer. Adding a root keeps any existing invalidation in force.
+If a withheld PASS omitted an invalidated root, that root still needs the
+existing bounded reassessment before settlement can resume.
+
 After confirmed approval the attempt records the effective PASS when the raw
 NEEDS_TESTS came solely from accepted gaps that the lifecycle closed. Prior
 attempts and unrelated findings keep their own outcomes.
