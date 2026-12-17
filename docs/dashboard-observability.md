@@ -978,6 +978,20 @@ admission gate or dashboard projection is added; production-to-view coverage is
 `tests/test_single_review_ordinary_closure_flow.py` and
 `tests/test_effective_decision_pr_flow.py`.
 
+For #3244, `tests/test_single_review_ordinary_closure_flow.py::test_terminal_error_then_verified_pass_resumes_accepted_publication`
+drives `_handle_pr_merge` after reopening the stores. It checks the existing
+`pr.two-tier-review-effect` confirmation against the actual closure POST,
+original source, acknowledgement, reviewer count and merge entry. A failed
+transport leaves the effect pending. Historical ERROR remains in the attempt
+registry. The timeline continues to report the original publication and its
+outcome through the existing reason field. The companion regression
+`test_historical_error_pass_requires_original_native_evidence` covers the
+same effect after observing pre-upgrade attempts and native receipts.
+`test_mixed_legacy_pair_followed_by_current_approval` covers later approvals
+and concurrent starts. `test_recovered_closure_reconciles_lost_response_once_across_restart`
+checks that an uncertain effect becomes confirmed with the same operation
+and native receipt before the independent CI gate permits merge.
+
 Issue #2678 also checks the producing discussion at the ordinary closure target
 observer before cycle acceptance and during retained-source recovery. Its
 `pr.ordinary-closure` DEFERRED reason includes `discussion-freshness` for a
@@ -1205,6 +1219,31 @@ drives real cycle acceptance and durable effect consumption, asserts production
 trace emissions and unrelated-root preservation, and covers reply/mutation
 failures, response-loss reconciliation, missing/untrusted roots and head-change
 rollback before successful retry.
+
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py`
+for the three-root producer and resumed merge regression. The
+`test_first_closure_binds_resolved_strong_discussion` case checks a single
+completed accepted-ordinary-closure event with three confirmations and zero
+unfinished roots. CI can still defer merge after this event.
+
+A failed publication lookup after durable closure acceptance keeps
+`pr.adversarial-validation` deferred with the reconciliation reason. Run
+`bash scripts/test.sh tests/test_single_review_ordinary_closure_flow.py::test_pending_closure_lookup_failure_holds_approval_and_resumes`
+to check the wait and subsequent reuse of the accepted source.
+
+For a verified root still awaiting bounded closure, inspect
+`pr.review-thread-closure` for the accepted ordinary effect and
+`pr.adversarial-validation` for a deferred reconciliation wait. A retained
+marker with current proof should produce no new discussion reassessment.
+Run `bash scripts/test.sh tests/test_completed_discussion_revalidation_recovery.py`.
+The cases `test_verified_root_settlement` and
+`test_confirmed_resolve_with_retained_marker` check model and native
+effect counts through restart, including a readback outage. A concurrent
+decision change during marker verification emits the existing deferred
+reconciliation wait on `pr.adversarial-validation` and stops admission.
+`test_omitted_root_callbacks_merge_only_for_the_same_producer` checks that
+concurrent omissions retain every required discussion input. Marker addition
+is bookkeeping and emits no reviewer or completion event.
 
 Ledger-ahead recovery keeps `pr.adversarial-validation` nonapproving until
 independent lifecycle closure. It reuses `pr.ordinary-closure` and, when audit
