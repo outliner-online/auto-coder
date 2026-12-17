@@ -140,3 +140,12 @@ correction once across repeated polling and reconstructed stores. The historical
 source stays open; no APPROVE or merge is authorized. Saved-payload recovery,
 legacy one-time admission, lost review/provider responses, supersession and
 authority changes are tested at their real controller boundaries.
+
+### Ordinary publication during settlement
+
+Older producers could publish their ordinary approval while the accepted
+closure still awaited publication. Recovery of those histories does not
+change the current ordering. If a publication lookup fails after durable
+acceptance, the pending closure still holds the ordinary approval. The wait
+includes the failure reason. Unchanged discussion and current authority
+allow the original effect to resume without another ordinary assessment.

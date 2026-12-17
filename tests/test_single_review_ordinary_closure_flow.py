@@ -1166,6 +1166,9 @@ def test_reconciled_invalid_merge_gates(flow_env: Env, monkeypatch: pytest.Monke
     after = flow.env.cycle.snapshot(flow.pr)
     blocker = flow.env.ledger.get_snapshot(target.api_origin, REPO, flow.pr).blockers[0]
     assert blocker.disposition is BlockerDisposition.AUTHORIZED_INVALIDATION, (cycle.accepted_closure, blocker.transitions[-1], actions)
+    if held == "publication":
+        assert all(review["event"] != "APPROVE" for review in flow.reviews)
+        assert any("waiting for reconciliation evidence" in action and "publication uncertain" in action for action in actions), actions
     assert failed_posts == ([flow.h2] if held == "publication" else [])
     assert checks == ([True] if held == "publication" else [True, held != "ci"]), checks
     assert after.accepted_closure and after.accepted_closure.closure_id == cycle.accepted_closure.closure_id
@@ -1287,7 +1290,32 @@ def test_newer_ordinary_pass_supersedes_invalidation_before_ledger_commit(flow_e
     assert blocker.transitions == local.transitions
 
 
+def test_pending_closure_lookup_failure_holds_approval_and_resumes(flow_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    import auto_coder.pr_processor as processor
+
+    flow = _repaired_flow(flow_env, monkeypatch, 7469, resolve_on_approve=True)
+    flow.production_thread_collection = True
+    flow.auto_status = True
+    calls = flow.model_calls
+    script = ClosureScript(status="FIXED")
+    with patch.object(processor, "_consume_pending_two_tier_publication", side_effect=[ConnectionError("publication lookup unavailable"), (False, "still unavailable")]):
+        held = flow.run(closure=script)
+    accepted = flow_env.cycle.snapshot(flow.pr).accepted_closure
+    assert accepted is not None and accepted.publication_status == "PENDING", held
+    assert not any(review["event"] == "APPROVE" for review in flow.reviews), held
+    assert any("waiting for reconciliation evidence" in action and "publication lookup unavailable" in action for action in held), held
+    assert flow.model_calls == calls + 1 and flow.merge.call_count == 0
+    _reconstruct_flow_stores(flow)
+    resumed = flow.run(closure=script)
+    current = flow.env.cycle.snapshot(flow.pr).accepted_closure
+    assert current is not None and current.source_identity == accepted.source_identity and current.publication_status == "ACKNOWLEDGED", resumed
+    assert flow.model_calls == calls + 1 and flow.merge.call_count == 1, resumed
+    assert len([r for r in flow.reviews if "Ordinary closure evidence" in r["body"]]) == 1
+
+
 def _accepted_error_pass_flow(flow_env: Env, monkeypatch: pytest.MonkeyPatch, barrier: str):
+    from dataclasses import replace
+
     import auto_coder.pr_processor as processor
     from auto_coder.util.github_action import GitHubActionsStatusResult
     from tests.test_adversarial_validator import _demonstrated_finding_with_anchor
@@ -1298,8 +1326,19 @@ def _accepted_error_pass_flow(flow_env: Env, monkeypatch: pytest.MonkeyPatch, ba
     flow.post_ci = GitHubActionsStatusResult(success=False, in_progress=True, ids=[2])
     script = ClosureScript(status="FIXED")
     calls = flow.model_calls
-    with patch.object(processor, "_consume_pending_two_tier_publication", return_value=(False, "publication lookup unavailable")):
+    # Reproduce the historical producer only. Before #3255 the ordinary
+    # publisher did not wait on a separate pending closure effect. Keep the
+    # durable cycle and both publishers real, with no closure receipt.
+    snapshot = flow_env.cycle.snapshot
+
+    def historical_snapshot(pr_number):
+        current = snapshot(pr_number)
+        return replace(current, pending_effect="") if current.pending_effect == "CLOSURE_PUBLICATION" else current
+
+    with patch.object(processor, "_consume_pending_two_tier_publication", return_value=(False, "publication lookup unavailable")), patch.object(flow_env.cycle, "snapshot", side_effect=historical_snapshot):
         flow.run(closure=script)
+    assert flow.reviews[-1]["event"] == "APPROVE"
+    assert flow.merge.call_count == 0
     accepted = flow_env.cycle.snapshot(flow.pr).accepted_closure
     assert accepted is not None and accepted.publication_status == "PENDING"
     source = OrdinaryClosureEvidenceRepository(REPO).inspect(accepted.source_identity).record
@@ -1330,7 +1369,7 @@ def _accepted_error_pass_flow(flow_env: Env, monkeypatch: pytest.MonkeyPatch, ba
     attempts = AdversarialValidationAttemptRepository(REPO)
     state = json.loads(attempts.storage_path.read_text())
     history = [item for item in state["attempts"] if item["pr_number"] == flow.pr and item["head_sha"] == flow.h2]
-    assert [item["status"] for item in history] == ["NEEDS_TESTS", "ERROR", "PASS"]
+    assert [item["status"] for item in history] == ["PASS", "ERROR", "PASS"]
     assert history[0]["id"] == source.attempt_id and len({item["id"] for item in history}) == 3
     return flow, script, calls, source, attempts, state, history
 
