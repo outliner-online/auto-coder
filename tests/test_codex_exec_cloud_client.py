@@ -11,7 +11,7 @@ import pytest
 
 from auto_coder.codex_exec_cloud_client import CodexExecCloudClient
 from auto_coder.exceptions import LocalWriterSettlementError
-from auto_coder.llm_backend_config import LLMBackendConfiguration
+from auto_coder.llm_backend_config import active_repo_context
 from auto_coder.local_session_continuation import LocalContinuationError
 from auto_coder.utils import CommandResult
 from auto_coder.worktree_utils import WorkspaceHandoffError, bind_retained_local_workspace, get_current_local_workspace, isolated_local_llm_worktree
@@ -48,9 +48,11 @@ def _stream_results(*results):
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AUTOCODER_CODEX_CLI", '"/bin/other codex"')
-    config = LLMBackendConfiguration.load_from_dict({"backends": {"hosted": {"backend_type": "codex-exec-cloud", "environment_id": "asenvcfg_example", "model": "example", "timeout": 88}}})
-    monkeypatch.setattr("auto_coder.codex_exec_cloud_client.get_llm_config", lambda: config)
-    return CodexExecCloudClient("hosted")
+    override = tmp_path / ".auto-coder/owner/repo/llm_config.toml"
+    override.parent.mkdir(parents=True, exist_ok=True)
+    override.write_text('[backends.hosted]\nbackend_type = "codex-exec-cloud"\nenvironment_id = "asenvcfg_example"\nmodel = "example"\ntimeout = 88\n')
+    with active_repo_context("owner/repo"):
+        yield CodexExecCloudClient("hosted")
 
 
 def test_noedit_uses_cloud_stdin_and_last_answer_never_resumes(client):

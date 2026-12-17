@@ -3523,6 +3523,8 @@ class GitHubClient:
                     headers={"Cache-Control": "no-cache"},
                     query={"per_page": per_page, "page": page},
                 )
+                if not isinstance(comments, list):
+                    raise RuntimeError(f"Invalid Issue comment page {page} for {repo_name}#{issue_number}")
             else:
                 comments = api.issues.list_comments(owner, repo, issue_number, per_page=per_page, page=page)
             if not comments:
@@ -3534,7 +3536,16 @@ class GitHubClient:
                 if hasattr(created_at, "isoformat"):
                     created_at = created_at.isoformat()
 
-                result.append({"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")})
+                entry = {"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")}
+                if fresh:
+                    # Check optional REST links before projecting away native fields.
+                    # Returning a partial conversation would hide conflicting scope.
+                    issue_url = f"https://api.github.com/repos/{repo_name}/issues/{issue_number}"
+                    comment_url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment.get('id')}"
+                    if str(comment.get("issue_url", issue_url)).casefold() != issue_url.casefold() or str(comment.get("url", comment_url)).casefold() != comment_url.casefold():
+                        raise RuntimeError(f"Conflicting Issue comment scope on page {page} for {repo_name}#{issue_number}")
+                    entry["html_url"] = comment.get("html_url")
+                result.append(entry)
 
             if len(comments) < per_page:
                 break

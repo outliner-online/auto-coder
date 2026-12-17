@@ -630,7 +630,7 @@ class TestPRProcessorMerge:
             mock_api.pulls.create_review.assert_called_once_with("owner", "repo", 123, event="APPROVE", commit_id=head_sha)
             # Verify merge was called for the expected head
             mock_api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=head_sha)
-            mock_close.assert_called_once_with("owner/repo", 123, mock_instance)
+            mock_close.assert_called_once_with("owner/repo", 123, mock_instance, confirmed_merge_commit_sha="mergedsha")
 
     @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
@@ -982,7 +982,7 @@ class TestPRProcessorMerge:
             install_pr_history(client, new_head)
             assert _merge_pr("owner/repo", 123, {}, config) is True
 
-        close_linked.assert_called_once_with("owner/repo", 123, client)
+        close_linked.assert_called_once_with("owner/repo", 123, client, confirmed_merge_commit_sha="new-merge")
         api.pulls.create_review.assert_not_called()
         api.pulls.merge.assert_not_called()
 
@@ -1070,7 +1070,7 @@ class TestPRProcessorMerge:
 
         api.pulls.create_review.assert_not_called()
         api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=new_head)
-        close_linked.assert_called_once_with("owner/repo", 123, client)
+        close_linked.assert_called_once_with("owner/repo", 123, client, confirmed_merge_commit_sha="new-merge")
 
     @patch("src.auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
@@ -1171,7 +1171,7 @@ class TestPRProcessorMerge:
 
         api.pulls.create_review.assert_not_called()
         api.pulls.merge.assert_called_once_with("owner", "repo", 123, merge_method="squash", sha=new_head)
-        close_linked.assert_called_once_with("owner/repo", 123, client)
+        close_linked.assert_called_once_with("owner/repo", 123, client, confirmed_merge_commit_sha="new-merge")
 
     def test_ordinary_controller_merge_rejects_same_reviewer_app(self, tmp_path):
         from src.auto_coder.automation_config import AutomationConfig

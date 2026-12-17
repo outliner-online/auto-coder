@@ -3934,15 +3934,16 @@ class TestAdversarialValidationPRFlow:
 class TestAtomicMergeSHAPrecondition:
     """Test atomic SHA precondition enforcement in _merge_pr."""
 
+    # Import the adapter before patching the factory it binds at module load.
     @patch("auto_coder.pr_processor.has_unresolved_review_threads", return_value=False)
-    @patch("auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.util.gh_cache.get_ghapi_client")
+    @patch("auto_coder.merge_operation_adapter.get_ghapi_client")
     @patch("auto_coder.pr_processor._close_linked_issues")
     def test_merge_pr_supplies_sha_precondition_to_github_api(
         self,
         mock_close_issues,
-        mock_get_ghapi,
         mock_get_ghapi_adapter,
+        mock_get_ghapi,
         mock_threads,
         tmp_path,
     ):
@@ -3982,7 +3983,7 @@ class TestAtomicMergeSHAPrecondition:
             merge_method="squash",
             sha="abc123456789",
         )
-        mock_close_issues.assert_called_once_with("owner/repo", 100, client)
+        mock_close_issues.assert_called_once_with("owner/repo", 100, client, confirmed_merge_commit_sha="mergedsha")
 
     @patch("auto_coder.pr_processor.has_unresolved_review_threads", return_value=False)
     @patch("auto_coder.merge_operation_adapter.get_ghapi_client")

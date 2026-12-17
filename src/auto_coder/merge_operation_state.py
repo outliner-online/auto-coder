@@ -495,6 +495,32 @@ class MergeOperationStore:
             logger.error("Could not read merge operation {}: {}", identity.key(), exc)
             raise MergeOperationPersistenceError("Merge operation could not be read") from exc
 
+    def pending_linked_closures(self, repository: str) -> list[MergeOperation]:
+        """Join pending destinations to confirmed receipts without reopening merge work."""
+        from .linked_issue_closure import LinkedIssueClosureStore
+
+        pending = LinkedIssueClosureStore().pending(repository)
+        if not pending:
+            return []
+        matches = []
+        with _LOCK, self._connect() as connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "SELECT api_origin, repository, pr_number FROM merge_operations WHERE status=? AND api_origin=? AND lower(repository)=?",
+                (OperationStatus.MERGE_CONFIRMED.value, "https://api.github.com", repository.casefold()),
+            )
+            numbers = {number for number, _ in pending}
+            for row in rows:
+                if row[2] not in numbers:
+                    continue
+                operation = self._load_operation(connection, MergeOperationIdentity(*row))
+                if operation is None:
+                    continue
+                merge = operation.effect(EffectName.MERGE)
+                if merge.state is EffectState.CONFIRMED_COMPLETE and merge.receipt and merge.receipt.merge_commit_sha and (row[2], merge.receipt.merge_commit_sha) in pending:
+                    matches.append(operation)
+        return matches
+
     def all_operations(self) -> list[MergeOperation]:
         try:
             with _LOCK, self._connect() as connection:

@@ -31,10 +31,10 @@ from auto_coder.cli_helpers import create_high_score_backend_manager
 from auto_coder.cloud_manager import CloudManager, claude_session_alias
 from auto_coder.github_ci_observer import ci_observation_merge_authority, ci_read_phase, end_ci_read_phase
 from auto_coder.util.gh_cache import GitHubClient, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment, get_ghapi_client
-from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsStatusResult, _check_github_actions_status, _get_github_actions_logs, check_github_actions_and_exit_if_in_progress, get_detailed_checks_from_history, is_ci_observation_recovered
+from auto_coder.util.github_action import DetailedChecksResult, GitHubActionsStatusResult, _check_github_actions_status, _get_github_actions_logs, check_github_actions_and_exit_if_in_progress, ci_watch_fingerprint, get_detailed_checks_from_history, is_ci_observation_recovered, settled_ci_dispatch
 
-from .accepted_finding_bridge import AMBIGUOUS, BINDING_CURRENT, AcceptedFindingBridge, AcceptedFindingProjection, AcceptedFindingRecord, OrdinaryDisposition, ProjectionTarget, source_identity_for
-from .adversarial_validation_attempts import AdversarialValidationAttempt, AdversarialValidationAttemptRepository
+from .accepted_finding_bridge import AMBIGUOUS, ASSOCIATED, BINDING_CURRENT, AcceptedFindingBridge, AcceptedFindingProjection, AcceptedFindingRecord, OrdinaryDisposition, ProjectionTarget, source_identity_for
+from .adversarial_validation_attempts import AdversarialValidationAttempt, AdversarialValidationAttemptRepository, ClosureRecovery, ClosureReviewTarget
 from .adversarial_validation_scheduler import AdversarialValidationScheduler
 from .adversarial_validator import (
     AdversarialValidationContext,
@@ -136,7 +136,7 @@ from .local_review_repair import LocalReviewRepairOutcome
 from .logger_config import get_gh_logger, get_logger
 from .native_test_preparation import prepare_native_recovery
 from .native_test_recovery import NativeRecoveryIdentity, NativeRecoveryPublication, NativeRecoveryRecord
-from .ordinary_closure_evidence import ApplicationStatus, ClosureEvidenceRecord, EvidenceState, ObservedTarget, restore_ordinary_result
+from .ordinary_closure_evidence import ApplicationStatus, ClosureEvidenceRecord, EvidenceState, ObservedTarget, clean_ordinary_pass, restore_ordinary_result
 from .ordinary_correction_references import build_correction_reference_context
 from .ordinary_repair_provenance import OrdinaryRepairRequest, capture_ordinary_request
 from .pr_automation_guard import PENDING_LABEL_REASON, PRAutomationRefused
@@ -799,7 +799,9 @@ def _assert_ordinary_discussion_current(github_client: Any, repo_name: str, pr_n
         raise ValueError("duplicate review-thread identity")
     for item in addressed:
         current = by_id.get(item.thread_id)
-        if current is None or not item.discussion_evidence_digest:
+        if current is None:
+            raise ValueError("Retained review thread is unavailable")
+        if not item.discussion_evidence_digest:
             raise _OrdinaryDiscussionChanged("discussion-freshness: retained closure discussion is missing or changed")
         if not isinstance(current.is_resolved, bool) or not current.comments or current.comments_truncated:
             raise ValueError("review-thread observation is incomplete")
@@ -807,16 +809,15 @@ def _assert_ordinary_discussion_current(github_client: Any, repo_name: str, pr_n
             raise _OrdinaryDiscussionChanged("discussion-freshness: retained closure discussion changed")
 
 
-def _closure_discussion_binding(repo_name: str, pr_number: int, inputs: TwoTierGateInputs, source: ClosureEvidenceRecord) -> AdversarialValidationResult:
+def _retained_closure_successor(repo_name: str, pr_number: int, inputs: TwoTierGateInputs, source: ClosureEvidenceRecord) -> Optional[RetainedDecision]:
     """Use a newer result only with its real retained target and exact-scope proof."""
-    original = replace(restore_ordinary_result(source), attempt_sequence=source.attempt_sequence)
     latest = inputs.gate.closure_evidence().attempts.latest_sequence(pr_number, source.head_sha)
     if latest <= source.attempt_sequence:
-        return original
+        return None
     retained = EffectiveDecisionStore(repo_name).load(pr_number)
     newer = retained.ordinary_correction if retained is not None else None
     if retained is None or retained.status != "PASS" or retained.publication != PUBLICATION_CONFIRMED or newer is None or newer.attempt_sequence != latest:
-        return original
+        return None
     if (newer.repository, newer.pr_number, newer.head_sha, newer.base_sha, newer.contract_identity, newer.policy_identity, newer.open_epoch, newer.strong_round_id, newer.audited_head_sha, newer.finding_set_revision) != (
         source.repository,
         source.pr_number,
@@ -829,10 +830,10 @@ def _closure_discussion_binding(repo_name: str, pr_number: int, inputs: TwoTierG
         source.audited_head_sha,
         source.finding_set_revision,
     ):
-        return original
+        return None
     registered = inputs.gate.closure_evidence().attempts.get(newer.attempt_id)
     if registered is None or (registered.sequence, registered.pr_number, registered.head_sha, registered.status) != (newer.attempt_sequence, pr_number, source.head_sha, "PASS"):
-        return original
+        return None
     # A closure can include findings inherited from earlier Strong rounds.
     # Preserve each finding's accepted producer rather than assigning all of
     # them to the most recent round that owns this closure.
@@ -841,14 +842,22 @@ def _closure_discussion_binding(repo_name: str, pr_number: int, inputs: TwoTierG
     for disposition in source.dispositions:
         findings = [finding for finding in snapshot.findings if finding.finding_id == disposition.finding_id]
         if len(findings) != 1:
-            return original
+            return None
         owners = [record for record in snapshot.strong_rounds if record.claim_id == findings[0].origin_round_id and disposition.finding_id in record.finding_ids]
         if len(owners) != 1:
-            return original
+            return None
         expected_sources.add(source_identity_for(owners[0].round_id, disposition.finding_id))
     if not expected_sources <= set(newer.accepted_sources):
+        return None
+    return retained
+
+
+def _closure_discussion_binding(repo_name: str, pr_number: int, inputs: TwoTierGateInputs, source: ClosureEvidenceRecord) -> AdversarialValidationResult:
+    original = replace(restore_ordinary_result(source), attempt_sequence=source.attempt_sequence)
+    retained = _retained_closure_successor(repo_name, pr_number, inputs, source)
+    if retained is None or retained.ordinary_correction is None:
         return original
-    result = newer.restore()
+    result = retained.ordinary_correction.restore()
     by_id = {item.thread_id: item for item in result.thread_dispositions}
     if len(by_id) != len(result.thread_dispositions) or not result.allows_auto_merge:
         return original
@@ -859,6 +868,80 @@ def _closure_discussion_binding(repo_name: str, pr_number: int, inputs: TwoTierG
         if current is None or current.status != "ADDRESSED" or not current.evidence.strip() or not current.discussion_evidence_digest or (current.blocker_id, set(current.concern_ids)) != (old.blocker_id, set(old.concern_ids)):
             return original
     return result
+
+
+def _verified_closure_recovery(client: Any, inputs: TwoTierGateInputs, source: ClosureEvidenceRecord) -> Optional[ClosureRecovery]:
+    """Verify the current successor and reconstruct missing pre-upgrade evidence only from native reviews."""
+    repo, pr, head = source.repository, source.pr_number, source.head_sha
+    pair = inputs.gate.closure_evidence().attempts.recovery_candidate(pr, head, source.attempt_sequence)
+    if pair is None:
+        return None
+    snapshot = inputs.gate.state.snapshot(pr)
+    if snapshot.closed or snapshot.active_claim or snapshot.requires_new_strong_round or snapshot.open_epoch != source.open_epoch or snapshot.finding_set_revision != source.finding_set_revision:
+        return None
+    if snapshot.accepted_strong_round is None or snapshot.accepted_strong_round.round_id != source.round_id or snapshot.accepted_closure is None or snapshot.accepted_closure.source_identity != source.source_id:
+        return None
+    retained = _retained_closure_successor(repo, pr, inputs, source)
+    if retained is None or retained.ordinary_correction is None:
+        return None
+    if (retained.repository, retained.pr_number, retained.head_sha, retained.base_sha, retained.reopen_epoch, retained.finding_set_revision, retained.attempt_id, retained.attempt_sequence) != (
+        repo,
+        pr,
+        head,
+        source.base_sha,
+        source.open_epoch,
+        source.finding_set_revision,
+        pair.approval.attempt_id,
+        pair.approval.sequence,
+    ):
+        return None
+    if retained.next_action != "NONE" or retained.blocker_ids or retained.pending_closure_source_identities or retained.pending_reconciliation_source_identities or not retained.ordinary_correction.requires_strong_policy:
+        return None
+    result = retained.ordinary_correction.restore()
+    if result.attempt_id != pair.approval.attempt_id or result.raw_model_result not in {"", "PASS"} or not result.allows_auto_merge or not clean_ordinary_pass(result, inputs.contract):
+        return None
+    identity = resolve_reviewer_app_identity(repo)
+    if retained.publication_identity_version != 1 or not identity.app_id or retained.publication_publisher_app_id != identity.app_id:
+        return None
+    if pair.historical_error is None:
+        return pair
+    reviews = client.get_pr_reviews_strict(repo, pr, require_complete=True)
+    # Only the controller-written header binds the attempt. A marker in model
+    # prose, another publisher or a dismissed/duplicate review is not a receipt.
+    bodies = {}
+    for attempt in (pair.historical_error, *pair.prior_approvals, pair.approval):
+        state = "COMMENTED" if attempt == pair.historical_error else "APPROVED"
+        prefix = f"{adversarial_validation_comment_marker(head)}\n<!-- auto-coder-adversarial-validation-attempt:v1:{attempt.sequence}:{attempt.attempt_id} -->\n"
+        matches = [r for r in reviews if identity.matches_login((r.get("user") or {}).get("login")) and (r.get("body") or "").startswith(prefix)]
+        if len(matches) != 1 or matches[0].get("state") != state or matches[0].get("commit_id") != head:
+            return None
+        bodies[attempt] = matches[0]["body"]
+    if bodies[pair.approval] != format_adversarial_review_summary(result, head):
+        return None
+    for earlier in pair.prior_approvals:
+        # Only the latest decision retains its full payload. Earlier native
+        # approvals must end in clean coverage without a blocker suffix.
+        body = bodies[earlier]
+        if body.splitlines()[2:5] != ["## ✅ Auto-Coder adversarial validation: PASS", "", f"Validated commit: `{head}`"]:
+            return None
+        coverage = re.search(r"\nIssue requirement coverage \((\d+) total\): (?:IRRELEVANT: (\d+)(?:, VERIFIED: (\d+))?|VERIFIED: (\d+))\.\Z", body)
+        if not coverage or body.count("Issue requirement coverage (") != 1:
+            return None
+        total, *counts = (int(value or 0) for value in coverage.groups())
+        if total != len(result.requirement_coverage) or sum(counts) != total:
+            return None
+    # The publisher appends every new or already-rooted finding, open gap
+    # and unresolved disposition AFTER the diagnostic. Require its exact end.
+    error = bodies[pair.historical_error]
+    if error.splitlines()[2:5] != ["## ⚠️ Auto-Coder adversarial validation: ERROR", "", f"Validated commit: `{head}`"] or error.count("### Diagnostic") != 1:
+        return None
+    if not re.search(r"\n### Diagnostic\nCategory: `(?:requirement_observation_admission_failed|validation_execution_error)`\nReason: [^\r\n]+\Z", error):
+        return None
+    if any(marker in error for marker in ("VIOLATED:", "### Specification gaps", "Comment truncated by Auto-Coder", "Pending local corrections", "Dynamic check requested:")):
+        return None
+    if _retained_closure_successor(repo, pr, inputs, source) != retained:
+        return None
+    return pair
 
 
 class _ClosureTargetObserver:
@@ -907,7 +990,10 @@ class _ClosureTargetObserver:
                 except Exception:
                     self.discussion_unavailable = True
                     raise
-        return ObservedTarget(metadata["head"]["sha"], metadata["base"]["sha"], inputs.contract, inputs.policy)
+        recovery = None
+        if source is not None and source.state is EvidenceState.ACCEPTED and (inputs.head_sha, inputs.base_sha, inputs.contract.identity, inputs.policy.identity) == (source.head_sha, source.base_sha, source.contract_identity, source.policy_identity):
+            recovery = _verified_closure_recovery(self._github_client, inputs, source)
+        return ObservedTarget(metadata["head"]["sha"], metadata["base"]["sha"], inputs.contract, inputs.policy, recovery)
 
 
 class _OrdinaryCorrectionInputsChanged(RuntimeError):
@@ -1045,7 +1131,7 @@ def _closure_completion_authority(inputs: TwoTierGateInputs, github_client: Any,
 
     The accepted closure itself is never reopened, but its dependent effects and
     merge authority need the closure source's current ordinary-attempt authority
-    (no unresolved or non-PASS newer attempt, an unchanged authoritative target).
+    (no unresolved newer attempt and an unchanged authoritative target).
     A completion that does not rest on a retained source carries no such condition.
     """
     snapshot = inputs.gate.state.snapshot(pr_number)
@@ -1104,7 +1190,10 @@ def _resume_retained_closure(repo_name: str, pr_number: int, head_sha: str, inpu
                     bound = _closure_discussion_binding(repo_name, pr_number, inputs, view.record)
                     _assert_ordinary_discussion_current(github_client, repo_name, pr_number, bound)
                 except _OrdinaryDiscussionChanged as exc:
-                    return RetainedClosureResumption(revalidate=True, discussion_changed=True, retained_record=view.record, reason=str(exc))
+                    # A later published PASS can be the first source of these
+                    # thread identities. The immutable closure may have none.
+                    selected = tuple(item.thread_id for item in bound.thread_dispositions if item.status == "ADDRESSED")
+                    return RetainedClosureResumption(revalidate=True, discussion_changed=True, retained_record=view.record, revalidate_thread_ids=selected, reason=str(exc))
                 except Exception as exc:
                     return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=f"retained closure discussion could not be confirmed: {exc}")
     if unavailable:
@@ -1401,6 +1490,41 @@ def _saved_review_request(
     return SavedReviewRequest(github_client, repo_name, pr_data, head_sha, force, config, actions, processing_status)
 
 
+def _confirmed_marker_binding(client: Any, retained: RetainedDecision) -> bool:
+    """A preserved marker can outlive its complete, accepted assessment."""
+    ordinary = retained.ordinary_correction
+    if not retained.discussion_revalidation_preserves_authority or ordinary is None or retained.status != "PASS" or not ordinary.requires_strong_policy:
+        return False
+    repository, number = retained.repository, retained.pr_number
+    observer = _ClosureTargetObserver(client, repository, number)
+    observed = observer()
+    inputs = observer.inputs
+    if inputs is None:
+        raise DecisionRetentionError("Strong closure target unavailable")
+    closure = inputs.gate.state.snapshot(number).accepted_closure
+    if closure is None or not closure.source_identity:
+        return False
+    evidence = inputs.gate.closure_evidence()
+    view = evidence.inspect(closure.source_identity)
+    if view.state is not EvidenceState.ACCEPTED or view.record is None:
+        raise DecisionRetentionError("Accepted closure evidence unavailable")
+    bound = _closure_discussion_binding(repository, number, inputs, view.record)
+    addressed = {item.thread_id for item in bound.thread_dispositions if item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest}
+    if not set(retained.discussion_revalidation_thread_ids) <= addressed:
+        return False
+    registered = evidence.attempts.get(ordinary.attempt_id)
+    if registered is None or (registered.pr_number, registered.head_sha, registered.sequence) != (number, ordinary.head_sha, ordinary.attempt_sequence):
+        raise DecisionRetentionError("Producing ordinary attempt unavailable")
+    if (ordinary.head_sha, ordinary.base_sha, ordinary.contract_identity, ordinary.policy_identity) != (inputs.head_sha, inputs.base_sha, inputs.contract.identity, inputs.policy.identity):
+        return False
+    if (bound.attempt_id, bound.attempt_sequence) != (ordinary.attempt_id, ordinary.attempt_sequence) or evidence.attempts.latest_sequence(number, inputs.head_sha) != ordinary.attempt_sequence:
+        return False
+    allowed, reason = evidence.dependent_effects_allowed(closure.source_identity, lambda: observed)
+    if not allowed:
+        raise DecisionRetentionError(reason)
+    return True
+
+
 def _resume_closure_before_admission(
     github_client: Any,
     repo_name: str,
@@ -1450,12 +1574,22 @@ def _resume_closure_before_admission(
                 selected = tuple(item.thread_id for item in prior.thread_dispositions if item.status == "ADDRESSED")
                 _invalidate_retained_discussion_authority(repo_name, pr_number, selected, github_client=github_client)
                 return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=selected, reason="the retained ordinary discussion changed"), False
+        needs_revalidation = retained.needs_discussion_revalidation
     except Exception as exc:
         reason = f"retained ordinary discussion is unavailable: {exc}"
         _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, reason)
         return RetainedClosureResumption(unavailable=True, discussion_unavailable=True, reason=reason), True
-    if retained is not None and retained.discussion_revalidation_thread_ids and (retained.ordinary_correction is None or retained.discussion_revalidation_preserves_authority):
-        return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason="an unfinished discussion reassessment remains"), False
+    if needs_revalidation:
+        try:
+            if _confirmed_marker_binding(github_client, retained):
+                EffectiveDecisionStore(repo_name).clear_verified_discussion_markers(retained)
+            else:
+                return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason="an unfinished discussion reassessment remains"), False
+        except _OrdinaryDiscussionChanged as exc:
+            return RetainedClosureResumption(revalidate=True, discussion_changed=True, revalidate_thread_ids=tuple(retained.discussion_revalidation_thread_ids), reason=str(exc)), False
+        except Exception as exc:
+            _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, f"Retained discussion verification pending: {exc}")
+            return None, True
     # A semantic PASS is retained before its native thread effects.  Until all
     # required thread effects are authoritatively confirmed it is deliberately
     # not a published PASS, but the normalized assessment remains reusable.
@@ -1633,15 +1767,15 @@ def _invalidate_retained_discussion_authority(repo_name: str, pr_number: int, th
     )
 
 
-def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str]) -> bool:
+def _retain_pending_discussion_revalidation(repo_name: str, pr_number: int, thread_ids: Sequence[str], *, producer: AdversarialValidationAttempt) -> bool:
     """Record bounded follow-up inputs without revoking their producing binding."""
     store = EffectiveDecisionStore(repo_name)
     retained = store.load(pr_number)
     if retained is None:
         return False
-    pending = sorted(set(retained.discussion_revalidation_thread_ids).union(thread_ids))
-    store.update(pr_number, discussion_revalidation_thread_ids=pending, discussion_revalidation_preserves_authority=True)
-    return True
+    if not producer.attempt_id or (retained.attempt_id, retained.attempt_sequence) != (producer.attempt_id, producer.sequence):
+        return False
+    return store.add_pending_discussion_markers(retained, thread_ids)
 
 
 def _repair_strong_findings_before_validation(
@@ -1734,6 +1868,10 @@ def _repair_strong_findings_before_validation(
 TWO_TIER_REVIEW_DESTINATION = "github-reviewer-app:threads-v1"
 
 
+def _strong_finding_marker(publication_identity: str, finding_id: str) -> str:
+    return f"<!-- auto-coder-two-tier-finding:v1:{publication_identity}:{hashlib.sha256(finding_id.encode()).hexdigest()} -->"
+
+
 def _render_two_tier_finding(finding: Finding) -> str:
     sections = []
     sections.append(
@@ -1788,7 +1926,7 @@ class _GitHubReviewEffectTransport:
         self.comments = (
             tuple(
                 ExactReviewComment(
-                    body=f"<!-- auto-coder-two-tier-finding:v1:{payload.identity}:{hashlib.sha256(finding.finding_id.encode()).hexdigest()} -->\n" + _render_two_tier_finding(finding),
+                    body=_strong_finding_marker(payload.identity, finding.finding_id) + "\n" + _render_two_tier_finding(finding),
                     evidence=finding.evidence,
                 )
                 for finding in payload.findings
@@ -1848,20 +1986,14 @@ def _retain_accepted_finding_roots(repo_name: str, pr_number: int, inputs: TwoTi
 class _GitHubClosureThreadTransport:
     """Resolve an exact authenticated root using accepted closure evidence."""
 
-    def __init__(self, client: GitHubClient, payload: AcceptedReviewPayload, thread: ReviewThread, finding: Finding, authorize: Callable[[], bool], new_effect_authorizer: Optional[Callable[[], bool]] = None):
+    def __init__(self, client: GitHubClient, payload: AcceptedReviewPayload, thread: ReviewThread, finding: Finding, discussion_digest: str, authorize: Callable[[], bool], new_effect_authorizer: Optional[Callable[[], bool]] = None):
         self.client = client
         self.payload = payload
         self.thread = thread
         self.finding = finding
+        self.discussion_digest = discussion_digest
         self.authorize = authorize
         self.new_effect_authorizer = new_effect_authorizer or (lambda: True)
-
-    def _invalidate_retained_discussion_authority(self) -> None:
-        try:
-            _invalidate_retained_discussion_authority(self.payload.repository, self.payload.pr_number, (self.thread.id,))
-        except DecisionRetentionError:
-            # A missing or concurrently superseded record grants no reusable authority.
-            pass
 
     def _receipt_key(self, root_id: int) -> str:
         key_material = json.dumps(
@@ -1870,37 +2002,57 @@ class _GitHubClosureThreadTransport:
         )
         return hashlib.sha256(key_material.encode()).hexdigest()
 
+    def _discussion_refusal(self) -> Optional[EffectAttempt]:
+        """Only a complete observation can establish missing or stale proof."""
+        try:
+            if self._discussion_is_current():
+                return None
+            changed = False
+        except _OrdinaryDiscussionChanged:
+            changed = True
+        except Exception as exc:
+            return EffectAttempt(UNCERTAIN, reason=f"Review-thread discussion authority unavailable: {exc}")
+        try:
+            if changed:
+                _invalidate_retained_discussion_authority(self.payload.repository, self.payload.pr_number, (self.thread.id,))
+            else:
+                # An omitted root does not disprove its siblings' retained evidence.
+                producer = AdversarialValidationAttempt(self.payload.ordinary_attempt_id, self.payload.ordinary_attempt_sequence)
+                _retain_pending_discussion_revalidation(self.payload.repository, self.payload.pr_number, (self.thread.id,), producer=producer)
+        except DecisionRetentionError as exc:
+            return EffectAttempt(UNCERTAIN, reason=str(exc))
+        return EffectAttempt(UNCERTAIN, reason="Validated review-thread discussion is missing or changed")
+
     def _discussion_is_current(self) -> bool:
-        expected = dict(self.payload.discussion_evidence).get(self.thread.id, "")
+        expected = self.discussion_digest
         threads = self.client.get_pr_review_threads_strict(self.payload.repository, self.payload.pr_number)
         matches = [thread for thread in threads if thread.id == self.thread.id]
-        if len(matches) != 1:
+        if len(matches) != 1 or not isinstance(matches[0].is_resolved, bool):
+            raise ValueError("Exact finding discussion is unavailable")
+        login = controller_author_set_for_client(self.client, self.payload.repository)
+        actual = substantive_discussion_digest(matches[0], login)
+        if expected and actual == expected:
+            return True
+        # Keep the immutable publication/effect identity. A later, actually
+        # retained independent decision may refresh the dependency binding,
+        # but a bare PASS or a newly computed digest cannot do so.
+        metadata = _strict_pull_request_target(self.client, self.payload.repository, self.payload.pr_number)
+        inputs = _two_tier_gate_inputs(self.client, self.payload.repository, metadata)
+        if inputs is None or (inputs.head_sha, inputs.base_sha, inputs.contract.identity, inputs.policy.identity) != (self.payload.target_head, self.payload.base_sha, self.payload.contract_identity, self.payload.policy_identity):
+            raise ValueError("Closure target or accepted evidence is unavailable")
+        closure = inputs.gate.state.snapshot(self.payload.pr_number).accepted_closure
+        if closure is None or closure.closure_id != self.payload.round_id or not closure.source_identity:
+            raise ValueError("Closure target or accepted evidence is unavailable")
+        view = inputs.gate.closure_evidence().inspect(closure.source_identity)
+        if view.record is None or view.state is not EvidenceState.ACCEPTED:
+            raise ValueError("Closure target or accepted evidence is unavailable")
+        bound = _closure_discussion_binding(self.payload.repository, self.payload.pr_number, inputs, view.record)
+        if bound.attempt_sequence <= view.record.attempt_sequence:
+            if expected:
+                raise _OrdinaryDiscussionChanged("The original finding discussion changed")
             return False
-        try:
-            login = controller_author_set_for_client(self.client, self.payload.repository)
-            actual = substantive_discussion_digest(matches[0], login)
-            if expected and actual == expected:
-                return True
-            # Keep the immutable publication/effect identity. A later, actually
-            # retained independent decision may refresh the dependency binding,
-            # but a bare PASS or a newly computed digest cannot do so.
-            metadata = _strict_pull_request_target(self.client, self.payload.repository, self.payload.pr_number)
-            inputs = _two_tier_gate_inputs(self.client, self.payload.repository, metadata)
-            if inputs is None or (inputs.head_sha, inputs.base_sha, inputs.contract.identity, inputs.policy.identity) != (self.payload.target_head, self.payload.base_sha, self.payload.contract_identity, self.payload.policy_identity):
-                return False
-            closure = inputs.gate.state.snapshot(self.payload.pr_number).accepted_closure
-            if closure is None or closure.closure_id != self.payload.round_id or not closure.source_identity:
-                return False
-            view = inputs.gate.closure_evidence().inspect(closure.source_identity)
-            if view.record is None or view.state is not EvidenceState.ACCEPTED:
-                return False
-            bound = _closure_discussion_binding(self.payload.repository, self.payload.pr_number, inputs, view.record)
-            if bound.attempt_sequence <= view.record.attempt_sequence:
-                return False
-            _assert_ordinary_discussion_current(self.client, self.payload.repository, self.payload.pr_number, bound)
-            return any(item.thread_id == self.thread.id and item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest == actual for item in bound.thread_dispositions)
-        except Exception:
-            return False
+        _assert_ordinary_discussion_current(self.client, self.payload.repository, self.payload.pr_number, bound)
+        return any(item.thread_id == self.thread.id and item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest == actual for item in bound.thread_dispositions)
 
     def reconcile(self, operation: EffectOperation) -> EffectAttempt:
         try:
@@ -1915,9 +2067,9 @@ class _GitHubClosureThreadTransport:
         if len(matches) != 1:
             return EffectAttempt(UNCERTAIN, reason="Exact finding thread could not be observed")
         if matches[0].is_resolved:
-            if not self._discussion_is_current():
-                self._invalidate_retained_discussion_authority()
-                return EffectAttempt(UNCERTAIN, reason="Validated review-thread discussion is no longer current")
+            refusal = self._discussion_refusal()
+            if refusal is not None:
+                return refusal
             root_id = self.thread.comments[0].database_id
             if root_id is None:
                 return EffectAttempt(UNCERTAIN, reason="Finding root identity is unavailable")
@@ -1950,12 +2102,9 @@ class _GitHubClosureThreadTransport:
             return observed
         if not self.authorize() or not self.new_effect_authorizer():
             return EffectAttempt(REJECTED, reason="Closure authority is no longer current")
-        if not self._discussion_is_current():
-            self._invalidate_retained_discussion_authority()
-            return EffectAttempt(
-                REJECTED,
-                reason="Validated review-thread discussion is no longer current",
-            )
+        refusal = self._discussion_refusal()
+        if refusal is not None:
+            return refusal
         root_id = self.thread.comments[0].database_id
         if root_id is None:
             return EffectAttempt(REJECTED, reason="Finding root identity is unavailable")
@@ -1986,10 +2135,10 @@ class _GitHubClosureThreadTransport:
             observation = put_receipt(self.client, observation, receipt)
             if not self.authorize() or not self.new_effect_authorizer():
                 return EffectAttempt(REJECTED, reason="Closure authority changed before resolution")
-            if not self._discussion_is_current():
-                self._invalidate_retained_discussion_authority()
+            refusal = self._discussion_refusal()
+            if refusal is not None:
                 put_receipt(self.client, observation, replace(receipt, phase="ROLLED_BACK"))
-                return EffectAttempt(REJECTED, reason="Validated review-thread discussion changed before resolution")
+                return refusal
             self.client.resolve_review_thread(self.thread.id)
             if not self.authorize():
                 registry = StaleReviewThreadRegistry()
@@ -2003,7 +2152,9 @@ class _GitHubClosureThreadTransport:
             return EffectAttempt(CONFIRMED, self.thread.id)
 
 
-def _consume_closure_thread_resolutions(payload: AcceptedReviewPayload, strong: StrongAuditRound, reviewer: GitHubAppReviewer, executor: ReviewEffectExecutor, authorize: Callable[[], bool], client: GitHubClient, new_effect_authorizer: Optional[Callable[[], bool]] = None) -> Tuple[bool, str]:
+def _consume_closure_thread_resolutions(
+    payload: AcceptedReviewPayload, addressed: dict[str, str], strong: StrongAuditRound, reviewer: GitHubAppReviewer, executor: ReviewEffectExecutor, authorize: Callable[[], bool], client: GitHubClient, new_effect_authorizer: Optional[Callable[[], bool]] = None
+) -> Tuple[bool, str]:
     """Finish accepted FIXED/INVALID roots before acknowledging closure effects."""
 
     def unavailable(reason: str) -> Tuple[bool, str]:
@@ -2026,14 +2177,14 @@ def _consume_closure_thread_resolutions(payload: AcceptedReviewPayload, strong: 
         if finding.status not in {"FIXED", "INVALID"} or finding.disposition_head_sha != payload.target_head or not finding.disposition_evidence.strip():
             unfinished.append({"thread_id": "", "phase": "disposition", "reason": f"Accepted closure evidence for {finding.finding_id} is unavailable"})
             continue
-        marker = f"<!-- auto-coder-two-tier-finding:v1:{publication_identity}:{hashlib.sha256(finding.finding_id.encode()).hexdigest()} -->"
+        marker = _strong_finding_marker(publication_identity, finding.finding_id)
         roots = [root for root in observation.roots if root.authenticated and root.body.startswith(marker)]
         matches = [thread for thread in threads if thread.comments and any(thread.comments[0].database_id == root.comment_id and thread.comments[0].body == root.body for root in roots)]
         if len(roots) != 1 or len(matches) != 1 or matches[0].comments_truncated:
             unfinished.append({"thread_id": matches[0].id if len(matches) == 1 else "", "phase": "root-identity", "reason": f"Exact root for {finding.finding_id} is unavailable"})
             continue
         thread = matches[0]
-        transport = _GitHubClosureThreadTransport(client, payload, thread, finding, authorize, new_effect_authorizer)
+        transport = _GitHubClosureThreadTransport(client, payload, thread, finding, addressed.get(thread.id, ""), authorize, new_effect_authorizer)
         try:
             with controller_authority_scope(client, payload.repository):
                 operation = executor.apply(payload, "finding-thread-resolution", f"github-thread:{thread.id}", transport, authorize)
@@ -2068,11 +2219,13 @@ def _consume_pending_two_tier_publication(repo_name: str, pr_number: int, inputs
     strong = snapshot.accepted_strong_round
     if strong is None or not snapshot.pending_effect:
         return False, "no accepted review publication is pending"
+    closure_sequence = None
     if snapshot.pending_effect == "CLOSURE_PUBLICATION":
         closure = snapshot.accepted_closure
         if closure is None:
             return False, "accepted closure payload is unavailable"
         ordinary_attempt_id, ordinary_attempt_sequence, ordinary_reviewer = "", 0, ""
+        addressed: dict[str, str] = {}
         discussion_evidence: tuple[tuple[str, str], ...] = ()
         if closure.source_identity:
             # The publication is derived from the retained ordinary source and
@@ -2082,7 +2235,12 @@ def _consume_pending_two_tier_publication(repo_name: str, pr_number: int, inputs
                 return False, "the retained ordinary source of the accepted closure is unavailable; publication was not started"
             ordinary_attempt_id, ordinary_attempt_sequence, ordinary_reviewer = view.record.attempt_id, view.record.attempt_sequence, view.record.reviewer_provenance
             retained_result = restore_ordinary_result(view.record)
+            # Preserve the immutable payload identity even for older results
+            # containing non-authorizing dispositions.
             discussion_evidence = tuple((item.thread_id, item.discussion_evidence_digest) for item in retained_result.thread_dispositions if item.thread_id and item.discussion_evidence_digest)
+            addressed = {item.thread_id: item.discussion_evidence_digest for item in retained_result.thread_dispositions if item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest}
+            # Bind the transport's final authorization to the same attempt history.
+            closure_sequence = inputs.gate.closure_evidence().attempts.latest_sequence(pr_number, inputs.head_sha)
             authorized, authority_reason = inputs.gate.closure_evidence().dependent_effects_allowed(closure.source_identity, observe or (lambda: ObservedTarget(inputs.head_sha, inputs.base_sha, inputs.contract, inputs.policy)))
             if not authorized:
                 return False, f"closure publication is deferred until its ordinary-attempt authority is current: {authority_reason}"
@@ -2114,7 +2272,9 @@ def _consume_pending_two_tier_publication(repo_name: str, pr_number: int, inputs
 
     def authorize_new_effect() -> bool:
         client = github_client or GitHubClient.get_instance()
-        return is_current() and _pr_automation_decision(client, repo_name, pr_number).allowed
+        if not is_current() or not _pr_automation_decision(client, repo_name, pr_number).allowed:
+            return False
+        return closure_sequence is None or inputs.gate.closure_evidence().attempts.latest_sequence(pr_number, inputs.head_sha) == closure_sequence
 
     try:
         reviewer = GitHubAppReviewer(load_reviewer_app_config(repo_name=repo_name))
@@ -2143,7 +2303,7 @@ def _consume_pending_two_tier_publication(repo_name: str, pr_number: int, inputs
 
         try:
             client = github_client or GitHubClient.get_instance()
-            resolved, reason = _consume_closure_thread_resolutions(payload, strong, reviewer, executor, authorize_closure, client, authorize_new_effect)
+            resolved, reason = _consume_closure_thread_resolutions(payload, addressed, strong, reviewer, executor, authorize_closure, client, authorize_new_effect)
             if resolved and not authorize_closure():
                 _record_pr_stage(pr_number, "pr.review-thread-closure", f"pr#{pr_number} review-thread closure", Outcome.BLOCKED, {"examined_head": payload.target_head, "effect": "accepted-ordinary-closure", "reason": "Closure authority changed before acknowledgement"})
                 return False, "closure authority changed before acknowledgement"
@@ -3445,6 +3605,53 @@ def _allow_older_head_adversarial_threads(
         lookup_error=state.lookup_error,
         authenticated_controller_login=state.authenticated_controller_login,
     )
+
+
+def _include_resolved_strong_threads(client: Any, bridge: AcceptedFindingBridge, target: ProjectionTarget, claimed: Sequence[ClaimedReviewThread]) -> tuple[tuple[ClaimedReviewThread, ...], set[str]]:
+    """Bind resolved native roots of outstanding findings in the same ordinary review."""
+    repo_name, pr_number = target.repository, target.pr_number
+    projection = project_accepted_findings(bridge, target, claimed)
+    supplied = {thread.root_comment_database_id for thread in claimed}
+    # The Strong lifecycle can lag behind local verification. Keep its
+    # finding in closure review without creating a second native obligation.
+    records = []
+    for record in outstanding_records(projection):
+        if record.ledger_disposition not in (BlockerDisposition.OPEN.value, BlockerDisposition.RECURRENCE.value, BlockerDisposition.VERIFIED_CORRECTION.value):
+            continue
+        if record.association == ASSOCIATED and record.target_binding == BINDING_CURRENT and any(root not in supplied for root in record.root_comment_ids):
+            records.append(record)
+    if not records:
+        return tuple(claimed), set()
+
+    # A canonical blocker may also have ordinary aliases. Only select the
+    # authenticated publication of the finding's actual originating round.
+    effects = ReviewEffectRepository(repo_name)
+    publications = {owner: effects.confirmed_strong_publications(pr_number, owner) for owner in {record.round_id for record in records}}
+    markers: set[tuple[int, str]] = set()
+    for record in records:
+        owners = publications[record.round_id]
+        if len(owners) == 1:
+            marker = _strong_finding_marker(owners[0].payload_identity, record.finding_id)
+            markers.update((root, marker) for root in record.root_comment_ids if root not in supplied)
+    if not markers:
+        return tuple(claimed), set()
+    threads = client.get_pr_review_threads_strict(repo_name, pr_number)
+    selected = tuple(thread for thread in threads if thread.comments and thread.is_resolved is True and (thread.comments[0].database_id, thread.comments[0].body.split("\n", 1)[0]) in markers)
+    if not selected:
+        return tuple(claimed), set()
+    if len({thread.id for thread in threads}) != len(threads) or len({thread.comments[0].database_id for thread in selected}) != len(selected):
+        raise ValueError("Ambiguous Strong finding discussion")
+    state = _allow_older_head_adversarial_threads(
+        ClaimedReviewThreadGateState(blocking_unresolved=selected, authenticated_controller_login=controller_author_set_for_client(client, repo_name)),
+        resolve_reviewer_app_identity(repo_name).login,
+    )
+    if state.blocking_unresolved:
+        raise ValueError("Incomplete or unauthenticated Strong finding discussion")
+    recovered = tuple(replace(thread, revalidation_after_head_change=False, revalidation_discussion=True) for thread in state.claimed)
+    # Verified roots need a discussion binding for the Strong effect only.
+    # They do not create another ordinary resolve or rollback obligation.
+    verified = {root for record in records if record.ledger_disposition == BlockerDisposition.VERIFIED_CORRECTION.value for root in record.root_comment_ids}
+    return tuple(claimed) + recovered, {thread.thread_id for thread in recovered if thread.root_comment_database_id in verified}
 
 
 def _include_pending_local_repair_threads(
@@ -6814,6 +7021,38 @@ class PRReviewScope:
     base_sha: str
 
 
+def _published_closure_review(
+    authority: Optional[OrdinaryCorrectionEvidence],
+    inputs: Optional[TwoTierGateInputs],
+    raw: AdversarialValidationResult,
+    application: Optional[DecisionApplication],
+    event: str,
+) -> Optional[ClosureReviewTarget]:
+    """Bind only reviewed, nonblocking outcomes to the inputs captured before execution."""
+    if authority is None or inputs is None or not authority.strong_round_id or (raw.attempt_id, raw.attempt_sequence) != (authority.attempt_id, authority.attempt_sequence):
+        return None
+    if raw.closure_assessment or raw.closure_assessment_diagnostic or raw.native_recovery_request or raw.verification_probe or raw.dynamic_check_requested:
+        return None
+    projection = raw.accepted_finding_projection
+    if projection is not None and (not projection.complete or projection.unresolved or projection.open_epoch != authority.open_epoch or projection.finding_set_revision != authority.finding_set_revision):
+        return None
+    if raw.result == "PASS":
+        if event != "APPROVE" or projection is None or application is None or not application.decision.approval_eligible or not clean_ordinary_pass(raw, inputs.contract):
+            return None
+    elif raw.result == "ERROR":
+        if event != "COMMENT" or raw.diagnostic_category not in {"requirement_observation_admission_failed", "validation_execution_error"}:
+            return None
+        if raw.findings or raw.open_test_oracle_gaps or raw.current_test_oracle_gaps or raw.specification_gaps or raw.decision_critical_evidence_gaps or raw.unexplained_changes or raw.local_repair_verification_pending or raw.unverified_local_repairs:
+            return None
+        if any(entry.status == "VIOLATED" for entry in raw.requirement_coverage) or any(entry.status != "ADDRESSED" for entry in raw.thread_dispositions):
+            return None
+        if raw.diagnostic_category == "requirement_observation_admission_failed" and (projection is None or not raw.nonblocking_observation_failure):
+            return None
+    else:
+        return None
+    return ClosureReviewTarget(authority.repository, authority.pr_number, authority.open_epoch, authority.head_sha, authority.base_sha, authority.contract_identity, authority.policy_identity, authority.strong_round_id, authority.finding_set_revision)
+
+
 @dataclass
 class PRReviewRuntime:
     """Caller-owned guard state kept alive through the final merge boundary."""
@@ -6823,6 +7062,7 @@ class PRReviewRuntime:
     decision_attempt_sequence: int = 0
     active_attempt_id: str = ""
     active_attempt_status: str = "ERROR"
+    closure_review: Optional[ClosureReviewTarget] = None
 
 
 class PRReviewCoordinationResult(PRActionList):
@@ -6832,6 +7072,7 @@ class PRReviewCoordinationResult(PRActionList):
         super().__init__(values)
         self.scope = scope
         self.disposition = ReviewDisposition.CORRECTION_WAITING
+        self.saved_validation_wait = False
 
     def record_disposition(self, disposition: ReviewDisposition | str) -> None:
         """Record the same typed outcome emitted by the authoritative producer."""
@@ -7422,7 +7663,7 @@ def _coordinate_pr_review(
                         _gate_resumption, gate_resume_stop = _resume_closure_before_admission(github_client, repo_name, pr_data, head_sha_for_gate, force_adversarial_validation, actions, processing_status, config)
                         if gate_resume_stop:
                             return actions
-                        if _gate_resumption is not None and _gate_resumption.discussion_changed:
+                        if _gate_resumption is not None and (_gate_resumption.discussion_changed or (_gate_resumption.ordinary_pass_retained and any(thread.revalidation_discussion for thread in claimed_thread_state.claimed))):
                             claimed_thread_state = _get_claimed_review_thread_state(github_client, repo_name, pr_number, config=config, revalidate_resolved_thread_ids=_gate_resumption.revalidate_thread_ids)
                             if claimed_thread_state.lookup_error:
                                 _record_review_wait(repo_name, pr_number, head_sha_for_gate, actions, processing_status, claimed_thread_state.lookup_error)
@@ -8137,6 +8378,8 @@ def _coordinate_pr_review(
                     )
                     actions.append(f"Skipped adversarial validation for PR #{pr_number}: commit {head_sha[:8]} was already validated as {published_status}")
                     if published_status != "PASS":
+                        # Repair, exhaustion and native recovery have independent obligations.
+                        actions.saved_validation_wait = published_status in {"INCONCLUSIVE", "BLOCKED", "ERROR"} and not independent_review_trigger and native_recovery is None
                         return actions
             if not reuse_published_review or saved_review_revalidation:
                 if force_adversarial_validation:
@@ -8151,6 +8394,14 @@ def _coordinate_pr_review(
                 # From here onward only this attempt's validated result may
                 # drive the decision; a saved same-head verdict is history.
                 published_status = None
+                discussion_only: set[str] = set()
+                if resumption is not None and resumption.revalidate and not resumption.discussion_changed and retained_reuse is None:
+                    try:
+                        bridge, target = _accepted_state_inputs(repo_name, pr_data, head_sha)
+                        claimed_review_threads, discussion_only = _include_resolved_strong_threads(github_client, bridge, target, claimed_review_threads)
+                    except Exception as exc:
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, f"Strong finding discussion is unavailable: {exc}")
+                        return actions
                 closure_snapshot = None
                 if claimed_review_threads:
                     try:
@@ -8562,6 +8813,26 @@ def _coordinate_pr_review(
                         processing_status.error = str(e)
                         processing_status.outcome = PRProcessingOutcome.FAILED
 
+                # Retry the producing closure outside the publication lock.
+                # Its authority check acquires the same attempt fence.
+                pending_closure = False
+                closure_wait_reason = "Accepted finding settlement remains pending"
+                if isinstance(retained_reuse, ClosureEvidenceRecord):
+                    closure_inputs = _two_tier_gate_inputs(github_client, repo_name, pr_data)
+                    if closure_inputs is None:
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, "Retained Strong closure authority is unavailable")
+                        return actions
+                    if closure_inputs.gate.state.snapshot(pr_number).pending_effect == "CLOSURE_PUBLICATION":
+                        published, publication_reason = _consume_pending_two_tier_publication(repo_name, pr_number, closure_inputs, _ClosureTargetObserver(github_client, repo_name, pr_number), github_client=github_client)
+                        if not published:
+                            closure_wait_reason += f": {publication_reason}"
+                # A publication lookup can fail after durable acceptance. The
+                # pending effect still holds approval even if the call failed.
+                if (isinstance(retained_reuse, ClosureEvidenceRecord) or closure_outcome is not None) and closure_inputs is not None and closure_inputs.gate.state.snapshot(pr_number).pending_effect == "CLOSURE_PUBLICATION":
+                    pending_closure = True
+                    if closure_outcome is not None and not closure_outcome.accepted:
+                        closure_wait_reason += f": {closure_outcome.reason}"
+
                 # Keep closure effects, review publication, and any rollback in
                 # one receipt ownership interval. Nested helper locks reenter;
                 # startup recovery must not interleave while we publish.
@@ -8682,11 +8953,19 @@ def _coordinate_pr_review(
                                 processing_status.outcome = PRProcessingOutcome.FAILED
                             return actions
                         val_result = effective_application.result
+                        # The first closure effect runs before its decision is retained.
+                        # Record omissions on that producer, never on its predecessor.
+                        if pending_closure and discussion_only:
+                            omitted = discussion_only.difference(item.thread_id for item in val_result.thread_dispositions if item.status == "ADDRESSED" and item.evidence.strip() and item.discussion_evidence_digest)
+                            if omitted:
+                                _retain_pending_discussion_revalidation(repo_name, pr_number, sorted(omitted), producer=attempt)
+                    # Keep the full observed scope for approval and provenance checks.
+                    settlement_threads = tuple(thread for thread in claimed_review_threads if thread.thread_id not in discussion_only)
                     resolved_thread_ids: List[str] = []
                     # Independent thread-completion validation (REQ-001..REQ-010): this
                     # runs whenever the authoritative fresh validation produced
                     # dispositions, regardless of the PR-level verdict.
-                    if claimed_review_threads:
+                    if settlement_threads:
                         try:
                             blocker_ledger = CanonicalPRBlockerLedger()
                             base_sha_for_closure = str((pr_data.get("base") or {}).get("sha") or "")
@@ -8695,8 +8974,8 @@ def _coordinate_pr_review(
                                 repo_name,
                                 pr_number,
                                 head_sha,
-                                claimed_review_threads,
-                                _dispositions_gated_on_accepted_lifecycle(val_result.thread_dispositions, claimed_review_threads, effective_application),
+                                settlement_threads,
+                                _dispositions_gated_on_accepted_lifecycle(val_result.thread_dispositions, settlement_threads, effective_application),
                                 ledger=blocker_ledger,
                                 base_sha=base_sha_for_closure,
                                 review_attempt_id=runtime.active_attempt_id or "",
@@ -8763,14 +9042,14 @@ def _coordinate_pr_review(
                                 Outcome.FAILED,
                                 {
                                     "confirmed_count": len(resolved_thread_ids),
-                                    "unfinished_count": len(claimed_review_threads),
+                                    "unfinished_count": len(settlement_threads),
                                     "unfinished": [
                                         {
                                             "thread_id": thread.thread_id,
                                             "phase": "closure-processing",
                                             "reason": str(e),
                                         }
-                                        for thread in claimed_review_threads
+                                        for thread in settlement_threads
                                     ],
                                 },
                             )
@@ -8854,11 +9133,15 @@ def _coordinate_pr_review(
                             # not prove that the producing discussion binding is
                             # stale.  Preserve it while retaining the inputs for
                             # the existing one-shot reconciliation admission.
-                            _retain_pending_discussion_revalidation(repo_name, pr_number, missing_thread_ids)
+                            _retain_pending_discussion_revalidation(repo_name, pr_number, missing_thread_ids, producer=attempt)
                         if processing_status is not None:
                             processing_status.error = reason
                             processing_status.outcome = PRProcessingOutcome.FAILED
                         actions.append(f"Withholding final PASS publication for PR #{pr_number}: {reason}")
+                        return actions
+
+                    if pending_closure and val_result.is_pass:
+                        _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, closure_wait_reason)
                         return actions
 
                     recovery_for_publication: Optional[NativeRecoveryRecord] = None
@@ -8991,7 +9274,10 @@ def _coordinate_pr_review(
                             else:
                                 _record_native_recovery_wait(recovery_for_publication, actions, processing_status, f"Native publication confirmation is unavailable: {exc}", retry_at=time.time() + 60.0)
                             return actions
-                    if native_recovery is not None and native_recovery.successor_attempt_id == attempt.attempt_id:
+                    settled_gap = effective_application is not None and val_result.is_pass and runtime.active_attempt_status == "NEEDS_TESTS"
+                    if settled_gap or (native_recovery is not None and native_recovery.successor_attempt_id == attempt.attempt_id):
+                        # Accepted regression gaps can be the only raw NEEDS_TESTS
+                        # obligation. Finish the attempt with the confirmed verdict.
                         runtime.active_attempt_status = val_result.result.strip().upper() or "ERROR"
                     attempt_repository.mark_published(attempt.attempt_id)
                     if deferred_result is not None:
@@ -9010,6 +9296,8 @@ def _coordinate_pr_review(
                         _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.SUPERSEDED, {"attempt_id": attempt.attempt_id, "examined_head": head_sha, "phase": "post-publication"})
                         record_effect(review_target, active_review_id, "superseded", {"phase": "post-publication"})
                         return actions
+                    if publication.success and not unfinished_closure_outcomes and retained_reuse is None and not resuming_deferred and (observed_validation_result is None or observed_validation_result is raw_val_result):
+                        runtime.closure_review = _published_closure_review(ordinary_authority, closure_inputs, raw_val_result, effective_application, publication.event)
             if config.review_after_ci_recovery:
                 actions.append(f"CI recovery review evaluated for PR #{pr_number}; merge and corrective handoff prohibited")
                 _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"effect": "ci-recovered-review", "examined_head": head_sha, "review_status": val_result.result, "repair_requested": False, "merge_allowed": False})
@@ -9288,6 +9576,11 @@ def _coordinate_pr_review(
             )
             closure_resumption = _resume_retained_closure(repo_name, pr_number, two_tier_inputs.head_sha, two_tier_inputs, github_client)
             pending_snapshot = two_tier_inputs.gate.state.snapshot(pr_number)
+            # A saved approval starts no attempt. Carry its start-order boundary
+            # through the existing final merge lock just like a fresh decision.
+            if runtime.decision_attempt_repository is None and pending_snapshot.accepted_closure is not None and pending_snapshot.accepted_closure.source_identity:
+                runtime.decision_attempt_repository = two_tier_inputs.gate.closure_evidence().attempts
+                runtime.decision_attempt_sequence = runtime.decision_attempt_repository.latest_sequence(pr_number, two_tier_inputs.head_sha)
             reusable_completion = two_tier_inputs.gate.reusable_completion(
                 pr_number,
                 current_head_sha=two_tier_inputs.head_sha,
@@ -10153,7 +10446,7 @@ def _handle_pr_merge(
                     _record_pr_stage(pr_number, "pr.manual-ci-dispatch", f"pr#{pr_number} manual CI dispatch", Outcome.DEFERRED, {"workflow": workflow_id, "reason": "invalid CI watch identity"})
                     return actions
                 dispatch_result = trigger_workflow_dispatch(repo_name, workflow_id, head_branch, github_client, new_effect_guard=lambda: _pr_automation_decision(github_client, repo_name, pr_number))
-                recorded = claim_store.record_outcome(dispatch_identity, dispatch_result.outcome, holder_id=claim.holder_id)
+                recorded = claim_store.record_outcome(dispatch_identity, dispatch_result.outcome, holder_id=claim.holder_id, workflow_run_id=dispatch_result.workflow_run_id)
                 if not recorded:
                     logger.error(f"Failed to durably record dispatch outcome {dispatch_result.outcome.value} for {dispatch_identity.key()}; claim remains suppressing")
                 if dispatch_result.refusal is not None:
@@ -10183,6 +10476,11 @@ def _handle_pr_merge(
                 runtime=review_runtime,
                 prior_actions=actions,
             )
+            retry_pending = processing_status and (processing_status.error or processing_status.retry_not_before is not None or processing_status.repair_result is not None)
+            if isinstance(actions, PRReviewCoordinationResult) and actions.saved_validation_wait and watched_head and not retry_pending:
+                fingerprint = ci_watch_fingerprint(repo_name, pr_data, github_checks)
+                if fingerprint:
+                    ci_watch_store.record_ci_wait(repo_name, pr_number, watched_head, fingerprint, dispatch_complete=settled_ci_dispatch(github_checks))
             return actions
 
         # Step 4: GitHub Actions failed - handle Jules PR feedback loop
@@ -10423,7 +10721,11 @@ def _handle_pr_merge(
         # owned worktree cleanup, while its admission lease is still held.
         if review_runtime.decision_attempt_repository is not None and review_runtime.active_attempt_id:
             try:
-                review_runtime.decision_attempt_repository.finish(review_runtime.active_attempt_id, review_runtime.active_attempt_status)
+                finish = review_runtime.decision_attempt_repository.finish
+                if review_runtime.closure_review is None:
+                    finish(review_runtime.active_attempt_id, review_runtime.active_attempt_status)
+                else:
+                    finish(review_runtime.active_attempt_id, review_runtime.active_attempt_status, closure_review=review_runtime.closure_review)
             except Exception as e:
                 logger.error(f"Failed to finalize adversarial-validation attempt {review_runtime.active_attempt_id}: {e}")
                 if processing_status is not None:
@@ -11260,64 +11562,112 @@ def _link_supported_provider_pr_to_issue(repo_name: str, pr_data: Dict[str, Any]
     return _update_supported_provider_pr_body(repo_name, pr_data, issue_number, github_client)
 
 
-def _close_linked_issues(repo_name: str, pr_number: int, github_client: Optional[Any] = None) -> None:
-    """Close issues linked in the PR body after successful merge.
+def _confirmed_merge_commit_sha(repo_name: str, pr_number: int) -> str:
+    """Return only the merge result correlated by the durable operation receipt."""
+    from .merge_operation_state import EffectName, EffectState, MergeOperationIdentity, OperationStatus, get_merge_operation_store
 
-    Args:
-        repo_name: Repository name (owner/repo)
-        pr_number: PR number that was merged
-        github_client: Optional GitHubClient instance
-    """
+    operation = get_merge_operation_store().get(MergeOperationIdentity("https://api.github.com", repo_name, pr_number))
+    if operation is None or operation.status is not OperationStatus.MERGE_CONFIRMED:
+        return ""
+    effect = operation.effect(EffectName.MERGE)
+    if effect.state is not EffectState.CONFIRMED_COMPLETE or effect.receipt is None:
+        return ""
+    return effect.receipt.merge_commit_sha
+
+
+def _close_linked_issues(
+    repo_name: str,
+    pr_number: int,
+    github_client: Optional[Any] = None,
+    *,
+    confirmed_merge_commit_sha: Optional[str] = None,
+    resume_only: bool = False,
+) -> None:
+    """Finish linked-Issue closure through a durable notification fence."""
+    from .linked_issue_closure import CloseState, LinkedIssueClosureStore, NotificationState, native_comment_receipt
+
     try:
         client = github_client or GitHubClient.get_instance()
         owner, repo = repo_name.split("/")
-        read_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"})
+        read_api = client.api_for(repo_name, required_permissions={"pull_requests": "read"}, extra_headers={"Cache-Control": "no-cache"})
         write_api = client.api_for(repo_name, required_permissions={"issues": "write"})
-
-        # Get PR body
         try:
             pr_info = read_api.pulls.get(owner, repo, pr_number)
             pr_body = pr_info.get("body", "") or ""
+            observed_merge_sha = str(pr_info.get("merge_commit_sha") or "")
         except Exception as e:
             logger.debug(f"Could not retrieve PR #{pr_number} body for issue linking: {e}")
             return
+        merge_commit_sha = confirmed_merge_commit_sha or _confirmed_merge_commit_sha(repo_name, pr_number)
+        if not merge_commit_sha:
+            logger.warning(f"Confirmed merge receipt for PR #{pr_number} has no merge commit SHA; skipping linked-Issue effects")
+            return
+        if pr_info.get("merged") is not True or observed_merge_sha != merge_commit_sha:
+            logger.warning(f"Fresh PR state for #{pr_number} does not corroborate confirmed merge {merge_commit_sha}; skipping linked-Issue effects")
+            return
 
-        # Extract linked issues
         linked_issues = extract_linked_issues_from_pr_body(pr_body)
-
-        # Managed PRs derive closure authority from their confirmed role, not
-        # from mutable body text. Unregistered PRs retain ordinary linking.
         binding_result = WorkflowPrBindingRepository(repo_name).get_by_pr(pr_number)
         if binding_result.disposition is WorkflowBindingDisposition.CONFIRMED and binding_result.binding is not None:
-            allowed = set(binding_result.binding.closing_members)
-            linked_issues = [issue for issue in linked_issues if issue in allowed]
+            linked_issues = [issue for issue in linked_issues if issue in set(binding_result.binding.closing_members)]
         elif binding_result.disposition is not WorkflowBindingDisposition.NOT_FOUND:
             logger.warning(f"Managed binding for PR #{pr_number} is not authoritatively readable; skipping Issue closure")
             return
 
-        if not linked_issues:
-            logger.debug(f"No linked issues found in PR #{pr_number} body")
-            return
-
-        # Close each linked issue
+        store = LinkedIssueClosureStore()
+        if resume_only:
+            pending = store.pending(repo_name).get((pr_number, merge_commit_sha), set())
+            linked_issues = [issue for issue in linked_issues if issue in pending]
+        identity = getattr(client, "get_authenticated_controller_identity", lambda: None)()
+        sender_login = str(getattr(identity, "login", "") or "")
         for issue_num in linked_issues:
+            body = f"Closed by PR #{pr_number}"
             try:
-                # Add comment
-                try:
-                    write_api.issues.create_comment(owner, repo, issue_num, body=f"Closed by PR #{pr_number}")
-                except Exception as e:
-                    logger.warning(f"Failed to comment on issue #{issue_num}: {e}")
-
-                # Close issue
-                write_api.issues.update(owner, repo, issue_num, state="closed")
-
-                logger.info(f"Closed issue #{issue_num} linked from PR #{pr_number}")
-                log_action(f"Closed issue #{issue_num} (linked from PR #{pr_number})")
-            except Exception as e:
-                logger.warning(f"Error closing issue #{issue_num}: {e}")
-
-    except Exception as e:
-        logger.warning(f"Error processing linked issues for PR #{pr_number}: {e}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.state is NotificationState.DELIVERY_UNKNOWN and sender_login:
+                    try:
+                        comments = client.get_issue_comments_strict(repo_name, issue_num)
+                        receipt = native_comment_receipt(comments, body, sender_login, repo_name, issue_num, getattr(identity, "account_id", None))
+                        if receipt:
+                            store.record_delivery(repo_name, pr_number, merge_commit_sha, issue_num, receipt)
+                            record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                    except Exception as exc:
+                        logger.warning(f"Could not reconcile closure notification for issue #{issue_num}: {exc}")
+                if not resume_only and record.state is NotificationState.NOT_ATTEMPTED and store.reserve_notification(repo_name, pr_number, merge_commit_sha, issue_num):
+                    try:
+                        response = write_api.issues.create_comment(owner, repo, issue_num, body=body)
+                        receipt = str(response.get("id") or "") if isinstance(response, dict) else ""
+                        if receipt:
+                            store.record_delivery(repo_name, pr_number, merge_commit_sha, issue_num, receipt)
+                    except Exception as exc:
+                        logger.warning(f"Closure notification for issue #{issue_num} has uncertain delivery: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.close_state is CloseState.DELIVERY_UNKNOWN:
+                    try:
+                        issue = write_api.issues.get(owner, repo, issue_num)
+                        if isinstance(issue, dict) and issue.get("state") == "closed":
+                            store.record_closed(repo_name, pr_number, merge_commit_sha, issue_num)
+                        elif isinstance(issue, dict) and issue.get("state") == "open":
+                            store.release_close(repo_name, pr_number, merge_commit_sha, issue_num)
+                    except Exception as exc:
+                        logger.warning(f"Could not reconcile Issue #{issue_num} close delivery: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.close_state is CloseState.OUTSTANDING and store.reserve_close(repo_name, pr_number, merge_commit_sha, issue_num):
+                    try:
+                        write_api.issues.update(owner, repo, issue_num, state="closed")
+                        store.record_closed(repo_name, pr_number, merge_commit_sha, issue_num)
+                    except Exception as exc:
+                        logger.warning(f"Issue #{issue_num} close delivery is uncertain: {exc}")
+                record = store.get(repo_name, pr_number, merge_commit_sha, issue_num)
+                if record.issue_closed:
+                    logger.info(f"Closed issue #{issue_num} linked from PR #{pr_number}")
+                    log_action(f"Closed issue #{issue_num} (linked from PR #{pr_number})")
+                else:
+                    logger.warning(f"Issue #{issue_num} linked from PR #{pr_number} still has unfinished close delivery")
+            except Exception as exc:
+                logger.warning(f"Error closing issue #{issue_num}: {exc}")
+    except Exception as exc:
+        logger.warning(f"Error processing linked issues for PR #{pr_number}: {exc}")
 
 
 def _resolve_codex_cloud_task_id(
@@ -14494,7 +14844,7 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
         log_action(f"Successfully merged PR #{pr_number} (method: {method})")
         _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
         if result.status == "unmanaged":
-            _close_linked_issues(repo_name, pr_number, github_client)
+            _close_linked_issues(repo_name, pr_number, github_client, confirmed_merge_commit_sha=_confirmed_merge_commit_sha(repo_name, pr_number))
         elif result.decision is not None:
             from .managed_work_settlement import reconcile_managed_delivery
 
@@ -15337,6 +15687,17 @@ def _submit_ci_repair_candidate(repo_name: str, pr_number: int) -> CIRepairSubmi
     )
 
 
+def _managed_cloud_ci() -> bool:
+    """A refused Cloud delivery must not enter the focused-test retry loop."""
+    from .llm_backend_config import get_llm_config
+    from .muse_background_observation import current_muse_job_observation
+
+    managed = current_muse_job_observation()
+    if managed is None or managed.job.kind is not LocalJobKind.PR_CI_FAILURE or managed.job.cloud_edit_transport != "push":
+        return False
+    return get_llm_config(repo_name=managed.job.repository).resolve_backend_type(managed.job.backend_name) == "codex-exec-cloud"
+
+
 def _apply_github_actions_fix(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -15400,6 +15761,8 @@ def _apply_github_actions_fix(
             if on_invocation_started is not None:
                 on_invocation_started()
             response = run_llm_prompt(fix_prompt, backend_manager=backend_manager)
+            if response == "CANNOT_FIX" and _managed_cloud_ci():
+                raise RuntimeError("Cloud CI delivery refused")
 
         if response:
             response_preview = response.strip()[: config.MAX_RESPONSE_SIZE] if response.strip() else "No response"
@@ -15410,6 +15773,8 @@ def _apply_github_actions_fix(
     except AutoCoderRetryableBackendError:
         raise
     except Exception as e:
+        if _managed_cloud_ci():
+            raise
         logger.error(f"Error applying GitHub Actions fix for PR #{pr_number}: {e}")
         actions.append(f"Error applying GitHub Actions fix for PR #{pr_number}: {e}")
 
@@ -15529,6 +15894,8 @@ def _apply_local_test_fix(
                 if on_invocation_started is not None:
                     on_invocation_started()
                 llm_response = manager.run_test_fix_prompt(fix_prompt, current_test_file=tr.test_file)
+                if llm_response == "CANNOT_FIX" and _managed_cloud_ci():
+                    raise RuntimeError("Cloud CI delivery refused")
 
             if llm_response:
                 response_preview = llm_response.strip()[: config.MAX_RESPONSE_SIZE] if llm_response.strip() else "No response"
@@ -15539,6 +15906,8 @@ def _apply_local_test_fix(
         except AutoCoderRetryableBackendError:
             raise
         except Exception as e:
+            if _managed_cloud_ci():
+                raise
             actions.append(f"Error applying local test fix for PR #{pr_number}: {e}")
             logger.error(f"Error applying local test fix for PR #{pr_number}: {e}", exc_info=True)
 
