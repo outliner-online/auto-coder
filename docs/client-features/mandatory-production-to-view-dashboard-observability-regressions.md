@@ -408,6 +408,13 @@ covered by `tests/test_codex_exec_cloud_routing.py`. See the
 [Cloud CLI documentation](codex-exec-cloud.md#early-thread-receipts) for reader
 ownership, conclusions and host prerequisites.
 
+The [synchronous disconnect check](codex-exec-cloud.md#disconnected-streams)
+keeps the same local execution stage and view. A failed CLI can yield a
+completed adapter result only after the original turn and answer are verified
+and normal result checks succeed. The supervised patch cases in
+`tests/test_codex_exec_cloud_history.py` check both outcomes and the single
+invocation identity. No extra provider dispatch is represented.
+
 An externally merged product PR awaiting retained approval emits one deferred
 `pr.merge-delivery` result at strict refresh. The generic evidence table retains
 the pending reason. Unchanged local checks add no duplicate results.

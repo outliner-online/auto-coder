@@ -6132,3 +6132,12 @@ as a successful execution in the dashboard. Run
 `bash scripts/test.sh tests/test_codex_exec_cloud_progress.py tests/test_codex_exec_cloud_routing.py`
 for the receipt producer/readback and existing routing gates. See
 [Cloud CLI receipts](client-features/codex-exec-cloud.md#early-thread-receipts).
+
+For [disconnected streams](client-features/codex-exec-cloud.md#disconnected-streams),
+`observe_local_llm_call` still brackets one adapter invocation. The CLI exit
+stays failed. Only verified history and normal result handling can let the
+adapter return successfully. No new dispatch, async recovery, publication
+event or dashboard schema is introduced. Run
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_history.py::test_supervised_patch`
+to verify the production `llm.local-execution` start and result for the same
+invocation, including completed patch import and stale-input failure.

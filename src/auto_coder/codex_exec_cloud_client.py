@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .codex_exec_cloud_edits import apply_cloud_edit
-from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, CloudStartObserver, CloudStartReceipt
+from .codex_exec_cloud_progress import CloudInvocationIdentity, CloudProgressStore, CloudStartObserver, CloudStartReceipt, cloud_disconnect, thread_uuid
 from .codex_exec_cloud_push import CloudDelivery
 from .exceptions import LocalWriterSettlementError
 from .git_info import parse_github_repo_from_url
@@ -230,7 +230,8 @@ class CodexExecCloudClient(LLMClientBase):
                 task_prompt=prompt,
                 base=base,
             )
-        observer = CloudStartObserver(store, identity)
+            payload += f"\n\n[auto-coder-invocation:{uuid4().hex}]"
+        observer = CloudStartObserver(store, identity, allow_recovery=delivery is None)
         self._progress = store, identity.execution_id
         result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides, stdout_observer=observer)
         try:
@@ -241,7 +242,35 @@ class CodexExecCloudClient(LLMClientBase):
             receipt = CloudStartReceipt(identity, status="unavailable")
         logger.info("Codex Cloud start observation for execution {}: {}", identity.execution_id, receipt.conclusion())
         try:
-            turn = _completed_turn(result)
+            thread = thread_uuid(receipt.thread_id)
+            message = None
+            process = result.process_observation
+            if (
+                observer.allow_recovery
+                and not result.success
+                and result.returncode == 1
+                and (result.direct_process_complete is True or (result.direct_process_complete is None and result.writer_settled is True))
+                and (process is None or (process.outcome == "completed" and process.started is True and process.completed is True and process.returncode == 1))
+                and (boundary is None or boundary.evidence().failure is None)
+                and (observer.settled_disconnect if boundary else cloud_disconnect(result.stderr))
+                and thread
+                and (thread == session_id if session_id is not None else thread not in self._sessions)
+                and observer.seen
+                and not (observer.invalid or observer.error or observer.buffer.strip())
+                and receipt.identity == identity
+                and receipt.status == "observed"
+            ):
+                try:
+                    from .codex_exec_cloud_history import recover
+
+                    if store.read(identity.execution_id, owner=identity) == receipt:
+                        recovered = recover(thread, payload, session_id is not None)
+                        if recovered and store.read(identity.execution_id, owner=identity) == receipt:
+                            message = recovered
+                except Exception:
+                    # Keep the CLI failure. Never expose auth or RPC diagnostics.
+                    pass
+            turn = CloudTurn(thread, message) if thread and message else _completed_turn(result)
             if session_id is not None and turn.thread_id != session_id:
                 raise LocalContinuationError("Codex Cloud resumed a different thread")
             if observer.error or observer.invalid or receipt.identity != identity or receipt.status != "observed" or receipt.thread_id != turn.thread_id:
