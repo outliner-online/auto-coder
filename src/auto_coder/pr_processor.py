@@ -78,6 +78,7 @@ from .codex_pr_attribution import AttributionDisposition, AttributionResult, Cod
 from .conflict_resolver import ConflictPublicationDisposition, _get_merge_conflict_info, resolve_merge_conflicts_with_llm, resolve_pr_merge_conflicts
 from .controller_identity_history import ControllerAttribution, ControllerAuthorSet, ControllerIdentityHistoryError, assert_active_controller_authority, controller_author_set_for_client, controller_authority_scope
 from .deferred_pr_validation import DeferredPRValidation, DeferredPRValidationStateError, DeferredPRValidationStore, deferred_validation_policy_identity
+from .development_pr_admission import DevelopmentAdmissionRefused, admitted_pr_read, development_merge_observation, require_admitted_pr_read
 from .dispatch_claim_store import DispatchIdentity, DispatchOutcome, get_dispatch_claim_store
 from .editable_review import ReviewChangesProduced, ReviewWorkspaceSnapshot, assert_review_workspace_unchanged, bind_editable_review, capture_review_workspace, published_review_correction_for_head, resume_pending_review_publication
 from .effective_decision_application import (
@@ -225,7 +226,7 @@ from .util.github_request_outcome import GitHubApiOutcome, GitHubRequestError, R
 from .utils import _COMMAND_EXECUTION_CWD, CommandExecutor, CommandResult, bind_command_execution_cwd, get_pr_author_login, is_same_github_login, log_action, reset_command_execution_cwd
 from .validation_runners import effective_validation_runner_profiles, validation_runner_configuration_digest, verification_metadata_from_exception
 from .verification_reporting import verification_trace_facts
-from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, WorkflowPrBindingRepository
 from .worktree_utils import WorkspaceHandoffError
 
 if TYPE_CHECKING:
@@ -2915,6 +2916,7 @@ def _adversarial_repair_outcome(actions: List[str], processing_status: Optional[
 class ReviewRepairRouteDisposition(Enum):
     CLOUD = "CLOUD"
     LOCAL_REQUIRED = "LOCAL_REQUIRED"
+    RECOVERED_SYNCHRONOUS = "RECOVERED_SYNCHRONOUS"
     CONFLICT = "CONFLICT"
     UNAVAILABLE = "UNAVAILABLE"
 
@@ -2924,6 +2926,15 @@ class ReviewRepairRouteDecision:
     disposition: ReviewRepairRouteDisposition
     reason: str
     evidence: Optional[PullRequestRoutingMetadata] = None
+    recovered_origin: str = ""
+    backend_name: str = ""
+    base_ref: str = ""
+    base_sha: str = ""
+    source_role: Optional[WorkflowPrBinding] = None
+
+    @property
+    def synchronous(self) -> bool:
+        return self.disposition in (ReviewRepairRouteDisposition.LOCAL_REQUIRED, ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS)
 
 
 def _retain_claude_quota_deferral(
@@ -3192,6 +3203,12 @@ class CloudTaskOrigin:
     task_id: str
     client: Any
     attribution_token: str = ""
+    source_authority: Optional[Callable[[], bool]] = None
+    review_route: Optional[ReviewRepairRouteDecision] = None
+
+    def same_owner(self, other: Optional["CloudTaskOrigin"]) -> bool:
+        """A source projection cannot replace direct ownership even for the same task."""
+        return other is not None and (self.provider, self.task_id, self.attribution_token) == (other.provider, other.task_id, other.attribution_token) and (self.source_authority is None) == (other.source_authority is None)
 
 
 @dataclass(frozen=True)
@@ -4324,6 +4341,8 @@ def _process_pull_request_impl(
             error=str(e),
             outcome=PRProcessingOutcome.DEFERRED,
         )
+    except DevelopmentAdmissionRefused as e:
+        return ProcessedPRResult(pr_data=pr_data, actions_taken=[str(e)], priority="defer", outcome=PRProcessingOutcome.DEFERRED)
     except Exception as e:
         pr_number = pr_data.get("number", "unknown")
         logger.error(f"Failed to process PR #{pr_number}: {e}")
@@ -4817,7 +4836,20 @@ def _reject_unsafe_codex_cloud_pr(
     existing retry path.
     """
     result = UnsafeCodexCloudPRResult()
+    if config.development_pr_admission is not None:
+        try:
+            config.development_pr_admission.require(repo_name, pr_data.get("number"), pr_data)
+            config.development_pr_admission.require(repo_name, pr_data.get("number"), github_client.get_pull_request_metadata_strict(repo_name, pr_data["number"]))
+        except Exception:
+            result.metadata_error = "Development PR admission changed or scope is unavailable"
+            result.actions = [result.metadata_error]
+            return result
     authoritative_pr_data, metadata_error = _resolve_pr_safety_metadata(github_client, repo_name, pr_data, refresh=refresh_metadata)
+    if config.development_pr_admission is not None and not metadata_error:
+        try:
+            config.development_pr_admission.require(repo_name, pr_data.get("number"), authoritative_pr_data)
+        except DevelopmentAdmissionRefused as exc:
+            metadata_error = str(exc)
     result.authoritative_pr_data = authoritative_pr_data
     if metadata_error:
         result.metadata_error = metadata_error
@@ -7733,8 +7765,7 @@ def _coordinate_pr_review(
                         "github_client": github_client,
                         "unresolved_threads": repair_threads,
                     }
-                    if any(marker in str(pr_data.get("body") or "") for marker in _LOCAL_REPAIR_MARKERS):
-                        repair_kwargs["config"] = config
+                    repair_kwargs["config"] = config
                     if current_head_unreviewed and not force_admission_eligible and not pending_provenance:
                         repair_kwargs["allow_current_head_reassessment"] = True
                     repair_result = _delegate_cloud_review_thread_repair(repo_name, pr_data, **repair_kwargs)
@@ -7902,6 +7933,7 @@ def _coordinate_pr_review(
     native_recovery_worktree: Optional[str] = None
     native_recovery_snapshot: Optional[ReviewWorkspaceSnapshot] = None
     fresh_ordinary_result = False
+    ordinary_review_verified = False
     if adversarial_validation_enabled and adversarial_validation_applicable:
         # Bind any ordinary result to the opening in which its authority is
         # produced.  Capturing this after publication would allow a same-head
@@ -8022,7 +8054,7 @@ def _coordinate_pr_review(
                     return actions
 
                 actions.append(f"Skipped adversarial validation for PR #{pr_number}: reached maximum adversarial review limit ({max_adv_reviews})")
-                logger.info(f"PR #{pr_number} reached maximum adversarial review limit ({adv_review_count}/{max_adv_reviews}); proceeding to merge")
+                logger.info(f"PR #{pr_number} reached maximum adversarial review limit ({adv_review_count}/{max_adv_reviews})")
                 if saved_status == "PASS_WITH_SPECIFICATION_GAPS":
                     actions.append(f"Automatic merge disabled for PR #{pr_number}: unresolved specification gaps require human policy review")
                     _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.BLOCKED, {"reason": "unresolved specification gaps", "saved_status": saved_status})
@@ -9418,6 +9450,13 @@ def _coordinate_pr_review(
                 _record_pr_stage(pr_number, "pr.adversarial-validation", f"pr#{pr_number} adversarial validation", Outcome.COMPLETED, {"examined_head": head_sha, "result": val_result.result, "review_disposition": ReviewDisposition.REVIEW_VERIFIED.value, **verification_trace_facts(val_result)})
                 actions.disposition = ReviewDisposition.REVIEW_VERIFIED
 
+            # Both native publication and verified same-head reuse converge here.
+            ordinary_review_verified = True
+
+    if config.development_pr_admission is not None and not ordinary_review_verified:
+        _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, "Development auto-merge requires a verified ordinary review of the admitted head")
+        return actions
+
     # An ordinary PASS is convergence, not merge authority, when the
     # optional strong tier applies. Persist it before entering the final
     # boundary so every caller (--only/--force, daemon, local/cloud, and
@@ -9801,7 +9840,9 @@ def _coordinate_pr_review(
                 actions.append("Skipping merge because a newer adversarial-validation attempt is applicable")
                 return actions
             try:
-                current_pr = github_client.get_pull_request(repo_name, pr_number)
+                current_pr = github_client.get_pull_request_metadata_strict(repo_name, pr_number) if config.development_pr_admission is not None else github_client.get_pull_request(repo_name, pr_number)
+                if config.development_pr_admission is not None:
+                    config.development_pr_admission.require(repo_name, pr_number, current_pr)
                 current_head_sha = current_pr.get("head", {}).get("sha") if isinstance(current_pr, dict) else getattr(getattr(current_pr, "head", None), "sha", None)
                 if not current_head_sha:
                     actions.append(f"Could not determine current remote head SHA for PR #{pr_number}; merge aborted.")
@@ -9813,6 +9854,11 @@ def _coordinate_pr_review(
                     logger.warning(f"PR #{pr_number} head SHA changed during validation; skipping merge.")
                     _record_pr_stage(pr_number, "pr.head-refresh", f"pr#{pr_number} head refresh", Outcome.SUPERSEDED, {"examined_head": head_sha, "current_head": current_head_sha})
                     return actions
+            except DevelopmentAdmissionRefused as e:
+                actions.append(str(e))
+                if processing_status is not None:
+                    processing_status.outcome = PRProcessingOutcome.DEFERRED
+                return actions
             except Exception as e:
                 actions.append(f"Failed to verify remote head SHA for PR #{pr_number}: {e}; merge aborted.")
                 logger.warning(f"Failed to verify remote head SHA for PR #{pr_number}: {e}; skipping merge.")
@@ -11183,6 +11229,7 @@ def _resolve_pr_safety_metadata(
     if refresh and callable(getter):
         try:
             refreshed = client.get_pull_request_metadata_strict(repo_name, int(pr_data["number"]))
+            require_admitted_pr_read(repo_name, int(pr_data["number"]), refreshed)
         except Exception as exc:
             return pr_data, str(exc)
         if not isinstance(refreshed, dict):
@@ -11337,6 +11384,7 @@ def _link_codex_cloud_pr_to_issue(
         if not callable(strict_getter):
             return CodexTaskProjectionResult("unavailable", "Codex task projection unavailable: authoritative PR body reader is not supported")
         authoritative = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
+        require_admitted_pr_read(repo_name, pr_number, authoritative)
         if not isinstance(authoritative, dict) or authoritative.get("number") != pr_number or not isinstance(authoritative.get("body"), (str, type(None))):
             return CodexTaskProjectionResult("unavailable", "Codex task projection unavailable: authoritative PR body is malformed")
 
@@ -11408,6 +11456,10 @@ def _link_codex_cloud_pr_to_issue(
             logger.error(f"Failed to update PR #{pr_number} body with Codex Cloud URL: {e}")
             return CodexTaskProjectionResult("failed", f"Codex task projection failed: {type(e).__name__}: {e}")
 
+    except DevelopmentAdmissionRefused:
+        # Projection is optional in ordinary mode, but a changed scheduler
+        # target must stop its caller before labels, repair or review effects.
+        raise
     except Exception as e:
         logger.error(f"Error linking Codex Cloud PR #{pr_data.get('number')}: {e}")
         return CodexTaskProjectionResult("unavailable", f"Codex task projection unavailable: {type(e).__name__}: {e}")
@@ -12180,15 +12232,126 @@ def _read_review_repair_routing_metadata(repo_name: str, pr_number: int, pr_data
     return metadata
 
 
+def _select_recovered_review_repair_route(repo_name: str, pr_data: dict, github_client: Any, evidence: Optional[PullRequestRoutingMetadata]) -> ReviewRepairRouteDecision:
+    """Authenticate synchronous recovery independently of markers and task history."""
+    from .cloud_run import CloudRunRepository
+    from .issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+    from .issue_publication_recovery import is_local_job_publication_key, resolve_recovered_publication_origin
+    from .llm_backend_config import get_llm_config
+    from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState, LocalJobStore, default_local_job_db_path
+    from .workflow_pr_binding import WorkflowPrPurpose
+
+    cloud = ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CLOUD, "no authoritative explicit local declaration", evidence)
+    try:
+        # The role is only a locator; unrelated provider/external PRs never
+        # acquire synchronous authority from absent Cloud association evidence.
+        located = WorkflowPrBindingRepository(repo_name).get_by_pr(int(pr_data["number"]))
+        role = located.binding
+        # A prior canonical observation can veto fallback if the store disappears
+        # during this pass. It can never authorize execution.
+        ingress = str(pr_data.get("_verified_non_jules_pr_origin", ""))
+        recovered_at_ingress = ingress.startswith(("operator-recovery:", "operator-recovery-continuation:"))
+        if located.disposition is WorkflowBindingDisposition.CONFLICT:
+            return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "conflicting workflow PR bindings", evidence)
+        if located.disposition is WorkflowBindingDisposition.NOT_FOUND and role is None:
+            if recovered_at_ingress:
+                raise ValueError("recovered publication ownership disappeared after ingress")
+            # A direct PR owner can still qualify. A later Issue lookup cannot
+            # acquire a publication role that was absent from this decision.
+            return cloud
+        if located.disposition is not WorkflowBindingDisposition.CONFIRMED or role is None:
+            raise ValueError("workflow PR ownership is unavailable")
+        if role.purpose != WorkflowPrPurpose.IMPLEMENTATION.value or not is_local_job_publication_key(role.publication_attempt):
+            if recovered_at_ingress:
+                raise ValueError("recovered publication ownership changed after ingress")
+            return replace(cloud, source_role=role) if role.purpose == WorkflowPrPurpose.IMPLEMENTATION.value else cloud
+        # The exact product role survives loss of the job database. Its local
+        # publication key requires reconciliation even on a fresh process.
+        # Neither missing evidence nor a source Issue task can transfer ownership.
+        if not default_local_job_db_path().is_file():
+            raise ValueError("local publication store is unavailable")
+        store = LocalJobStore()
+        record = store.get(role.publication_attempt)
+        if record is None or (record.repository, record.kind, record.diagnostic) != (repo_name, LocalJobKind.ISSUE_IMPLEMENTATION, f"pr:{pr_data['number']}"):
+            raise ValueError("local publication job is unavailable or contradictory")
+        # Classify the original implementation by its durable dispatch, not by
+        # today's alias. Configuration drift cannot transfer its PR to an Issue task.
+        owner, name = repo_name.split("/", 1)
+        admission = IssueDispatchGuard().inspect(IssueAttemptIdentity(owner, name, record.target_number, record.upstream_attempt), import_legacy=False)
+        if not admission or not admission.provider or (admission.backend_name, admission.claim_incarnation) != (record.backend_name, record.upstream_incarnation) or admission.provider_reference not in {"", record.job_id}:
+            raise ValueError("published implementation admission is unavailable or contradictory")
+        config = get_llm_config(repo_name=repo_name)
+        current_type = config.resolve_backend_type(record.backend_name)
+        if current_type != admission.provider.casefold():
+            raise ValueError("published implementation backend type changed")
+        if current_type != "codex-exec-cloud":
+            return cloud
+        backend = config.get_backend_config(record.backend_name)
+        if backend is None or not backend.enabled:
+            raise ValueError("published implementation backend is unavailable")
+        # The exact published local job identifies this target independently of
+        # its operator receipt. Loss of correction permission cannot turn that
+        # publication into ownership by an older task on the source Issue.
+        if located.disposition is not WorkflowBindingDisposition.CONFIRMED or (role.repository, role.pr_number, role.purpose, role.publication_attempt, role.members, role.head_repository, role.head_ref, role.target_branch) != (
+            repo_name,
+            pr_data["number"],
+            WorkflowPrPurpose.IMPLEMENTATION.value,
+            record.job_id,
+            (record.target_number,),
+            repo_name,
+            record.work_branch,
+            record.implementation_target_branch,
+        ):
+            raise ValueError("identified synchronous publication role is stale or contradictory")
+        if (record.state, record.invocation_outcome, record.provider_entered) != (LocalJobState.SETTLED, InvocationOutcome.COMPLETED, True):
+            raise ValueError("identified synchronous publication result is no longer settled")
+        for name in ("pr", "association"):
+            effect = store.get_effect_strict(record.job_id, record.execution_incarnation, name)
+            if effect is None or effect.state != "completed" or effect.evidence != str(pr_data["number"]):
+                raise ValueError("identified synchronous publication PR association is unavailable")
+        # Independently attributable provider PRs without this local publication
+        # keep the existing lane. Competing ownership of this exact publication
+        # is a conflict, never permission to use a linked-Issue projection.
+        if CloudManager(repo_name).read_bindings_strict().get(str(pr_data["number"])) is not None:
+            return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "identified synchronous publication conflicts with exact-PR provider ownership", evidence)
+        if CodexPrAttributionRepository(repo_name).get(int(pr_data["number"])).disposition is AttributionDisposition.VERIFIED:
+            return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "identified synchronous publication conflicts with exact-PR Codex attribution", evidence)
+        if store.get_effect_strict(record.job_id, record.execution_incarnation, "operator_recovery") is None:
+            raise ValueError("identified synchronous publication operator recovery proof is missing")
+        origin = resolve_recovered_publication_origin(repo_name, pr_data, github_client)
+        if origin is None:
+            raise ValueError("identified synchronous publication recovery authority is unavailable")
+        if store.get(record.job_id) != record or origin.split(":", 1)[1] != record.job_id:
+            raise ValueError("recovered implementation changed")
+        if evidence is None or (evidence.repository, evidence.number, evidence.state, evidence.head_repository, evidence.head_ref, evidence.head_sha) != (repo_name, pr_data["number"], "open", repo_name, record.work_branch, pr_data["head"]["sha"]):
+            raise ValueError("recovered routing observation is absent or stale")
+        binding = CloudManager(repo_name).read_bindings_strict().get(str(evidence.number))
+        attribution = resolve_codex_pr_origin(repo_name, pr_data, CloudRunRepository(repo_name), CodexPrAttributionRepository(repo_name), github_client=github_client)
+        if binding is not None:
+            if not binding.provider or not binding.task_id:
+                raise ValueError("exact-PR provider ownership is incomplete")
+            return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "identified synchronous publication provider ownership changed during validation", evidence)
+        if attribution.disposition is AttributionDisposition.VERIFIED:
+            return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "identified synchronous publication Codex attribution changed during validation", evidence)
+        if attribution.disposition is not AttributionDisposition.UNRESOLVED:
+            raise ValueError(f"exact-PR provider ownership is {attribution.disposition.value}")
+        base = pr_data["base"]
+        if not base.get("ref") or not re.fullmatch(r"[0-9a-f]{40}", str(base.get("sha", ""))):
+            raise ValueError("exact recovered base is unavailable")
+        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS, "authenticated recovered synchronous correction", evidence, origin, record.backend_name, base["ref"], base["sha"])
+    except Exception as exc:
+        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"recovered synchronous authority is unavailable: {exc}", evidence)
+
+
 def _select_review_repair_route(repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any]) -> ReviewRepairRouteDecision:
-    """Select explicit-local routing without consulting linked-Issue history."""
+    """Select a declared local lane or independently authenticated recovery."""
     pr_number = int(pr_data["number"])
     try:
         evidence = _read_review_repair_routing_metadata(repo_name, pr_number, pr_data, github_client)
     except Exception as exc:
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, f"authoritative PR routing evidence is unavailable: {exc}")
     if evidence is None or not any(marker in evidence.body for marker in _LOCAL_REPAIR_MARKERS):
-        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CLOUD, "no authoritative explicit local declaration", evidence)
+        return _select_recovered_review_repair_route(repo_name, pr_data, github_client, evidence)
     if evidence.repository != repo_name or evidence.number != pr_number or evidence.state.lower() != "open":
         return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.UNAVAILABLE, "authoritative PR routing evidence does not identify the open target PR", evidence)
 
@@ -12220,19 +12383,20 @@ def _select_review_repair_route(repo_name: str, pr_data: Dict[str, Any], github_
 
 def _revalidate_local_review_repair_route(decision: ReviewRepairRouteDecision, repo_name: str, pr_data: Dict[str, Any], github_client: Optional[Any]) -> ReviewRepairRouteDecision:
     """Invalidate a selected local route when its target evidence has changed."""
-    if decision.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
+    if not decision.synchronous:
         return decision
+    changed_reason = "authoritative recovered correction target or provenance changed after route selection" if decision.recovered_origin else "authoritative PR target or local declaration changed after route selection"
     current = _select_review_repair_route(repo_name, pr_data, github_client)
-    if current.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
-        if current.disposition is ReviewRepairRouteDisposition.CLOUD:
+    if current.disposition is not decision.disposition:
+        if current.synchronous or current.disposition is ReviewRepairRouteDisposition.CLOUD:
             return ReviewRepairRouteDecision(
                 ReviewRepairRouteDisposition.CONFLICT,
-                "authoritative PR target or local declaration changed after route selection",
+                changed_reason,
                 current.evidence,
             )
         return current
-    if current.evidence != decision.evidence:
-        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, "authoritative PR target or local declaration changed after route selection", current.evidence)
+    if (current.evidence, current.recovered_origin, current.backend_name, current.base_ref, current.base_sha) != (decision.evidence, decision.recovered_origin, decision.backend_name, decision.base_ref, decision.base_sha):
+        return ReviewRepairRouteDecision(ReviewRepairRouteDisposition.CONFLICT, changed_reason, current.evidence)
     return current
 
 
@@ -12242,14 +12406,15 @@ def _resolve_cloud_task_origin(
     github_client: Optional[Any] = None,
     *,
     source_issue_numbers: Optional[Sequence[int]] = None,
+    review_route: Optional[ReviewRepairRouteDecision] = None,
 ) -> CloudTaskOriginResolution:
     authority = _draft_pr_repair_authority.get()
     if authority is None:
-        return _resolve_cloud_task_origin_from_sources(repo_name, pr_data, github_client, source_issue_numbers=source_issue_numbers)
+        return _resolve_cloud_task_origin_from_sources(repo_name, pr_data, github_client, source_issue_numbers=source_issue_numbers, review_route=review_route)
     head = pr_data.get("head") or {}
     if (repo_name, pr_data.get("number"), head.get("ref"), head.get("sha")) != (authority.repository, authority.pr_number, authority.head_ref, authority.head_sha):
         return CloudTaskOriginResolution(reason="draft admission target/head authority changed")
-    resolution = _resolve_cloud_task_origin_from_sources(repo_name, pr_data, github_client, source_issue_numbers=authority.issue_numbers)
+    resolution = _resolve_cloud_task_origin_from_sources(repo_name, pr_data, github_client, source_issue_numbers=authority.issue_numbers, review_route=review_route)
     if authority.provider and resolution.origin is not None and (resolution.origin.provider, resolution.origin.task_id, resolution.origin.attribution_token) != (authority.provider, authority.task_id, authority.attribution_token):
         return CloudTaskOriginResolution(reason="draft admission provider/task authority changed")
     return resolution
@@ -12261,6 +12426,7 @@ def _resolve_cloud_task_origin_from_sources(
     github_client: Optional[Any] = None,
     *,
     source_issue_numbers: Optional[Sequence[int]] = None,
+    review_route: Optional[ReviewRepairRouteDecision] = None,
 ) -> CloudTaskOriginResolution:
     """Resolve exactly one durable provider/session association for a PR."""
     pr_number = int(pr_data["number"])
@@ -12289,6 +12455,7 @@ def _resolve_cloud_task_origin_from_sources(
                 provider=direct_binding.provider,
                 task_id=direct_binding.task_id,
                 client=client,
+                review_route=review_route,
             )
         )
     # Codex-associated PRs are exceptional: an Issue's current cloud binding is
@@ -12316,12 +12483,14 @@ def _resolve_cloud_task_origin_from_sources(
                     task_id=origin.task_id,
                     client=selected_client,
                     attribution_token=attribution.consistency_token,
+                    review_route=review_route,
                 )
             )
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         if pr_data.get("_codex_pr_attribution_required"):
             return CloudTaskOriginResolution(reason=f"Codex PR attribution is UNAVAILABLE: {type(exc).__name__}")
 
+    source_authority = None
     bindings = []
     if direct_binding:
         bindings.append(direct_binding)
@@ -12330,19 +12499,54 @@ def _resolve_cloud_task_origin_from_sources(
         # context's broader prose references cannot authorize a new draft slot.
         from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 
+        if review_route is not None and review_route.source_role is None:
+            return CloudTaskOriginResolution(reason="no provider-owned cloud task association was found")
         try:
             contract = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number)
         except ManagedContractUnavailable as exc:
             return CloudTaskOriginResolution(reason=f"Product PR ownership is unavailable: {exc}")
+        if review_route is not None and (contract is None or contract.binding != review_route.source_role):
+            return CloudTaskOriginResolution(reason="product ownership changed since review routing")
         issue_numbers = [contract.adoption.issue_number] if contract is not None and (source_issue_numbers is None or contract.adoption.issue_number in source_issue_numbers) else []
         # An editable session marker can identify a task, but cannot prove that
         # an unrelated Issue's durable task belongs to this PR. Restricted
         # callers use only independently validated lifecycle owners; direct
         # durable PR bindings and Codex publication attribution are handled above.
         for issue_number in issue_numbers:
-            binding = manager.get_binding(issue_number)
-            if binding:
+            if review_route is None:
+                binding = manager.get_binding(issue_number)
+            else:
+                try:
+                    snapshot = manager.read_bindings_strict()
+                except (OSError, ValueError) as exc:
+                    return CloudTaskOriginResolution(reason=f"review source bindings unavailable: {exc}")
+                if str(pr_number) in snapshot:
+                    return CloudTaskOriginResolution(reason="direct PR ownership changed during review routing")
+                binding = snapshot.get(str(issue_number))
+            if binding and binding.provider and binding.task_id:
                 bindings.append(binding)
+        if review_route is not None and contract is not None and bindings:
+            # Only a source-derived recipient needs this proof. Direct PR
+            # bindings and verified native publications retain their own gates.
+            expected_binding = bindings[0]
+            expected_contract = contract
+
+            def source_current() -> bool:
+                try:
+                    current = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number, require_managed=True)
+                    if current != expected_contract:
+                        return False
+                    if _select_review_repair_route(repo_name, pr_data, github_client) != review_route:
+                        return False
+                    if CodexPrAttributionRepository(repo_name).get(pr_number).disposition is not AttributionDisposition.UNRESOLVED:
+                        return False
+                    current_bindings = manager.read_bindings_strict()
+                    return str(pr_number) not in current_bindings and current_bindings.get(str(expected_contract.adoption.issue_number)) == expected_binding
+                except Exception as exc:
+                    logger.warning("Review source authority unavailable for PR #{}: {}", pr_number, exc)
+                    return False
+
+            source_authority = source_current
     unique_bindings = {(binding.provider, binding.task_id, binding.backend_name) for binding in bindings}
     if len(unique_bindings) != 1:
         reason = "no provider-owned cloud task association was found" if not unique_bindings else "multiple conflicting cloud task associations were found"
@@ -12362,7 +12566,7 @@ def _resolve_cloud_task_origin_from_sources(
         return CloudTaskOriginResolution(reason=f"cloud provider '{provider}' is unavailable: {exc}")
     if client is None:
         return CloudTaskOriginResolution(reason=f"cloud provider '{provider}' is unavailable")
-    return CloudTaskOriginResolution(origin=CloudTaskOrigin(provider=provider, task_id=task_id, client=client))
+    return CloudTaskOriginResolution(origin=CloudTaskOrigin(provider=provider, task_id=task_id, client=client, source_authority=source_authority, review_route=review_route))
 
 
 def _revalidate_cloud_origin(repo_name: str, pr_number: int, origin: CloudTaskOrigin, *, github_client: Optional[Any] = None) -> Optional[str]:
@@ -12372,13 +12576,15 @@ def _revalidate_cloud_origin(repo_name: str, pr_number: int, origin: CloudTaskOr
             if github_client is None:
                 return "draft repair authority cannot be revalidated without GitHub evidence"
             current = github_client.get_pull_request_metadata_strict(repo_name, pr_number)
-            resolution = _resolve_cloud_task_origin(repo_name, current, github_client)
+            resolution = _resolve_cloud_task_origin(repo_name, current, github_client, review_route=origin.review_route)
             if resolution.origin is None:
                 return resolution.reason
-            if (resolution.origin.provider, resolution.origin.task_id, resolution.origin.attribution_token) != (origin.provider, origin.task_id, origin.attribution_token):
+            if not origin.same_owner(resolution.origin):
                 return "draft repair provider/task changed after selection"
         except Exception as exc:
             return f"draft repair authority is unavailable: {type(exc).__name__}: {exc}"
+    if origin.source_authority is not None and not origin.source_authority():
+        return "review source ownership changed before assignment"
     if not origin.attribution_token:
         return None
     from .codex_pr_attribution import AttributionDisposition, CodexPrAttributionRepository
@@ -12424,7 +12630,10 @@ def _checkpoint_delivered_cloud_correction(repo_name: str, pr_data: Dict[str, An
     try:
         if not path.exists() or not NoCommitRecovery(path).has_due_request(int(pr_data["number"]), time.time()):
             return
-        resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client)
+        route = _select_review_repair_route(repo_name, pr_data, github_client)
+        if route.disposition is not ReviewRepairRouteDisposition.CLOUD:
+            return
+        resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client, review_route=route)
         if resolution.origin is not None:
             _checkpoint_cloud_review_repair(repo_name, pr_data, github_client, resolution.origin)
     except (OSError, ValueError, TypeError) as exc:
@@ -12474,10 +12683,12 @@ def _checkpoint_cloud_review_repair(repo_name: str, pr_data: Dict[str, Any], git
         route = _select_review_repair_route(repo_name, live, github_client)
         if route.disposition is not ReviewRepairRouteDisposition.CLOUD:
             return "ownership_unavailable"
-        fresh = _resolve_cloud_task_origin(repo_name, live, github_client)
+        fresh = _resolve_cloud_task_origin(repo_name, live, github_client, review_route=route)
         if fresh.origin is None:
             return "ownership_unavailable"
         if (fresh.origin.provider, fresh.origin.task_id) != (origin.provider, origin.task_id):
+            return "owner_changed"
+        if (origin.source_authority is None) != (fresh.origin.source_authority is None) or (origin.source_authority is not None and not origin.source_authority()):
             return "owner_changed"
         if _revalidate_cloud_origin(repo_name, target.pr_number, fresh.origin, github_client=github_client):
             return "ownership_unavailable"
@@ -12497,6 +12708,7 @@ def _checkpoint_cloud_review_repair(repo_name: str, pr_data: Dict[str, Any], git
                     SUPPORTED_PROVIDERS[origin.provider].identities(logical_identity),
                     repair_target=bounded_target,
                     checkpoint=True,
+                    final_authority_check=sender_origin.source_authority,
                 )
         except ClaudeFollowupUsageLimitError as exc:
             _retain_claude_quota_deferral(exc, target.pr_number, origin.task_id, "no-commit-checkpoint", logical_identity)
@@ -12564,20 +12776,21 @@ def _delegate_cloud_review_thread_repair(
     allow_current_head_reassessment: bool = False,
     allow_no_commit_checkpoint: bool = True,
 ) -> CloudReviewRepairResult:
-    """Assign unresolved review feedback to its originating cloud task.
+    """Assign unresolved review feedback to its authenticated correction lane.
 
     Delivery is durable and keyed to actionable root findings. Implementation
     commits and replies therefore cannot make an old finding eligible again.
-    Ownership comes only from the provider-aware durable association. No new
-    task, branch, or pull request is created by this path.
+    Provider ownership comes from its durable association; recovered synchronous
+    producers instead use the exact-head durable correction runner. Neither
+    route creates a new branch or pull request.
     """
     pr_number = int(pr_data["number"])
     route = _select_review_repair_route(repo_name, pr_data, github_client)
     if validated_head_sha and route.disposition is ReviewRepairRouteDisposition.CLOUD:
         return CloudReviewRepairResult([f"Local review repair was not admitted for PR #{pr_number}: explicit-local route has changed"], route_disposition="CONFLICT")
-    if route.disposition is ReviewRepairRouteDisposition.LOCAL_REQUIRED:
+    if route.synchronous:
         route = _revalidate_local_review_repair_route(route, repo_name, pr_data, github_client)
-        if route.disposition is ReviewRepairRouteDisposition.LOCAL_REQUIRED and config is not None:
+        if route.synchronous and config is not None:
             from .local_review_repair import LocalRepairValidationRequired, LocalReviewRepairRequest, admit_local_repair_allowance, select_local_review_repair_candidates
             from .pr_correction_job import offer_pr_correction_job
 
@@ -12668,7 +12881,14 @@ def _delegate_cloud_review_thread_repair(
                 feedback_identities=tuple(identity for _thread_id, _body, identity in feedback_entries),
                 prompt=prompt,
                 adopted_specification_id=managed.adoption.adoption_id if managed else "",
+                recovered_origin=route.recovered_origin,
+                base_ref=route.base_ref,
+                base_sha=route.base_sha,
             )
+            if route.recovered_origin:
+                fresh_route = _revalidate_local_review_repair_route(route, repo_name, pr_data, github_client)
+                if fresh_route != route:
+                    return CloudReviewRepairResult([f"Review correction authority changed for PR #{pr_number}: {fresh_route.reason}"], route_disposition=fresh_route.disposition.value)
             try:
                 allowance_authority, allowance_reason = admit_local_repair_allowance(request)
             except LocalRepairValidationRequired as exc:
@@ -12690,7 +12910,7 @@ def _delegate_cloud_review_thread_repair(
                     route_disposition="LOCAL_EXECUTION",
                     local_phase="not_admitted",
                 )
-            candidates = select_local_review_repair_candidates(repo_name)
+            candidates = [route.backend_name] if route.disposition is ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS else select_local_review_repair_candidates(repo_name)
             if not candidates:
                 return CloudReviewRepairResult(
                     [f"Local review repair was not admitted for PR #{pr_number}: no configured synchronous local backend is available"],
@@ -12707,7 +12927,7 @@ def _delegate_cloud_review_thread_repair(
             return CloudReviewRepairResult(
                 [f"Local review correction for PR #{pr_number} is pending: durable job {job.job_id} was accepted"],
                 deferred=True,
-                route_disposition="LOCAL_EXECUTION",
+                route_disposition=route.disposition.value if route.recovered_origin else "LOCAL_EXECUTION",
                 local_phase="pending",
             )
     if route.disposition is not ReviewRepairRouteDisposition.CLOUD:
@@ -12721,7 +12941,7 @@ def _delegate_cloud_review_thread_repair(
         publish_exhaustion_comment_deduped(github_client, repo_name, pr_number, exhaustion_info)
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: automatic repair allowance is exhausted for open blocker(s): {', '.join(exhaustion_info.exhausted_blocker_ids)}"])
 
-    resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client)
+    resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client, review_route=route)
     if resolution.origin is None:
         return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {resolution.reason}"], deferred=_draft_pr_repair_authority.get() is not None)
     provider, task_id, client = resolution.origin.provider, resolution.origin.task_id, resolution.origin.client
@@ -13012,7 +13232,9 @@ def _deliver_cloud_review_thread_feedback(
                 _record_review_feedback_state(state_path, delivered, set(), remove_pending=pending_identities)
             return CloudReviewRepairResult([f"Review repair was not delivered for PR #{pr_number}: {attribution_error}"], deferred=_draft_pr_repair_authority.get() is not None)
         with _pr_automation_client_scope(github_client):
-            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, ordinary_review_no_send_proof=provider == "codex-cloud", ordinary_request=ordinary_request)
+            accepted = _send_followup_with_quota_admission(
+                client, repo_name, task_id, prompt, tuple(sorted(pending_identities)), repair_target=target, recovery_provider=provider, final_authority_check=selected_origin.source_authority, ordinary_review_no_send_proof=provider == "codex-cloud", ordinary_request=ordinary_request
+            )
     except CodexFollowupFenceNotSent as exc:
         if provider != "codex-cloud" or exc.task_id != task_id or exc.identities != tuple(sorted(pending_identities)):
             raise
@@ -13389,7 +13611,8 @@ def _apply_review_adjudication_effects(repo_name: str, pr_number: int, pr_data: 
             continue
         status = "unknown"
         try:
-            resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client)
+            route = _select_review_repair_route(repo_name, pr_data, github_client)
+            resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client, review_route=route) if route.disposition is ReviewRepairRouteDisposition.CLOUD else CloudTaskOriginResolution(reason=route.reason)
             if resolution.origin is None:
                 actions.append(f"Adjudicated repair for PR #{pr_number} was not delivered: {resolution.reason}")
                 status = "pending"
@@ -13418,7 +13641,7 @@ def _apply_review_adjudication_effects(repo_name: str, pr_number: int, pr_data: 
                             status = "pending"
                             continue
                         with _pr_automation_client_scope(github_client):
-                            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, (upheld.decision_id,) if provider == "codex-cloud" else (), repair_target=target)
+                            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, (upheld.decision_id,) if provider == "codex-cloud" else (), repair_target=target, final_authority_check=resolution.origin.source_authority)
                         if accepted:
                             actions.append(f"Requested {provider} task '{task_id}' to apply an authorized bounded correction for PR #{pr_number}")
                             status = "delivered"
@@ -14045,7 +14268,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     if route.disposition is not ReviewRepairRouteDisposition.CLOUD:
         if repair_only_thread_ids is not None:
             return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} requires an existing cloud owner"], deferred=True)
-        if route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
+        if not route.synchronous:
             return CloudReviewRepairResult([f"Review repair routing {route.disposition.value} for PR #{pr_number}: {route.reason}"], route_disposition=route.disposition.value)
         if github_client is None:
             return CloudReviewRepairResult([f"Cannot identify actionable adversarial feedback for PR #{pr_number}; GitHub client is unavailable"], route_disposition="UNAVAILABLE")
@@ -14113,7 +14336,7 @@ def _send_adversarial_validation_feedback_to_cloud_task(
     feedback_marker = adversarial_validation_codex_feedback_marker(head_sha)
     source_validation_report = validation_report
 
-    resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client)
+    resolution = _resolve_cloud_task_origin(repo_name, pr_data, github_client, review_route=route)
     if resolution.origin is None:
         return CloudReviewRepairResult([f"Adversarial feedback was not delivered for PR #{pr_number}: {resolution.reason}"], wait_reason=WAIT_ROUTE_UNAVAILABLE)
     provider, task_id, client = resolution.origin.provider, resolution.origin.task_id, resolution.origin.client
@@ -14211,14 +14434,8 @@ def _cross_route_source_receipts(
     # Re-establish it instead of copying it from the captured repair target.
     managed = ManagedImplementationContracts(github_client).resolve_pr(repo_name, pr_number, require_managed=bool(target.adopted_specification_id))
     live = {**live, "adopted_specification_id": managed.adoption.adoption_id if managed is not None else ""}
-    current = _resolve_cloud_task_origin(repo_name, live, github_client).origin
-    if (
-        resolve_existing_pr_repair_target(repo_name, live) != target
-        or live["base"]["sha"] != base_sha
-        or current is None
-        or (current.provider, current.task_id, current.attribution_token) != (origin.provider, origin.task_id, origin.attribution_token)
-        or _revalidate_cloud_origin(repo_name, pr_number, origin, github_client=github_client)
-    ):
+    current = _resolve_cloud_task_origin(repo_name, live, github_client, review_route=origin.review_route).origin
+    if resolve_existing_pr_repair_target(repo_name, live) != target or live["base"]["sha"] != base_sha or not origin.same_owner(current) or _revalidate_cloud_origin(repo_name, pr_number, origin, github_client=github_client):
         return set(), set()
     snapshot = ledger.get_snapshot(api, repo_name, pr_number, require_retained_state=True)
     prefix = f"{repo_name}#{pr_number}:codex-cloud:{origin.task_id}:"
@@ -14320,22 +14537,14 @@ def _deliver_adversarial_cloud_feedback(
             return False
         observed_reviewer = observed_reviewer or resolve_reviewer_app_identity(repo_name)
         current_report, error = _find_authoritative_adversarial_review(github_client, repo_name, pr_number, head_sha, require_current_nonpass=True, reviewer_identity=observed_reviewer)
-        origin = _resolve_cloud_task_origin(repo_name, pr_data, github_client).origin
+        origin = _resolve_cloud_task_origin(repo_name, pr_data, github_client, review_route=selected_origin.review_route).origin
         current_threads = [
             thread
             for thread in github_client.get_pr_review_threads_strict(repo_name, pr_number)
             if thread.id in (repair_only_thread_ids or ()) and thread.is_resolved is False and not thread.is_outdated and not thread.comments_truncated and thread.comments and is_authoritative_adversarial_thread(thread, repo_name, observed_reviewer)
         ]
         roots_current = bool(canonical_owner_roots) and {thread.id for thread in current_threads} == set(repair_only_thread_ids or ()) and all(sum(thread.comments[0].database_id in roots for thread in current_threads) == 1 for roots in canonical_owner_roots.values())
-        return (
-            roots_current
-            and not error
-            and metadata.head_sha == head_sha
-            and current_report == source_validation_report
-            and origin is not None
-            and (origin.provider, origin.task_id, origin.attribution_token) == (provider, task_id, selected_origin.attribution_token)
-            and _select_review_repair_route(repo_name, pr_data, github_client).disposition is ReviewRepairRouteDisposition.CLOUD
-        )
+        return roots_current and not error and metadata.head_sha == head_sha and current_report == source_validation_report and selected_origin.same_owner(origin) and _select_review_repair_route(repo_name, pr_data, github_client).disposition is ReviewRepairRouteDisposition.CLOUD
 
     if repair_only_thread_ids is not None and not repair_only_authority_is_current(reviewer_identity):
         return CloudReviewRepairResult([f"Repair-only delivery for PR #{pr_number} lost its current verdict, target or owner"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
@@ -14627,7 +14836,13 @@ def _deliver_adversarial_cloud_feedback(
         return deferred_actions
 
     final_refusal = ""
-    final_check: Optional[Callable[[], bool]] = None
+    final_check = selected_origin.source_authority
+    if repair_only_thread_ids is not None:
+
+        def repair_only_final_authority() -> bool:
+            return repair_only_authority_is_current() and (selected_origin.source_authority is None or selected_origin.source_authority())
+
+        final_check = repair_only_final_authority
     if resolved_repair_roots:
         expected_roots = tuple(resolved_repair_roots)
         expected_head_repo = str(((pr_data.get("head") or {}).get("repo") or {}).get("full_name") or "")
@@ -14642,8 +14857,8 @@ def _deliver_adversarial_cloud_feedback(
                 live = _strict_pull_request_target(github_client, repo_name, pr_number)
                 if not expected_head_repo or not expected_base or (live.get("number"), (live["head"].get("repo") or {}).get("full_name"), live["head"].get("ref"), live["head"]["sha"], (live["base"].get("repo") or {}).get("full_name"), live["base"].get("ref"), live["base"]["sha"]) != expected_target:
                     raise RuntimeError("the exact PR head/base SHA or branch changed")
-                current = _resolve_cloud_task_origin(repo_name, live, github_client)
-                if current.origin is None or (current.origin.provider, current.origin.task_id, current.origin.attribution_token) != (selected_origin.provider, selected_origin.task_id, selected_origin.attribution_token):
+                current = _resolve_cloud_task_origin(repo_name, live, github_client, review_route=selected_origin.review_route)
+                if not selected_origin.same_owner(current.origin):
                     raise RuntimeError("the existing repair owner changed or is unavailable")
                 refusal = _revalidate_cloud_origin(repo_name, pr_number, selected_origin, github_client=github_client)
                 if refusal:
@@ -14677,12 +14892,7 @@ def _deliver_adversarial_cloud_feedback(
             _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
             return [f"Adversarial feedback was not delivered for PR #{pr_number}: {attribution_error}"]
         with _pr_automation_client_scope(github_client):
-            if repair_only_thread_ids is not None:
-                accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider, final_authority_check=repair_only_authority_is_current)
-            elif final_check is not None:
-                accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider, final_authority_check=final_check)
-            else:
-                accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider)
+            accepted = _send_followup_with_quota_admission(client, repo_name, task_id, prompt, identities, repair_target=target, recovery_provider=provider, final_authority_check=final_check)
     except ClaudeFollowupHoldActive as exc:
         _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
         deferred_actions = PRActionList([f"DEFERRED Claude adversarial feedback for PR #{pr_number} until {exc.retry_not_before}"])
@@ -14706,6 +14916,8 @@ def _deliver_adversarial_cloud_feedback(
 
             if isinstance(e, (CodexWorkAuthorityRefused, CloudSubmissionNotStartedError)):
                 _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
+                if not resolved_repair_roots:
+                    return CloudReviewRepairResult([f"Adversarial feedback for PR #{pr_number} was definitely not sent: {e}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE)
                 return CloudReviewRepairResult([f"Resolved-root repair for PR #{pr_number} was definitely not sent: {final_refusal or str(e)}"], deferred=True, wait_reason=WAIT_ASSOCIATION_EVIDENCE, diagnostic_reason="resolved_root_authority_not_sent")
         if _consume_review_feedback_rejection(client, provider, task_id, identities):
             _record_review_feedback_state(state_path, delivered, set(), remove_pending=set(identities))
@@ -14796,20 +15008,23 @@ def _finalize_merge_success(repo_name: str, pr_number: int, method: str, github_
     """
     from .specification_product_merge import product_merge_policy
 
-    result = product_merge_policy(github_client).reconcile(repo_name, pr_number)
-    if not result.permitted_to_finalize:
-        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"method": method, "reason": result.reason})
-        return False
-    get_trace_logger().log("Merging", f"Successfully merged PR #{pr_number}", item_type="pr", item_number=pr_number, details={"method": method})
-    log_action(f"Successfully merged PR #{pr_number} (method: {method})")
-    _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
-    if result.status == "unmanaged":
-        _close_linked_issues(repo_name, pr_number, github_client, confirmed_merge_commit_sha=_confirmed_merge_commit_sha(repo_name, pr_number))
-    elif result.decision is not None:
-        from .managed_work_settlement import reconcile_managed_delivery
+    with development_merge_observation(repo_name, pr_number):
+        if admitted_pr_read(repo_name, pr_number):
+            require_admitted_pr_read(repo_name, pr_number, github_client.get_pull_request_metadata_strict(repo_name, pr_number))
+        result = product_merge_policy(github_client).reconcile(repo_name, pr_number)
+        if not result.permitted_to_finalize:
+            _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"method": method, "reason": result.reason})
+            return False
+        get_trace_logger().log("Merging", f"Successfully merged PR #{pr_number}", item_type="pr", item_number=pr_number, details={"method": method})
+        log_action(f"Successfully merged PR #{pr_number} (method: {method})")
+        _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.COMPLETED, {"method": method})
+        if result.status == "unmanaged":
+            _close_linked_issues(repo_name, pr_number, github_client, confirmed_merge_commit_sha=_confirmed_merge_commit_sha(repo_name, pr_number))
+        elif result.decision is not None:
+            from .managed_work_settlement import reconcile_managed_delivery
 
-        reconcile_managed_delivery(github_client, result.decision)
-    return True
+            reconcile_managed_delivery(github_client, result.decision)
+        return True
 
 
 def _reconcile_guarded_merge(client: Any, repo_name: str, pr_number: int) -> None:
@@ -14888,6 +15103,10 @@ def _merge_pr(
         from auto_coder.util.gh_cache import get_ghapi_client
 
         client = github_client or GitHubClient.get_instance()
+        if config.development_pr_admission is not None:
+            if expected_head_sha != config.development_pr_admission.head:
+                raise DevelopmentAdmissionRefused("Merge expected SHA differs from development admission")
+            config.development_pr_admission.require(repo_name, pr_number, client.get_pull_request_metadata_strict(repo_name, pr_number))
         store = get_merge_operation_store()
         policy = product_merge_policy(client, config=config, operations=store)
         retained = policy.reconcile(repo_name, pr_number)
@@ -14936,6 +15155,9 @@ def _merge_pr(
         except Exception as e:
             logger.error(f"Could not read PR #{pr_number} before merge: {e}")
             return False
+
+        if config.development_pr_admission is not None:
+            config.development_pr_admission.require(repo_name, pr_number, pr_info)
 
         # The strict, freshly-read PR must independently reestablish non-Jules
         # ownership before unavailable or recreated Jules history can be
@@ -15004,6 +15226,8 @@ def _merge_pr(
         attempt_scope = policy.capture_approval(repo_name, pr_number, head_sha)
 
         def _authorize_new_merge_effect() -> None:
+            if config.development_pr_admission is not None:
+                config.development_pr_admission.require(repo_name, pr_number, client.get_pull_request_metadata_strict(repo_name, pr_number))
             guard = _pr_automation_decision(client, repo_name, pr_number)
             if not guard.allowed:
                 raise PRAutomationRefused(guard)
@@ -15187,7 +15411,7 @@ def _merge_pr(
             route_disposition,
         )
 
-    except WorkConflict as exc:
+    except (WorkConflict, DevelopmentAdmissionRefused) as exc:
         _record_pr_stage(pr_number, "pr.merge-delivery", f"pr#{pr_number} merge delivery", Outcome.DEFERRED, {"reason": str(exc)})
         if route_disposition is not None:
             route_disposition.outcome = PRProcessingOutcome.DEFERRED

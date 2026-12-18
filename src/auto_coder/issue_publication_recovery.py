@@ -156,6 +156,16 @@ def validate_publication_receipts(store: LocalJobStore, record: LocalJobRecord, 
         raise ValueError("Completed push receipt contradicts the retained result")
 
 
+def is_local_job_publication_key(attempt: str) -> bool:
+    """Recognize the LocalJobOffer.job_id key space, never execution authority.
+
+    The Issue finalizer reserves the product role with the SHA-256 job ID.
+    Native provider attempts have their own namespaced keys and do not
+    depend on the availability of the local job database.
+    """
+    return re.fullmatch(r"[0-9a-f]{64}", attempt) is not None
+
+
 def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, object], github) -> str | None:
     """Corroborate a settled local recovery at ordinary PR ingress.
 
@@ -179,7 +189,7 @@ def resolve_recovered_publication_origin(repository: str, pr: Mapping[str, objec
     role = located.binding
     if located.disposition is not WorkflowBindingDisposition.CONFIRMED or role is None or role.purpose != WorkflowPrPurpose.IMPLEMENTATION.value:
         return None
-    if not default_local_job_db_path().is_file():
+    if not is_local_job_publication_key(role.publication_attempt) or not default_local_job_db_path().is_file():
         return None
     store = LocalJobStore()
     record = store.get(role.publication_attempt)

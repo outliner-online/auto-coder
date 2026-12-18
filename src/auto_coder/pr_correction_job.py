@@ -1,9 +1,10 @@
-"""Durable runner adapter for explicit-local PR review corrections."""
+"""Durable runner adapter for synchronous PR review corrections."""
 
 from __future__ import annotations
 
 import json
 import threading
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable
@@ -25,6 +26,20 @@ from .muse_background_observation import bind_muse_job_observation
 from .review_feedback_marker import is_adjudication_feedback
 
 ExecutorFactory = Callable[[str, LocalReviewRepairRequest], Callable[[LocalReviewRepairRequest, str], str]]
+_recovered_provider_authority: ContextVar[Callable[[], bool] | None] = ContextVar("recovered_correction_provider_authority", default=None)
+
+
+def revalidate_recovered_correction_provider_entry() -> None:
+    """Repeat scoped authority after the backend's own private preparation."""
+    authority = _recovered_provider_authority.get()
+    if authority is None:
+        return
+    try:
+        authorized = authority()
+    except Exception as exc:
+        raise RuntimeError(f"Recovered correction authority is unavailable during provider workspace preparation: {exc}") from exc
+    if not authorized:
+        raise RuntimeError("Recovered correction authority changed during provider workspace preparation")
 
 
 def resume_pr_correction_publication(job: LocalJobRecord, job_store: LocalJobStore, *, github_client: object | None = None) -> str:
@@ -166,7 +181,7 @@ class PRCorrectionJobAdapter:
                 self._executors[job.job_id] = executor
         return authorized
 
-    def _authority_is_current(self, job: LocalJobRecord, *, admitted_recovery: bool = False) -> bool:
+    def _authority_is_current(self, job: LocalJobRecord, *, admitted_recovery: bool = False, prepared_provider: bool = False) -> bool:
         from .managed_implementation_contract import ManagedImplementationContracts
 
         request = self._request(job)
@@ -197,9 +212,16 @@ class PRCorrectionJobAdapter:
             "body": metadata.body,
             "head": {"ref": metadata.head_ref, "sha": metadata.head_sha, "repo": {"full_name": metadata.head_repository}},
         }
+        if request.recovered_origin:
+            current_pr.update(state="open", base={"ref": request.base_ref, "sha": request.base_sha, "repo": {"full_name": request.repository}})
         route = _select_review_repair_route(request.repository, current_pr, self.github_client)
         route = _revalidate_local_review_repair_route(route, request.repository, current_pr, self.github_client)
-        if route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED or route.evidence is None or route.evidence.head_sha != request.head_sha:
+        if request.recovered_origin:
+            if route.disposition is not ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS or (route.recovered_origin, route.backend_name, route.base_ref, route.base_sha) != (request.recovered_origin, job.backend_name, request.base_ref, request.base_sha):
+                return False
+        elif route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
+            return False
+        if route.evidence is None or route.evidence.head_sha != request.head_sha:
             return False
         threads = self.github_client.get_pr_review_threads_strict(request.repository, request.pr_number)  # type: ignore[attr-defined]
         actionable: set[str] = set()
@@ -218,8 +240,13 @@ class PRCorrectionJobAdapter:
             return False
         repair = LocalReviewRepairStore(local_review_repair_db_path(request.repository)).get(request)
         generation = RepairAllowanceLedger().get_snapshot("https://api.github.com", request.repository, request.pr_number).get_outstanding_generation()
-        invocation_matches = bool(repair and repair.local_job_id == job.job_id and (repair.invocation_entered if admitted_recovery else not repair.invocation_entered))
-        return bool(invocation_matches and generation and generation.lifecycle_state is GenerationLifecycleState.RESERVED and generation.generation_id == job.owner_generation and generation.bundle_reference == request.attempt_id)
+        invocation_matches = bool(repair and repair.local_job_id == job.job_id and (repair.invocation_entered if admitted_recovery or prepared_provider else not repair.invocation_entered))
+        if prepared_provider:
+            current_job = self.job_store.get(job.job_id)
+            if repair is None or repair.phase != "executing" or current_job is None or (current_job.state, current_job.execution_incarnation, current_job.runner_owner) != (LocalJobState.RUNNING, job.execution_incarnation, job.runner_owner):
+                return False
+        expected_state = GenerationLifecycleState.CONFIRMED_DELIVERED if prepared_provider else GenerationLifecycleState.RESERVED
+        return bool(invocation_matches and generation and generation.lifecycle_state is expected_state and generation.generation_id == job.owner_generation and generation.bundle_reference == request.attempt_id)
 
     def authorize_recovery(self, job: LocalJobRecord) -> bool:
         """Authorize the already-entered correction, never a fresh allowance."""
@@ -302,13 +329,17 @@ class PRCorrectionJobAdapter:
             observed_job = self.job_store.get(job.job_id)
             if observed_job is None:
                 raise RuntimeError("PR correction local job disappeared before provider entry")
-            with bind_muse_job_observation(self.job_store, observed_job, observed_job.runner_owner):
-                return executor(current_request, worktree)
+            token = _recovered_provider_authority.set((lambda: self._authority_is_current(job, prepared_provider=True)) if request.recovered_origin else None)
+            try:
+                with bind_muse_job_observation(self.job_store, observed_job, observed_job.runner_owner):
+                    return executor(current_request, worktree)
+            finally:
+                _recovered_provider_authority.reset(token)
 
         outcome = execute_local_review_repair(
             request,
             store=store,
-            executor=observed_executor if observe_job else executor,
+            executor=observed_executor if observe_job or request.recovered_origin else executor,
             allowance_authority=authority,
             accepted_claim=LocalReviewRepairClaim(True, "executing", request.attempt_id, incarnation),
             local_job_id=job.job_id,

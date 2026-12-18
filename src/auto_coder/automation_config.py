@@ -7,6 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from .development_pr_admission import DevelopmentPRAdmission
 from .issue_dispatch import DispatchResult
 from .logger_config import get_logger
 from .pr_processing_evidence import FinalGateEvidence
@@ -785,6 +786,7 @@ class AutomationConfig:
 
     # Invocation-only capability, never loaded from operator configuration.
     review_without_merge_pr_url: Optional[str] = None
+    development_pr_admission: Optional[DevelopmentPRAdmission] = None
     review_after_ci_recovery: Optional[str] = None
     review_recovery_receipt: Optional[Path] = None
 
@@ -956,6 +958,7 @@ class Candidate:
     invalidation_generation: Optional[int] = None
     urgent_admission: bool = False
     implementation_generation: Optional[str] = None
+    approval_wait_key: Optional[str] = None
 
 
 class ExplicitTargetOutcome(str, Enum):

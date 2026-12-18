@@ -1700,6 +1700,31 @@ class LocalJobStore:
         except (OSError, sqlite3.Error) as exc:
             raise RuntimeError("local job effect lookup failed") from exc
 
+    def authorize_ci_commit_dispatch(self, claim: LocalJobClaim, prepared: str, dispatched: str) -> bool:
+        """Consume the exact pre-launch evidence once, before starting any commit child."""
+        job = claim.record
+        if not claim.acquired or prepared == dispatched or job.kind is not LocalJobKind.PR_CI_FAILURE or job.state not in {LocalJobState.RESULT_RECORDED, LocalJobState.DOWNSTREAM_EFFECTS_PENDING}:
+            return False
+        with self._operation_connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM local_jobs WHERE job_id=?", (job.job_id,)).fetchone()
+            if row is None or self._record(row) != job:
+                connection.rollback()
+                return False
+            cursor = connection.execute(
+                """UPDATE local_job_effects SET evidence=?, updated_at=?
+                   WHERE job_id=? AND execution_incarnation=? AND name='commit'
+                     AND state='pending' AND evidence=?
+                     AND EXISTS (SELECT 1 FROM local_job_results r
+                         WHERE r.job_id=local_job_effects.job_id AND r.execution_incarnation=local_job_effects.execution_incarnation
+                         AND r.artifact_id=? AND r.outcome=?)
+                     AND NOT EXISTS (SELECT 1 FROM local_job_effects
+                         WHERE job_id=? AND execution_incarnation=? AND name IN ('push','ci_wake'))""",
+                (dispatched, time.time(), job.job_id, job.execution_incarnation, prepared, job.result_reference, InvocationOutcome.COMPLETED.value, job.job_id, job.execution_incarnation),
+            )
+            connection.commit()
+            return cursor.rowcount == 1
+
     def claim_effect_intent_if_absent(self, claim: LocalJobClaim, name: str, evidence: str) -> EffectIntentClaim:
         """Atomically fence the first authorization for an external effect.
 

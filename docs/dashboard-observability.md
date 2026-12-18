@@ -8,6 +8,19 @@ operator state, not dashboard success. The dashboard projection is therefore
 unchanged. Run `bash scripts/test.sh --ci-tests-only
 tests/test_development_review_supervisor.py -q` for scheduler admission, durable
 replay fences and outcome controls. See the [operator contract](client-features/outliner-development-review-supervisor.md).
+The startup `--auto-merge` opt-in uses that same ordinary exact-PR entry point,
+including its existing native `pr.merge-gate`, `pr.merge-delivery` and refusal
+events. Default review-without-merge still reaches the blocked merge gate.
+No production origin, provider routing, durable resumption path or event schema
+changes: existing head receipts continue to block rescheduling in either mode.
+Local `auto_merge` permission and GitHub-readback `merge_observed` status are
+operator receipts, not dashboard completion or native product verification.
+The dashboard projection and its native merge event owners therefore remain
+unchanged. The scheduler test file above covers both command modes, immutable
+uncertain receipts, exact scope and authoritative readback. Run
+`bash scripts/test.sh --ci-tests-only tests/test_native_merge_attempt_authority.py
+tests/test_controller_merge_permissions.py -q` for offline production sender
+authorization, forbidden/uncertain receipt retention and exact-head reconciliation.
 Explicit `--only` terminal-failure admission now reaches those same native
 producers; broad discovery retains its green-CI requirement. The local
 `native_repair_evaluated` outcome establishes only a bound native evaluation,
@@ -3077,6 +3090,57 @@ and exactly one PR read. Run
 
 ## Explicit-local unresolved-review routing observability
 
+The separately authenticated recovered synchronous route (issue #3219) uses the
+same production `pr.repair-delegation` stage. Accepted durable correction work
+emits `route_disposition=RECOVERED_SYNCHRONOUS`, `local_phase=pending` and
+`Outcome.DEFERRED`; this is neither a provider-task receipt nor published code.
+The existing generic dashboard detail projection preserves the route facts.
+Fresh ordinary evaluation of an identified synchronous publication with lost
+recovery permission emits `UNAVAILABLE` and a failed repair-delegation outcome;
+competing exact-PR provider ownership emits `CONFLICT`. Neither is a legacy
+linked-Issue handoff. The same `UNAVAILABLE` result covers a changed or disabled
+backend alias and an unresolved local publication key after job-store loss.
+The restart regression runs ordinary processing in a fresh interpreter with
+the store absent or recreated empty. A corrupt database can instead defer at
+`pr.speculative-jules-authority` before review. Independent provider publication
+roles continue to use their own evidence in each case.
+A transient workflow ownership error reports `UNAVAILABLE` and a conflicting
+read reports `CONFLICT`. A confirmed absence permits direct PR attribution
+only for that evaluation. The ordinary regression
+`test_transient_role_read_cannot_dispatch_historical_issue` covers the three
+read results and role replacement. `test_source_role_must_survive_until_assignment`
+checks the last provider callback against the selected product role and
+recipient. Neither a failed ownership check nor a withheld send counts as
+delivery. These use the existing delegation facts and dashboard projection.
+Validation handoffs and Strong findings retain their existing delivery and
+wait outcomes. A rejected owner check supplies no delivery confirmation.
+In the same module, `test_validation_cannot_regain_historical_issue_after_transient_role`,
+`test_validation_transport_rechecks_source_at_assignment` and
+`test_validation_resolved_root_cannot_replace_direct_pr_with_same_issue_task`
+check the dispatcher and final command boundary. An undelivered ordinary
+UPHOLD remains pending at `pr.review-adjudication-effect`, covered by
+`test_upheld_review_cannot_delegate_recovered_pr_to_historical_issue`.
+The regression counts legacy resolver entry as well as simulated sends and
+checks an independent provider publication still reaches its own task.
+The same regression records the actual examined head and
+unresolved-review phase after valid native ingress and passing CI, and verifies
+zero provider initialization, transport, correction offers or source replays on
+duplicate/restarted evaluation. Provider-only PR controls retain their old lane.
+Disagreement between selected recovered-synchronous and fresh explicit-local
+observations (or the reverse) also emits `CONFLICT` / failed repair delegation
+without allowance admission or job offer. The deterministic public-processing
+regression injects only native routing observations, preserves the real selector,
+and verifies that a later stable evaluation can still use either executable
+route. This uses the existing stage and generic projection; no origin or schema
+is added.
+`tests/test_recovered_synchronous_review_correction.py` drives public ordinary PR
+processing after exact manual recovery, asserts this real emission, then drives
+the scoped durable runner through controlled Cloud command output and native Git
+publication. Restart, indeterminate results and fresh authority rejection retain
+the existing correction states. See
+[Recovered synchronous correction](client-features/recovered-synchronous-review-correction.md)
+for the boundary and the independent runtime coverage limits.
+
 Issue #2298 reuses the existing `pr.repair-delegation` stage for explicit-local
 review correction. Its facts now include the machine-readable
 `route_disposition`: `LOCAL_REQUIRED`, `CONFLICT`, and `UNAVAILABLE` are emitted
@@ -5926,13 +5990,13 @@ external merge without attribution, evidence hold, reopened/newer generation,
 and persistence failure. The successful closure test also checks the completed
 stage's projected facts and absence of a merge-delivery completion.
 
-Issue #3209 changes only the passive retry deadline for the policy's typed
-missing-retained-approval result on an exact externally merged product PR. The
-production `_reconcile_closed_product_merge_outcome` emission remains
-`pr.merge-delivery` / `Outcome.DEFERRED` with the existing status and reason;
-the generic dashboard evidence rows continue to show pending integration, never
-completion. No new outcome, origin, provider route or event schema is introduced.
-The 300-second deadline is durable scheduling state, not delivery evidence.
+Issue #3268 extends the #3209 missing-approval wait. The strict refresh in
+`_create_candidate_from_single` emits one `pr.merge-delivery` result with
+`Outcome.DEFERRED` and the existing pending reason for an exact external merge.
+The worker rechecks local evidence before persisting the wait. Local renewals
+at the 300-second deadline emit no additional results. Other reconciliation
+outcomes still use `_reconcile_closed_product_merge_outcome`. The generic
+dashboard evidence rows show pending integration without implying completion.
 The early-return recorder remains legacy/unscoped when no enclosing execution
 exists; this cadence change does not introduce target-scoped trace coverage.
 `test_external_merge_passive_reads_are_bounded_across_restart` in
@@ -5946,7 +6010,10 @@ tests/test_specification_product_merge.py` for these production-boundary and
 existing retained-approval safety controls.
 `tests/test_specification_product_merge.py::test_durable_consumer_reevaluates_later_attributable_approval`
 also drives the ordinary worker after restart with a genuinely captured open-PR
-approval becoming available, retaining the existing attributable-delivery oracle.
+approval becoming available with or without a review event, plus mismatched proof.
+`test_parked_merge_revalidates_changed_evidence` and
+`test_independent_strict_refresh_revokes_only_changed_wait` cover local generation,
+native revision, reopening and independent target behavior in the same selection.
 The shared-version correction preserves the pinned queue SQL schema by retaining
 the in-flight wake marker in existing deferral state. No trace origin, outcome,
 provider route or dashboard schema changes: the marker is scheduling evidence,

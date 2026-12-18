@@ -39,6 +39,8 @@ from .decomposition_validation_lifecycle import (
 )
 from .dependency_observation_cache import DEPENDENCY_OBSERVATION_TTL, DependencyObservationCache
 from .deployment_channel import repository_dispatch_authority
+from .development_pr_admission import REPOSITORY as DEVELOPMENT_REPOSITORY
+from .development_pr_admission import DevelopmentAdmissionRefused, development_pr_scope, require_admitted_pr_read
 from .entity_invalidation import (
     EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS,
     EXTERNAL_MERGE_APPROVAL_WAIT,
@@ -5020,16 +5022,19 @@ class AutomationEngine:
                     if is_closed:
                         logger.info(f"Worker {worker_id} skipping closed {candidate.type} #{item_number}")
                         if candidate.type == "pr":
+                            key = candidate.approval_wait_key
+                            if invalidation_claim is not None and key and await asyncio.to_thread(self._approval_wait_key, repo_name, int(item_number), previous=key) == key:
+                                await asyncio.to_thread(self.invalidations.defer, invalidation_claim, EXTERNAL_MERGE_APPROVAL_WAIT, time.time() + EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS, key)
+                                deferral_committed = True
+                                if self._invalidation_wake_event is not None:
+                                    self._invalidation_wake_event.set()
+                                continue
                             merge_outcome = await asyncio.to_thread(self._reconcile_closed_product_merge_outcome, repo_name, int(item_number))
                             terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
                             if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
                                 if invalidation_claim is not None:
-                                    from .specification_product_merge import ProductMergePendingCause
-
-                                    missing_approval = merge_outcome.pending_cause is ProductMergePendingCause.MISSING_RETAINED_APPROVAL
-                                    reason = EXTERNAL_MERGE_APPROVAL_WAIT if missing_approval else "Awaiting attributable product integration"
-                                    retry_seconds = EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS if missing_approval else 60
-                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, reason, time.time() + retry_seconds, "pr-merge-reconciliation")
+                                    # Conflicting refresh and policy snapshots cannot establish a passive wait.
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
                                     deferral_committed = True
                                 continue
                             # This state came from the validated HTTP snapshot above.
@@ -5838,6 +5843,7 @@ class AutomationEngine:
         if (not reviewer_ids or not adjudicator_ids) and not self.review_adjudications.store.ledgers_for_pr(repo_name, number):
             return ()
         authoritative = self.github.get_pull_request_metadata_strict(repo_name, number)
+        require_admitted_pr_read(repo_name, number, authoritative)
         if not isinstance(authoritative, dict):
             raise RuntimeError(f"GitHub did not return authoritative PR metadata for PR #{number}")
         issue_numbers = extract_associated_issue_numbers(pr_data=authoritative)
@@ -5852,11 +5858,22 @@ class AutomationEngine:
         """Delivery receipts in the submitted family determine dependency readiness."""
         return False
 
+    def _approval_wait_key(self, repository: str, number: int, native: Mapping | None = None, *, previous: str = "") -> str | None:
+        from .specification_product_merge import product_merge_policy
+
+        if self.config.review_without_merge_pr_url or self.config.development_pr_admission is not None:
+            return None
+        try:
+            return product_merge_policy(self.github).approval_wait_key(repository, number, native, previous=previous)
+        except Exception:
+            return None
+
     async def _enqueue_pending_invalidations(self, repo_name: str) -> None:
         """Claim durable identities, fetch authoritative state, and queue decisions."""
         if self.is_draining:
             return
         async with self._invalidation_drain_lock:
+            await asyncio.to_thread(self.invalidations.refresh_approval_waits, repo_name, lambda number, key: self._approval_wait_key(repo_name, number, previous=key) == key)
             while not self.is_draining and (claim := await asyncio.to_thread(self.invalidations.claim, repo_name)):
                 # Only stable identity crosses the durable-to-memory boundary.
                 # Authoritative state is fetched after a worker marks this claim
@@ -6536,6 +6553,14 @@ class AutomationEngine:
         participating in the caller's execution instead (REQ-002).
         """
         item_number = candidate.data.get("number")
+        if config.development_pr_admission is not None:
+            try:
+                if candidate.type != "pr" or not explicit_only or force or retry or not config.AUTO_MERGE:
+                    raise DevelopmentAdmissionRefused("Development admission requires its explicit auto-merge PR")
+                config.development_pr_admission.require(repo_name, item_number, candidate.data)
+                config.development_pr_admission.require(repo_name, item_number, self.github.get_pull_request_metadata_strict(repo_name, item_number))
+            except (DevelopmentAdmissionRefused, OSError, RuntimeError, httpx.HTTPError) as exc:
+                return CandidateProcessingResult(type=candidate.type, number=item_number, target_outcome=ExplicitTargetOutcome.DEFERRED, outcome=PRProcessingOutcome.DEFERRED, target_reason=str(exc), actions=[str(exc)])
         if config.review_without_merge_pr_url and (candidate.type != "pr" or config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{item_number}"):
             return CandidateProcessingResult(type=candidate.type, number=item_number, error="Review-without-merge target mismatch", target_outcome=ExplicitTargetOutcome.BLOCKED)
         ambient = current_scope()
@@ -6773,6 +6798,12 @@ class AutomationEngine:
                 return result
             try:
                 self.refresh_review_adjudications(repo_name, candidate.data)
+            except DevelopmentAdmissionRefused as exc:
+                result.outcome = PRProcessingOutcome.DEFERRED
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.target_reason = str(exc)
+                result.actions = [str(exc)]
+                return result
             except Exception as exc:
                 # Configured adjudication is fail-closed: processing must not
                 # consume a stale positive decision after an incomplete read.
@@ -7546,6 +7577,10 @@ class AutomationEngine:
                 if unsafe_branch_result.metadata_error:
                     result.actions = list(unsafe_branch_result.actions)
                     result.error = unsafe_branch_result.metadata_error
+                    if config.development_pr_admission is not None:
+                        result.outcome = PRProcessingOutcome.DEFERRED
+                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        result.target_reason = unsafe_branch_result.metadata_error
                     return result
                 candidate.data = unsafe_branch_result.authoritative_pr_data or candidate.data
 
@@ -8368,13 +8403,16 @@ class AutomationEngine:
         """
         if self.config.review_without_merge_pr_url and (not explicit_only or target_type != "pr" or force or retry or resume or self.config.AUTO_MERGE or self.config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{number}"):
             raise ValueError("Review-without-merge requires its exact explicit PR target and disabled auto-merge")
+        admission = self.config.development_pr_admission
+        if admission is not None and (repo_name != DEVELOPMENT_REPOSITORY or not explicit_only or target_type != "pr" or number != admission.number or force or retry or resume or not self.config.AUTO_MERGE):
+            raise ValueError("Development admission requires its exact explicit Outliner auto-merge PR")
         if retry and not (explicit_only and force):
             raise ValueError("retry requires explicit_only and force")
         if resume and (not explicit_only or retry):
             raise ValueError("resume requires explicit_only and cannot be combined with retry")
         # The scoped development route must identify an actual PR before
         # initializing admission bookkeeping or recording terminal absence.
-        refusal = None if self.config.review_without_merge_pr_url else self._pending_work_refusal(repo_name)
+        refusal = None if self.config.review_without_merge_pr_url or admission is not None else self._pending_work_refusal(repo_name)
         if refusal is not None:
             refused: Dict[str, Any] = {
                 "repository": repo_name,
@@ -8392,7 +8430,7 @@ class AutomationEngine:
                     target_reason=refusal,
                 )
             return refused
-        with active_repo_context(repo_name):
+        with active_repo_context(repo_name), development_pr_scope(admission):
             os.environ["REPO_NAME"] = repo_name
             self.config.repo_name = repo_name
             from .llm_backend_config import is_cloud_mode_enabled, is_jules_mode_enabled
@@ -8402,7 +8440,7 @@ class AutomationEngine:
 
             with ProgressStage("Processing single PR/IS"):
                 # Check if current branch corresponds to a closed PR/Issue
-                if not resume and not self.config.review_without_merge_pr_url and not self._check_and_handle_closed_branch(repo_name):
+                if not resume and not self.config.review_without_merge_pr_url and admission is None and not self._check_and_handle_closed_branch(repo_name):
                     # check_and_handle_closed_state will handle branch switching and exit
                     # This line should not be reached, but just in case
                     closed_result: Dict[str, Any] = {
@@ -8462,7 +8500,7 @@ class AutomationEngine:
                     if explicit_only:
                         result.target_type = candidate.type if candidate.type in {"issue", "pr"} else None
 
-                    if self.config.review_without_merge_pr_url:
+                    if self.config.review_without_merge_pr_url or admission is not None:
                         refusal = self._pending_work_refusal(repo_name)
                         if refusal is not None:
                             result.target_outcome = ExplicitTargetOutcome.FAILED.value
@@ -8568,7 +8606,7 @@ class AutomationEngine:
 
                     # After processing, check if the single PR/issue is now closed
                     try:
-                        if result.issues_processed or result.prs_processed:
+                        if admission is None and (result.issues_processed or result.prs_processed):
                             # Get the processed item
                             first_processed_item: Dict[str, Any]
                             item_number = None
@@ -8598,6 +8636,12 @@ class AutomationEngine:
                                 )
                     except Exception as e:
                         logger.warning(f"Failed to check/handle closed item state: {e}")
+
+                except DevelopmentAdmissionRefused as deferred:
+                    result.target_type = "pr"
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED.value
+                    result.target_reason = str(deferred)
+                    result.target_actions = [str(deferred)]
 
                 except GitHubRequestDeferred as deferred:
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED.value if explicit_only else None
@@ -9284,6 +9328,8 @@ class AutomationEngine:
                         pr = self.github.get_pull_request_metadata_strict(repo_name, number)
                     except httpx.HTTPStatusError as error:
                         if error.response.status_code == 404:
+                            if self.config.development_pr_admission is not None:
+                                raise DevelopmentAdmissionRefused("Admitted development PR is absent or unavailable") from error
                             if self.config.review_without_merge_pr_url:
                                 raise ValueError(f"Requested PR #{number} in {repo_name} is absent or unavailable (authenticated PR lookup returned HTTP 404)") from error
                             logger.info(f"PR #{number} no longer exists in {repo_name}")
@@ -9301,13 +9347,28 @@ class AutomationEngine:
                         raise
                 else:
                     pr = self.github.get_pull_request(repo_name, number)
+                if self.config.development_pr_admission is not None:
+                    self.config.development_pr_admission.require(repo_name, number, pr)
                 pr_data = self.github.get_pr_details(pr) if pr else None
-                if not pr_data or not pr_data.get("number"):
+                if self.config.development_pr_admission is not None:
+                    # Keep strict REST scope fields (notably html_url/merged)
+                    # that the ordinary display-oriented serializer omits.
+                    pr_data = {**(pr or {}), **(pr_data or {})}
+                    self.config.development_pr_admission.require(repo_name, number, pr_data)
+                if pr is None or not pr_data or not pr_data.get("number"):
                     logger.error(f"PR #{number} not found in {repo_name}")
                     return None
+                approval_wait_key = None
                 if propagate_errors:
                     self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), str(pr_data.get("state") or ""))
-                    if pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
+                    if pr_data.get("state") == "closed" and pr.get("merged") is True:
+                        approval_wait_key = self._approval_wait_key(repo_name, number, pr)
+                    already_pending = self.invalidations.observe_product_refresh(repo_name, number, approval_wait_key)
+                    if approval_wait_key and not already_pending:
+                        from .specification_product_merge import MISSING_APPROVAL_REASON
+
+                        _record_pr_stage_result(number, "pr.merge-delivery", f"pr#{number} merge delivery", Outcome.DEFERRED, {"status": "pending", "reason": MISSING_APPROVAL_REASON})
+                    elif not approval_wait_key and pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
                         self.invalidations.retire_ci_watches(repo_name, number)
                         self._schedule_pr_owner_reclamation(repo_name, pr_data)
                     elif pr_data.get("state") == "open":
@@ -9333,6 +9394,7 @@ class AutomationEngine:
                     priority=0,  # Single processing doesn't need priority
                     branch_name=branch_name,
                     related_issues=related_issues,
+                    approval_wait_key=approval_wait_key,
                 )
             elif target_type == "issue":
                 if propagate_errors:
@@ -9390,6 +9452,8 @@ class AutomationEngine:
             raise
         except Exception as e:
             logger.error(f"Failed to create candidate for {target_type} #{number}: {e}")
+            if self.config.development_pr_admission is not None:
+                raise DevelopmentAdmissionRefused("Development PR admission changed or scope is unavailable") from e
             if propagate_errors:
                 raise
             return None

@@ -904,3 +904,72 @@ def test_repair_identity_ignores_base_and_checkout_and_rejects_symlinks(tmp_path
     repair_override.symlink_to(local)
     with pytest.raises(ControllerGitIdentityError, match="outside the repair workspace"):
         load_pr_repair_git_identity("owner/repo", workspace=checkout)
+
+
+def test_unchanged_ci_artifact_never_acquires_dispatch(tmp_path, _use_real_commands):
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, _ = completed_job(tmp_path, source, head, base, edit=False)
+    job = claim.record
+    for _ in range(2):
+        result = PRRepairJobFinalizer(LocalJobStore(store.path), observer(remote, base), lambda *_: False).finalize(job.job_id)
+        assert result.disposition is PRRepairPublicationDisposition.NO_CHANGE
+        assert store.get_effect_strict(job.job_id, job.execution_incarnation, "commit").state == "skipped"
+        assert store.get_effect_strict(job.job_id, job.execution_incarnation, "push") is None
+        assert git(prepared.workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+
+
+@pytest.mark.parametrize("transition", ["pending", "unknown"])
+def test_prepared_ci_rechecks_guard_after_second_target(tmp_path, monkeypatch, _use_real_commands, transition):
+    import json
+
+    from auto_coder.pr_automation_guard import PENDING_LABEL_REASON, PRCommit, PRCommitHistory
+    from auto_coder.pr_local_job_runtime import build_pr_repair_finalizer
+
+    source, remote, head, base = repository(tmp_path)
+    store, claim, prepared, _ = completed_job(tmp_path, source, head, base)
+    key = (claim.record.job_id, claim.record.execution_incarnation)
+    wake = MagicMock(return_value=True)
+    trace = tmp_path / "git-trace"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    with patch.object(store, "authorize_ci_commit_dispatch", side_effect=RuntimeError("before dispatch")):
+        first = PRRepairJobFinalizer(store, observer(remote, base), wake).finalize(key[0])
+    assert first.diagnostic == "before dispatch"
+    retained = store.get_effect_strict(*key, "commit")
+    assert retained.state == "pending" and json.loads(retained.evidence)["phase"] == "prepared"
+    reads = []
+    paused = False
+
+    def target(repository, number):
+        nonlocal paused
+        paused = reads == ["target", "guard"]
+        reads.append("target")
+        return {
+            "state": "open",
+            "head": {"repo": {"full_name": repository}, "ref": "feature", "sha": head},
+            "base": {"repo": {"full_name": repository}, "ref": "main", "sha": base},
+            "labels": [{"name": "pending"}] if paused else [],
+        }
+
+    def history(repository, number):
+        reads.append("guard")
+        if paused and transition == "unknown":
+            raise RuntimeError("guard unavailable")
+        return PRCommitHistory(head, 1, (PRCommit(head, "feature"),), pending=paused)
+
+    client = MagicMock()
+    client.get_pull_request_metadata_strict.side_effect = target
+    client.get_pr_automation_history_strict.side_effect = history
+    reopened = LocalJobStore(store.path)
+    result = build_pr_repair_finalizer(client, reopened, wake).finalize(key[0])
+    assert reads == ["target", "guard", "target", "guard"]
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    commands = [event["name"] for event in events if event["event"] == "cmd_name"]
+    assert "write-tree" in commands
+    assert "commit" not in commands and "push" not in commands
+    assert result.disposition is PRRepairPublicationDisposition.PENDING
+    assert result.diagnostic == (PENDING_LABEL_REASON if transition == "pending" else "PR automation history unavailable: guard unavailable")
+    assert reopened.get_effect_strict(*key, "commit") == retained
+    assert reopened.get_effect_strict(*key, "push") is None
+    assert reopened.get_effect_strict(*key, "ci_wake") is None
+    assert git(prepared.workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
+    wake.assert_not_called()
