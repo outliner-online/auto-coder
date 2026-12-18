@@ -3090,6 +3090,57 @@ and exactly one PR read. Run
 
 ## Explicit-local unresolved-review routing observability
 
+The separately authenticated recovered synchronous route (issue #3219) uses the
+same production `pr.repair-delegation` stage. Accepted durable correction work
+emits `route_disposition=RECOVERED_SYNCHRONOUS`, `local_phase=pending` and
+`Outcome.DEFERRED`; this is neither a provider-task receipt nor published code.
+The existing generic dashboard detail projection preserves the route facts.
+Fresh ordinary evaluation of an identified synchronous publication with lost
+recovery permission emits `UNAVAILABLE` and a failed repair-delegation outcome;
+competing exact-PR provider ownership emits `CONFLICT`. Neither is a legacy
+linked-Issue handoff. The same `UNAVAILABLE` result covers a changed or disabled
+backend alias and an unresolved local publication key after job-store loss.
+The restart regression runs ordinary processing in a fresh interpreter with
+the store absent or recreated empty. A corrupt database can instead defer at
+`pr.speculative-jules-authority` before review. Independent provider publication
+roles continue to use their own evidence in each case.
+A transient workflow ownership error reports `UNAVAILABLE` and a conflicting
+read reports `CONFLICT`. A confirmed absence permits direct PR attribution
+only for that evaluation. The ordinary regression
+`test_transient_role_read_cannot_dispatch_historical_issue` covers the three
+read results and role replacement. `test_source_role_must_survive_until_assignment`
+checks the last provider callback against the selected product role and
+recipient. Neither a failed ownership check nor a withheld send counts as
+delivery. These use the existing delegation facts and dashboard projection.
+Validation handoffs and Strong findings retain their existing delivery and
+wait outcomes. A rejected owner check supplies no delivery confirmation.
+In the same module, `test_validation_cannot_regain_historical_issue_after_transient_role`,
+`test_validation_transport_rechecks_source_at_assignment` and
+`test_validation_resolved_root_cannot_replace_direct_pr_with_same_issue_task`
+check the dispatcher and final command boundary. An undelivered ordinary
+UPHOLD remains pending at `pr.review-adjudication-effect`, covered by
+`test_upheld_review_cannot_delegate_recovered_pr_to_historical_issue`.
+The regression counts legacy resolver entry as well as simulated sends and
+checks an independent provider publication still reaches its own task.
+The same regression records the actual examined head and
+unresolved-review phase after valid native ingress and passing CI, and verifies
+zero provider initialization, transport, correction offers or source replays on
+duplicate/restarted evaluation. Provider-only PR controls retain their old lane.
+Disagreement between selected recovered-synchronous and fresh explicit-local
+observations (or the reverse) also emits `CONFLICT` / failed repair delegation
+without allowance admission or job offer. The deterministic public-processing
+regression injects only native routing observations, preserves the real selector,
+and verifies that a later stable evaluation can still use either executable
+route. This uses the existing stage and generic projection; no origin or schema
+is added.
+`tests/test_recovered_synchronous_review_correction.py` drives public ordinary PR
+processing after exact manual recovery, asserts this real emission, then drives
+the scoped durable runner through controlled Cloud command output and native Git
+publication. Restart, indeterminate results and fresh authority rejection retain
+the existing correction states. See
+[Recovered synchronous correction](client-features/recovered-synchronous-review-correction.md)
+for the boundary and the independent runtime coverage limits.
+
 Issue #2298 reuses the existing `pr.repair-delegation` stage for explicit-local
 review correction. Its facts now include the machine-readable
 `route_disposition`: `LOCAL_REQUIRED`, `CONFLICT`, and `UNAVAILABLE` are emitted
