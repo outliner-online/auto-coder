@@ -86,3 +86,37 @@ synthetic Git repositories. `tests/test_controller_git_identity.py` covers
 the authority checks. These tests do not verify live installation access.
 The existing pending outcome, scheduler identity and new-head wake are
 unchanged, so this diagnostic adds no dashboard event or transition.
+
+### Interrupted CI repair commits
+
+For a changed CI result the controller first verifies identity, stages the
+authenticated output and checks its tree. It then records a pending commit
+with phase `prepared`. This phase proves the controller has never authorized
+a commit child. Every launch must first durably replace that exact evidence
+with the ordinary pending intent in one SQLite transaction. The transaction
+checks the current job and rejects any push or CI wake row. The existing
+workspace and PR locks serialize publishers, including during dispatch.
+Recursive publication on the same thread is refused.
+
+On explicit target or scheduled resumption the publisher checks the job,
+execution and owner, original checkout and Git directory, retained source
+and base, branch, remote, Controller App and Git attribution, authenticated
+artifact, working files and staged tree. It never repairs a changed recovery
+index. The initial automation guard controls entry to commit preparation.
+After the second target observation and private workspace checks, recovery
+checks the guard again immediately before consuming the preparation. A
+pending label, durable stop or unavailable authority leaves the preparation
+intact and prevents commit, push and wake. The pre-push guard still applies.
+Only the matching preparation can grant the single dispatch. A crash
+after consuming it, even before Git starts, leaves an ambiguous intent.
+Legacy pending rows, an unchanged HEAD, missing receipts, unrelated staging
+commits and Git errors cannot authorize a retry. An exact committed candidate
+can still be reconciled after a lost receipt. Conflict repairs retain their
+existing two-parent protocol.
+
+The proof assumes the controller journal and serialization are intact.
+Do not edit or restore effect rows to obtain a dispatch. The preparation is
+private evidence inside the existing pending effect. It adds no dashboard
+event, processing origin, scheduling state or wake. The explicit-target
+regression in `tests/test_durable_local_pr_repair_lifecycle.py` counts Git
+commands against disposable local refs and checks the original editor count.
