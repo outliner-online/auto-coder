@@ -5990,13 +5990,13 @@ external merge without attribution, evidence hold, reopened/newer generation,
 and persistence failure. The successful closure test also checks the completed
 stage's projected facts and absence of a merge-delivery completion.
 
-Issue #3209 changes only the passive retry deadline for the policy's typed
-missing-retained-approval result on an exact externally merged product PR. The
-production `_reconcile_closed_product_merge_outcome` emission remains
-`pr.merge-delivery` / `Outcome.DEFERRED` with the existing status and reason;
-the generic dashboard evidence rows continue to show pending integration, never
-completion. No new outcome, origin, provider route or event schema is introduced.
-The 300-second deadline is durable scheduling state, not delivery evidence.
+Issue #3268 extends the #3209 missing-approval wait. The strict refresh in
+`_create_candidate_from_single` emits one `pr.merge-delivery` result with
+`Outcome.DEFERRED` and the existing pending reason for an exact external merge.
+The worker rechecks local evidence before persisting the wait. Local renewals
+at the 300-second deadline emit no additional results. Other reconciliation
+outcomes still use `_reconcile_closed_product_merge_outcome`. The generic
+dashboard evidence rows show pending integration without implying completion.
 The early-return recorder remains legacy/unscoped when no enclosing execution
 exists; this cadence change does not introduce target-scoped trace coverage.
 `test_external_merge_passive_reads_are_bounded_across_restart` in
@@ -6010,7 +6010,10 @@ tests/test_specification_product_merge.py` for these production-boundary and
 existing retained-approval safety controls.
 `tests/test_specification_product_merge.py::test_durable_consumer_reevaluates_later_attributable_approval`
 also drives the ordinary worker after restart with a genuinely captured open-PR
-approval becoming available, retaining the existing attributable-delivery oracle.
+approval becoming available with or without a review event, plus mismatched proof.
+`test_parked_merge_revalidates_changed_evidence` and
+`test_independent_strict_refresh_revokes_only_changed_wait` cover local generation,
+native revision, reopening and independent target behavior in the same selection.
 The shared-version correction preserves the pinned queue SQL schema by retaining
 the in-flight wake marker in existing deferral state. No trace origin, outcome,
 provider route or dashboard schema changes: the marker is scheduling evidence,

@@ -62,8 +62,9 @@ keeps managed completion pending. Product settlement and specification cleanup
 consume the confirmed work decision separately.
 
 Missing retained approval on an exact externally merged product PR remains
-pending. Its unchanged ordinary durable PR recheck is spaced at least five
-minutes apart, including after restart. Fresh relevant native events or an
+pending. Ordinary wakes check local evidence across restart without repeating
+strict reads for unchanged approval absence. A newly retained approval,
+changed work generation, fresh relevant native event or an
 authorized explicit recheck can prompt revalidation; they cannot manufacture
 approval or confirm delivery. A fresh actionable PR must still traverse the
 ordinary independent approval route. See

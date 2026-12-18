@@ -5022,16 +5022,19 @@ class AutomationEngine:
                     if is_closed:
                         logger.info(f"Worker {worker_id} skipping closed {candidate.type} #{item_number}")
                         if candidate.type == "pr":
+                            key = candidate.approval_wait_key
+                            if invalidation_claim is not None and key and await asyncio.to_thread(self._approval_wait_key, repo_name, int(item_number), previous=key) == key:
+                                await asyncio.to_thread(self.invalidations.defer, invalidation_claim, EXTERNAL_MERGE_APPROVAL_WAIT, time.time() + EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS, key)
+                                deferral_committed = True
+                                if self._invalidation_wake_event is not None:
+                                    self._invalidation_wake_event.set()
+                                continue
                             merge_outcome = await asyncio.to_thread(self._reconcile_closed_product_merge_outcome, repo_name, int(item_number))
                             terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
                             if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
                                 if invalidation_claim is not None:
-                                    from .specification_product_merge import ProductMergePendingCause
-
-                                    missing_approval = merge_outcome.pending_cause is ProductMergePendingCause.MISSING_RETAINED_APPROVAL
-                                    reason = EXTERNAL_MERGE_APPROVAL_WAIT if missing_approval else "Awaiting attributable product integration"
-                                    retry_seconds = EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS if missing_approval else 60
-                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, reason, time.time() + retry_seconds, "pr-merge-reconciliation")
+                                    # Conflicting refresh and policy snapshots cannot establish a passive wait.
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
                                     deferral_committed = True
                                 continue
                             # This state came from the validated HTTP snapshot above.
@@ -5855,11 +5858,22 @@ class AutomationEngine:
         """Delivery receipts in the submitted family determine dependency readiness."""
         return False
 
+    def _approval_wait_key(self, repository: str, number: int, native: Mapping | None = None, *, previous: str = "") -> str | None:
+        from .specification_product_merge import product_merge_policy
+
+        if self.config.review_without_merge_pr_url or self.config.development_pr_admission is not None:
+            return None
+        try:
+            return product_merge_policy(self.github).approval_wait_key(repository, number, native, previous=previous)
+        except Exception:
+            return None
+
     async def _enqueue_pending_invalidations(self, repo_name: str) -> None:
         """Claim durable identities, fetch authoritative state, and queue decisions."""
         if self.is_draining:
             return
         async with self._invalidation_drain_lock:
+            await asyncio.to_thread(self.invalidations.refresh_approval_waits, repo_name, lambda number, key: self._approval_wait_key(repo_name, number, previous=key) == key)
             while not self.is_draining and (claim := await asyncio.to_thread(self.invalidations.claim, repo_name)):
                 # Only stable identity crosses the durable-to-memory boundary.
                 # Authoritative state is fetched after a worker marks this claim
@@ -9344,9 +9358,17 @@ class AutomationEngine:
                 if not pr_data or not pr_data.get("number"):
                     logger.error(f"PR #{number} not found in {repo_name}")
                     return None
+                approval_wait_key = None
                 if propagate_errors:
                     self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), str(pr_data.get("state") or ""))
-                    if pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
+                    if pr_data.get("state") == "closed" and pr.get("merged") is True:
+                        approval_wait_key = self._approval_wait_key(repo_name, number, pr)
+                    already_pending = self.invalidations.observe_product_refresh(repo_name, number, approval_wait_key)
+                    if approval_wait_key and not already_pending:
+                        from .specification_product_merge import MISSING_APPROVAL_REASON
+
+                        _record_pr_stage_result(number, "pr.merge-delivery", f"pr#{number} merge delivery", Outcome.DEFERRED, {"status": "pending", "reason": MISSING_APPROVAL_REASON})
+                    elif not approval_wait_key and pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
                         self.invalidations.retire_ci_watches(repo_name, number)
                         self._schedule_pr_owner_reclamation(repo_name, pr_data)
                     elif pr_data.get("state") == "open":
@@ -9372,6 +9394,7 @@ class AutomationEngine:
                     priority=0,  # Single processing doesn't need priority
                     branch_name=branch_name,
                     related_issues=related_issues,
+                    approval_wait_key=approval_wait_key,
                 )
             elif target_type == "issue":
                 if propagate_errors:

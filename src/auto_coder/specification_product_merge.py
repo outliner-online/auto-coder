@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Literal
@@ -16,9 +18,11 @@ from .security_utils import redact_string
 from .specification_finalization import ProductFinalizationService
 from .specification_product_evidence import ProductRevision, full_sha, product_pr
 from .specification_product_verification import ProductVerificationService, product_verifier
-from .specification_work_state import FinalReservation, ProductMergeApproval, TerminalDecision, WorkConflict
+from .specification_work_state import FinalReservation, FinalTarget, ProductMergeApproval, TerminalDecision, WorkConflict
 from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowPrBinding
+
+MISSING_APPROVAL_REASON = "An external merge has no retained complete open-PR approval"
 
 
 class ProductMergePendingCause(str, Enum):
@@ -228,6 +232,61 @@ class ProductMergePolicy:
             return ProductMergeOutcome("conflict", "The verification or native review and check evidence differs from the approved integration")
         return self._delivered(self.work.complete_external_merge(approval, result), binding)
 
+    def approval_wait_key(self, repository: str, number: int, native: Mapping | None = None, *, previous: str = "") -> str | None:
+        """Identify a negative scheduling observation. Never recover or settle an effect here."""
+        try:
+            binding = self.contracts.ledger_for(repository).get_by_pr(number).binding
+            if not binding or len(binding.members) != 1:
+                return None
+            issue = binding.members[0]
+            work = self.work.work(repository, issue)
+            if not work.adopted or work.hold or work.reservation or work.terminal or self.work.merge_approval(repository, number) is not None:
+                return None
+            product = work.adopted.pair.implementation
+            if (product.canonical_name, product.target_branch) != (repository, binding.target_branch):
+                return None
+            if native is not None:
+                base, head = native["base"], native["head"]
+                if type(native["number"]) is not int or native["number"] != number or native["state"] != "closed" or native["merged"] is not True:
+                    return None
+                if (base["repo"]["full_name"], base["ref"], head["repo"]["full_name"], head["ref"]) != (repository, binding.target_branch, binding.head_repository, binding.head_ref):
+                    return None
+                if product.repository_id is not None and (type(base["repo"].get("id")) is not int or base["repo"]["id"] != product.repository_id):
+                    return None
+                if binding.head_repository == repository and "id" in head["repo"] and head["repo"]["id"] != base["repo"].get("id"):
+                    return None
+                activity = (native.get("id"), base.get("sha"), native.get("merged_at"), native.get("updated_at"))
+                stamp = hashlib.sha256(json.dumps(activity).encode()).hexdigest()
+                revision = full_sha(head["sha"])
+                result = full_sha(native["merge_commit_sha"])
+            else:
+                prefix, revision, result, stamp, _ = previous.split(":")
+                if prefix != "external-v1":
+                    return None
+                full_sha(revision)
+                full_sha(result)
+                full_sha(stamp)
+            service = self._finalizer()
+            target = FinalTarget("pr", repository, binding.target_branch, revision, number, binding.binding_id)
+            if service._product_binding(issue, target, work.adopted) != binding:
+                return None
+            operation = service.operations.get(MergeOperationIdentity("https://api.github.com", repository, number))
+            if operation:
+                if operation.expected_head_sha != revision or operation.effect(EffectName.MERGE).state is EffectState.CONFIRMED_COMPLETE:
+                    return None
+                if any(effect.state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN} for effect in operation.effects.values()):
+                    return None
+            if native is not None:
+                self.work.retain_implementation_binding(binding)
+            if self.work.retained_implementation_binding(repository, number) != binding.binding_id:
+                return None
+            facts = (asdict(binding), work.generation, asdict(work.adopted), asdict(operation) if operation else None, revision, result, stamp)
+            digest = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+            return f"external-v1:{revision}:{result}:{stamp}:{digest}"
+        except Exception:
+            # Incomplete local evidence must return to regular reconciliation.
+            return None
+
     def _reconcile(self, binding: WorkflowPrBinding) -> ProductMergeOutcome:
         assert binding.pr_number is not None
         state = self.work.work(binding.repository, binding.members[0])
@@ -263,10 +322,9 @@ class ProductMergePolicy:
                 full_sha(pr.get("merge_commit_sha"))
             except ValueError:
                 return ProductMergeOutcome("pending", "The native product merge revision is unavailable or malformed")
-            exact_target = (pr.get("base", {}).get("ref"), pr.get("head", {}).get("repo", {}).get("full_name"), pr.get("head", {}).get("ref")) == (binding.target_branch, binding.head_repository, binding.head_ref)
-            ambiguous = native_state in {EffectState.RUNNING, EffectState.DELIVERY_UNKNOWN, EffectState.CONFIRMED_COMPLETE}
-            cause = ProductMergePendingCause.MISSING_RETAINED_APPROVAL if exact_target and not ambiguous else None
-            return ProductMergeOutcome("pending", "An external merge has no retained complete open-PR approval", pending_cause=cause)
+            key = self.approval_wait_key(binding.repository, binding.pr_number, pr)
+            cause = ProductMergePendingCause.MISSING_RETAINED_APPROVAL if key else None
+            return ProductMergeOutcome("pending", MISSING_APPROVAL_REASON, pending_cause=cause)
         return self._external(binding, approval, full_sha(pr.get("merge_commit_sha")))
 
     def reconcile_finalization(self, final: FinalReservation) -> FinalReservation | TerminalDecision:
