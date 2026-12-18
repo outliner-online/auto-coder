@@ -9355,7 +9355,7 @@ class AutomationEngine:
                     # that the ordinary display-oriented serializer omits.
                     pr_data = {**(pr or {}), **(pr_data or {})}
                     self.config.development_pr_admission.require(repo_name, number, pr_data)
-                if not pr_data or not pr_data.get("number"):
+                if pr is None or not pr_data or not pr_data.get("number"):
                     logger.error(f"PR #{number} not found in {repo_name}")
                     return None
                 approval_wait_key = None
