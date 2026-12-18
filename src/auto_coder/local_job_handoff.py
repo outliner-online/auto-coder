@@ -938,6 +938,21 @@ class LocalJobStore:
         except (OSError, sqlite3.Error, ValueError):
             return None
 
+    def repair_push_attempts(self, repository: str, number: int, limit: int) -> dict[str, LocalJobRecord]:
+        """Snapshot attempted publications for one PR, including unresolved and competing pushes."""
+        with self._operation_connection() as connection:
+            rows = connection.execute(
+                """SELECT j.*, c.head_sha FROM local_pr_repair_claims c
+                   JOIN local_jobs j ON j.job_id=c.job_id
+                   JOIN local_job_effects e ON e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation
+                   WHERE c.repository=? AND c.pr_number=? AND e.name='push' LIMIT ?""",
+                (repository, number, limit + 1),
+            ).fetchall()
+        attempts = {str(row["head_sha"]): self._record(row) for row in rows}
+        if len(rows) > limit or len(attempts) != len(rows):
+            raise ValueError("Hosted verification pending ambiguous or excessive repair history")
+        return attempts
+
     def get_pr_repair_claim(self, job_id: str) -> Optional[RetainedPRRepairClaim]:
         """Read the exact admitted PR H/B authority; legacy incomplete rows fail closed."""
         try:

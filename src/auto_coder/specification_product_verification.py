@@ -180,7 +180,12 @@ class ProductVerificationService:
             if (target.sha, target.base_sha) != (head_sha, base_sha):
                 return None
             row = self._latest(target)
-            return row if row and self._matches_inputs(row, contract, target) else None
+            if not row or not self._matches_inputs(row, contract, target):
+                return None
+            if row["status"] == "pass":
+                # A ref reset can match the cached review after a newer publication.
+                self._hosted(row["id"], contract, target)
+            return row
         except Exception:
             return None
 

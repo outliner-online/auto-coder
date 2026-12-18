@@ -61,19 +61,25 @@ def completed_job(
     target: int = 7,
     edit: bool = True,
     execution_id: str = "",
+    repo="owner/repo",
+    ref="feature",
+    adoption="",
+    ledger=None,
+    round_number=1,
 ):
-    store = LocalJobStore(tmp_path / f"jobs-{target}.sqlite3")
-    offer = LocalJobOffer(kind, "owner/repo", target, f"attempt-{target}", "codex", "repair", execution_id)
+    store = ledger or LocalJobStore(tmp_path / f"jobs-{target}.sqlite3")
+    attempt = str(target) if round_number == 1 else f"{target}-{round_number}"
+    offer = LocalJobOffer(kind, repo, target, f"attempt-{attempt}", "codex", "repair", execution_id, adopted_specification_id=adoption)
     admission = PRRepairAdmission(
-        "owner/repo",
-        "feature",
+        repo,
+        ref,
         head,
-        "owner/repo",
+        repo,
         "main",
         base,
         "ci_failure" if kind is LocalJobKind.PR_CI_FAILURE else "merge_conflict",
-        f"evidence-{target}",
-        f"upstream-{target}",
+        f"evidence-{attempt}",
+        f"upstream-{attempt}",
         ("checks / tests",) if kind is LocalJobKind.PR_CI_FAILURE else (),
         True,
         True,
@@ -92,7 +98,7 @@ def completed_job(
     if kind is LocalJobKind.PR_MERGE_CONFLICT:
         subprocess.run(["git", "merge", "--no-commit", "--no-ff", base], cwd=prepared.workspace, check=True, capture_output=True)
     elif edit:
-        (prepared.workspace / "feature.txt").write_text("repaired\n")
+        (prepared.workspace / "feature.txt").write_text("repaired\n" * round_number)
     manifest = producer.capture_result(
         claim,
         prepared,
