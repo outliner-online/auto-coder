@@ -407,3 +407,9 @@ regressions are in `tests/test_codex_exec_cloud_progress.py`; routing remains
 covered by `tests/test_codex_exec_cloud_routing.py`. See the
 [Cloud CLI documentation](codex-exec-cloud.md#early-thread-receipts) for reader
 ownership, conclusions and host prerequisites.
+
+An externally merged product PR awaiting retained approval emits one deferred
+`pr.merge-delivery` result at strict refresh. The generic evidence table retains
+the pending reason. Unchanged local checks add no duplicate results.
+`test_external_merge_passive_reads_are_bounded_across_restart` exercises this
+projection and excludes completed delivery and closed-unmerged retirement.

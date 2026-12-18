@@ -40,7 +40,7 @@ class Native:
                 "merged": False,
                 "user": {"login": "owner", "id": 1},
                 "head": {"sha": HEAD, "ref": f"product-{n}", "repo": {"full_name": PRODUCT}},
-                "base": {"ref": "main", "repo": {"full_name": PRODUCT}},
+                "base": {"ref": "main", "repo": {"full_name": PRODUCT, "id": 1}},
             }
             for n in (31, 32)
         }
@@ -89,7 +89,7 @@ def consume_invalidations(engine, repository, *, shutdown=True):
 
 
 class Scenario:
-    def __init__(self, path, monkeypatch, *, sibling_head=HEAD):
+    def __init__(self, path, monkeypatch, *, sibling_head=HEAD, independent_peer=False):
         monkeypatch.setattr(TraceCollector, "_instance", None)
         monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(path / "queue.db"))
         self.path = path
@@ -105,9 +105,13 @@ class Scenario:
         self.work = WorkStateStore(path / "work.db")
         seed(self.work, 17)
         self.ledger = WorkflowPrBindingRepository(PRODUCT, path / "roles.json", path / "claims.json")
-        for number in (31,):
+        bindings = [(31, 17)]
+        if independent_peer:
+            seed(self.work, 18, op="peer")
+            bindings.append((32, 18))
+        for number, issue in bindings:
             result = self.ledger.reserve(
-                target_branch="main", head_repository=PRODUCT, head_ref=f"product-{number}", purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(17,), publication_attempt=f"publish-{number}", implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="plans"
+                target_branch="main", head_repository=PRODUCT, head_ref=f"product-{number}", purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(issue,), publication_attempt=f"publish-{number}", implementation_repository=PRODUCT, specification_repository=SPEC, specification_branch="plans"
             )
             self.ledger.confirm(result.binding.binding_id, number, repository=PRODUCT, target_branch="main", head_repository=PRODUCT, head_ref=f"product-{number}")
         self.operations = MergeOperationStore(path / "merges.db")
@@ -120,7 +124,10 @@ class Scenario:
         self.slots = ImplementationSlotRepository(PRODUCT, 2, path / "slots.json")
         self.owner = ImplementationOwner("issue", 17)
         assert self.slots.reserve(self.owner, implementation_pr=31)
-        assert self.slots.record_implementation_pr(self.owner, 32)
+        if independent_peer:
+            assert self.slots.reserve(ImplementationOwner("issue", 18), implementation_pr=32)
+        else:
+            assert self.slots.record_implementation_pr(self.owner, 32)
         self.before = self.work.work(PRODUCT, 17)
         self.history = self.work.history(PRODUCT, 17)
         self.engine = self.restart()
@@ -240,6 +247,7 @@ def test_uncertain_or_ineligible_closure_still_defers(tmp_path, monkeypatch, con
     operation = env.operations.get(identity)
     env.consume()
     deferred = env.engine.invalidations.get_deferred(env.identity)
+    assert env.native.reads == [31] * (1 if control in {"external", "hold"} else 3)
     assert deferred is not None and deferred.generation == 1
     assert deferred.retry_not_before > time.time() + 50
     assert (env.policy.reconcile(PRODUCT, 31).pending_cause is ProductMergePendingCause.MISSING_RETAINED_APPROVAL) == (control == "external")
@@ -322,7 +330,7 @@ def test_processing_recheck_survives_shared_queue_connections_without_schema_cha
 
     def wire(transport, request):
         response = original_wire(transport, request)
-        if env.native.reads == [31] * 3:
+        if env.native.reads == [31]:
             # Commit on another queue connection while the real consumer's
             # final authoritative read is still processing its old generation.
             if source in {"native", "duplicate"}:
@@ -347,7 +355,7 @@ def test_processing_recheck_survives_shared_queue_connections_without_schema_cha
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", wire)
     env.consume()
     assert delivery_errors == []
-    assert env.native.reads == [31] * 3
+    assert env.native.reads == [31]
     fresh = source in {"native", "operator", "ci"}
     wait = producer.get_deferred(env.identity)
     assert (wait.generation, wait.reason, wait.retry_not_before) == (1 if source == "duplicate" else 2, EXTERNAL_MERGE_APPROVAL_WAIT, clock[0] + (1 if fresh else 300))
@@ -355,12 +363,12 @@ def test_processing_recheck_survives_shared_queue_connections_without_schema_cha
     assert env.engine.invalidations.pending_count(PRODUCT) == 1
     env.unchanged_work()
     # Restart before the wake, then prove the fresh marker is consumed exactly
-    # once: the new unchanged read restores the ordinary passive 300s deadline.
+    # once. Only a fresh signal needs another native read.
     env.engine = env.restart()
     assert env.engine.invalidations.claim(PRODUCT) is None
     clock[0] = wait.retry_not_before
     env.consume()
-    assert env.native.reads == [31] * 6
+    assert env.native.reads == [31] * (2 if fresh else 1)
     assert env.engine.invalidations.get_deferred(env.identity).retry_not_before == clock[0] + 300
     assert producer._connection.execute("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").fetchall() == schema
     env.unchanged_work()
@@ -471,7 +479,7 @@ def test_external_approval_wait_requires_valid_native_merge_revision(tmp_path, m
     wait = env.engine.invalidations.get_deferred(env.identity)
     reason = EXTERNAL_MERGE_APPROVAL_WAIT if retry_seconds == 300 else "Awaiting attributable product integration"
     assert (wait.reason, wait.retry_not_before) == (reason, clock[0] + retry_seconds)
-    assert env.native.reads == [31] * 3
+    assert env.native.reads == [31] * (3 if retry_seconds == 60 else 1)
     assert env.engine.invalidations.pending_count(PRODUCT) == 1
     assert env.watches() == [(31, 1), (32, 1)]
     assert env.operations.get(MergeOperationIdentity("https://api.github.com", PRODUCT, 31)) is None
@@ -481,7 +489,7 @@ def test_external_approval_wait_requires_valid_native_merge_revision(tmp_path, m
     env.engine = env.restart()
     env.consume()
     # Incomplete revisions retain the ordinary wake, even across restart.
-    assert env.native.reads == [31] * (6 if retry_seconds == 60 else 3)
+    assert env.native.reads == [31] * (6 if retry_seconds == 60 else 1)
     assert env.engine.invalidations.get_deferred(env.identity).retry_not_before == (clock[0] + 60 if retry_seconds == 60 else wait.retry_not_before)
     assert env.engine.invalidations.pending_count(PRODUCT) == 1
     assert env.watches() == [(31, 1), (32, 1)]
@@ -540,9 +548,12 @@ def test_external_merge_passive_reads_are_bounded_across_restart(tmp_path, monke
     env = Scenario(tmp_path, monkeypatch)
     env.native.prs[31].update(merged=True, merge_commit_sha="b" * 40)
     env.strict_transport(monkeypatch)
+    env.engine._invalidation_wake_event = asyncio.Event()
     env.consume(shutdown=False)
-    # Initial refresh and both existing reconciliation boundaries read strictly.
-    assert env.native.reads == [31, 31, 31]
+    assert env.engine._invalidation_wake_event.is_set()
+    assert not env.engine._pr_merged_or_closed
+    # Both reconciliation boundaries consume the same strict observation.
+    assert env.native.reads == [31]
     wait = env.engine.invalidations.get_deferred(env.identity)
     assert (wait.reason, wait.retry_not_before) == (EXTERNAL_MERGE_APPROVAL_WAIT, clock[0] + 300)
     assert env.watches() == [(31, 1), (32, 1)]
@@ -554,20 +565,25 @@ def test_external_merge_passive_reads_are_bounded_across_restart(tmp_path, monke
         # An unchanged periodic hint must not release this target's wait.
         env.engine.invalidations.invalidate(env.identity)
         env.consume(shutdown=False)
-        assert env.native.reads == [31, 31, 31]
+        assert env.native.reads == [31]
         assert env.engine.invalidations.get_deferred(env.identity) == wait
         env.unchanged_work()
     clock[0] = wait.retry_not_before
     env.consume(shutdown=False)
-    assert env.native.reads == [31] * 6
+    assert env.native.reads == [31]
     assert env.engine.invalidations.get_deferred(env.identity).retry_not_before == clock[0] + 300
+    clock[0] += 86400
+    env.engine = env.restart()
+    env.consume()
+    assert env.native.reads == [31]
+    assert env.engine.invalidations.seconds_until_next_ready(PRODUCT) == 300
     assert env.engine.invalidations.pending_count(PRODUCT) == 1
     assert env.operations.get(MergeOperationIdentity("https://api.github.com", PRODUCT, 31)) is None
     assert ReclamationObligationStore.for_slots(env.slots).all() == ()
     env.unchanged_work()
     events = get_trace_collector().get_snapshot().events
     results = [e for e in events if e.stage_id == "pr.merge-delivery" and e.kind == "stage-result"]
-    assert results and all(e.outcome == "deferred" for e in results)
+    assert [e.outcome for e in results] == ["deferred"]
     assert not any(e.stage_id == "pr.closed-nondelivery" for e in events)
     assert all(row["outcome"] == "deferred" for row in evidence_rows(results))
 
@@ -593,7 +609,7 @@ def test_fresh_recheck_releases_only_external_approval_wait(tmp_path, monkeypatc
     env.native.prs[32]["state"] = "closed"
     env.engine.invalidations.invalidate(EntityIdentity(PRODUCT, "pr", 32), delivery_id="peer-32")
     env.consume(shutdown=False)
-    assert env.native.reads == [31] * 6 + [32]
+    assert env.native.reads == [31] * 4 + [32]
     assert env.engine.invalidations.pending_count(PRODUCT) == 0
     assert env.watches() == [(31, 0), (32, 0)]
     env.unchanged_work()
@@ -625,3 +641,157 @@ def test_reopened_target_reenters_ordinary_actionable_pr_route(tmp_path, monkeyp
     assert env.engine.invalidations.get_deferred(env.identity).reason == "two-tier review work remains pending"
     assert env.watches() == [(31, 1), (32, 1)]
     env.unchanged_work()
+
+
+@pytest.mark.parametrize("change", ["revision", "head", "operation", "hold", "generation", "wrong-repository", "missing-head"])
+def test_parked_merge_revalidates_changed_evidence(tmp_path, monkeypatch, change):
+    from tests.test_specification_work_state import binding, register
+
+    clock = [1800000000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    env = Scenario(tmp_path, monkeypatch)
+    native = env.native.prs[31]
+    native.update(merged=True, merge_commit_sha="b" * 40)
+    env.strict_transport(monkeypatch)
+    env.consume()
+    assert env.native.reads == [31]
+    env.engine = env.restart()
+    queue = env.engine.invalidations
+    previous = queue.get_deferred(env.identity)
+    clock[0] += 10
+    identity = MergeOperationIdentity("https://api.github.com", PRODUCT, 31)
+    if change == "operation":
+        env.operations.get_or_create(identity, expected_head_sha=HEAD, merge_method="squash", approval_credential_role="role", reviewer_identity="", needs_approval=False)
+        env.operations.reserve_attempt(identity, EffectName.MERGE)
+    elif change == "generation":
+        seed(env.work, 17, op="replacement")
+        env.before = env.work.work(PRODUCT, 17)
+        env.history = env.work.history(PRODUCT, 17)
+        assert env.before.adopted.adoption_id == "replacement"
+    elif change == "hold":
+        register(env.work, binding("amendment", (17,)))
+        env.before = env.work.work(PRODUCT, 17)
+    else:
+        if change == "revision":
+            native["merge_commit_sha"] = "c" * 40
+        elif change == "head":
+            native["head"]["sha"] = "d" * 40
+        elif change == "wrong-repository":
+            native["base"]["repo"]["id"] = 99
+        else:
+            del native["head"]["sha"]
+        assert queue.invalidate(env.identity, "changed", "pull_request", "synchronize")
+        assert not queue.invalidate(env.identity, "changed", "pull_request", "synchronize")
+    operation = env.operations.get(identity)
+    env.consume()
+    wait = queue.get_deferred(env.identity)
+    if change in {"revision", "head", "generation"}:
+        assert env.native.reads == [31, 31]
+        assert wait.reason == EXTERNAL_MERGE_APPROVAL_WAIT and wait.api_origin != previous.api_origin
+    else:
+        assert env.native.reads == [31] * (2 if change == "hold" else 4)
+        assert (wait.reason, wait.retry_not_before) == ("Awaiting attributable product integration", clock[0] + 60)
+    assert env.operations.get(identity) == operation
+    assert env.watches() == [(31, 1), (32, 1)]
+    assert ReclamationObligationStore.for_slots(env.slots).all() == ()
+    env.unchanged_work()
+
+
+@pytest.mark.parametrize("change", ["same", "revision", "activity", "reopen"])
+def test_independent_strict_refresh_revokes_only_changed_wait(tmp_path, monkeypatch, change):
+    env = Scenario(tmp_path, monkeypatch)
+    native = env.native.prs[31]
+    native.update(merged=True, merge_commit_sha="b" * 40)
+    env.strict_transport(monkeypatch)
+    env.consume()
+    env.engine = env.restart()
+    queue = env.engine.invalidations
+    before = queue.get_deferred(env.identity)
+    if change == "revision":
+        native["merge_commit_sha"] = "e" * 40
+    elif change == "activity":
+        native["updated_at"] = "2026-12-18T14:00:00Z"
+    elif change == "reopen":
+        native.update(state="open", merged=False, merge_commit_sha=None)
+    env.engine._is_pr_author_allowed = lambda _: False
+    assert env.engine._create_candidate_from_single(PRODUCT, "pr", 31, True) is None
+    assert env.native.reads == [31, 31]
+    assert queue.get_deferred(env.identity) == (before if change == "same" else None)
+    assert queue.invalidate(EntityIdentity(PRODUCT, "pr", 32))
+    env.engine._is_pr_author_allowed = lambda pr: pr["number"] == 31 and change != "reopen"
+    env.consume()
+    assert env.native.reads == ([31, 31, 32] if change == "same" else [31, 31, 31, 32])
+    assert queue.pending_count(PRODUCT) == (0 if change == "reopen" else 1)
+    assert env.watches() == [(31, 1), (32, 1)]
+    env.unchanged_work()
+
+
+@pytest.mark.parametrize("wake", ["native", "operator"])
+def test_recheck_is_scoped_to_one_of_two_parked_external_merges(tmp_path, monkeypatch, wake):
+    clock = [1800000000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    env = Scenario(tmp_path, monkeypatch, sibling_head="c" * 40, independent_peer=True)
+    peer = EntityIdentity(PRODUCT, "pr", 32)
+    env.native.prs[31].update(merged=True, merge_commit_sha="b" * 40)
+    env.native.prs[32].update(body="Closes #18", state="closed", merged=True, merge_commit_sha="d" * 40)
+    env.strict_transport(monkeypatch)
+    assert env.engine.invalidations.invalidate(peer, delivery_id="closed-32")
+    before = {issue: (env.work.work(PRODUCT, issue), env.work.history(PRODUCT, issue)) for issue in (17, 18)}
+
+    def assert_pending():
+        work = WorkStateStore(env.work.path)
+        assert env.unsafe_calls == []
+        assert env.watches() == [(31, 1), (32, 1)]
+        assert env.engine.invalidations.pending_count(PRODUCT) == 2
+        assert ReclamationObligationStore.for_slots(env.slots).all() == ()
+        assert set(env.slots.active_owners()) == {ImplementationOwner("issue", 17), ImplementationOwner("issue", 18)}
+        for target, issue in ((env.identity, 17), (peer, 18)):
+            wait = env.engine.invalidations.get_deferred(target)
+            assert wait.reason == EXTERNAL_MERGE_APPROVAL_WAIT
+            assert work.merge_approval(PRODUCT, target.number) is None
+            assert env.operations.get(MergeOperationIdentity("https://api.github.com", PRODUCT, target.number)) is None
+            assert (work.work(PRODUCT, issue), work.history(PRODUCT, issue)) == before[issue]
+            assert work.work(PRODUCT, issue).terminal is None
+            assert env.slots.active_execution_ids(ImplementationOwner("issue", issue)) == ()
+
+    env.consume()
+    assert env.native.reads == [31, 32]
+    assert_pending()
+    parked = env.engine.invalidations.get_deferred(peer)
+    assert parked.retry_not_before == clock[0] + 300
+
+    def signal():
+        queue = env.engine.invalidations
+        if wake == "native":
+            return queue.invalidate(env.identity, "review-31", "pull_request_review", "submitted")
+        receipt, replay = queue.accept_management_reevaluation(operation_id="recheck-31", repository=PRODUCT, channel="test", target=env.identity, requested_process_run_id="old", requested_deployment_generation="one", accepting_process_run_id="new", accepting_deployment_generation="one")
+        assert receipt.target_number == 31
+        return not replay
+
+    clock[0] += 10
+    env.engine = env.restart()
+    assert signal() is True
+    assert env.engine.invalidations.get_deferred(env.identity) is None
+    assert env.engine.invalidations.get_deferred(peer) == parked
+    env.consume()
+    assert env.native.reads == [31, 32, 31]
+    assert_pending()
+    refreshed = env.engine.invalidations.get_deferred(env.identity)
+    assert refreshed.retry_not_before == clock[0] + 300
+    assert env.engine.invalidations.get_deferred(peer) == parked
+
+    env.engine = env.restart()
+    assert signal() is False
+    env.consume()
+    assert env.native.reads == [31, 32, 31]
+    assert env.engine.invalidations.get_deferred(env.identity) == refreshed
+    assert env.engine.invalidations.get_deferred(peer) == parked
+    assert_pending()
+
+    clock[0] = parked.retry_not_before
+    env.engine = env.restart()
+    env.consume()
+    assert env.native.reads == [31, 32, 31]
+    assert env.engine.invalidations.get_deferred(env.identity) == refreshed
+    assert env.engine.invalidations.get_deferred(peer).retry_not_before == clock[0] + 300
+    assert_pending()
