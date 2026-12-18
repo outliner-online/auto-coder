@@ -10,7 +10,9 @@ from typing import Any, Callable
 
 from .ci_observation import CheckObservation, CIObservationSnapshot, ObservationAvailability, WorkflowObservation
 from .github_ci_observer import is_current_ci_observation
+from .hosted_issue_gate import HostedJob
 from .logger_config import get_logger
+from .reviewer_ci_profiles import hosted_scenarios, standalone_checkout
 from .security_utils import redact_string
 from .validation_runners import redact_verification_text
 
@@ -41,6 +43,8 @@ class CIJobReviewEvidence:
     disposition: str
     log: str = ""
     log_excerpt_scope: str = ""
+    checkout_sha: str = ""
+    scenario_results: tuple[str, ...] | None = None
     diagnostic: str = ""
 
 
@@ -174,7 +178,7 @@ def _positive(value: object) -> int:
     return value
 
 
-def _run_matches(payload: object, fact: WorkflowObservation, repository: str, pr_number: int, head: str) -> None:
+def _run_matches(payload: object, fact: WorkflowObservation, repository: str, pr_number: int, head: str) -> bool:
     run = _object(payload)
     if str(run.get("id")) != fact.execution.run_id or str(run.get("workflow_id")) != fact.execution.workflow_id or run.get("run_attempt") != fact.execution.attempt or run.get("head_sha") != head:
         raise _NativeIdentityMismatch("native run/head/attempt identity mismatch")
@@ -184,6 +188,8 @@ def _run_matches(payload: object, fact: WorkflowObservation, repository: str, pr
         associations = run.get("pull_requests")
         if not isinstance(associations, list) or not any(isinstance(pr, dict) and pr.get("number") == pr_number and isinstance(pr.get("head"), dict) and pr["head"].get("sha") == head for pr in associations):
             raise _NativeIdentityMismatch("native PR association mismatch")
+        return len(associations) == 1 and run.get("status") == "completed" and run.get("conclusion") == "success" and isinstance(run.get("head_repository"), dict) and _object(run["head_repository"]).get("full_name") == repository
+    return False
 
 
 def _byte_excerpt(data: bytes, budget: int) -> bytes:
@@ -293,6 +299,8 @@ def collect_ci_review_evidence(
     pr_number: int,
     head_sha: str,
     *,
+    hosted_jobs: list[HostedJob] | None = None,
+    hosted_selector: str = "",
     retrieval_hints: str = "",
     limits: CIReviewEvidenceLimits = CIReviewEvidenceLimits(),
     current: Callable[[CIObservationSnapshot], bool] = is_current_ci_observation,
@@ -345,6 +353,8 @@ def collect_ci_review_evidence(
     omitted = tuple(fact.execution.run_id for fact in facts[limits.max_runs : limits.max_runs + 25])
     runs: list[CIRunReviewEvidence] = []
     admitted_facts: dict[int, WorkflowObservation] = {}
+    eligible: set[int] = set()
+    native_jobs: dict[tuple[int, int], dict] = {}
     for fact in facts[: limits.max_runs]:
         run_id, attempt = fact.execution.run_id, fact.execution.attempt
         run_result = CIRunReviewEvidence(_text(fact.workflow_path), run_id, attempt, head_sha, "complete")
@@ -352,7 +362,8 @@ def collect_ci_review_evidence(
             break
         try:
             path = f"/repos/{repository}/actions/runs/{run_id}"
-            _run_matches(api(path, verb="GET"), fact, repository, pr_number, head_sha)
+            if _run_matches(api(path, verb="GET"), fact, repository, pr_number, head_sha):
+                eligible.add(len(runs))
             payload = _object(api(f"{path}/attempts/{attempt}/jobs", verb="GET", query={"per_page": limits.max_jobs_per_run, "page": 1}))
             entries, total = payload.get("jobs"), payload.get("total_count")
             if not isinstance(entries, list) or type(total) is not int or total < len(entries):
@@ -373,6 +384,7 @@ def collect_ci_review_evidence(
                     item = replace(item, disposition="mismatched", diagnostic="Native job/run/attempt/head association mismatch; log not fetched")
                 elif item.status != "completed":
                     item = replace(item, disposition="pending", diagnostic="Job execution is not complete")
+                native_jobs[len(runs), len(jobs)] = job
                 jobs.append(item)
             run_result = replace(run_result, jobs=tuple(jobs), omitted_job_count=omitted_jobs)
             admitted_facts[len(runs)] = fact
@@ -388,17 +400,44 @@ def collect_ci_review_evidence(
     # Every candidate already passed native job/run/attempt/head checks. Prefer
     # execution-name relevance before broad workflow-path tokens globally.
     candidates.sort(key=lambda position: (-_retrieval_priority(runs[position[0]].jobs[position[1]].name, hints), -_retrieval_priority(runs[position[0]].jobs[position[1]].name + " " + runs[position[0]].workflow_path, hints), *position))
+    # Reserve one normal slice per download. Only a complete named PR log
+    # can consume a second slice, within the existing total processing budget.
+    remaining_bytes = limits.max_logs * limits.max_log_bytes
     downloaded = 0
     remaining_characters = limits.max_total_log_characters
     owner, repo = repository.split("/", 1)
     for run_index, job_index in candidates[: limits.max_logs]:
-        if remaining_characters <= 0 or not current(observation):
+        if remaining_bytes < limits.max_log_bytes or remaining_characters <= 0 or not current(observation):
             break
         item = runs[run_index].jobs[job_index]
         downloaded += 1
+        remaining_bytes -= limits.max_log_bytes
         try:
             raw = api.actions.download_job_logs_for_workflow_run(owner=owner, repo=repo, job_id=item.job_id)
-            log, truncated, scope = _decode_log(raw, limits)
+            native = native_jobs[run_index, job_index]
+            run = runs[run_index]
+            decode_limits = limits
+            if (
+                hosted_selector
+                and run_index in eligible
+                and not run.omitted_job_count
+                and hosted_selector == f"{run.workflow_path}::{item.name}"
+                and native.get("name") == item.name
+                and item.conclusion == "success"
+                and sum(j.name == item.name for j in run.jobs) == 1
+                and sum(f.workflow_path == run.workflow_path for f in facts) == 1
+                and isinstance(raw, (str, bytes))
+                and not (isinstance(raw, bytes) and raw.startswith(b"PK"))
+            ):
+                cap = min(512 * 1024, 2 * limits.max_log_bytes, remaining_bytes + limits.max_log_bytes)
+                if len(raw) <= cap:
+                    length = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+                    if limits.max_log_bytes < length <= cap:
+                        remaining_bytes -= length - limits.max_log_bytes
+                        decode_limits = replace(limits, max_log_bytes=length)
+            log, truncated, scope = _decode_log(raw, decode_limits)
+            if run_index in eligible and not truncated and scope == "complete" and "\ufffd" not in log and standalone_checkout(native, log, repository, head_sha):
+                item = replace(item, checkout_sha=head_sha, scenario_results=hosted_scenarios(repository, runs[run_index].workflow_path, item.name, native, log, head_sha))
             size = min(limits.max_log_characters, remaining_characters)
             if len(log) > size:
                 truncated = True
@@ -427,8 +466,10 @@ def collect_ci_review_evidence(
             break
         try:
             # A newly started attempt must not hide behind an older observation.
-            _run_matches(api(f"/repos/{repository}/actions/runs/{fact.execution.run_id}", verb="GET"), fact, repository, pr_number, head_sha)
             run_result = runs[run_index]
+            if not _run_matches(api(f"/repos/{repository}/actions/runs/{fact.execution.run_id}", verb="GET"), fact, repository, pr_number, head_sha):
+                eligible.discard(run_index)
+                run_result = replace(run_result, jobs=tuple(replace(job, checkout_sha="", scenario_results=None) for job in run_result.jobs))
             incomplete = run_result.omitted_job_count or any(job.disposition != "complete" for job in run_result.jobs)
             runs[run_index] = replace(run_result, disposition="partial" if incomplete else "complete")
         except _NativeIdentityMismatch as exc:
@@ -441,4 +482,15 @@ def collect_ci_review_evidence(
     partial = bool(omitted_count) or any(run.disposition != "complete" for run in runs)
     collected = replace(evidence, disposition="partial" if partial else "complete", runs=tuple(runs), omitted_run_ids=omitted, omitted_run_count=omitted_count)
     logger.debug("CI review evidence for {}#{} cycle={} disposition={} runs={} log_requests={}", repository, pr_number, observation.cycle_id, collected.disposition, len(runs), downloaded)
+    if hosted_jobs is not None and current(observation):
+        for index in sorted(eligible.intersection(admitted_facts)):
+            run = runs[index]
+            fact = admitted_facts[index]
+            if run.omitted_job_count or not run.run_attempt or run.workflow_path != fact.workflow_path or sum(f.workflow_path == run.workflow_path for f in facts) != 1:
+                continue
+            for pos, observed_job in enumerate(run.jobs):
+                native = native_jobs[index, pos]
+                link = re.fullmatch(rf"https://api[.]github[.]com/repos/{re.escape(repository)}/check-runs/([1-9][0-9]{{0,19}})", str(native.get("check_run_url") or ""))
+                if link and observed_job.scenario_results != () and observed_job.checkout_sha == head_sha and (native.get("status"), native.get("conclusion"), native.get("name")) == ("completed", "success", observed_job.name) and sum(j.name == observed_job.name for j in run.jobs) == 1:
+                    hosted_jobs.append(HostedJob(repository, pr_number, head_sha, fact.execution.workflow_id, run.workflow_path, run.run_id, run.run_attempt, observed_job.job_id, observed_job.name, observed_job.checkout_sha, int(link[1])))
     return collected

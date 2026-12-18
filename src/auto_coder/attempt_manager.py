@@ -8,7 +8,7 @@ made by Auto-Coder when processing issues and pull requests.
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 from .logger_config import get_logger
 
@@ -277,6 +277,21 @@ def group_attempts_by_status(attempts: List[AttemptInfo]) -> Dict[str, List[Atte
     return grouped
 
 
+def current_attempt_from_comments(comments: Iterable[Mapping[str, object]]) -> int:
+    """Project the attempt counter from either ordinary or strict controller reads."""
+    numbers = []
+    legacy = []
+    for comment in comments:
+        body = comment.get("body", "")
+        if not isinstance(body, str):
+            raise ValueError("Invalid attempt comment body")
+        number = extract_attempt_number(body)
+        if number is not None:
+            numbers.append(number)
+        legacy.append({"body": body, "created_at": str(comment.get("created_at") or "")})
+    return max(numbers) if numbers else len(extract_attempts_from_comments(legacy))
+
+
 def get_current_attempt(repo_name: str, issue_number: int) -> int:
     """Get the current attempt number for an issue.
 
@@ -297,27 +312,7 @@ def get_current_attempt(repo_name: str, issue_number: int) -> int:
         # Get all comments for the issue
         comments = client.get_issue_comments(repo_name, issue_number)
 
-        attempt_numbers: List[int] = []
-        comments_data = []
-        for comment in comments:
-            body = comment.get("body", "")
-            attempt_number = extract_attempt_number(body)
-            if attempt_number is not None:
-                attempt_numbers.append(attempt_number)
-            comments_data.append(
-                {
-                    "body": body,
-                    "created_at": comment.get("created_at"),
-                }
-            )
-
-        # Fallback to counting attempt comments when numbers are unavailable
-        if not attempt_numbers:
-            attempts = extract_attempts_from_comments(comments_data)
-            attempt_numbers = [idx + 1 for idx, _ in enumerate(attempts)]
-
-        current_attempt = max(attempt_numbers) if attempt_numbers else 0
-
+        current_attempt = current_attempt_from_comments(comments)
         logger.info(f"Found {current_attempt} attempt(s) for issue #{issue_number}")
         return current_attempt
 

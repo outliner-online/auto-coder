@@ -51,10 +51,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from .implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from .issue_stage_routing import ImplementationRetryRequest, IssueStageRoutingStore
+
+if TYPE_CHECKING:
+    from .local_job_handoff import LocalJobRecord
 
 
 class OwnershipStartDecision(str, Enum):
@@ -186,6 +189,7 @@ def acquire_explicit_retry(
     *,
     github_client: object | None = None,
     bypass_capacity: bool = False,
+    retained_issue: Optional[LocalJobRecord] = None,
 ) -> ImplementationRetryRequest:
     """Consume one accepted request at the real local-execution boundary.
 
@@ -223,6 +227,7 @@ def acquire_explicit_retry(
             generation=generation,
             retry_request_id=request.request_id,
             implementation_attempt_id=request.attempt_id,
+            retained_issue=retained_issue,
         )
         if execution_id is None:
             return routing.defer_retry_acquisition(request_id, "local execution contention or capacity unavailable")

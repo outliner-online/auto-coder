@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -724,3 +725,117 @@ def test_hint_context_preserves_late_spec_and_adjacent_summary_before_cleanup(tm
     assert job["log"].count("OUTPUT OMITTED BY EVIDENCE BUDGET") >= 2
     assert len(job["log"]) <= 4000
     assert payload["provider_facts"][0]["successful_test_targets"] == []
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("case", ["positive", "linux-size", "too-large", "wrong-selector", "unknown-source", "stale-context", "precheckout", "fork", "missing", "duplicate", "skipped", "drift", "wrong-step", "failed", "wrong-attempt", "replay", "omitted-test"])
+def test_hosted_scenario_review(monkeypatch, tmp_path, direct, case):
+    monkeypatch.setattr(sys.modules[__name__], "REPOSITORY", "outliner-online/outliner")
+    api = NativeCI()
+    api.run.update(head_repository={"full_name": REPOSITORY}, path=".github/workflows/ci.yml" if direct else ".github/workflows/native-ime-regression.yml")
+    job = api.jobs[0]
+    job.update(name="CI infrastructure / Verify bounded direct-runner OS acquisition" if direct else "ubuntu-firefox-fcitx5", check_run_url=f"https://api.github.com/repos/{REPOSITORY}/check-runs/22")
+    if case == "wrong-attempt":
+        job["run_attempt"] = 2
+    job["steps"] = [{"name": "Set up job"}]
+    api.log = ""
+
+    def step(name, lines):
+        number = len(job["steps"]) + 1
+        stamp = f"2026-12-11T02:33:1{number}Z"
+        job["steps"].append(dict(name=name, number=number, status="completed", conclusion="success", started_at=stamp, completed_at=stamp))
+        api.log += "".join(f"{stamp} {line}\n" for line in lines)
+
+    step("Checkout code", ["##[group]Run actions/checkout@v7", f"Syncing repository: {REPOSITORY}", "[command]/usr/bin/git log -1 --format=%H", HEAD])
+    if direct:
+        cases = """success observed-lookalike-rejected observed-total-failure-no-legacy observed-partial-fallback microsoft-only-no-ubuntu unavailable missing missing-unusable-browser nonroot-playwright-slow
+        observed-layout-failover observed-unsafe-rejected microsoft-unrelated-403 install-failure slow prepared-inputs-missing prepared-inputs-mismatched nonroot-success
+        observed-azure-layout-failover observed-azure-total-failure observed-azure-unsafe-rejected observed-azure-security-unavailable observed-base-only-fallback
+        observed-west-primary-ready observed-west-failover observed-west-failed-candidate observed-west-missing-candidate observed-west-unsuitable-candidate""".split()
+        if case == "omitted-test":
+            cases.remove("nonroot-success")
+        step(
+            "Exercise real isolated package acquisition",
+            [f"AC_TEST_START nonroot-success {HEAD} 10 1", *[f"{c}: elapsed=1200ms exit=0" for c in cases], f"AC_TEST_PASS nonroot-success {HEAD} 10 1 source=authenticated uid=1001 cache_owner=1001 firefox_revision=1500 locked_revision=1500 launched=true"],
+        )
+    else:
+        if case != "omitted-test":
+            step("Verify native selection observer and live controls", [f"AC_TEST_START fcitx5-mozc-reference {HEAD} 10 1", f"AC_TEST_PASS fcitx5-mozc-reference {HEAD} 10 1 composition=active selected=2 changed=1 controls=passed"])
+        step("Native Firefox/Fcitx5 placement regression", [f"AC_TEST_START firefox-native {HEAD} 10 1", f"AC_TEST_PASS firefox-native {HEAD} 10 1 browser=firefox engine=fcitx5-mozc scenarios=4 controls=passed"])
+    if case == "precheckout":
+        job["steps"].insert(1, {"name": "Guard shell", "number": 2})
+    if case == "fork":
+        api.run["head_repository"] = {"full_name": "fork/repo"}
+    if case == "replay":
+        api.log = api.log.replace(" 10 1", " 10 2")
+    if case == "missing":
+        api.log = api.log.split("AC_TEST_START")[0]
+    if case == "duplicate":
+        api.log += api.log.splitlines()[-1] + "\n"
+    if case == "drift":
+        api.log = api.log.replace(HEAD + " ", "b" * 40 + " ")
+    if case == "failed":
+        api.log = api.log.replace("cache_owner=1001", "cache_owner=0").replace("controls=passed", "controls=failed")
+    if case == "skipped":
+        job["steps"][-1]["conclusion"] = "skipped"
+    if case == "wrong-step":
+        job["steps"][-1]["name"] = "Cleanup"
+    context = _context()
+    if case in {"linux-size", "too-large", "wrong-selector", "unknown-source", "stale-context"}:
+        selector = api.run["path"] + "::" + job["name"]
+        context = replace(context, adopted_specification_id="adopted", product_head_sha="b" * 40 if case == "stale-context" else HEAD, hosted_selector=selector + "x" if case == "wrong-selector" else selector)
+        if case == "unknown-source":
+            api.run.pop("head_repository")
+        size = 524289 if case == "too-large" else 449567
+        offset = api.log.rindex("\n", 0, api.log.index("AC_TEST_START")) + 1
+        output = "2026-12-11T02:33:13Z Installing runner dependencies\n"
+        count, remainder = divmod(size - len(api.log), len(output))
+        padding = output * (count - 1) + output.rstrip() + "." * remainder + "\n"
+        api.log = (api.log[:offset] + padding + api.log[offset:]).encode()
+        assert len(api.log) == size
+        if case == "linux-size":
+            bounded = NativeCI()
+            bounded.run, bounded.jobs, bounded.log = api.run.copy(), api.jobs, api.log
+            with ci_read_phase("named-budget"):
+                status = _check_github_actions_status(REPOSITORY, PR, AutomationConfig(), bounded)
+                jobs = []
+                evidence = collect_ci_review_evidence(bounded, status.observation, REPOSITORY, 7, HEAD, limits=CIReviewEvidenceLimits(max_logs=1), hosted_selector=selector, hosted_jobs=jobs)
+            assert not jobs and not evidence.runs[0].jobs[0].checkout_sha
+            assert bounded.downloads == [100]
+    result, prompt, _ = _review(api, tmp_path, context=context)
+    assert len(result.hosted_jobs) == int(case in ("positive", "linux-size"))
+    if case in ("positive", "linux-size"):
+        assert api.downloads == [100] and api.run_reads == 2
+        run = _payload(prompt)["job_execution_evidence"]["runs"][0]
+        facts = run["jobs"][0]["scenario_results"]
+        assert (run["run_id"], run["run_attempt"], run["jobs"][0]["job_id"]) == ("10", 1, 100)
+        assert len(facts) == (28 if direct else 2)
+        assert ("cache_owner=1001" if direct else "selected=2") in facts[0]
+        assert "nonroot-success: elapsed=1200ms exit=0" in facts if direct else "firefox-native" in facts[1]
+
+
+@pytest.mark.parametrize("case", ["standalone", "merge", "echo", "duplicate", "late-fork", "wrong-pr", "manual", "oversize", "workflow-failed"])
+def test_named_hosted_job_uses_existing_reads(tmp_path, case):
+    from auto_coder.hosted_issue_gate import HostedJob
+
+    api = NativeCI()
+    api.run["head_repository"] = {"full_name": REPOSITORY}
+    if case == "late-fork":
+        api.on_download = lambda: api.run_override.update(head_repository={"full_name": "fork/repo"})
+    if case == "wrong-pr":
+        api.run["pull_requests"][0]["number"] = 8
+    if case == "manual":
+        api.run["event"] = "workflow_dispatch"
+    if case == "workflow-failed":
+        api.run["conclusion"] = "failure"
+    stamp = "2026-12-11T02:33:14Z"
+    api.jobs[0].update(check_run_url=f"https://api.github.com/repos/{REPOSITORY}/check-runs/22", steps=[{"name": "Set up job"}, dict(name="Checkout code", number=2, status="completed", conclusion="success", started_at=stamp, completed_at=stamp)])
+    lines = ["##[group]Run echo fake" if case == "echo" else "##[group]Run actions/checkout@v7", f"Syncing repository: {REPOSITORY}"]
+    lines.extend(["[command]/usr/bin/git log -1 --format=%H", "c" * 40 if case == "merge" else HEAD] * (2 if case == "duplicate" else 1))
+    api.log = "".join(f"{stamp} {line}\n" for line in lines)
+    if case == "oversize":
+        api.log += "x" * 300000
+    result, _, _ = _review(api, tmp_path)
+    assert result.hosted_jobs == ((HostedJob(REPOSITORY, 7, HEAD, "2", api.run["path"], "10", 1, 100, "Environment verification", HEAD, 22),) if case == "standalone" else ())
+    assert api.downloads == ([] if case == "wrong-pr" else [100])
+    assert api.run_reads == (1 if case == "wrong-pr" else 2)

@@ -116,6 +116,16 @@ class IssueLocalJobAdapter:
         owner = ImplementationOwner("issue", job.target_number)
         if not job.implementation_execution_id or job.implementation_execution_id not in self._slots.active_execution_ids(owner):
             return False
+        if job.cloud_predecessor:
+            from .cloud_issue_followup import check_attempt
+
+            old = self._store.get(job.cloud_predecessor)
+            if not old or (old.repository, old.target_number) != (job.repository, job.target_number):
+                return False
+            if job.provider_entered:
+                check_attempt(self._ports.github, old)
+            if authority.admitted or authority.provider != "codex-exec-cloud" or authority.backend_name != job.backend_name or not self._slots.matches_retained_issue(old, job):
+                return False
         try:
             from .managed_implementation_handoff import current_job_contract
 
@@ -266,7 +276,9 @@ class IssueLocalJobAdapter:
             notification_token = bind_local_llm_start_callback(lambda start: self._start_notifier.observe_and_publish(job, backend=start.backend, model=start.model))
             try:
                 observed_job = self._store.get(job.job_id) or job
-                with bind_muse_job_observation(self._store, observed_job, observed_job.runner_owner):
+                if job.cloud_predecessor and manager.get_current_backend_identity()[:2] != (job.backend_name, "codex-exec-cloud"):
+                    raise RuntimeError("Refusing a different Cloud follow-up backend")
+                with bind_muse_job_observation(self._store, observed_job, observed_job.runner_owner, authorize_entry=self.authorize_provider_entry):
                     return manager._run_llm_cli(prompt)
             finally:
                 reset_local_llm_start_callback(notification_token)

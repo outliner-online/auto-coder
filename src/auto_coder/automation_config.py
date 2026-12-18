@@ -15,6 +15,7 @@ from .pr_repair_dispatch import PRRepairResult
 
 if TYPE_CHECKING:
     from .ci_cancellation_recovery import RecoveryPolicy
+    from .cloud_issue_followup import CloudFollowup
     from .validation_runners import ValidationRunnerProfile
     from .verification_probes import VerificationProbeConfiguration
 
@@ -785,6 +786,7 @@ class AutomationConfig:
     AUTO_MERGE: bool = True
 
     # Invocation-only capability, never loaded from operator configuration.
+    cloud_followup: Optional["CloudFollowup"] = None
     review_without_merge_pr_url: Optional[str] = None
     development_pr_admission: Optional[DevelopmentPRAdmission] = None
     review_after_ci_recovery: Optional[str] = None

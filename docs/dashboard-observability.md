@@ -839,6 +839,17 @@ the alias, invocation and phase in the mounted detail view. The legacy
 `bash scripts/test.sh tests/test_codex_exec_cloud_routing.py tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
 to exercise the dispatch and detail-view boundaries.
 
+For #3266 the existing explicit retry path emits `issue.dispatch.local-job`
+with the new job ID, `cloud_predecessor` and `hosted_check_pending`. Only
+the ordinary finalizer reports PR publication. The CLI start, native turn
+and staging ref do not establish hosted verification. Operator text and
+native messages stay out of dashboard facts. Missing hosted proof follows
+the existing ordinary product review wait. The dispatch flag remains a
+historical handoff fact. The merge decision rechecks the durable proof.
+Run `bash scripts/test.sh --ci-tests-only tests/test_specification_product_verification.py::test_hosted_followup_requires_current_native_job`.
+Exercise the dispatch with
+`bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_followup.py tests/test_codex_exec_cloud_push.py::test_issue_test_only_push_reaches_controller_publication tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`.
+
 Managed Git delivery, including the fresh scratch checkout on every edit, stays
 inside the same supervised CLI invocation. The admission-time transport
 choice is stored on the job and does not change the selected backend.

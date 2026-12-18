@@ -177,6 +177,8 @@ async def _run_process_issues_daemon(
     is_flag=True,
     help="Authorize one durable, request-scoped Issue implementation attempt; requires --only and --force and preserves existing safety gates.",
 )
+@click.option("--cloud-followup", nargs=2, metavar="STOPPED_JOB_ID FILE", help="Use an operator follow-up file (- for stdin) on the stopped Cloud Issue thread. Requires --force, --retry and one Issue URL.")
+@click.option("--hosted-check", help="Require .github/workflows/file.yml::Exact job name on the published head.")
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
 @click.option("--outliner-admitted-head", hidden=True, help="Internal exact-head development supervisor admission.")
@@ -217,6 +219,8 @@ def process_issues(
     result_file: Optional[Path],
     retry: bool = False,
     resume: bool = False,
+    cloud_followup: Optional[tuple[str, str]] = None,
+    hosted_check: Optional[str] = None,
     review_without_merge: bool = False,
     outliner_admitted_head: Optional[str] = None,
     review_after_ci_recovery: Optional[str] = None,
@@ -282,12 +286,36 @@ def process_issues(
     from .deployment_channel import validate_repository_ownership
 
     validate_repository_ownership(repo_name)
+    followup = None
+    if hosted_check is not None and not cloud_followup:
+        raise click.UsageError("--hosted-check requires --cloud-followup")
+    if cloud_followup:
+        from .cloud_issue_followup import CloudFollowup
+
+        if not retry or resume or review_without_merge or click.get_current_context().meta.get("process_issues_only_count", 1) != 1 or not re.fullmatch(rf"https://github\.com/{re.escape(repo_name)}/issues/[1-9][0-9]*", only_target or ""):
+            raise click.UsageError("--cloud-followup requires --force --retry and one matching canonical Issue URL")
+        with click.open_file(cloud_followup[1], encoding="utf-8") as stream:
+            try:
+                followup = CloudFollowup(cloud_followup[0], stream.read().strip(), hosted_check)
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
     set_active_repo_name(repo_name)
 
     config = get_llm_config(repo_name=repo_name)
     configured_cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
     selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
+    if followup:
+        from .local_job_handoff import LocalJobStore
+
+        assert only_target
+        try:
+            stopped = followup.stopped(LocalJobStore(), repo_name, int(only_target.rsplit("/", 1)[1]))
+        except (ValueError, RuntimeError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        if stopped.backend_name not in selected_backends or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud":
+            raise click.ClickException("Stopped Cloud backend is no longer in the repository's ordinary pool")
+        selected_backends = [stopped.backend_name]
     if not selected_backends and not resume:
         raise click.ClickException("The ordinary backend candidate pool is empty")
     primary_backend = selected_backends[0] if selected_backends else ""
@@ -439,6 +467,7 @@ def process_issues(
     engine_config.SKIP_MAIN_UPDATE_WHEN_CHECKS_FAIL = bool(skip_main_update)
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
+    engine_config.cloud_followup = followup
     engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
     engine_config.development_pr_admission = development_admission
     engine_config.review_after_ci_recovery = review_after_ci_recovery
