@@ -6,6 +6,7 @@ publication are real. Only native GitHub observations and CLI output are fixture
 
 import copy
 import json
+import multiprocessing
 import os
 import subprocess
 from collections import Counter
@@ -43,7 +44,6 @@ from tests import test_issue_publication_recovery_ingress as ingress_support
 from tests.ci_observation_fakes import authoritative_ci_status
 from tests.pr_automation_fakes import install_pr_history
 from tests.test_codex_exec_cloud_client import DONE, START, THREAD, _message, _result
-from tests.test_codex_exec_cloud_edits import _response
 from tests.test_issue_job_workspace import git
 
 recovery_case = recovery_support.recovery_case
@@ -75,6 +75,10 @@ def recovered(publication_ingress, monkeypatch):
     assert fixture.store.record_effect(fixture.finalizer._claim(source), "push", "indeterminate", "Original publication outcome unknown")
     ingress_support.recover_via_cli(fixture)
     fixture.store = LocalJobStore()
+    return configure_ordinary_fixture(fixture, monkeypatch)
+
+
+def configure_ordinary_fixture(fixture, monkeypatch):
     native = fixture.native
     native.pr["base"]["sha"] = fixture.case.request.expected_parent
     native.pr.update(mergeable=True, labels=[])
@@ -86,10 +90,15 @@ def recovered(publication_ingress, monkeypatch):
     native.get_pull_request_routing_metadata_strict = lambda *_: PullRequestRoutingMetadata("https://api.github.com", "owner/repo", 91, native.pr["state"], native.pr["body"], native.pr["head"]["repo"]["full_name"], native.pr["head"]["ref"], native.pr["head"]["sha"])
     install_pr_history(native, lambda *_: native.pr["head"]["sha"])
     config = LLMBackendConfiguration.load_from_dict({"backends": {"codex-exec-cloud": {"environment_id": "asenvcfg_fixture", "model": "fixture-model", "timeout": 30}, "hosted": {"backend_type": "codex-exec-cloud", "environment_id": "asenvcfg_fixture", "model": "fixture-model", "timeout": 30}}})
+    fixture.backends = config.backends
     monkeypatch.setattr("auto_coder.llm_backend_config.get_llm_config", lambda **_: config)
     monkeypatch.setattr("auto_coder.cli_helpers.get_llm_config", lambda **_: config)
     monkeypatch.setattr("auto_coder.backend_manager.get_llm_config", lambda **_: config)
-    monkeypatch.setattr("auto_coder.codex_exec_cloud_client.get_llm_config", lambda: config)
+    for backend in config.backends.values():
+        backend.environment_repository = "owner/repo"
+    monkeypatch.setattr("auto_coder.codex_exec_cloud_client.get_llm_config", lambda **_: config)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setattr("auto_coder.codex_exec_cloud_push._origin", lambda *_: str(fixture.case.remote))
     monkeypatch.setenv("AUTOCODER_CODEX_CLI", "fixture-codex")
 
     def forbidden_legacy(*_args, **_kwargs):
@@ -116,7 +125,6 @@ def ordinary(fixture):
     with collector.start_execution(repository="owner/repo", item_type="pr", item_number=91, origin="explicit-single-target"), patch.object(pr_processor, "LabelManager") as labels:
         labels.return_value.__enter__.return_value = True
         result = pr_processor.process_pull_request(fixture.native, fixture.config, "owner/repo", copy.deepcopy(fixture.native.pr))
-    print("ORDINARY RESULT", result.actions_taken)
     fixture.events = collector.get_snapshot(repository="owner/repo", item_type="pr", item_number=91).events
     return result
 
@@ -131,13 +139,18 @@ def test_ordinary_recovery_runs_one_distinct_correction_and_publishes(recovered,
     assert original_push.state == "indeterminate"
     calls = []
     native_head = fixture.case.request.expected_head
-    # Produce a valid native patch independently of the correction implementation.
-    workspace = fixture.case.checkpoint.workspace
-    (workspace / "value.txt").write_text("corrected by bounded review\n")
-    patch_text = git(workspace, "diff", "--binary", native_head, "--", "value.txt") + "\n"
-    git(workspace, "restore", "value.txt")
     native_command = os.environ.get("AUTO_CODER_TEST_NATIVE_CLOUD_COMMAND") == "1"
-    answer = "CANNOT_FIX" if result_kind == "cannot_fix" else _response(native_head, patch_text)
+    answer = "CANNOT_FIX"
+    if result_kind == "published":
+        # Prepare the simulated service's child independently of the controller.
+        remote = fixture.case.remote
+        scratch = tmp_path / "delivery"
+        git(tmp_path, "clone", "--branch", "issue-41", str(remote), str(scratch))
+        (scratch / "value.txt").write_text("corrected by bounded review\n")
+        git(scratch, "add", "value.txt")
+        staged = git(scratch, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit-tree", git(scratch, "write-tree"), "-p", native_head, "-m", "review correction")
+        git(remote, "fetch", str(scratch), staged)
+        answer = f"PUSHED_COMMIT: {staged}\nACTION_SUMMARY: Corrected the retained value"
     output = _result(THREAD, START) if result_kind == "unknown" else _result(THREAD, START, _message(answer), DONE)
     executable = "fixture-codex"
     if native_command:
@@ -157,6 +170,11 @@ def test_ordinary_recovery_runs_one_distinct_correction_and_publishes(recovered,
         assert command == [executable, "exec", "--cloud", "--json", "--env", "asenvcfg_fixture", "--model", "fixture-model", "-"]
         prompt = kwargs["stdin_text"]
         assert native_head in prompt and "Correct the retained value regression" in prompt
+        assert "refs/heads/issue-41" in prompt and "<<<PATCH>>>" not in prompt
+        ref = prompt.split("Reserved new ref: ")[1].splitlines()[0]
+        assert ref.startswith("refs/heads/auto-coder/staging/")
+        if result_kind == "published":
+            git(remote, "update-ref", ref, staged, "0" * 40)
         calls.append(command)
         observation = current_muse_job_observation()
         assert observation is not None
@@ -180,6 +198,7 @@ def test_ordinary_recovery_runs_one_distinct_correction_and_publishes(recovered,
     assert len(jobs) == 1
     job = jobs[0]
     assert job is not None and job.kind is LocalJobKind.PR_REVIEW_CORRECTION
+    assert job.cloud_edit_transport == "push"
     assert job.backend_name == source.backend_name
     request = PRCorrectionJobAdapter._request(job)
     assert request.recovered_origin.endswith(source.job_id)
@@ -302,7 +321,7 @@ def test_stale_or_unproved_recovery_never_admits_a_job(recovered, change):
             db.execute("UPDATE local_job_results SET output='unreadable'")
     result = pr_processor._delegate_cloud_review_thread_repair("owner/repo", supplied, fixture.native, (fixture.thread,), fixture.config)
     assert not result.delivered and not result.deferred
-    assert fixture.store.discover_unsettled() == ()
+    assert fixture.store.discover_unsettled_strict() == ()
     assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
 
 
@@ -388,8 +407,11 @@ def test_recovery_revocation_during_backend_baseline_never_sends(recovered, monk
     assert git(fixture.case.remote, "rev-parse", "issue-41") == fixture.case.request.expected_head
 
 
-@pytest.mark.parametrize("recovery_case", ["codex-exec-cloud"], indirect=True)
-@pytest.mark.parametrize("proof", ["missing", "revoked", "stale", "unreadable", "between_reads", "association", "competing_owner"])
+@pytest.mark.parametrize(
+    ("recovery_case", "proof"),
+    [("codex-exec-cloud", proof) for proof in ("missing", "revoked", "stale", "unreadable", "between_reads", "association", "competing_owner")] + [("hosted", proof) for proof in ("remapped", "unconfigured", "disabled", "missing_job", "unreadable_job")],
+    indirect=["recovery_case"],
+)
 def test_fresh_ordinary_repair_cannot_fall_back_to_historical_source_issue(recovered, monkeypatch, proof):
     """Lose recovery proof after native ingress, before fresh ordinary routing."""
     from auto_coder import pr_correction_job
@@ -399,7 +421,7 @@ def test_fresh_ordinary_repair_cannot_fall_back_to_historical_source_issue(recov
     fixture = recovered
     manager = CloudManager("owner/repo")
     fixture.native.get_authenticated_user_login = lambda: "fixture-controller"
-    fixture.native.add_comment_to_pr = lambda *_args, **_kwargs: None
+    fixture.native.add_comment_to_pr = lambda *_args, **_kwargs: counts.update(["comment"])
     fixture.native.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=fixture.native.pr["head"]["ref"], head_sha=fixture.native.pr["head"]["sha"], base_ref=fixture.native.pr["base"]["ref"])
     assert manager.ensure_binding(41, CloudTaskBinding("claude-routine", "historical-source-task"))
     contract = ManagedImplementationContracts(fixture.native).resolve_pr("owner/repo", 91, require_managed=True)
@@ -423,6 +445,13 @@ def test_fresh_ordinary_repair_cannot_fall_back_to_historical_source_issue(recov
     counts.clear()
     source = fixture.store.get(fixture.case.record.job_id)
     original_effect = LocalJobStore.get_effect_strict
+    original_resolver = pr_processor._resolve_cloud_task_origin_from_sources
+
+    def resolve(*args, **kwargs):
+        counts["resolver"] += 1
+        return original_resolver(*args, **kwargs)
+
+    monkeypatch.setattr(pr_processor, "_resolve_cloud_task_origin_from_sources", resolve)
     original_offer = pr_correction_job.offer_pr_correction_job
     original_command = CommandExecutor.run_command
     ready = []
@@ -469,6 +498,16 @@ def test_fresh_ordinary_repair_cannot_fall_back_to_historical_source_issue(recov
                     db.execute("UPDATE local_job_effects SET evidence=? WHERE job_id=? AND name='operator_recovery'", (evidence, source.job_id))
                 elif proof == "association":
                     db.execute("DELETE FROM local_job_effects WHERE job_id=? AND name='association'", (source.job_id,))
+                elif proof == "missing_job":
+                    db.execute("DELETE FROM local_jobs WHERE job_id=?", (source.job_id,))
+                elif proof == "unreadable_job":
+                    db.execute("UPDATE local_jobs SET invocation_outcome='invalid' WHERE job_id=?", (source.job_id,))
+            if proof == "remapped":
+                fixture.backends["hosted"].backend_type = "codex"
+            elif proof == "disabled":
+                fixture.backends["hosted"].enabled = False
+            elif proof == "unconfigured":
+                del fixture.backends["hosted"]
             if proof == "competing_owner":
                 assert manager.ensure_binding(91, CloudTaskBinding("claude-routine", "competing-pr-owner"))
             ready.append(fixture.native.pr["head"]["sha"])
@@ -495,9 +534,13 @@ def test_fresh_ordinary_repair_cannot_fall_back_to_historical_source_issue(recov
         fixture.store = LocalJobStore()
         configure_speculative_jules_lifecycle(None)
         ordinary(fixture)
-        assert fixture.store.discover_unsettled() == ()
+        assert fixture.store.discover_unsettled_strict() == ()
         assert counts == Counter()
-    assert fixture.store.get(source.job_id) == source
+    if proof in {"missing_job", "unreadable_job"}:
+        assert fixture.store.get(source.job_id) is None
+        assert original_effect(fixture.store, source.job_id, source.execution_incarnation, "operator_recovery").state == "completed"
+    else:
+        assert fixture.store.get(source.job_id) == source
     expected_bindings = {"41": CloudTaskBinding("claude-routine", "historical-source-task")}
     if proof == "competing_owner":
         expected_bindings["91"] = CloudTaskBinding("claude-routine", "competing-pr-owner")
@@ -553,7 +596,7 @@ def test_ordinary_route_revalidation_cannot_switch_executable_disposition(recove
         assert repair.outcome == "failed"
         assert counts == Counter()
         assert selected_backends == []
-        assert fixture.store.discover_unsettled() == ()
+        assert fixture.store.discover_unsettled_strict() == ()
         with pytest.raises(RepairAllowanceUninitializedError):
             RepairAllowanceLedger().get_snapshot("https://api.github.com", "owner/repo", 91, require_retained_state=False)
         # A new evaluation can select either lane when its fresh observations
@@ -569,3 +612,376 @@ def test_ordinary_route_revalidation_cannot_switch_executable_disposition(recove
     (job,) = [job for job in fixture.store.discover_unsettled() if job.kind is LocalJobKind.PR_REVIEW_CORRECTION]
     assert job.backend_name == expected_backend
     assert bool(PRCorrectionJobAdapter._request(job).recovered_origin) is (fresh == "recovered")
+
+
+def lose_fixture_store(fixture, tmp_path, storage):
+    from auto_coder.local_job_handoff import default_local_job_db_path
+
+    path = default_local_job_db_path()
+    assert path == fixture.store.path and path.resolve().parent.parent.name.startswith("ac_test_home_")
+    for file in path.parent.glob(path.name + "*"):
+        file.rename(tmp_path / ("retained-" + file.name))
+    assert not path.exists()
+    if storage == "empty":
+        assert LocalJobStore().get(fixture.case.record.job_id) is None
+    elif storage == "unreadable":
+        path.write_bytes(b"invalid fixture database")
+    configure_speculative_jules_lifecycle(None)
+
+
+def _restart_ordinary_worker(pair, pr, case, storage, reviewer):
+    """Open persisted controller state in a new interpreter with no ingress cache."""
+    from tests.issue_execution_support import AdmittedIssueNative
+
+    native = ingress_support.IngressNative(AdmittedIssueNative(pair, 41), pr)
+    native.get_authenticated_user_login = lambda: "fixture-controller"
+    native.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=pr["head"]["ref"], head_sha=pr["head"]["sha"], base_ref=pr["base"]["ref"])
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(pr_processor, "resolve_reviewer_app_identity", lambda *_: reviewer)
+        fixture = configure_ordinary_fixture(SimpleNamespace(native=native, case=case), monkeypatch)
+        _assert_no_issue_delegation(fixture, storage)
+
+
+@pytest.mark.parametrize("recovery_case", ["hosted"], indirect=True)
+@pytest.mark.parametrize("storage", ["absent", "empty", "unreadable"])
+def test_restart_without_local_job_store_never_delegates_to_issue(recovered, tmp_path, storage):
+    from auto_coder.issue_dispatch import IssueAttemptIdentity, IssueDispatchGuard
+    from auto_coder.managed_implementation_contract import ManagedImplementationContracts
+
+    fixture = recovered
+    source = fixture.store.get(fixture.case.record.job_id)
+    client = fixture.native
+    client.get_authenticated_user_login = lambda: "fixture-controller"
+    client.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=client.pr["head"]["ref"], head_sha=client.pr["head"]["sha"], base_ref=client.pr["base"]["ref"])
+    manager = CloudManager("owner/repo")
+    client.pr["body"] = "Closes #41\nhttps://claude.ai/code/session_historical"
+    historical = CloudTaskBinding("claude-routine", "session_historical")
+    assert manager.ensure_binding(41, historical)
+    lose_fixture_store(fixture, tmp_path, storage)
+    contract = ManagedImplementationContracts(client).resolve_pr("owner/repo", 91, require_managed=True)
+    assert contract.adoption.issue_number == 41 and contract.binding.publication_attempt == source.job_id
+    identity = IssueAttemptIdentity("owner", "repo", 41, source.upstream_attempt)
+    admission = IssueDispatchGuard().inspect(identity, import_legacy=False)
+    assert (admission.provider, admission.claim_incarnation) == ("codex-exec-cloud", source.upstream_incarnation)
+    case = SimpleNamespace(request=fixture.case.request, checkpoint=fixture.case.checkpoint, remote=fixture.case.remote)
+    worker = multiprocessing.get_context("spawn").Process(target=_restart_ordinary_worker, args=(client.admitted.pair, client.pr, case, storage, pr_processor.resolve_reviewer_app_identity("owner/repo")))
+    worker.start()
+    worker.join(15)
+    if worker.is_alive():
+        worker.terminate()
+        worker.join()
+        pytest.fail("Restarted ordinary worker did not finish")
+    assert worker.exitcode == 0
+    _assert_no_issue_delegation(fixture, storage)
+    assert manager.read_bindings_strict() == {"41": historical}
+    assert IssueDispatchGuard().inspect(identity, import_legacy=False) == admission
+    assert fixture.case.counts == {"push": 0, "create": 0, "model": 0}
+    with pytest.raises(RepairAllowanceUninitializedError):
+        RepairAllowanceLedger().get_snapshot("https://api.github.com", "owner/repo", 91, require_retained_state=False)
+
+
+def _assert_no_issue_delegation(fixture, storage):
+    from auto_coder import pr_correction_job
+
+    client = fixture.native
+    with (
+        patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider") as provider,
+        patch.object(pr_correction_job, "offer_pr_correction_job", wraps=pr_correction_job.offer_pr_correction_job) as offer,
+        patch.object(client, "add_comment_to_pr", create=True) as comment,
+    ):
+        provider.return_value.send_followup.return_value = True
+        # Show that the live contract alone would still select the old Issue task.
+        origin = pr_processor._resolve_cloud_task_origin_from_sources("owner/repo", client.pr, client).origin
+        assert origin is not None and origin.task_id == "session_historical"
+        provider.reset_mock()
+        with patch.object(pr_processor, "_resolve_cloud_task_origin_from_sources", wraps=pr_processor._resolve_cloud_task_origin_from_sources) as resolver:
+            configure_speculative_jules_lifecycle(None)
+            result = ordinary(fixture)
+            assert (resolver.call_count, provider.call_count, provider.return_value.send_followup.call_count, offer.call_count, comment.call_count) == (0, 0, 0, 0, 0), result.actions_taken
+            if storage == "unreadable":
+                assert any("Manual publication provenance unavailable" in action for action in result.actions_taken), result.actions_taken
+            else:
+                assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("route_disposition") == "UNAVAILABLE" and event.outcome == "failed" for event in fixture.events), result.actions_taken
+
+
+@pytest.fixture
+def provider_publication(publication_ingress, monkeypatch):
+    from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
+
+    # A local job for the same Issue exists but never acquired this product role.
+    fixture = configure_ordinary_fixture(publication_ingress, monkeypatch)
+    source = fixture.store.get(fixture.case.record.job_id)
+    client = fixture.native
+    pr = client.pr
+    pr["base"]["sha"] = fixture.case.request.expected_parent
+    head = pr["head"]
+    ledger = WorkflowPrBindingRepository("owner/repo")
+    target = dict(target_branch=pr["base"]["ref"], head_repository="owner/repo", head_ref=head["ref"])
+    role = ledger.reserve(**target, purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(41,), publication_attempt="claude-routine:adoption:incarnation:attempt", specification_repository=source.specification_repository, specification_branch=source.specification_branch)
+    assert role.disposition is WorkflowBindingDisposition.RESERVED
+    assert ledger.confirm(role.binding.binding_id, 91, repository="owner/repo", **target).disposition is WorkflowBindingDisposition.CONFIRMED
+    assert fixture.store.get(role.binding.publication_attempt) is None
+    client.get_authenticated_user_login = lambda: "fixture-controller"
+    client.add_comment_to_pr = lambda *_args, **_kwargs: None
+    client.get_pr_comments = client.get_pr_comments_strict = lambda *_: []
+    client.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=head["ref"], head_sha=head["sha"], base_ref=pr["base"]["ref"])
+    return fixture
+
+
+@pytest.mark.parametrize("storage", ["present", "absent", "empty", "unreadable"])
+def test_independent_provider_publication_without_local_job_keeps_direct_task(provider_publication, tmp_path, storage):
+    fixture = provider_publication
+    source = fixture.store.get(fixture.case.record.job_id)
+    pr = fixture.native.pr
+    manager = CloudManager("owner/repo")
+    assert manager.ensure_binding(91, CloudTaskBinding("claude-routine", "independent-pr-task"))
+    pr["body"] = "Closes #41\nhttps://claude.ai/code/session_historical"
+    assert manager.ensure_binding(41, CloudTaskBinding("claude-routine", "session_historical"))
+    if storage != "present":
+        lose_fixture_store(fixture, tmp_path, storage)
+    with patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider") as provider:
+        send = provider.return_value.send_followup
+        send.return_value = True
+        result = ordinary(fixture)
+        assert send.call_count == 1, result.actions_taken
+        assert send.call_args.args[0] == "independent-pr-task"
+    if storage == "present":
+        assert fixture.store.get(source.job_id) == source
+
+
+@pytest.mark.parametrize("recovery_case", ["hosted"], indirect=True)
+def test_recovered_alias_change_after_offer_denies_runner_entry(recovered):
+    ordinary(recovered)
+    (job,) = recovered.store.discover_unsettled_strict()
+    assert (job.kind, job.backend_name) == (LocalJobKind.PR_REVIEW_CORRECTION, "hosted")
+    recovered.backends["hosted"].backend_type = "codex"
+    adapter = PRCorrectionJobAdapter(recovered.native, lambda *_: pytest.fail("remapped alias built a provider"), recovered.store)
+    assert adapter.authorize_provider_entry(job) is False
+    assert recovered.store.get(job.job_id).provider_entered is False
+
+
+@pytest.mark.parametrize("recovery_case", ["hosted"], indirect=True)
+@pytest.mark.parametrize("fault", ["unavailable", "conflict", "not_found", "changed_role"])
+def test_transient_role_read_cannot_dispatch_historical_issue(recovered, tmp_path, monkeypatch, fault):
+    from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository
+
+    fixture = recovered
+    client = fixture.native
+    client.pr["body"] = "Closes #41\nhttps://claude.ai/code/session_historical"
+    client.get_authenticated_user_login = lambda: "fixture-controller"
+    client.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=client.pr["head"]["ref"], head_sha=client.pr["head"]["sha"], base_ref=client.pr["base"]["ref"])
+    assert CloudManager("owner/repo").ensure_binding(41, CloudTaskBinding("claude-routine", "session_historical"))
+    lose_fixture_store(fixture, tmp_path, "absent")
+    ledger = WorkflowPrBindingRepository("owner/repo")
+    original = ledger.get_by_pr(91)
+    assert original.binding.publication_attempt == fixture.case.record.job_id
+    read = WorkflowPrBindingRepository.get_by_pr
+    metadata = client.get_pull_request_routing_metadata_strict
+    observations = []
+
+    def observe(*args):
+        observations.append(fault)
+        monkeypatch.setattr(client, "get_pull_request_routing_metadata_strict", metadata)
+        monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", transient)
+        return metadata(*args)
+
+    def transient(self, number):
+        assert number == 91
+        monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", read)
+        observations.append(number)
+        if fault == "changed_role":
+            return replace(original, binding=replace(original.binding, publication_attempt="claude-routine:previous:incarnation:attempt"))
+        return WorkflowBindingResult(WorkflowBindingDisposition(fault))
+
+    monkeypatch.setattr(client, "get_pull_request_routing_metadata_strict", observe)
+    with (
+        patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider") as provider,
+        patch("auto_coder.pr_correction_job.offer_pr_correction_job") as offer,
+        patch.object(client, "add_comment_to_pr", create=True) as comment,
+    ):
+        provider.return_value.send_followup.return_value = True
+        result = ordinary(fixture)
+        assert observations == [fault, 91]
+        assert ledger.get_by_pr(91) == original
+        assert (provider.call_count, provider.return_value.send_followup.call_count, offer.call_count, comment.call_count) == (0, 0, 0, 0), result.actions_taken
+        if fault == "changed_role":
+            assert any("product ownership changed" in action for action in result.actions_taken)
+        elif fault == "not_found":
+            assert any("no provider-owned cloud task association" in action for action in result.actions_taken)
+        else:
+            assert any(event.stage_id == "pr.repair-delegation" and event.facts.get("route_disposition") == fault.upper() for event in fixture.events)
+        ordinary(fixture)
+        provider.assert_not_called()
+        offer.assert_not_called()
+        comment.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["stable", "role", "task", "unavailable"])
+def test_source_role_must_survive_until_assignment(provider_publication, monkeypatch, change):
+    from auto_coder.claude_routine_client import ClaudeRoutineClient
+    from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository
+
+    fixture = provider_publication
+    fixture.native.pr["body"] = "Closes #41\nhttps://claude.ai/code/session_native"
+    manager = CloudManager("owner/repo")
+    assert manager.ensure_binding(41, CloudTaskBinding("claude-routine", "session_native"))
+    role = WorkflowPrBindingRepository("owner/repo").get_by_pr(91)
+    checks = []
+    sends = []
+
+    def assign(task, message, *, final_authority_check=None):
+        if change == "role":
+            changed = replace(role, binding=replace(role.binding, publication_attempt=fixture.case.record.job_id))
+            monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", lambda *_: changed)
+        elif change == "unavailable":
+            monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", lambda *_: WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE))
+        elif change == "task":
+            assert manager._write_bindings({"41": CloudTaskBinding("claude-routine", "session_changed")})
+        checks.append(task)
+        if final_authority_check is not None and not final_authority_check():
+            return False
+        sends.append(task)
+        return True
+
+    client = object.__new__(ClaudeRoutineClient)
+    monkeypatch.setattr(ClaudeRoutineClient, "followup_quota_context", lambda *_: ("claude-routine", "offline"))
+    monkeypatch.setattr(client, "send_followup", assign)
+    with patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=client):
+        result = ordinary(fixture)
+    assert checks == ["session_native"], result.actions_taken
+    assert sends == (["session_native"] if change == "stable" else []), result.actions_taken
+    assert any("Requested Claude Routine task" in action for action in result.actions_taken) == (change == "stable")
+
+
+def validation_assignment(fixture, monkeypatch, before_assignment=lambda: None, *, resolved=False):
+    from auto_coder import claude_routine_client as claude
+
+    native = fixture.native
+    native.get_authenticated_user_login = lambda: "fixture-controller"
+    native.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=native.pr["head"]["ref"], head_sha=native.pr["head"]["sha"], base_ref=native.pr["base"]["ref"])
+    body = "### Auto-Coder adversarial finding\nCorrect the retained value regression"
+    fixture.thread.comments[0] = ReviewThreadComment(database_id=201, body=body, author_login="fixture-controller")
+    if resolved:
+        fixture.thread = replace(fixture.thread, is_resolved=True)
+    client = object.__new__(claude.ClaudeRoutineClient)
+    monkeypatch.setattr(client, "get_task", lambda *_: None)
+    client.repo_name = "owner/repo"
+    client.backend_name = "claude-routine"
+    client.oauth_token = client.token = "fixture"
+    client.active_sessions = {}
+    client.usage_markers = []
+    monkeypatch.setattr(claude, "resolve_claude_oauth_token_non_inference", lambda *_: "fixture")
+    checks = []
+
+    def usage(*args, **kwargs):
+        checks.append("quota")
+        before_assignment()
+        return SimpleNamespace(available=True, insufficient=False)
+
+    monkeypatch.setattr(claude, "observe_claude_usage_strict", usage)
+    with (
+        patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider", return_value=client) as provider,
+        patch.object(claude.CommandExecutor, "run_command", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as command,
+        patch.object(native, "add_comment_to_pr", create=True) as comment,
+        patch("auto_coder.pr_correction_job.offer_pr_correction_job") as offer,
+    ):
+        result = pr_processor._send_adversarial_validation_feedback_to_cloud_task("owner/repo", native.pr, native.pr["head"]["sha"], "NEEDS_FIX", native, (body,), fixture.config, resolved_root_authority=(lambda: (201,)) if resolved else None)
+        offer.assert_not_called()
+        return result, checks, [call.args[0][2] for call in command.call_args_list], provider.call_count, comment.call_count
+
+
+@pytest.mark.parametrize("recovery_case", ["hosted"], indirect=True)
+@pytest.mark.parametrize("fault", ["not_found", "changed_role"])
+def test_validation_cannot_regain_historical_issue_after_transient_role(recovered, tmp_path, monkeypatch, fault):
+    from auto_coder.workflow_pr_binding import WorkflowBindingDisposition, WorkflowBindingResult, WorkflowPrBindingRepository
+
+    recovered.native.pr["body"] = "Closes #41\nhttps://claude.ai/code/session_historical"
+    assert CloudManager("owner/repo").ensure_binding(41, CloudTaskBinding("claude-routine", "session_historical"))
+    lose_fixture_store(recovered, tmp_path, "absent")
+    ledger = WorkflowPrBindingRepository("owner/repo")
+    role = ledger.get_by_pr(91)
+    assert role.binding.publication_attempt == recovered.case.record.job_id
+    read = WorkflowPrBindingRepository.get_by_pr
+
+    def first(self, number):
+        assert number == 91
+        monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", read)
+        if fault == "not_found":
+            return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND)
+        return replace(role, binding=replace(role.binding, publication_attempt="claude-routine:previous:incarnation:attempt"))
+
+    monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", first)
+    result, checks, commands, providers, comments = validation_assignment(recovered, monkeypatch)
+    assert WorkflowPrBindingRepository.get_by_pr is read
+    assert ledger.get_by_pr(91) == role
+    assert (commands, checks, providers, comments) == ([], [], 0, 0), result
+    assert not result.delivered
+
+
+@pytest.mark.parametrize("owner", ["source", "direct", "late_local"])
+def test_validation_transport_rechecks_source_at_assignment(provider_publication, monkeypatch, owner):
+    from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository
+
+    fixture = provider_publication
+    manager = CloudManager("owner/repo")
+    fixture.native.pr["body"] = "Closes #41\nhttps://claude.ai/code/session_native"
+    assert manager.ensure_binding(41, CloudTaskBinding("claude-routine", "session_native"))
+    if owner == "direct":
+        assert manager.ensure_binding(91, CloudTaskBinding("claude-routine", "session_direct"))
+
+    def drift():
+        if owner == "late_local":
+            role = WorkflowPrBindingRepository("owner/repo").get_by_pr(91)
+            changed = replace(role, binding=replace(role.binding, publication_attempt=fixture.case.record.job_id))
+            monkeypatch.setattr(WorkflowPrBindingRepository, "get_by_pr", lambda *_: changed)
+
+    result, checks, commands, _, comments = validation_assignment(fixture, monkeypatch, drift)
+    assert checks == ["quota"], result
+    expected = {"direct": ["--cloud=session_direct"], "source": ["--cloud=session_native"], "late_local": []}
+    assert commands == expected[owner], result
+    assert result.delivered == (owner != "late_local")
+    if owner == "late_local":
+        assert comments == 0
+        assert result.deferred
+        assert not pr_processor._load_pending_review_feedback(pr_processor._cloud_review_repair_state_path("owner/repo"))
+
+
+@pytest.mark.parametrize("change", ["stable", "source_projection"])
+def test_validation_resolved_root_cannot_replace_direct_pr_with_same_issue_task(provider_publication, monkeypatch, change):
+    fixture = provider_publication
+    manager = CloudManager("owner/repo")
+    binding = CloudTaskBinding("claude-routine", "session_shared")
+    fixture.native.pr["body"] = "Closes #41\nhttps://claude.ai/code/session_shared"
+    assert manager.ensure_binding(41, binding)
+    assert manager.ensure_binding(91, binding)
+
+    def drift():
+        if change == "source_projection":
+            assert manager._write_bindings({"41": binding})
+
+    result, checks, commands, _, comments = validation_assignment(fixture, monkeypatch, drift, resolved=True)
+    assert checks == ["quota"], result
+    assert commands == (["--cloud=session_shared"] if change == "stable" else []), result
+    assert result.delivered == (change == "stable")
+    if change == "source_projection":
+        assert result.diagnostic_reason == "resolved_root_authority_not_sent"
+        assert comments == 0
+
+
+@pytest.mark.parametrize("recovery_case", ["hosted"], indirect=True)
+def test_upheld_review_cannot_delegate_recovered_pr_to_historical_issue(recovered, tmp_path, monkeypatch):
+    from auto_coder.review_adjudication_orchestrator import AdjudicationEffectPlan, UpholdEffect
+
+    native = recovered.native
+    native.pr["body"] = "Closes #41\nhttps://claude.ai/code/session_historical"
+    native.get_pull_request_repair_metadata_strict = lambda *_: PullRequestRepairMetadata(head_ref=native.pr["head"]["ref"], head_sha=native.pr["head"]["sha"], base_ref=native.pr["base"]["ref"])
+    assert CloudManager("owner/repo").ensure_binding(41, CloudTaskBinding("claude-routine", "session_historical"))
+    lose_fixture_store(recovered, tmp_path, "absent")
+    effect = UpholdEffect("context", recovered.thread.id, 201, "decision", native.pr["head"]["sha"], "digest", "Preserve the retained value", recovered.thread.comments[0].body)
+    monkeypatch.setattr(pr_processor, "_current_adjudication_ledger_snapshots", lambda *_: (object(),))
+    monkeypatch.setattr(pr_processor, "plan_adjudication_effects", lambda *_: AdjudicationEffectPlan(upholds=(effect,)))
+    with patch("auto_coder.cloud_task_engine.CloudTaskEngine.get_client_for_provider") as provider:
+        provider.return_value.send_followup.return_value = True
+        actions, revalidate = pr_processor._apply_review_adjudication_effects("owner/repo", 91, native.pr, native)
+        assert (provider.call_count, provider.return_value.send_followup.call_count) == (0, 0), actions
+        assert revalidate and any("was not delivered" in action for action in actions)

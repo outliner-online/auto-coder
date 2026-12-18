@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Union, cast
 
 import httpx
 
@@ -39,7 +39,11 @@ from .decomposition_validation_lifecycle import (
 )
 from .dependency_observation_cache import DEPENDENCY_OBSERVATION_TTL, DependencyObservationCache
 from .deployment_channel import repository_dispatch_authority
+from .development_pr_admission import REPOSITORY as DEVELOPMENT_REPOSITORY
+from .development_pr_admission import DevelopmentAdmissionRefused, development_pr_scope, require_admitted_pr_read
 from .entity_invalidation import (
+    EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS,
+    EXTERNAL_MERGE_APPROVAL_WAIT,
     PROCESSING_FAILURE_BACKOFF_SECONDS,
     ClaimedInvalidation,
     CompletionOutcome,
@@ -139,7 +143,7 @@ from .logger_config import get_logger
 from .managed_family import FamilyDeferred
 from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
 from .merge_operation_scheduler import get_merge_operation_scheduler
-from .merge_operation_state import MergeOperation
+from .merge_operation_state import EffectName, MergeOperation, OperationStatus
 from .objective_evidence import ObjectiveSubmissionUnavailable, submission_source_identity
 from .open_target_observations import OpenTarget, OpenTargetObservations
 from .parent_issue_reconciliation import ParentDeclarationStatus, ParentOperationalError, ParentSpecificationError, parse_parent_declaration
@@ -610,6 +614,25 @@ class _MergeOperationResumeHandler:
             _record_pr_stage_result(pr_number, "pr.strict-refresh", f"pr#{pr_number} strict refresh", Outcome.DEFERRED, {"reason": str(exc), "phase": "merge-operation-resumption"})
             return Outcome.DEFERRED
         pr_data = engine.github.get_pr_details(raw_pr)
+        if operation.status is OperationStatus.MERGE_CONFIRMED:
+            # A closure retry never enters candidate, approval or merge dispatch.
+            from .linked_issue_closure import LinkedIssueClosureStore
+            from .pr_processor import _close_linked_issues, _confirmed_merge_commit_sha
+            from .specification_product_merge import product_merge_policy
+
+            repository = operation.identity.repository
+            receipt = operation.effect(EffectName.MERGE).receipt
+            sha = _confirmed_merge_commit_sha(repository, pr_number)
+            outcome = Outcome.DEFERRED
+            terminal = pr_data.get("number") == pr_number and pr_data.get("state") == "closed" and raw_pr.get("merged") is True
+            if terminal and sha and receipt and receipt.merge_commit_sha == sha == raw_pr.get("merge_commit_sha"):
+                policy = product_merge_policy(engine.github).reconcile(repository, pr_number)
+                if policy.permitted_to_finalize and policy.status == "unmanaged":
+                    _close_linked_issues(repository, pr_number, engine.github, confirmed_merge_commit_sha=sha, resume_only=True)
+                    if (pr_number, sha) not in LinkedIssueClosureStore().pending(repository):
+                        outcome = Outcome.COMPLETED
+            _record_pr_stage_result(pr_number, "pr.merge-operation-resume-refresh", f"pr#{pr_number} merge-operation resume refresh", outcome, {"reason": "Linked-Issue closure pending" if outcome is Outcome.DEFERRED else "Linked-Issue closure settled"})
+            return outcome
         if pr_data.get("state") == "closed" or pr_data.get("merged") is True:
             from .merge_operation_state import get_merge_operation_store
 
@@ -3041,6 +3064,7 @@ class AutomationEngine:
         # may not have been recorded if the previous process stopped before
         # its first candidate scan.
         slots = self._get_implementation_slots(repo_name)
+        await asyncio.to_thread(self._recover_ci_releases, repo_name, slots)
         await asyncio.to_thread(slots.reconcile, self.github, True)
         await asyncio.to_thread(self._resume_local_issue_publications, repo_name, slots)
         from .local_job_workspace_cleanup import reclaim_finalized_workspaces
@@ -3176,6 +3200,103 @@ class AutomationEngine:
                 result.target_reason = f"Local implementation publication deferred: {publication.diagnostic}"
         result.actions.append(result.target_reason)
         result.error = None if result.success else result.target_reason
+
+    def _recover_ci_releases(self, repository: str, slots: ImplementationSlotRepository) -> None:
+        store = self._get_local_job_store()
+        for number in store.pending_ci_release_numbers(repository):
+            if not self._replay_ci_release(store, repository, number, slots):
+                logger.warning("Retaining conflicting CI execution for {}#{}", repository, number)
+
+    @staticmethod
+    def _replay_ci_release(store: LocalJobStore, repository: str, number: int, slots: ImplementationSlotRepository) -> bool:
+        release = store.pending_ci_release(repository, number)
+        if release is not None:
+            prior = ImplementationOwner(release["owner_kind"], release["owner_number"])
+            if not slots.release_superseded_ci_execution(prior, release["owner_incarnation"], number, release["execution_id"], release["job_id"]):
+                return False
+            store.confirm_ci_release(release["job_id"])
+        return True
+
+    def _reconcile_ci_retirement(self, repository: str, candidate: Candidate, slots: ImplementationSlotRepository, owner: ImplementationOwner, explicit_only: bool) -> bool:
+        """Recover an interrupted release before deciding whether ordinary PR work may proceed."""
+        from .local_job_handoff import LocalJobState
+
+        number = int(candidate.data["number"])
+        store = self._get_local_job_store()
+        if not self._replay_ci_release(store, repository, number, slots):
+            return False
+        if explicit_only:
+            return True
+        job = store.unsettled_pr_repair(repository, number)
+        if job is None or job.kind is not LocalJobKind.PR_CI_FAILURE:
+            return True
+        if job.provider_entered or job.state not in {LocalJobState.PENDING, LocalJobState.RUNNING}:
+            return False
+        claim = store.get_pr_repair_claim(job.job_id)
+        incarnation = slots.owner_incarnation(owner)
+        if not claim or not incarnation or job.implementation_execution_id not in slots.active_execution_ids(owner):
+            return False
+
+        def identity(metadata: Mapping[str, Any]) -> tuple[str, ...]:
+            return tuple(value for side in ("head", "base") for value in (metadata[side]["repo"]["full_name"], metadata[side]["ref"], metadata[side]["sha"]))
+
+        metadata = self.github.get_pull_request_metadata_strict(repository, number)
+        if metadata.get("number") != number or metadata.get("state") != "open" or metadata.get("merged") is not False or metadata.get("merged_at") is not None:
+            return False
+        current = identity(metadata)
+        previous = (claim.head_repository, claim.head_ref, claim.head_sha, claim.base_repository, claim.base_ref, claim.base_identity)
+        if not all(isinstance(value, str) and value.strip() == value and value for value in current + previous):
+            return False
+        if current == previous or current != identity(candidate.data) or current[0] != repository or current[3] != repository or previous[0] != repository or previous[3] != repository:
+            return False
+        if slots.resolve_owner("pr", metadata, self.github) != owner:
+            return False
+
+        prior_state = job.state
+
+        def settle() -> bool:
+            nonlocal prior_state
+            generation = candidate.invalidation_generation
+            fence = self.invalidations.latest_processing_claim(ClaimedInvalidation(EntityIdentity(repository, "pr", number), generation)) if generation is not None else nullcontext(True)
+            with fence as latest:
+                if not latest:
+                    return False
+                if store.retire_ci_repair(job, claim, owner.kind, owner.number, incarnation, current[2], current[5]):
+                    return True
+                # A runner refusing entry returns its claim to PENDING without a
+                # completion wake. Reconcile once while both fences still hold.
+                if job.state is not LocalJobState.RUNNING or not job.execution_incarnation.strip() or not job.runner_owner.strip():
+                    return False
+                pending = store.unsettled_pr_repair(repository, number)
+                if pending is None or pending.state is not LocalJobState.PENDING or pending.job_id != job.job_id or pending.implementation_execution_id != job.implementation_execution_id:
+                    return False
+                prior_state = pending.state
+                return store.retire_ci_repair(pending, claim, owner.kind, owner.number, incarnation, current[2], current[5])
+
+        # The SQLite transition competes directly with mark_provider_entered.
+        # Never wait for a provider holding the CI observation barrier.
+        if not slots.release_superseded_ci_execution(owner, incarnation, number, job.implementation_execution_id, job.job_id, settle):
+            return False
+        store.confirm_ci_release(job.job_id)
+        _record_pr_stage_result(
+            number,
+            "pr.repair-delegation",
+            f"pr#{number} local repair admission",
+            Outcome.DEFERRED,
+            {
+                "effect": "local-pr-repair-admission",
+                "admission_status": "superseded",
+                "job_id": job.job_id,
+                "backend": job.backend_name,
+                "repair_kind": claim.repair_kind,
+                "reason": "Authoritative PR head/base changed before provider entry",
+                "provider_started": False,
+                "prior_state": prior_state.value,
+                "prior_head": claim.head_sha,
+                "current_head": current[2],
+            },
+        )
+        return True
 
     def _retire_superseded_pending_pr_repair(self, repo_name: str, job: LocalJobRecord, slots: ImplementationSlotRepository) -> bool:
         """Release only an unentered stale claim before normal PR re-evaluation."""
@@ -3663,6 +3784,7 @@ class AutomationEngine:
         wake = self._invalidation_wake_event
         stop_reader = threading.Event()
         residual: Optional[asyncio.Task[None]] = None
+        watches: Optional[asyncio.Task[int]] = None
         try:
             while True:
                 # Clear first: arrivals and reader completion during this pass
@@ -3679,9 +3801,18 @@ class AutomationEngine:
                 # Known PRs, including arrivals during the network read, never
                 # wait for the residual task or its origin-wide governor permit.
                 await AutomationEngine._promote_ci_batches(self.invalidations, repo_name)
+                if watches is not None and watches.done():
+                    watches.result()
+                    watches = None
+                if watches is None and await asyncio.to_thread(self.invalidations.ci_watch_due, repo_name):
+                    watches = asyncio.create_task(asyncio.to_thread(self._promote_ci_watches, repo_name, stop_reader), name="github-ci-watches")
+                    watches.add_done_callback(lambda _task: wake.set())
                 await self._enqueue_pending_invalidations(repo_name)
                 delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ready, repo_name)
-                ci_delay = await asyncio.to_thread(self.invalidations.seconds_until_next_ci, repo_name, include_correlations=residual is None)
+                # A running reader owns the due watch clock until its completion
+                # wakes us. Webhook batches must still fire during the read.
+                deadline = self.invalidations.seconds_until_next_ci if watches is None else self.invalidations.seconds_until_next_ci_webhook
+                ci_delay = await asyncio.to_thread(deadline, repo_name, include_correlations=residual is None)
                 if ci_delay is not None:
                     delay = ci_delay if delay is None else min(delay, ci_delay)
                 try:
@@ -3696,14 +3827,54 @@ class AutomationEngine:
             # Keep the reader owned through its real return and settlement,
             # refuse unsent reads, and do not claim another SHA during close.
             stop_reader.set()
-            if residual is not None:
-                while not residual.done():
-                    try:
-                        await asyncio.shield(residual)
-                    except asyncio.CancelledError:
-                        if residual.cancelled():
-                            raise
-                residual.result()
+            readers = [reader for reader in (residual, watches) if reader is not None]
+            finished = asyncio.gather(*readers, return_exceptions=True)
+            while not finished.done():
+                try:
+                    await asyncio.shield(finished)
+                except asyncio.CancelledError:
+                    continue
+            for result in finished.result():
+                if isinstance(result, BaseException):
+                    raise result
+
+    def _promote_ci_watches(self, repo_name: str, stop_reader: threading.Event) -> int:
+        """A timer can suppress admission, never authorize an effect."""
+        from .dispatch_claim_store import DispatchIdentity, get_dispatch_claim_store
+        from .github_ci_observer import ci_read_phase, is_current_ci_observation
+        from .pr_review_cycle import PrReviewCycleRepository
+        from .pr_review_effects import ReviewEffectRepository
+        from .util.github_action import _check_github_actions_status, ci_watch_fingerprint, ci_watch_pr_identity, settled_ci_dispatch
+
+        def needs_recovery(number: int) -> bool:
+            if get_pending_work_store(repo_name).has_pending_entity(f"pr:{number}") or ReviewEffectRepository(repo_name).has_unfinished_effect(number):
+                return True
+            cycle = PrReviewCycleRepository(repo_name).snapshot(number)
+            return bool(cycle.pending_effect or cycle.active_claim or cycle.retry_not_before)
+
+        def observe(number: int, head: str, paired: bool) -> Optional[str]:
+            try:
+                if paired and get_dispatch_claim_store().accepted_run_id(DispatchIdentity(repo_name, number, head, "ci.yml")) is None:
+                    return None
+                if needs_recovery(number):
+                    return None
+                with cancel_github_reads_when(lambda _context: stop_reader.is_set()), ci_read_phase("ci-watch"):
+                    pr = self.github.get_pull_request_metadata_strict(repo_name, number)
+                    if pr.get("number") != number or pr["head"]["sha"] != head or ci_watch_pr_identity(repo_name, pr) is None:
+                        return None
+                    checks = _check_github_actions_status(repo_name, pr, self.config, self.github)
+                    fingerprint = ci_watch_fingerprint(repo_name, pr, checks)
+                    if not fingerprint or needs_recovery(number) or (paired and not settled_ci_dispatch(checks)):
+                        return None
+                    if checks.observation is None or not is_current_ci_observation(checks.observation):
+                        return None
+                    return fingerprint
+            except Exception as exc:
+                # The ordinary worker owns authoritative retirement and retry policy.
+                logger.warning(f"CI watch needs reevaluation repository={repo_name} pr={number} error={type(exc).__name__}")
+                return None
+
+        return self.invalidations.promote_due_ci_watches(repo_name, observe=observe, stopping=stop_reader.is_set)
 
     async def _claude_followup_recovery_loop(self, repo_name: str) -> None:
         """Re-enter authoritative PR evaluation when retained quota waits mature."""
@@ -3772,9 +3943,8 @@ class AutomationEngine:
 
     @staticmethod
     async def _promote_ci_batches(invalidations: DurableInvalidationQueue, repo_name: str) -> None:
-        """Promote known batches/watches without performing a GitHub read."""
+        """Promote known webhook batches independently of network readers."""
         promoted = await asyncio.to_thread(invalidations.promote_due_ci, repo_name)
-        promoted += await asyncio.to_thread(invalidations.promote_due_ci_watches, repo_name)
         if promoted:
             logger.info(f"Promoted coalesced CI batches repository={repo_name} count={promoted}")
 
@@ -4856,7 +5026,12 @@ class AutomationEngine:
                             terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
                             if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
                                 if invalidation_claim is not None:
-                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
+                                    from .specification_product_merge import ProductMergePendingCause
+
+                                    missing_approval = merge_outcome.pending_cause is ProductMergePendingCause.MISSING_RETAINED_APPROVAL
+                                    reason = EXTERNAL_MERGE_APPROVAL_WAIT if missing_approval else "Awaiting attributable product integration"
+                                    retry_seconds = EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS if missing_approval else 60
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, reason, time.time() + retry_seconds, "pr-merge-reconciliation")
                                     deferral_committed = True
                                 continue
                             # This state came from the validated HTTP snapshot above.
@@ -5665,6 +5840,7 @@ class AutomationEngine:
         if (not reviewer_ids or not adjudicator_ids) and not self.review_adjudications.store.ledgers_for_pr(repo_name, number):
             return ()
         authoritative = self.github.get_pull_request_metadata_strict(repo_name, number)
+        require_admitted_pr_read(repo_name, number, authoritative)
         if not isinstance(authoritative, dict):
             raise RuntimeError(f"GitHub did not return authoritative PR metadata for PR #{number}")
         issue_numbers = extract_associated_issue_numbers(pr_data=authoritative)
@@ -6363,6 +6539,14 @@ class AutomationEngine:
         participating in the caller's execution instead (REQ-002).
         """
         item_number = candidate.data.get("number")
+        if config.development_pr_admission is not None:
+            try:
+                if candidate.type != "pr" or not explicit_only or force or retry or not config.AUTO_MERGE:
+                    raise DevelopmentAdmissionRefused("Development admission requires its explicit auto-merge PR")
+                config.development_pr_admission.require(repo_name, item_number, candidate.data)
+                config.development_pr_admission.require(repo_name, item_number, self.github.get_pull_request_metadata_strict(repo_name, item_number))
+            except (DevelopmentAdmissionRefused, OSError, RuntimeError, httpx.HTTPError) as exc:
+                return CandidateProcessingResult(type=candidate.type, number=item_number, target_outcome=ExplicitTargetOutcome.DEFERRED, outcome=PRProcessingOutcome.DEFERRED, target_reason=str(exc), actions=[str(exc)])
         if config.review_without_merge_pr_url and (candidate.type != "pr" or config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{item_number}"):
             return CandidateProcessingResult(type=candidate.type, number=item_number, error="Review-without-merge target mismatch", target_outcome=ExplicitTargetOutcome.BLOCKED)
         ambient = current_scope()
@@ -6600,6 +6784,12 @@ class AutomationEngine:
                 return result
             try:
                 self.refresh_review_adjudications(repo_name, candidate.data)
+            except DevelopmentAdmissionRefused as exc:
+                result.outcome = PRProcessingOutcome.DEFERRED
+                result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                result.target_reason = str(exc)
+                result.actions = [str(exc)]
+                return result
             except Exception as exc:
                 # Configured adjudication is fail-closed: processing must not
                 # consume a stale positive decision after an incomplete read.
@@ -6921,6 +7111,20 @@ class AutomationEngine:
                 result.target_outcome = ExplicitTargetOutcome.DEFERRED
                 result.actions = ["Deferred - graceful shutdown began before implementation ownership admission"]
                 return result
+            if candidate.type == "pr":
+                try:
+                    ready = self._reconcile_ci_retirement(repo_name, candidate, slots, owner, explicit_only)
+                except Exception as exc:
+                    logger.warning("Could not reconcile CI repair for {}#{}: {}", repo_name, item_number, exc)
+                    result.error = "CI repair reconciliation unavailable"
+                    ready = False
+                if not ready:
+                    result.outcome = PRProcessingOutcome.DEFERRED
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.target_reason = result.error or "Retained CI repair requires reconciliation"
+                    result.actions = [result.target_reason]
+                    _record_pr_stage_result(item_number, "pr.implementation-admission", f"pr#{item_number} implementation admission", Outcome.DEFERRED, {"owner": owner.key, "reason": result.target_reason})
+                    return result
             if explicit_only and candidate.type == "pr":
                 retained = self._get_local_job_store().unsettled_pr_repair(repo_name, item_number)
                 if retained is not None and self._retire_superseded_pending_pr_repair(repo_name, retained, slots):
@@ -7359,6 +7563,10 @@ class AutomationEngine:
                 if unsafe_branch_result.metadata_error:
                     result.actions = list(unsafe_branch_result.actions)
                     result.error = unsafe_branch_result.metadata_error
+                    if config.development_pr_admission is not None:
+                        result.outcome = PRProcessingOutcome.DEFERRED
+                        result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                        result.target_reason = unsafe_branch_result.metadata_error
                     return result
                 candidate.data = unsafe_branch_result.authoritative_pr_data or candidate.data
 
@@ -8181,13 +8389,16 @@ class AutomationEngine:
         """
         if self.config.review_without_merge_pr_url and (not explicit_only or target_type != "pr" or force or retry or resume or self.config.AUTO_MERGE or self.config.review_without_merge_pr_url != f"https://github.com/{repo_name}/pull/{number}"):
             raise ValueError("Review-without-merge requires its exact explicit PR target and disabled auto-merge")
+        admission = self.config.development_pr_admission
+        if admission is not None and (repo_name != DEVELOPMENT_REPOSITORY or not explicit_only or target_type != "pr" or number != admission.number or force or retry or resume or not self.config.AUTO_MERGE):
+            raise ValueError("Development admission requires its exact explicit Outliner auto-merge PR")
         if retry and not (explicit_only and force):
             raise ValueError("retry requires explicit_only and force")
         if resume and (not explicit_only or retry):
             raise ValueError("resume requires explicit_only and cannot be combined with retry")
         # The scoped development route must identify an actual PR before
         # initializing admission bookkeeping or recording terminal absence.
-        refusal = None if self.config.review_without_merge_pr_url else self._pending_work_refusal(repo_name)
+        refusal = None if self.config.review_without_merge_pr_url or admission is not None else self._pending_work_refusal(repo_name)
         if refusal is not None:
             refused: Dict[str, Any] = {
                 "repository": repo_name,
@@ -8205,7 +8416,7 @@ class AutomationEngine:
                     target_reason=refusal,
                 )
             return refused
-        with active_repo_context(repo_name):
+        with active_repo_context(repo_name), development_pr_scope(admission):
             os.environ["REPO_NAME"] = repo_name
             self.config.repo_name = repo_name
             from .llm_backend_config import is_cloud_mode_enabled, is_jules_mode_enabled
@@ -8215,7 +8426,7 @@ class AutomationEngine:
 
             with ProgressStage("Processing single PR/IS"):
                 # Check if current branch corresponds to a closed PR/Issue
-                if not resume and not self.config.review_without_merge_pr_url and not self._check_and_handle_closed_branch(repo_name):
+                if not resume and not self.config.review_without_merge_pr_url and admission is None and not self._check_and_handle_closed_branch(repo_name):
                     # check_and_handle_closed_state will handle branch switching and exit
                     # This line should not be reached, but just in case
                     closed_result: Dict[str, Any] = {
@@ -8275,7 +8486,7 @@ class AutomationEngine:
                     if explicit_only:
                         result.target_type = candidate.type if candidate.type in {"issue", "pr"} else None
 
-                    if self.config.review_without_merge_pr_url:
+                    if self.config.review_without_merge_pr_url or admission is not None:
                         refusal = self._pending_work_refusal(repo_name)
                         if refusal is not None:
                             result.target_outcome = ExplicitTargetOutcome.FAILED.value
@@ -8381,7 +8592,7 @@ class AutomationEngine:
 
                     # After processing, check if the single PR/issue is now closed
                     try:
-                        if result.issues_processed or result.prs_processed:
+                        if admission is None and (result.issues_processed or result.prs_processed):
                             # Get the processed item
                             first_processed_item: Dict[str, Any]
                             item_number = None
@@ -8411,6 +8622,12 @@ class AutomationEngine:
                                 )
                     except Exception as e:
                         logger.warning(f"Failed to check/handle closed item state: {e}")
+
+                except DevelopmentAdmissionRefused as deferred:
+                    result.target_type = "pr"
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED.value
+                    result.target_reason = str(deferred)
+                    result.target_actions = [str(deferred)]
 
                 except GitHubRequestDeferred as deferred:
                     result.target_outcome = ExplicitTargetOutcome.DEFERRED.value if explicit_only else None
@@ -9097,6 +9314,8 @@ class AutomationEngine:
                         pr = self.github.get_pull_request_metadata_strict(repo_name, number)
                     except httpx.HTTPStatusError as error:
                         if error.response.status_code == 404:
+                            if self.config.development_pr_admission is not None:
+                                raise DevelopmentAdmissionRefused("Admitted development PR is absent or unavailable") from error
                             if self.config.review_without_merge_pr_url:
                                 raise ValueError(f"Requested PR #{number} in {repo_name} is absent or unavailable (authenticated PR lookup returned HTTP 404)") from error
                             logger.info(f"PR #{number} no longer exists in {repo_name}")
@@ -9114,7 +9333,14 @@ class AutomationEngine:
                         raise
                 else:
                     pr = self.github.get_pull_request(repo_name, number)
+                if self.config.development_pr_admission is not None:
+                    self.config.development_pr_admission.require(repo_name, number, pr)
                 pr_data = self.github.get_pr_details(pr) if pr else None
+                if self.config.development_pr_admission is not None:
+                    # Keep strict REST scope fields (notably html_url/merged)
+                    # that the ordinary display-oriented serializer omits.
+                    pr_data = {**(pr or {}), **(pr_data or {})}
+                    self.config.development_pr_admission.require(repo_name, number, pr_data)
                 if not pr_data or not pr_data.get("number"):
                     logger.error(f"PR #{number} not found in {repo_name}")
                     return None
@@ -9203,6 +9429,8 @@ class AutomationEngine:
             raise
         except Exception as e:
             logger.error(f"Failed to create candidate for {target_type} #{number}: {e}")
+            if self.config.development_pr_admission is not None:
+                raise DevelopmentAdmissionRefused("Development PR admission changed or scope is unavailable") from e
             if propagate_errors:
                 raise
             return None

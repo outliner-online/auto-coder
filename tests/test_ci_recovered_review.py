@@ -414,6 +414,25 @@ def repair_receipt(rig):
     return receipt
 
 
+@pytest.mark.parametrize("historical", [False, True])
+def test_auto_merge_cannot_reopen_same_head_for_ci_recovery(rig, historical):
+    rig.github.pulls = [pr(NUMBER)]
+    receipt = historical_receipt(rig) if historical else repair_receipt(rig)
+    original = {p.name: p.read_bytes() for p in receipt.iterdir()}
+    rig.github.run_id = 11
+    args = explicit_args(rig) if historical else rig.args + ["--only", str(NUMBER)]
+    if historical:
+        with pytest.raises(SystemExit) as exc:
+            module.main(args + ["--auto-merge"])
+        assert exc.value.code == 2
+    else:
+        assert module.main(args + ["--auto-merge"]) == 0
+        assert module.main(args + ["--auto-merge"]) == 0
+        assert json.loads((rig.state / "status.json").read_text())["observed"][0]["state"] == "existing_receipt"
+    assert rig.calls == []
+    assert {p.name: p.read_bytes() for p in receipt.iterdir()} == original
+
+
 @pytest.mark.parametrize("cli_review", [module.REPO], indirect=True)
 @pytest.mark.parametrize("rerun", [False, True])
 def test_failure_then_fresh_success_joins_supervisor_public_review_once(rig, cli_review, monkeypatch, rerun):

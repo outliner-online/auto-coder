@@ -99,6 +99,7 @@ def test_background_recovery_stops_before_commit_and_preserves_artifact(tmp_path
     push.assert_not_called()
 
 
+@pytest.mark.usefixtures("repair_controller_identity")
 def test_stop_observed_after_local_commit_blocks_push_even_if_remote_head_is_restored(tmp_path: Path, _use_real_commands) -> None:
     source, remote, head, base = repository(tmp_path)
     store, claim, prepared, artifact = completed_job(tmp_path, source, head, base)
@@ -137,6 +138,7 @@ def test_stop_observed_after_local_commit_blocks_push_even_if_remote_head_is_res
     push.assert_not_called()
 
 
+@pytest.mark.usefixtures("repair_controller_identity")
 def test_restart_confirms_already_sent_thirtieth_commit_without_another_publication(tmp_path: Path, _use_real_commands, monkeypatch) -> None:
     source, remote, _first_head, base = repository(tmp_path)
     head = advance_feature(source, 29)

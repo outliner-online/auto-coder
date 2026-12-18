@@ -92,6 +92,8 @@ class ForceAwareGroup(click.Group):
         # Reject before the root callback can override an existing checkout lock.
         if ctx.params.get("force") and "--review-without-merge" in ctx.args:
             raise click.UsageError("--review-without-merge cannot be combined with --force")
+        if ctx.params.get("force") and any(arg == "--outliner-admitted-head" or arg.startswith("--outliner-admitted-head=") for arg in ctx.args):
+            raise click.UsageError("--outliner-admitted-head cannot be combined with --force")
         return super().invoke(ctx)
 
 

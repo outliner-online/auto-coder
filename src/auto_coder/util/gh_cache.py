@@ -1463,6 +1463,10 @@ class GitHubClient:
 
         Returns an object compatible with dot usage (AttrDict).
         """
+        from ..development_pr_admission import admitted_pr_read
+
+        if admitted_pr_read(repo_name, pr_number):
+            return self.get_pull_request_metadata_strict(repo_name, pr_number)
         try:
             owner, repo = repo_name.split("/")
             client = get_caching_client()
@@ -1557,6 +1561,9 @@ class GitHubClient:
         )
         response.raise_for_status()
         payload = response.json()
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         if not isinstance(payload, dict) or payload.get("number") != pr_number:
             raise RuntimeError(f"GitHub did not return PR metadata for PR #{pr_number} in {repo_name}")
         return payload
@@ -1582,6 +1589,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         head_sha = head.get("sha") if isinstance(head, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         if not isinstance(head_sha, str) or not head_sha:
             raise RuntimeError(f"GitHub did not return a current head SHA for PR #{pr_number} in {repo_name}")
         return head_sha
@@ -1606,6 +1616,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         base = payload.get("base") if isinstance(payload, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         head_ref = head.get("ref") if isinstance(head, dict) else None
         head_sha = head.get("sha") if isinstance(head, dict) else None
         base_ref = base.get("ref") if isinstance(base, dict) else None
@@ -1637,6 +1650,9 @@ class GitHubClient:
         payload = response.json()
         head = payload.get("head") if isinstance(payload, dict) else None
         head_repo = head.get("repo") if isinstance(head, dict) else None
+        from ..development_pr_admission import require_admitted_pr_read
+
+        require_admitted_pr_read(repo_name, pr_number, payload)
         raw_body = payload.get("body") if isinstance(payload, dict) else None
         values = {
             "state": payload.get("state") if isinstance(payload, dict) else None,
@@ -3507,6 +3523,8 @@ class GitHubClient:
                     headers={"Cache-Control": "no-cache"},
                     query={"per_page": per_page, "page": page},
                 )
+                if not isinstance(comments, list):
+                    raise RuntimeError(f"Invalid Issue comment page {page} for {repo_name}#{issue_number}")
             else:
                 comments = api.issues.list_comments(owner, repo, issue_number, per_page=per_page, page=page)
             if not comments:
@@ -3518,7 +3536,16 @@ class GitHubClient:
                 if hasattr(created_at, "isoformat"):
                     created_at = created_at.isoformat()
 
-                result.append({"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")})
+                entry = {"body": comment.get("body"), "created_at": created_at, "user": {"login": user.get("login"), "id": user.get("id")} if user else None, "id": comment.get("id")}
+                if fresh:
+                    # Check optional REST links before projecting away native fields.
+                    # Returning a partial conversation would hide conflicting scope.
+                    issue_url = f"https://api.github.com/repos/{repo_name}/issues/{issue_number}"
+                    comment_url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment.get('id')}"
+                    if str(comment.get("issue_url", issue_url)).casefold() != issue_url.casefold() or str(comment.get("url", comment_url)).casefold() != comment_url.casefold():
+                        raise RuntimeError(f"Conflicting Issue comment scope on page {page} for {repo_name}#{issue_number}")
+                    entry["html_url"] = comment.get("html_url")
+                result.append(entry)
 
             if len(comments) < per_page:
                 break

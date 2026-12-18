@@ -75,7 +75,7 @@ def _run(tmp_path, monkeypatch, store, body=None, responses=None):
 # -- AS-001 ------------------------------------------------------------------------
 
 
-def test_mismatch_is_observable_through_the_mounted_route_by_id_and_sequence(tmp_path, monkeypatch, audit_store, client):  # noqa: F811
+def test_unique_short_id_resolution_is_observable_through_the_mounted_route_by_id_and_sequence(tmp_path, monkeypatch, audit_store, client):  # noqa: F811
     scenario, attempt_id, sequence = _run(tmp_path, monkeypatch, audit_store)
     unqualified = [f"REQ-{i:03d}" for i in range(1, 13)]
     qualified = [f"#99/REQ-{i:03d}" for i in range(1, 13)]
@@ -115,11 +115,11 @@ def test_mismatch_is_observable_through_the_mounted_route_by_id_and_sequence(tmp
     assert [(e["id"], e["status"]) for e in response["parse"]["returned_entries"]] == [(rid, "VERIFIED") for rid in unqualified]
     assert response["interaction"]["backend_alias"] == "reviewer"
     check = evidence["coverage_checks"]["items"][0]
-    assert check["returned"]["ids"] == unqualified and check["expected"]["ids"] == qualified and check["unknown"]["ids"] == unqualified
-    assert check["unknown"]["count"]["source_count"] == 12 and check["unknown"]["count"]["http_clipped"] == 0
-    assert (check["verdict_before"], check["verdict_after"], check["diagnostic_category"]) == ("PASS", "ERROR", "unknown_requirement_coverage_id")
+    assert check["returned"]["ids"] == check["expected"]["ids"] == qualified and check["unknown"]["ids"] == []
+    assert check["unknown"]["count"]["source_count"] == 0 and check["unknown"]["count"]["http_clipped"] == 0
+    assert (check["verdict_before"], check["verdict_after"], check["diagnostic_category"]) == ("PASS", "PASS", None)
     final = evidence["final"]
-    assert (final["verdict"], final["kind"], final["source_response_id"]) == ("ERROR", "semantic_response", "r1")
+    assert (final["verdict"], final["kind"], final["source_response_id"]) == ("PASS", "semantic_response", "r1")
     assert body["http_limits"]["clipped"] is False
 
     # Final bytes: no raw content, only fingerprints.
@@ -341,7 +341,7 @@ def test_outer_capture_omissions_and_nested_loss_propagate_to_section_state(tmp_
 
 
 def test_byte_bound_clips_collections_but_keeps_identity_and_verdicts(tmp_path, monkeypatch, audit_store, client):  # noqa: F811
-    scenario, attempt_id, _ = _run(tmp_path, monkeypatch, audit_store)
+    scenario, attempt_id, _ = _run(tmp_path, monkeypatch, audit_store, responses=[_verified_payload([f"#98/REQ-{i:03d}" for i in range(1, 13)])])
 
     def inflate(payload):
         checks = payload["coverage_checks"]

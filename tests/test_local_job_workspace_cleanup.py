@@ -136,13 +136,13 @@ def _record_settled_observation(store, record, workspace: Path, executor: str) -
     assert persist_muse_observation(store, record.job_id, executor, observation)
 
 
-def test_startup_reclamation_failure_does_not_block_reconciliation(monkeypatch) -> None:
+def test_startup_reclamation_failure_does_not_block_reconciliation(tmp_path: Path, monkeypatch) -> None:
     engine = AutomationEngine(MagicMock(), AutomationConfig())
     engine._pr_local_job_runner = None
     slots = MagicMock()
     monkeypatch.setattr(engine, "_get_implementation_slots", lambda _repo: slots)
     monkeypatch.setattr(engine, "_resume_local_issue_publications", lambda *_: None)
-    monkeypatch.setattr(engine, "_get_local_job_store", lambda: object())
+    engine.local_job_store = LocalJobStore(tmp_path / "jobs.sqlite3")
     monkeypatch.setattr(engine, "_reconcile_open_github_entities", AsyncMock())
     monkeypatch.setattr(engine, "_recover_issue_review_reruns", MagicMock())
     recover = MagicMock()
@@ -602,6 +602,7 @@ def test_retention_configuration(monkeypatch) -> None:
     assert workspace_retention_seconds() == DEFAULT_RETENTION_SECONDS
 
 
+@pytest.mark.usefixtures("repair_controller_identity")
 def test_pr_positive_cleanup_and_receipt_only_replay(tmp_path: Path, _use_real_commands) -> None:
     source, remote, head, base = pr_repository(tmp_path)
     store, claim_record, prepared, _artifact = completed_pr_job(tmp_path, source, head, base)
@@ -905,6 +906,7 @@ def test_issue_no_change_replay_rejects_missing_or_contradictory_commit_receipt(
     assert replay.disposition == "pending" and "receipt" in replay.diagnostic
 
 
+@pytest.mark.usefixtures("repair_controller_identity")
 def test_pr_replay_refreshes_settlement_before_checkout_after_cleanup(tmp_path: Path, _use_real_commands) -> None:
     source, remote, head, base = pr_repository(tmp_path)
     slots = ImplementationSlotRepository("owner/repo", 3, tmp_path / "slots.json", tmp_path / "retired.json")

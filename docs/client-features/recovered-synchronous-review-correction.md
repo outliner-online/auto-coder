@@ -24,6 +24,35 @@ owned provider PRs without that contradictory local publication retain their
 existing lane. This classification neither authorizes a correction nor replaces
 the canonical current-head/base, owner, adoption and result verification.
 
+The recorded Issue dispatch identifies the original provider independently of
+the current repository alias. Removing, disabling or remapping that backend
+makes recovered correction unavailable. The confirmed implementation role retains the
+local job key independently of the job store. If that key cannot be reconciled
+after restart, including when the database is absent or recreated empty,
+ordinary review refuses historical Issue delegation. An unreadable database
+can also stop processing at the earlier provenance check. The key only
+identifies which evidence must be checked. It cannot prove recovery or
+authorize a correction. Native provider publication keys remain independent
+of this database and require their own existing provider authority.
+
+A workflow binding conflict or unavailable read stops ordinary review
+delegation. A confirmed absence still permits independent PR attribution,
+but cannot grant an Issue task authority later in the same evaluation.
+Only a confirmed non-local product role can supply a source Issue for this
+route. The current managed contract must reproduce that exact role before
+the controller looks up the Issue task. Before assignment, the controller
+rechecks the role, adoption, routing observation and provider binding,
+including the backend and task ID. A changed recipient or a new competing
+PR owner stops delivery. The same checks protect no-commit checkpoints.
+A later independent evaluation starts with fresh evidence.
+
+Strong findings, validation handoffs and ordinary upheld review corrections
+also require this source authority. The selected route follows the recipient
+through draft checks, receipt matching and final validation. A direct PR
+binding and an Issue projection remain distinct even when they identify the
+same task. Source-derived delivery rechecks ownership at assignment, alongside
+any repair-only or resolved-root checks.
+
 Route revalidation retains the selected executable disposition. If independent
 observations disagree between recovered-synchronous and explicit-local repair,
 that evaluation returns `CONFLICT` before allowance admission, backend selection
@@ -51,8 +80,10 @@ tests/test_recovered_synchronous_review_correction.py` for isolated native Git
 and durable-store coverage. The positive oracle first uses the exact manual
 recovery CLI and reopens its evidence, then invokes public `process_pull_request`
 and the exact scoped correction runner. Controlled CLI completion facts feed the
-production manager, Cloud parser, patch application, commit and publication
-logic. It proves a distinct child commit on the fixture branch, one correction
+production manager and Cloud parser. The offline fixture supplies the explicit
+repository environment and creates a child commit under the reserved staging
+ref in a bare Git repository. Production fetch, parent and source checks,
+workspace handoff and existing-branch publication run normally. It proves a distinct child commit on the fixture branch, one correction
 command, zero source Issue dispatches and zero fabricated legacy bindings.
 Thread-start-only output remains indeterminate across retry/restart. These
 fixtures do not certify real hosted execution or kernel process confinement;

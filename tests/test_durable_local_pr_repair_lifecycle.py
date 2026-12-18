@@ -31,7 +31,7 @@ from tests.test_local_conflict_repair_job import git as conflict_git
 from tests.test_local_conflict_repair_job import history
 from tests.test_z_local_ci_repair_job import Harness, git, metadata, wait_until
 
-pytestmark = pytest.mark.pr_repair_contract
+pytestmark = [pytest.mark.pr_repair_contract, pytest.mark.usefixtures("repair_controller_identity")]
 
 
 def _assert_fresh_h2_gates(h2: str, invalidation_path: Path, pr_number: int) -> None:

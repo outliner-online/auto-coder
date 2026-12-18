@@ -154,3 +154,12 @@ def is_explicit_test_deliverable(requirement_text: str) -> bool:
     if _DOCUMENTATION_ONLY_COVERAGE_PATTERN.search(normalized) and not any(phrase in normalized.lower() for phrase in ("include a regression", "add a regression", "negative-control regression")):
         return False
     return any(pattern.search(normalized) for pattern in _EXPLICIT_TEST_DELIVERABLE_PATTERNS)
+
+
+def unique_requirement_aliases(manifest: dict[str, str]) -> dict[str, str]:
+    """Only explicit qualified declarations can supply short review IDs."""
+    owners: dict[str, list[str]] = {}
+    for key in manifest:
+        if re.fullmatch(r"#[1-9][0-9]*/REQ-[0-9]{3}", key):
+            owners.setdefault(key.split("/")[1], []).append(key)
+    return {short: keys[0] for short, keys in owners.items() if len(keys) == 1 and short not in manifest}

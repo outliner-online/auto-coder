@@ -128,3 +128,23 @@ class TestGetIssueCommentsPagination:
             client.get_issue_comments_strict("owner/repo", 4787)
 
         assert mock_api.call_count == COMMENTS_MAX_PAGES
+
+    @patch("src.auto_coder.util.gh_cache.get_ghapi_client")
+    def test_strict_issue_comment_lookup_rejects_malformed_last_page(self, mock_get_api):
+        mock_get_api.return_value.side_effect = [[_comment(i) for i in range(100)], None]
+        with pytest.raises(RuntimeError, match="Invalid Issue comment page 2 for owner/repo#4787"):
+            _make_client().get_issue_comments_strict("owner/repo", 4787)
+        assert mock_get_api.return_value.call_count == 2
+
+    @patch("src.auto_coder.util.gh_cache.get_ghapi_client")
+    def test_native_scope_checks_preserve_strict_and_cached_comment_shapes(self, mock_get_api):
+        api = mock_get_api.return_value
+        html_url = "https://github.com/owner/repo/issues/4787#issuecomment-321"
+        raw = {**_comment(321), "html_url": html_url, "issue_url": "https://api.github.com/repos/owner/repo/issues/4787", "url": "https://api.github.com/repos/owner/repo/issues/comments/321"}
+        api.return_value = [raw]
+        api.issues.list_comments.return_value = [raw]
+        client = _make_client()
+        projected = {**_comment(321), "user": {"login": "auto-coder", "id": None}}
+        assert client.get_issue_comments_strict("owner/repo", 4787) == [{**projected, "html_url": html_url}]
+        assert client.get_issue_comments("owner/repo", 4787) == [projected]
+        assert api.call_count == api.issues.list_comments.call_count == 1

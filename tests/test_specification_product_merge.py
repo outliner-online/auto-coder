@@ -1,19 +1,26 @@
 """Exercise the native last-mile callback and external delivery against real P/S Git histories."""
 
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from auto_coder.automation_config import AutomationConfig
+from auto_coder.automation_engine import AutomationEngine
+from auto_coder.entity_invalidation import EXTERNAL_MERGE_APPROVAL_WAIT, EntityIdentity
 from auto_coder.managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
 from auto_coder.merge_operation_adapter import AdapterOutcomeKind, attempt_merge
 from auto_coder.merge_operation_state import EffectName, MergeOperationIdentity, MergeOperationStore
 from auto_coder.specification_product_merge import ProductMergePolicy
 from auto_coder.specification_work_state import WorkConflict, WorkStateStore
-from auto_coder.util.gh_cache import PullRequestMergeRoutes
+from auto_coder.util.gh_cache import GitHubClient, PullRequestMergeRoutes
 from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+from tests.test_closed_product_invalidation import consume_invalidations, forbidden
 from tests.test_specification_candidate_publication import PRODUCT, SPEC, git
 from tests.test_specification_product_verification import ProductScenario
 
@@ -137,6 +144,65 @@ def test_external_native_result_uses_retained_matching_approval_without_controll
     assert decision.decision.request_id.startswith("external-merge:") and decision.decision.result_sha == result
     assert env.policy().reconcile(PRODUCT, 31) == decision
     assert not env.operations.get(OP) and not env.sends
+
+
+def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monkeypatch):
+    env = Scenario(tmp_path, monkeypatch)
+    # Produce real approved open-PR evidence, then model its delayed availability.
+    env.policy().capture_approval(PRODUCT, 31, env.head)
+    approval = env.work.merge_approval(PRODUCT, 31)
+    with sqlite3.connect(env.work.path) as db:
+        db.execute("DELETE FROM product_merge_approvals")
+    result = env.integrate()
+    clock = [1800000000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setenv("AUTO_CODER_INVALIDATION_DB", str(tmp_path / "queue.db"))
+    monkeypatch.setattr("auto_coder.specification_product_merge.product_merge_policy", lambda *_args, **_kwargs: env.policy())
+    settlements = []
+    monkeypatch.setattr("auto_coder.managed_work_settlement.reconcile_managed_delivery", lambda _github, decision: settlements.append(decision))
+    reads = []
+    client = GitHubClient("isolated-fixture-token")
+    original = env.github.get_pull_request_metadata_strict
+
+    def wire(_transport, request):
+        assert (request.method, request.url.host, request.url.path) == ("GET", "api.github.com", f"/repos/{PRODUCT}/pulls/31")
+        assert request.headers["Authorization"] == "Bearer isolated-fixture-token"
+        reads.append(clock[0])
+        return httpx.Response(200, json=env.github.pr, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", wire)
+    env.github.get_pull_request_metadata_strict = lambda repo, number: client.get_pull_request_metadata_strict(repo, number) if repo == PRODUCT else original(repo, number)
+    env.github.get_pr_details = client.get_pr_details
+
+    def engine():
+        current = AutomationEngine(env.github, AutomationConfig())
+        current._is_pr_author_allowed = lambda _: True
+        current._process_single_candidate = forbidden
+        current._schedule_pr_owner_reclamation = forbidden
+        current.invalidations.recover(PRODUCT)
+        return current
+
+    current = engine()
+    identity = EntityIdentity(PRODUCT, "pr", 31)
+    current.invalidations.invalidate(identity, "merged-31")
+    consume_invalidations(current, PRODUCT)
+    assert reads == [clock[0]] * 3
+    assert current.invalidations.get_deferred(identity).reason == EXTERNAL_MERGE_APPROVAL_WAIT
+    assert env.work.work(PRODUCT, 17).terminal is None
+    assert settlements == [] and env.sends == []
+    # Restore the actual retained producer record, never synthesize an approval.
+    WorkStateStore(env.work.path).retain_merge_approval(approval)
+    clock[0] += 10
+    current = engine()
+    current._schedule_pr_owner_reclamation = lambda *_: None
+    assert current.invalidations.invalidate(identity, "review-observed-31", "pull_request_review", "submitted")
+    consume_invalidations(current, PRODUCT)
+    decision = env.work.work(PRODUCT, 17).terminal
+    assert decision.kind == "delivered" and decision.result_sha == result
+    assert reads[3:] and all(stamp == clock[0] for stamp in reads[3:])
+    assert current.invalidations.pending_count(PRODUCT) == 0
+    assert settlements and all(item == decision for item in settlements)
+    assert env.sends == [] and env.operations.get(OP) is None
 
 
 @pytest.mark.parametrize("fault", ["no-prior-approval", "different-head", "changed-review", "later-activity", "changed-generation", "cancelled", "different-base", "different-tree", "unmerged", "unavailable"])

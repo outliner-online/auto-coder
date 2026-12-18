@@ -14,9 +14,9 @@ Manual workflow dispatch now publishes a durable repository, pull request,
 exact-head and workflow watch before making the external request.  CI webhook
 bursts advance that obligation through the shared two-second quiet window,
 while a retained 300-second deadline provides targeted missed-event recovery
-across restart.  The shared invalidation controller promotes due watches into
-the normal pull-request evaluation path; no per-PR polling thread, run-appearance
-timeout, or monitor-owned merge path remains.  Dispatch claims remain a separate
+across restart. The shared invalidation controller owns due watches and ordinary
+PR admission. No per-PR polling thread, run-appearance timeout, or monitor-owned
+merge path remains.  Dispatch claims remain a separate
 suppressing safety record when observations are missing or unavailable.
 
 When a due CI batch schedules an authoritative PR reevaluation, the same SQLite
@@ -81,3 +81,75 @@ the original owner/repository URL. Invalid links or PR targets, partial reads, a
 shared governor deferrals retain the existing durable unresolved obligation;
 complete empty results remain distinct. No additional lookup or watch clock is
 introduced. See `tests/test_ci_commit_correlation_credentials.py`.
+
+For an idle ordinary PR watch, reuse of a saved INCONCLUSIVE, BLOCKED or ERROR
+verdict can record a comparison digest of verified terminal CI. It covers the
+PR revision, observation authority, workflow runs and attempts, check identities
+and outcomes. A green result alone cannot establish this wait. The digest grants
+no permission to publish, repair or merge.
+
+At the 300-second deadline the controller reads strict open PR metadata and
+fresh exact-head workflow and check pages through the shared governor. A match
+advances only the watch clock. Changed, incomplete or unavailable evidence and
+watches without a baseline take the ordinary path. Independent dispatch watches,
+pending effects and webhook batches retain their own processing. The controller
+checks the watch epoch and deadline again after the read so a concurrent delivery
+keeps its wake. See `tests/test_ci_watch_recovery.py`.
+
+The comparison includes the PR identity, base revision, branch, draft status,
+author, labels and body from the strict response. Missing base or lifecycle
+evidence ends the probe before it requests CI pages. The controller checks
+local PR obligations, review publication and repair operations, and review
+cycle retries before the probe and again before accepting a match. A stopped
+reader leaves unsettled timers due for the next controller.
+
+A retained manual fallback can leave both the ordinary watch and an unbound
+`ci.yml` watch active on one head. Ordinary saved-review evaluation can bind
+both to the same digest only when the complete observation contains a successful
+completed `workflow_dispatch` run for `.github/workflows/ci.yml` with a known
+run and attempt. The run ID must match the receipt saved by the holder of
+the accepted dispatch claim. The observer checks the receipt again before
+settling a shared timer. Matching timestamps, head, workflow and event type
+cannot identify a particular dispatch. A missing receipt, an unrelated run
+or an unresolved claim keeps ordinary recovery active. Known-empty CI
+continues to wait under the existing progress policy.
+
+The earlier deadline triggers one shared read. A match advances both watches
+by 300 seconds from that attempt. The transaction rechecks membership, epochs,
+deadlines and effect state. A changed or unavailable result wakes ordinary
+processing and leaves future independent deadlines intact. Another head,
+another workflow, an independently pinned run, unresolved publication or a
+new webhook cannot be settled by this comparison. The dispatch claim remains
+under its existing owner.
+
+The queue keeps comparison digests in an adjacent SQLite file with the
+`.ci-waits` suffix. The shared queue schema stays readable and writable by
+the deployed controller. A digest must match the native watch key, observation
+epoch, last attempt and deadline. Missing evidence or a clock advanced by
+another version requires ordinary evaluation. The queue rechecks these
+values after the network read before advancing any clock. While the reader
+owns a due watch, the scheduler still waits on independent webhook deadlines
+and wakes on reader completion.
+
+Comparison storage is optional. Each access uses a separate connection
+with no SQLite lock wait. Only startup may initialize an empty file. The
+queue checks the schema on every use and never attaches the file or puts
+comparison triggers on native tables. An unavailable, busy, read-only or
+unrecognized store sends the due watch through ordinary admission. Loss
+during a probe also prevents suppression without repeating the network read.
+
+The native watch owns the comparison version. Its existing
+`observation_availability` text holds a `ci-wait-v1:` token with a fresh
+random nonce. This token has no CI or merge authority. With no webhook
+batch bound, `batch_watchdog_at` retains the exact periodic deadline used
+for the comparison. Both controller versions clear that saved deadline
+on watch registration, retirement and restoration, even when the epoch and
+next deadline stay identical. A real webhook takes over the batch fields
+and advances the epoch as before.
+
+The controller rechecks the group and its previous version before renewal.
+Under the native writer lock it commits the comparison first and publishes
+the matching token with the native clock change. A crash between commits
+leaves a version mismatch and the original watch due. Revocation uses only
+native data, so an older copy of the file cannot undo it. Legacy unversioned
+comparisons require ordinary evaluation.

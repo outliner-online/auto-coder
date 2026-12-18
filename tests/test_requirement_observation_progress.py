@@ -195,6 +195,9 @@ def test_ordinary_review_cannot_promote_partial_retained_execution_during_carry_
         "reuses_prior_evidence": True,
         "carry_forward_basis": "the current diff does not affect publication recovery",
     }
+    promoted["requirement_id"] = "REQ-004"
+    for field in ("requirement_text", "scope", "scope_anchor"):
+        del promoted[field]
     second_manager = MagicMock()
     second_manager.get_current_backend_identity.return_value = ("second", "codex", "strong")
     second_manager._last_session_id = "provider-b"
@@ -1498,3 +1501,31 @@ def test_inconclusive_ordinary_review_retains_partial_progress_after_restart(tmp
     assert "reservation persisted" in prompt
     assert "Does offer recover?" in prompt
     assert '"observed_head_sha": "head"' in prompt
+
+
+def test_matching_text_and_session_do_not_reauthorize_an_old_manifest(tmp_path):
+    requirement = IssueRequirement("#3039/REQ-003", "Persist accepted observations.")
+    context = AdversarialValidationContext(pr_title="Revised adoption", pr_diff="diff", issue_context="current", issue_requirements=[requirement], requirement_manifest_mode="explicit-contract", adopted_specification_id="current", validation_snapshot="snapshot", requirement_manifest_identity="new")
+    old = RequirementObservation(
+        requirement_id=requirement.requirement_id,
+        requirement_text=requirement.text,
+        observation_id=_observation_identity(requirement.requirement_id, "restart"),
+        scope="restart",
+        outcome="ESTABLISHED",
+        evidence="old execution",
+        evidence_source="test_restart",
+        evidence_origin_id="evidence_aaaaaaaaaaaaaaaaaaaa",
+        requirement_manifest_identity="previous",
+    )
+    registry = ReviewerSessionRegistry(tmp_path / "sessions.json")
+    registry.save(ReviewerSession(repository="owner/repo", pr_number=3039, backend_name="old", backend_type="codex", model_name="strong", adopted_specification_id="current", requirement_observations=[old]))
+    claim = {"requirement_id": "REQ-003", "scope": "restart", "outcome": "ESTABLISHED", "evidence": "unchanged", "evidence_source": "test_restart", "reuses_prior_evidence": True, "evidence_origin_id": old.evidence_origin_id, "carry_forward_basis": "No relevant code changes"}
+    manager = MagicMock()
+    manager.get_current_backend_identity.return_value = ("new", "codex", "strong")
+    manager._last_session_id = "new-session"
+    with patch("auto_coder.adversarial_validator.build_adversarial_validation_context", return_value=context), patch("auto_coder.adversarial_validator.run_llm_prompt", return_value=_response([claim])) as invoke:
+        result = run_adversarial_validation("owner/repo", {"number": 3039, "head": {"sha": "head"}, "base": {"sha": "base"}}, AutomationConfig(), backend_manager=manager, session_registry=registry)
+    assert "old execution" not in invoke.call_args.args[0]
+    assert result.result == "ERROR"
+    assert result.diagnostic_category == "requirement_observation_admission_failed"
+    assert registry.get("owner/repo", 3039, "old", "codex", "strong").requirement_observations == [old]
