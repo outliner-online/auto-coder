@@ -148,7 +148,7 @@ async def _run_process_issues_daemon(
 @click.option(
     "--ignore-dependabot-prs/--no-ignore-dependabot-prs",
     default=False,
-    help="Skip non-ready dependency-bot PRs (Dependabot/Renovate/[bot]); still auto-merge when checks pass and PR is mergeable.",
+    help="Skip dependency-bot PRs, including ready updates and new compatibility repairs.",
 )
 @click.option(
     "--auto-merge/--no-auto-merge",
@@ -158,7 +158,7 @@ async def _run_process_issues_daemon(
 @click.option(
     "--auto-merge-dependabot-prs/--no-auto-merge-dependabot-prs",
     default=True,
-    help="Enable auto-merge of Dependabot PRs when checks pass and PR is mergeable (default: enabled)",
+    help="Enable auto-merge of ready Dependabot PRs (default: enabled). Either setting permits automatic compatibility repair on actionable CI failure.",
 )
 @click.option(
     "--force-clean-before-checkout/--no-force-clean-before-checkout",
@@ -997,7 +997,7 @@ def fix_to_pass_tests_command(
 @click.option(
     "--ignore-dependabot-prs/--no-ignore-dependabot-prs",
     default=False,
-    help="Skip non-ready dependency-bot PRs (Dependabot/Renovate/[bot]); still auto-merge when checks pass and PR is mergeable.",
+    help="Skip dependency-bot PRs, including ready updates and new compatibility repairs.",
 )
 @click.option(
     "--auto-merge/--no-auto-merge",
@@ -1007,7 +1007,7 @@ def fix_to_pass_tests_command(
 @click.option(
     "--auto-merge-dependabot-prs/--no-auto-merge-dependabot-prs",
     default=True,
-    help="Enable auto-merge of Dependabot PRs when checks pass and PR is mergeable (default: enabled)",
+    help="Enable auto-merge of ready Dependabot PRs (default: enabled). Either setting permits automatic compatibility repair on actionable CI failure.",
 )
 @click.option(
     "--force-clean-before-checkout/--no-force-clean-before-checkout",

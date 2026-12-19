@@ -2890,6 +2890,16 @@ class AutomationEngine:
             self.local_job_store = LocalJobStore()
         return self.local_job_store
 
+    def _dependabot_participation_store(self, pr: dict, config: AutomationConfig) -> Optional[LocalJobStore]:
+        from .pr_processor import _is_feature_slotless_dependabot_pr
+
+        if config.IGNORE_DEPENDABOT_PRS or not _is_feature_slotless_dependabot_pr(pr):
+            return None
+        try:
+            return self._get_local_job_store()
+        except (OSError, sqlite3.Error) as exc:
+            raise LocalJobStoreUnavailable("Dependabot repair participation is unavailable") from exc
+
     def _issue_job_authorization_ports(self) -> IssueJobAuthorizationPorts:
         """Expose only the policy operations required at provider entry."""
         return IssueJobAuthorizationPorts(
@@ -6108,7 +6118,9 @@ class AutomationEngine:
             _close_empty_pr,
             _dependency_bot_flag_decision,
             _dependency_bot_readiness_decision,
+            _is_automatic_test_fix_enabled,
             _is_dependabot_pr,
+            _is_feature_slotless_dependabot_pr,
             _reject_unsafe_codex_cloud_pr,
             evaluate_retired_jules_ingress,
             is_current_head_adversarial_review_blocked,
@@ -6294,8 +6306,19 @@ class AutomationEngine:
                 else:
                     dependency_bot_decision = dependency_bot_flag_decision
                 if not dependency_bot_decision.allowed:
-                    logger.debug(f"Skipping dependency-bot PR #{pr_number} at collector prefilter: {dependency_bot_decision.reason}")
-                    continue
+                    participating = False
+                    if _is_feature_slotless_dependabot_pr(pr_data) and not self.config.IGNORE_DEPENDABOT_PRS:
+                        try:
+                            participating = self._get_local_job_store().get_dependabot_repair_participation_strict(repo_name, pr_number) is not None
+                        except Exception as exc:
+                            logger.warning(f"Deferring Dependabot PR #{pr_number}: participation is unavailable: {exc}")
+                            continue
+                    repair_candidate = _is_feature_slotless_dependabot_pr(pr_data) and not self.config.IGNORE_DEPENDABOT_PRS and _is_automatic_test_fix_enabled(self.config, repo_name) and not checks.success and not checks.in_progress and checks.error is None
+                    if participating or repair_candidate:
+                        logger.debug(f"Retaining actual Dependabot PR #{pr_number} for serialized compatibility-repair admission")
+                    else:
+                        logger.debug(f"Skipping dependency-bot PR #{pr_number} at collector prefilter: {dependency_bot_decision.reason}")
+                        continue
 
                 # Calculate priority
                 # Enhanced priority logic to distinguish unmergeable PRs
@@ -6321,15 +6344,17 @@ class AutomationEngine:
                     pr_priority = 2  # Unmergeable PRs (elevated from priority 1)
                 elif not checks.success:
                     pr_priority = 1  # Fix-required but mergeable PRs
-                elif self._is_pr_adversarial_validation_enabled(repo_name, self.config) and is_current_head_adversarial_review_blocked(self.github, repo_name, pr_data, self.config):
-                    # Auto-Coder's own adversarial review already found material
-                    # violations at this exact HEAD and has no further normal
-                    # action until the PR author/backend supplies a new commit
-                    # (issue #1731). Deprioritize like any other fix-required PR
-                    # instead of competing at the auto-merge-candidate priority.
-                    pr_priority = 1
                 else:
-                    pr_priority = 2  # Mergeable with successful checks (auto-merge candidate)
+                    pr_priority = 2
+                    if self._is_pr_adversarial_validation_enabled(repo_name, self.config):
+                        try:
+                            store = self._dependabot_participation_store(pr_data, self.config)
+                            if is_current_head_adversarial_review_blocked(self.github, repo_name, pr_data, self.config, store):
+                                # Current-head material violations need a corrective commit (#1731).
+                                pr_priority = 1
+                        except LocalJobStoreUnavailable as exc:
+                            logger.warning(f"Deferring PR #{pr_number}: {exc}")
+                            continue
 
                 candidates.append(
                     Candidate(
@@ -6821,9 +6846,14 @@ class AutomationEngine:
             # implementation reservation, execution, or admission-related PR
             # membership is created, so a startup/webhook-discovered candidate
             # cannot bypass the policy that `_get_candidates()` also applies.
-            from .pr_processor import _is_feature_slotless_dependabot_pr, evaluate_dependency_bot_admission
+            from .pr_processor import DependencyBotAdmissionDecision, _is_feature_slotless_dependabot_pr, evaluate_dependency_bot_admission
 
-            dependency_bot_decision = evaluate_dependency_bot_admission(self.github, repo_name, candidate.data, config)
+            try:
+                participation_store = self._dependabot_participation_store(candidate.data, config)
+            except LocalJobStoreUnavailable as exc:
+                dependency_bot_decision = DependencyBotAdmissionDecision(False, ExplicitTargetOutcome.DEFERRED, str(exc))
+            else:
+                dependency_bot_decision = evaluate_dependency_bot_admission(self.github, repo_name, candidate.data, config, participation_store)
             if not dependency_bot_decision.allowed:
                 logger.info(f"Refusing PR #{item_number} at dependency-bot admission gate: {dependency_bot_decision.reason}")
                 result.target_outcome = dependency_bot_decision.outcome
@@ -6906,7 +6936,16 @@ class AutomationEngine:
             from .pr_processor import _is_feature_slotless_dependabot_pr
 
             if _is_feature_slotless_dependabot_pr(candidate.data):
-                return self._process_slotless_dependabot(repo_name, candidate, config, jules_mode, explicit_only, force, advance_issue_attempt)
+                try:
+                    participation = self._get_local_job_store().get_dependabot_repair_participation_strict(repo_name, item_number)
+                except Exception as exc:
+                    result.outcome = PRProcessingOutcome.DEFERRED
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.target_reason = str(exc)
+                    result.retry_not_before = time.time() + 60
+                    return result
+                if participation is None:
+                    return self._process_slotless_dependabot(repo_name, candidate, config, jules_mode, explicit_only, force, advance_issue_attempt)
         try:
             owner = slots.resolve_owner(candidate.type, candidate.data, self.github)
         except ImplementationOwnerResolutionError as exc:
