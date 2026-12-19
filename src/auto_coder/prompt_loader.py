@@ -64,6 +64,25 @@ _PR_CONTRACT_POLICY_PROMPTS = frozenset(
         "pr.adversarial_validation_fix",
     }
 )
+_IMPLEMENTATION_REVIEW_PROMPTS = frozenset(
+    {
+        "pr.adversarial_validation",
+        "pr.adversarial_validation_initial_review",
+        "pr.adversarial_validation_rereview",
+        "pr.adversarial_validation_followup",
+        "pr.adversarial_validation_fresh_followup",
+        "pr.adversarial_validation_native_recovery",
+        "pr.adversarial_verification_probe_followup",
+        "pr.adversarial_validation_target_correction",
+        "pr.adversarial_validation_evidence_completion",
+        "pr.adversarial_validation_gap_completion",
+        "pr.adversarial_validation_observation_completion",
+        "pr.two_tier_review_execution",
+        "pr.local_repair_verification",
+        "pr.reviewer_ci_repeat_evidence_only",
+    }
+)
+_IMPLEMENTATION_WORK_PROMPTS = (_ISSUE_POLICY_PROMPTS | _PR_CONTRACT_POLICY_PROMPTS | {"pr.existing_pr_repair", "codex_cloud.continuation", "codex_cloud.scoped_registered_correction", "codex_cloud.scoped_accepted_correction"}) - _IMPLEMENTATION_REVIEW_PROMPTS
 _TEST_EXECUTION_POLICY_PROMPTS = (
     _ISSUE_POLICY_PROMPTS
     | _PR_CONTRACT_POLICY_PROMPTS
@@ -82,6 +101,14 @@ def _prepend_contract_policy(key: str, template: str, prompts: Dict[str, Any]) -
     if not isinstance(policies, dict):
         return template
     fragments: List[str] = []
+    if key in _IMPLEMENTATION_REVIEW_PROMPTS:
+        scope = policies.get("implementation_review_scope")
+    elif key in _IMPLEMENTATION_WORK_PROMPTS:
+        scope = policies.get("implementation_scope_refusal")
+    else:
+        scope = None
+    if isinstance(scope, str) and scope.rstrip() not in template:
+        fragments.append(scope.rstrip())
     if key in _ISSUE_POLICY_PROMPTS:
         authoring = policies.get("short_objective_authoring")
         if isinstance(authoring, str) and authoring.rstrip() not in template:

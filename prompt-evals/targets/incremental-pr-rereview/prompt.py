@@ -7,6 +7,7 @@ from string import Template
 import yaml
 
 POLICY_KEYS = (
+    "implementation_review_scope",
     "objective_requirements_boundary",
     "parent_child_contract_boundary",
     "pr_validation_contract_boundary",
