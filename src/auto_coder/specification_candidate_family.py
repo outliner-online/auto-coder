@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, FamilyMember, FamilyPlan, ManagedFamilyAuthority, _Issue
+from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, FamilyMember, FamilyPlan, ManagedFamilyAuthority, _Issue
 from .objective_evidence import SubmittedIssueText
 from .specification_artifact import SpecificationArtifactReference, SpecificationArtifactSuccess, canonical_specification_path, read_specification_artifact
 from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher, _checkout_objects, _missing_ref, _sha
@@ -177,7 +177,7 @@ def family_evidence(
     else:
         claimed = [authority.store.for_issue(repository, n) for n in members]
         if not any(claimed):
-            if attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX):
+            if attempt.startswith(MANAGED_PUBLICATION_PREFIXES):
                 raise FamilyDeferred("No retained family submission for this managed publication")
             return None
         plan = next(item for item in claimed if item is not None)
@@ -196,7 +196,7 @@ def family_evidence(
             raise FamilyBlocked("No matching pre-publication family observation")
         observed = authority.verify(plan, before_publication=before_publication.observed_issues)
     else:
-        observed = authority.verify(plan, publishing=registering and attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX))
+        observed = authority.verify(plan, publishing=registering and attempt.startswith(MANAGED_PUBLICATION_PREFIXES))
     if require_open and any(item.number in members and item.state != "open" for item in observed):
         raise FamilyBlocked("A selected specification member is no longer open")
     try:

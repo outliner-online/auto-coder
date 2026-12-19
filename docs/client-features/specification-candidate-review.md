@@ -202,3 +202,53 @@ structured event, durable resumption path or result type. Existing `deferred` an
 capability check requires no production trace or dashboard projection change.
 The regression above verifies the producer-to-receiver boundary; it does not
 claim live provider approval, deployment, or production adoption.
+
+## Reviewing a registered operator amendment
+
+The [operator command](adopted-specification-ordering.md#submit-an-operator-amendment)
+publishes a complete owner-approved document. Review and repair receive the
+unchanged original submission plus a controller-generated `registered_amendment`
+with the binding, publication attempt, member, prior adoption ID and commit,
+prior document, initial publication commit and approved document. Only the
+explicit differences supersede older details. Preserve the fixed Objective
+and unrelated conditions. An approval link, copied PR text, later branch
+changes and reviewer instructions cannot create this input.
+
+The controller checks the active hold, exact registered PR and repository
+pair, pinned product source and adopted member digest. It inspects up to
+32 first-parent candidate commits plus one overflow marker in local snapshot
+objects. The initial commit must have a single parent descended from the
+adoption, the correct scope, canonical publication message and registered
+document digest. Each amendment document is limited to 96 KiB. The existing
+aggregate prompt transport limits still apply. A service caches one immutable
+proof for identical inputs and rechecks ownership on refresh. No extra
+GitHub history or comment listing is required. Restart reconstructs the proof.
+Missing evidence defers or blocks review. Earlier tickets without amendment
+evidence cannot authorize integration.
+
+For safety the controller requires exact approved bytes for readiness and
+for publishing any repair, including a saved repair. Even an editorial
+difference requires restoration or fresh authorization. A passing independent
+review of the current head and verified integration are still required.
+The previous adoption governs product work until then.
+
+### Investigating a rewritten amendment
+
+For outliner-spec #42, first inspect the current native PR, its base, head,
+merge status and exact review history alongside retained #6180 work and
+publication records. The reported binding is
+`e6dc438dc690439591c50cd19dae574d`. Compare the original integration
+`b77819b4ac9abf69ba88b0aa791ffb6b1201d67e` with initial publication
+`6301ab3016f36fce60dacd9d93260c44c2096ea7`. Verify changes/6180.md blob
+`188439fb8827a7cb227b1ca2ad40025871e4b1b6`, the retained attempt digest,
+owner approval and the subsequent diff at
+`48c931620d2175ad7b9732edc9826398899ff9a0`. Confirm the 16px horizontal
+exception covers only Linux Chrome right-edge release/dwell. Keep containment,
+non-overlap, initial mapping, vertical, Firefox and Windows constraints.
+
+If still open, held and proven, restore the exact approved file through an
+authorized forward correction on that PR and obtain fresh ordinary review.
+Do not reset history or merge a rewritten candidate. If uncertain, preserve
+the hold and reconcile native effects first. If already adopted with different
+scope, obtain new approval and register a separate request against the actual
+current adoption and generation. Never manufacture missing receipts.
