@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Iterable, Optional
 
 from .cloud_run import CloudRun, CloudRunRepository
-from .codex_observation import CodexObservationService, CodexRunObservation, PullRequestPresence
+from .codex_observation import CodexObservationService, CodexRunObservation, ObservationBinding, PullRequestPresence
 from .codex_wham_client import CodexWhamClient, FollowUpDeliveryOutcome
 from .logger_config import get_logger
 
@@ -220,6 +220,9 @@ class CodexPRRecoveryMonitor:
         latest = max((item.attempt for item in all_runs if item.issue_number == run.issue_number), default=run.attempt)
         return bool(run.provider == "codex-cloud" and run.submission_outcome == "accepted" and run.task_id and run.backend_name and run.environment_id and run.base_branch and run.attempt == latest)
 
+    def _current_run(self, run: CloudRun) -> bool:
+        return self.runs.get(run.issue_number, run.attempt) == run and self._coherent(run, self.runs.list_all())
+
     async def run(self, shutdown: asyncio.Event) -> None:
         """Recover immediately, then discover newly registered runs without webhooks."""
         while not shutdown.is_set():
@@ -259,6 +262,8 @@ class CodexPRRecoveryMonitor:
         if record and record.state is RecoveryOutcome.PR_OBSERVED and record.handoff_complete:
             return
         observation = await asyncio.to_thread(self.observations.observe, run)
+        if observation.binding != ObservationBinding.from_run(run) or not self._current_run(run):
+            return
         pr = observation.pull_request
         if pr.presence in {PullRequestPresence.PR_PRESENT, PullRequestPresence.PREVIOUSLY_PUBLISHED} and pr.number:
             if record is None or record.state is not RecoveryOutcome.PR_OBSERVED:
@@ -281,7 +286,7 @@ class CodexPRRecoveryMonitor:
         if record and record.state in {RecoveryOutcome.REMINDER_REJECTED, RecoveryOutcome.ATTENTION_NEEDED, RecoveryOutcome.PR_OBSERVED}:
             return
         if record and record.state in {RecoveryOutcome.REMINDER_RESERVED, RecoveryOutcome.REMINDER_ACCEPTED, RecoveryOutcome.DELIVERY_INDETERMINATE}:
-            self._observe_after_reminder(run, observation, record)
+            await asyncio.to_thread(self._observe_after_reminder, run, observation, record)
             return
         evidence = observation.execution
         if not evidence.recovery_eligible:
@@ -298,6 +303,8 @@ class CodexPRRecoveryMonitor:
         fresh = await asyncio.to_thread(self.observations.observe, run)
         if (
             fresh.errors
+            or fresh.binding != ObservationBinding.from_run(run)
+            or not self._current_run(run)
             or fresh.issue_state != "open"
             or fresh.pull_request.presence is not PullRequestPresence.NO_MATCHING_PR
             or not fresh.execution.recovery_eligible
@@ -341,6 +348,8 @@ class CodexPRRecoveryMonitor:
             from .managed_implementation_handoff import require_cloud_issue_receipt
 
             require_cloud_issue_receipt(run, github)
+            if not self._current_run(run):
+                return None
             if not self.store.reserve_send(run, fresh.execution.assistant_turn_id, fresh.execution.user_turn_id, now):
                 return None
             return self.wham.send_follow_up(run.task_id, fresh.execution.assistant_turn_id, "Create PR", False)
@@ -372,17 +381,47 @@ class CodexPRRecoveryMonitor:
             self.store.transition(run, RecoveryOutcome.ATTENTION_NEEDED, reason="Create PR reminder was rejected")
             return
         evidence = observation.execution
-        # Causality requires a newly observed user turn as well as a new assistant
-        # completion; mere unrelated assistant advancement cannot prove delivery.
-        causally_new = bool(evidence.user_turn_id and evidence.user_turn_id != record.reminder_user_turn)
-        if causally_new and evidence.recovery_eligible and evidence.assistant_turn_id != record.reminder_turn:
-            prefix = f"continuation_completed:{evidence.assistant_turn_id}:"
-            if not record.reason.startswith(prefix):
-                self.store.transition(run, record.state, reason=f"{prefix}{self.now()}")
+        from .codex_followup_causality import followup_completion, settled_current_task
+        from .codex_observation import execution_evidence
+
+        if not evidence.recovery_eligible or evidence.user_turn_id == record.reminder_user_turn or evidence.assistant_turn_id == record.reminder_turn:
+            return
+        # A newer pair alone cannot identify the one-shot Create PR request.
+        try:
+            turns = self.wham.get_task_turns(run.task_id, require_complete=True)
+            task = self.wham.get_task(run.task_id)
+            if execution_evidence(task, observation.binding) != evidence or settled_current_task(run.task_id, task, turns) is None:
+                raise ValueError("current continuation changed or turn graph is not settled")
+            exact = followup_completion(run.task_id, record.reminder_turn, hashlib.sha256(b"Create PR").hexdigest(), turns)
+        except Exception:
+            exact = None
+        if not evidence.recovery_eligible or exact != (evidence.user_turn_id, evidence.assistant_turn_id):
+            self.store.transition(run, record.state, reason="publication_unknown: exact Create PR continuation completion unavailable")
+            return
+        if evidence.publication_status != "not_created":
+            self.store.transition(run, record.state, reason=f"publication_unknown: provider PR status={evidence.publication_status or 'unavailable'}; task={run.task_id}; turn={evidence.assistant_turn_id}")
+            return
+        prefix = f"continuation_not_created:{evidence.user_turn_id}:{evidence.assistant_turn_id}:"
+        if not record.reason.startswith(prefix):
+            self.store.transition(run, record.state, reason=f"{prefix}{self.now()}")
+            return
+        try:
+            anchor = float(record.reason[len(prefix) :])
+        except ValueError:
+            return
+        if self.now() - anchor >= self.grace_period:
+            # Turn-history collection and the grace interval can outlive the
+            # original GitHub/current-run snapshot. Re-read both before recording
+            # terminal absence. A late PR is handed off by the next normal poll.
+            fresh = self.observations.observe(run)
+            if fresh.binding != ObservationBinding.from_run(run) or fresh.errors or fresh.issue_state != "open" or fresh.pull_request.presence is not PullRequestPresence.NO_MATCHING_PR or fresh.execution != evidence or not self._current_run(run):
                 return
-            try:
-                anchor = float(record.reason[len(prefix) :])
-            except ValueError:
-                return
-            if self.now() - anchor >= self.grace_period:
-                self.store.transition(run, RecoveryOutcome.ATTENTION_NEEDED, reason="Create PR continuation completed without a matching PR")
+            reason = (
+                f"manual_recovery_required: exact Create PR continuation completed; provider=not_created; "
+                f"repository={run.repo_name}; issue={run.issue_number}; task={run.task_id}; "
+                f"user_turn={evidence.user_turn_id}; assistant_turn={evidence.assistant_turn_id}; "
+                f"expected_head={run.publication_head_repository or 'unavailable'}:{run.publication_head_ref or 'unavailable'}; "
+                "no matching native PR; automatic send budget exhausted; provider publication transport failure reason unknown"
+            )
+            if self.store.transition(run, RecoveryOutcome.ATTENTION_NEEDED, reason=reason):
+                logger.warning(reason)
