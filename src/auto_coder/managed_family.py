@@ -8,6 +8,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from .objective_evidence import ObjectiveAnchorStore, ObjectiveEvidenceConflict, ObjectiveExtraction, SubmittedIssueText, extract_objective, submission_source_identity, submitted_native_issue_id
@@ -122,10 +123,12 @@ class ManagedFamilyStore:
     def __init__(self, work: WorkStateStore | None = None) -> None:
         self.work = work or WorkStateStore()
         with self.work._transaction(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS managed_publication_closures(plan TEXT PRIMARY KEY, revision TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('held','settled')))")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_management_requests(request TEXT PRIMARY KEY, scope TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_plans(id TEXT PRIMARY KEY, repo TEXT NOT NULL, root INTEGER NOT NULL, request TEXT NOT NULL UNIQUE, previous TEXT, snapshot TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_roles(repo TEXT NOT NULL, issue INTEGER NOT NULL, root INTEGER NOT NULL, plan TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(repo,issue))")
             db.execute("CREATE TABLE IF NOT EXISTS managed_family_groups(repo TEXT NOT NULL, attempt TEXT NOT NULL, plan TEXT NOT NULL, members TEXT NOT NULL, PRIMARY KEY(repo,attempt))")
+            db.execute("CREATE INDEX IF NOT EXISTS managed_groups_by_plan ON managed_family_groups(repo,plan)")
 
     @staticmethod
     def _role(db: sqlite3.Connection, repository: str, issue: int) -> sqlite3.Row | None:
@@ -206,6 +209,54 @@ class ManagedFamilyStore:
         with self.work._transaction() as db:
             return tuple(self._get(db, row["plan"]) for row in db.execute("SELECT plan FROM managed_family_roles WHERE repo=? AND root=issue AND active=1 ORDER BY root", (repository.casefold(),)))
 
+    def unfinished_publications(self, repository: str) -> tuple[FamilyPlan, ...]:
+        with self.work._transaction() as db:
+            rows = db.execute(
+                """SELECT r.plan FROM managed_family_roles r
+                   LEFT JOIN managed_publication_closures c ON c.plan=r.plan
+                   WHERE r.repo=? AND r.root=r.issue AND r.active=1
+                     AND EXISTS (
+                         SELECT 1 FROM managed_family_groups g
+                         JOIN json_each(g.members) m
+                         JOIN work w ON w.repo=g.repo AND w.issue=m.value
+                         LEFT JOIN specifications s
+                           ON lower(json_extract(s.binding_json,'$.implementation_repository'))=g.repo
+                          AND json_extract(s.binding_json,'$.publication_attempt')=g.attempt
+                         WHERE g.repo=r.repo AND g.plan=r.plan
+                           AND ((c.status IS NULL AND w.terminal IS NULL)
+                                OR (c.status='held' AND s.id IS NOT NULL))
+                           AND (s.id IS NULL OR (s.state NOT IN ('withdrawn','rejected','adopted')
+                                AND json_extract(s.binding_json,'$.pr_number') IS NULL))
+                     ) ORDER BY r.root""",
+                (repository.casefold(),),
+            )
+            return tuple(self._get(db, row["plan"]) for row in rows)
+
+    def settle_closure(self, plan: FamilyPlan) -> None:
+        with self.work._transaction(write=True) as db:
+            for group in plan.groups:
+                op = self.work._prior_intent(db, plan.pair, plan.group_attempt(group))
+                if op and not op.binding.pr_number and op.state not in {"withdrawn", "rejected", "adopted"}:
+                    return
+            db.execute("UPDATE managed_publication_closures SET status='settled' WHERE plan=?", (plan.plan_id,))
+
+    def closed_revision(self, plan: FamilyPlan) -> str | None:
+        with self.work._transaction() as db:
+            row = db.execute("SELECT revision FROM managed_publication_closures WHERE plan=?", (plan.plan_id,)).fetchone()
+            return row[0] if row else None
+
+    def fence_closed_root(self, plan: FamilyPlan, revision: str) -> None:
+        source = (plan.root.submission or plan.root).source_identity
+        submitted = source.rpartition(":updated-at=")[2]
+        observed = datetime.fromisoformat(revision)
+        if not observed.tzinfo or (submitted and observed < datetime.fromisoformat(submitted)):
+            raise FamilyDeferred("Stale or incomplete root closure revision")
+        with self.work._transaction(write=True) as db:
+            role = self._role(db, plan.pair.implementation.canonical_name, plan.root.issue)
+            if not role or not role["active"] or role["plan"] != plan.plan_id or self._get(db, plan.plan_id) != plan:
+                raise FamilyBlocked("Closure belongs to a superseded submission")
+            db.execute("INSERT OR IGNORE INTO managed_publication_closures VALUES(?,?,'held')", (plan.plan_id, revision))
+
     def begin_management_request(self, repository: str, root: int, request_id: str, groups: tuple[tuple[int, ...], ...] | None, expected_plan_id: str | None) -> None:
         """Record a new request before any pre-plan operation can defer."""
         _number(root)
@@ -277,6 +328,10 @@ class ManagedFamilyStore:
             current_id = current["plan"] if current and current["active"] else None
             if current_id != previous:
                 raise FamilyBlocked("A new submission or revision requires the exact current family generation")
+            if current_id:
+                closure = db.execute("SELECT revision FROM managed_publication_closures WHERE plan=?", (current_id,)).fetchone()
+                if closure and (not plan.root.submission or datetime.fromisoformat(plan.root.submission.source_identity.rpartition(":updated-at=")[2]) <= datetime.fromisoformat(closure[0])):
+                    raise FamilyBlocked("The new request predates root closure")
             self._change_allowed(db, plan, self._get(db, current_id) if current_id else None)
             if pairs.path.resolve() != self.work.path.resolve():
                 db.execute("ATTACH DATABASE ? AS family_pairs", (str(pairs.path),))
@@ -321,6 +376,8 @@ class ManagedFamilyStore:
                 raise FamilyBlocked("The registered specification role identifies another tracking parent")
         row = db.execute("SELECT * FROM managed_family_groups WHERE repo=? AND attempt=?", (repo, attempt)).fetchone()
         if row:
+            if binding is None and managed_attempt and db.execute("SELECT 1 FROM managed_publication_closures WHERE plan=?", (plan.plan_id,)).fetchone():
+                raise FamilyBlocked("The closed submission cannot register new publication work")
             if row["plan"] != plan.plan_id or tuple(json.loads(row["members"])) != members:
                 raise FamilyBlocked("The publication attempt belongs to another family revision or group")
         elif managed_attempt or not all(WorkStateStore._work(db, repo, n).adopted for n in members):
@@ -439,7 +496,15 @@ class ManagedFamilyAuthority:
             if ref["ref"] != "refs/heads/" + identity.target_branch:
                 raise FamilyBlocked("The native target branch differs from the admitted repository pair")
 
-    def _read(self, repo: str, root: int) -> _FamilyObservation:
+    def _read(self, repo: str, root: int, publication: FamilyPlan | None = None) -> _FamilyObservation:
+        root_snapshot = None
+        if publication:
+            root_snapshot = self.github.get_issue_dispatch_snapshot_strict(repo, root, fresh=True)
+            if _link(repo, root_snapshot) != (root, publication.root.native_id):
+                raise FamilyBlocked("Publication root identity changed")
+            if root_snapshot.get("state") == "closed":
+                self.store.fence_closed_root(publication, root_snapshot["updated_at"])
+                raise FamilyBlocked("The submitted root closed before publication")
         members = _links(repo, self.github.get_direct_sub_issues_strict(repo, root, fresh=True))
         if root in members:
             raise FamilyBlocked("A tracking parent cannot be its own direct child")
@@ -448,7 +513,7 @@ class ManagedFamilyAuthority:
         evidence: dict[int, IssueEvidence] = {}
         incoming: dict[int, frozenset[int]] = {}
         for number in (root, *sorted(members)):
-            raw = self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
+            raw = root_snapshot if number == root and root_snapshot is not None else self.github.get_issue_dispatch_snapshot_strict(repo, number, fresh=True)
             n, issue_id = _link(repo, raw)
             if n != number or issue_id in known_ids.values() or (number in members and members[number] != issue_id):
                 raise FamilyBlocked("A native member has conflicting Issue numbers or stable IDs")
@@ -504,15 +569,15 @@ class ManagedFamilyAuthority:
                 raise FamilyDeferred(result.reason or "The submitted prerequisite graph is unresolved")
         return _FamilyObservation(tuple(issues), incoming)
 
-    def observe_submission(self, repo: str, root: int) -> _FamilyObservation:
+    def observe_submission(self, repo: str, root: int, publication: FamilyPlan | None = None) -> _FamilyObservation:
         """Validate the entire desired graph and require stable native evidence, including the delta."""
-        first = self._read(repo, root)
-        if first != self._read(repo, root):
+        first = self._read(repo, root, publication)
+        if first != self._read(repo, root, publication):
             raise DependencySyncPending("The native family or a submitted revision changed during observation")
         return first
 
-    def _stable_issues(self, repo: str, root: int) -> tuple[_Issue, ...]:
-        observation = self.observe_submission(repo, root)
+    def _stable_issues(self, repo: str, root: int, publication: FamilyPlan | None = None) -> tuple[_Issue, ...]:
+        observation = self.observe_submission(repo, root, publication)
         if observation.changes:
             raise DependencySyncPending("The declared and native prerequisite graph must be reconciled")
         return observation.issues
@@ -645,6 +710,9 @@ class ManagedFamilyAuthority:
             self._pair(repository, pair)
             repo = pair.implementation.canonical_name
             issues = self._stable_issues(repo, root)
+            if previous_plan and (closed := self.store.closed_revision(previous_plan)):
+                if issues[0].state != "open" or datetime.fromisoformat(issues[0].updated_at) <= datetime.fromisoformat(closed) or not capture_submission:
+                    raise FamilyBlocked("A closed plan requires a fresh open submission")
             if submission_graph is not None and _submission_scope(issues) != _submission_scope(submission_graph):
                 raise FamilyDeferred("The submitted native graph changed before admission")
             if verify_submission is not None:
@@ -673,7 +741,7 @@ class ManagedFamilyAuthority:
         except Exception as exc:
             raise FamilyDeferred(f"Submitted family evidence is unavailable: {exc}") from exc
 
-    def verify(self, plan: FamilyPlan, *, before_publication: tuple[_Issue, ...] | None = None) -> tuple[_Issue, ...]:
+    def verify(self, plan: FamilyPlan, *, publishing: bool = False, before_publication: tuple[_Issue, ...] | None = None) -> tuple[_Issue, ...]:
         """Re-observe native roles, direct relations, fixed Objectives and the current accepted revision."""
         try:
             self.store.require_current(plan)
@@ -681,7 +749,9 @@ class ManagedFamilyAuthority:
             self._pair(repo, plan.pair)
             self._pairs(plan.pair, plan.member_numbers, plan.request_id, required=True)
             if before_publication is None:
-                issues = self._stable_issues(repo, plan.root.issue)
+                if publishing and self.store.closed_revision(plan):
+                    raise FamilyBlocked("Publication authority ended on closure")
+                issues = self._stable_issues(repo, plan.root.issue, plan if publishing else None)
             else:
                 # The immediately preceding review read already verified stable native
                 # relationships. Complete the pair across publication, including edges

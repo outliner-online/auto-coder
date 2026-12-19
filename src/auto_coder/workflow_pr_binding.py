@@ -540,13 +540,15 @@ class WorkflowPrBindingRepository:
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             return WorkflowBindingResult(WorkflowBindingDisposition.UNAVAILABLE, diagnostic=f"binding lookup failed: {type(exc).__name__}")
 
-    def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None, require_unpublished: bool = False) -> WorkflowBindingResult:
+    def retire(self, binding_id: str, *, superseded: bool = False, prepared_binding: Optional[WorkflowPrBinding] = None, require_unpublished: bool = False, resume_withdrawal: bool = False) -> WorkflowBindingResult:
         """Authoritatively withdraw a binding while retaining its immutable identity."""
 
         def operation(value):
             records = value["bindings"]
             assert isinstance(records, dict)
             raw = records.get(binding_id)
+            if resume_withdrawal and (raw is None or self._binding(raw).state != "withdrawn"):
+                return WorkflowBindingResult(WorkflowBindingDisposition.CONFLICT, diagnostic="No existing withdrawal to resume"), False
             if raw is None:
                 if prepared_binding is None or prepared_binding.binding_id != binding_id or prepared_binding.repository != self.repository or prepared_binding.state != "reserved" or superseded:
                     return WorkflowBindingResult(WorkflowBindingDisposition.NOT_FOUND), False

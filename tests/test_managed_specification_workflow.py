@@ -736,3 +736,205 @@ async def test_new_ready_lost_merge_response_is_reconciled_without_a_second_send
         await restarted._advance_registered_specification_merges(PRODUCT)
         assert env.sends == [seen.head_sha]
         assert WorkStateStore().work(PRODUCT, 7).adopted.commit == git(env.s, "rev-parse", "planned")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["closed", "stale", "wrong", "offline", "pinned", "branch", "missing", "interrupted", "race"])
+async def test_closed_publication_sweep(tmp_path, monkeypatch, fault):
+    from auto_coder.specification_repository import specification_pair_identity
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    workflow = env.workflow
+    plan = workflow.authority.submit(PRODUCT, 7, "original", pair=PAIR, capture_submission=True)
+    candidates = env.candidates(env.github, PAIR)
+    attempt = plan.group_attempt((7,))
+    op = candidates.register_formal_change(workflow.work, (7,), attempt, {7: workflow.work.work(PRODUCT, 7).generation})
+    before = workflow.work.work(PRODUCT, 7)
+    issue = env.github.issues[7]
+    issue.update(state="closed", updated_at="2026-11-04T09:00:00Z")
+    if fault == "pinned":
+        candidates.state.bind_source(specification_pair_identity(PAIR), attempt, (7,), env.product_head)
+    if fault == "interrupted":
+        ledger = candidates.publisher.ledger_for(SPEC)
+        retired = ledger.retire(op.binding.binding_id, prepared_binding=op.binding, require_unpublished=True)
+        assert retired.binding.state == "withdrawn"
+    if fault == "branch":
+        git(env.s, "branch", op.binding.head_ref, env.spec_base)
+    if fault == "missing":
+        candidates.state.path.rename(tmp_path / "unavailable.sqlite3")
+    if fault == "wrong":
+        issue["id"] += 1
+    if fault == "offline":
+        env.github.offline.add(7)
+    if fault == "stale":
+        issue["updated_at"] = "2025-11-04T09:00:00Z"
+    calls = []
+    for name in ("get_issue_dispatch_snapshot_strict", "get_direct_sub_issues_strict", "get_parent_issue_details_strict", "get_blocked_by_strict"):
+        original = getattr(env.github, name)
+
+        def counted(*args, method=original, endpoint=name, **kwargs):
+            calls.append(endpoint)
+            result = method(*args, **kwargs)
+            if fault == "race":
+                issue.update(state="open", updated_at="2026-11-05T09:00:00Z")
+            return result
+
+        monkeypatch.setattr(env.github, name, counted)
+    await asyncio.wait_for(env.engine._advance_managed_specifications(PRODUCT), 5)
+    await asyncio.wait_for(AutomationEngine(env.github, env.config)._advance_managed_specifications(PRODUCT), 5)
+    assert env.prompts == env.sends == [] and env.planning.pulls == {}
+    assert workflow.plans.active(PRODUCT) == (plan,)
+    invalid = fault in {"wrong", "stale", "offline"}
+    assert calls == ["get_issue_dispatch_snapshot_strict"] * (2 if invalid else 1)
+    assert bool(workflow.plans.closed_revision(plan)) == (not invalid)
+    assert env.planning.creations == env.planning.cas_writes == 0
+    if invalid or fault in {"pinned", "branch", "missing"}:
+        assert workflow.plans.unfinished_publications(PRODUCT) == (plan,)
+        assert WorkStateStore().work(PRODUCT, 7) == before
+        assert workflow.work.specification(op.binding.binding_id) == op
+        return
+    assert workflow.plans.unfinished_publications(PRODUCT) == ()
+    assert workflow.work.specification(op.binding.binding_id).state == "withdrawn"
+    after = WorkStateStore().work(PRODUCT, 7)
+    assert after.hold is after.terminal is after.adopted is None
+    assert after.generation == before.generation + 1
+    issue.update(state="open", updated_at="2026-11-05T09:00:00Z")
+    assert workflow.advance(plan).groups[0].status == "withdrawn"
+    assert len(calls) == 1
+    args = ["submit-work", "--repo", PRODUCT, "--issue", "7", "--request-id"]
+    outcome = CliRunner().invoke(management_group, [*args, "fresh", "--expected-plan", plan.plan_id])
+    assert outcome.exit_code == 0, outcome.output
+    fresh = json.loads(outcome.output)
+    assert fresh["plan_id"] != plan.plan_id
+    assert fresh["groups"][0]["specification_pr"] == 61, fresh
+    assert workflow.plans.request("original") == (plan, None)
+    assert len(env.prompts) == len(env.planning.pulls) == 1
+
+
+@pytest.mark.asyncio
+async def test_closed_root_does_not_suppress_unrelated_publication(tmp_path, monkeypatch):
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    other = FamilyNative(PAIR, 9)
+    for field in ("issues", "children", "dependencies", "parents"):
+        getattr(env.github, field).update(getattr(other, field))
+    for number in (7, 9):
+        env.workflow.authority.submit(PRODUCT, number, str(number), pair=PAIR, capture_submission=True)
+    env.github.issues[7].update(state="closed", updated_at="2026-11-04T09:00:00Z")
+    env.github.reads.clear()
+    await env.engine._advance_managed_specifications(PRODUCT)
+    await env.engine._advance_managed_specifications(PRODUCT)
+    assert env.github.reads.count(7) == 1
+    assert env.workflow.plans.unfinished_publications(PRODUCT) == ()
+    assert len(env.prompts) == len(env.planning.pulls) == 1
+    assert env.prompts[0]["members"][0]["issue_number"] == 9
+
+
+@pytest.mark.asyncio
+async def test_closed_sweep_recovers_sent_pr_without_second_create(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    workflow = env.workflow
+    plan = workflow.authority.submit(PRODUCT, 7, "sent", pair=PAIR, capture_submission=True)
+    create = env.planning.api.pulls.create
+
+    def lose_response(*args, **kwargs):
+        create(*args, **kwargs)
+        raise TimeoutError("PR response lost")
+
+    monkeypatch.setattr(env.planning.api.pulls, "create", lose_response)
+    await env.engine._advance_managed_specifications(PRODUCT)
+    attempt = plan.group_attempt((7,))
+    op = workflow.work.specification_for_attempt(PAIR, attempt)
+    assert op.state == "registered" and op.binding.pr_number is None
+    assert list(env.planning.pulls) == [61]
+    env.github.issues[7].update(state="closed", updated_at="2026-11-04T09:00:00Z")
+    env.github.reads.clear()
+    await env.engine._advance_managed_specifications(PRODUCT)
+    await env.engine._advance_managed_specifications(PRODUCT)
+    assert env.github.reads == [7]
+    assert len(env.prompts) == env.planning.creations == 1
+    assert WorkStateStore().specification(op.binding.binding_id).binding.pr_number == 61
+    assert workflow.work.work(PRODUCT, 7).hold == op.binding.binding_id
+    assert workflow.plans.unfinished_publications(PRODUCT) == ()
+
+
+@pytest.mark.asyncio
+async def test_closure_during_draft_fences_send_after_reopen(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    workflow = env.workflow
+    plan = workflow.authority.submit(PRODUCT, 7, "draft", pair=PAIR, capture_submission=True)
+    answer = env.answer
+
+    def close_during_draft(prompt):
+        env.github.issues[7].update(state="closed", updated_at="2026-11-04T09:00:00Z")
+        return answer(prompt)
+
+    monkeypatch.setattr(env, "answer", close_during_draft)
+    await env.engine._advance_managed_specifications(PRODUCT)
+    assert workflow.plans.closed_revision(plan) == "2026-11-04T09:00:00Z"
+    env.github.issues[7].update(state="open", updated_at="2026-11-05T09:00:00Z")
+    env.github.reads.clear()
+    await env.engine._advance_managed_specifications(PRODUCT)
+    assert env.github.reads == []
+    assert len(env.prompts) == 1
+    assert env.planning.creations == env.planning.cas_writes == 0
+    assert git(env.s, "branch", "--list", "auto-coder/*") == ""
+    assert workflow.work.work(PRODUCT, 7).hold
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["terminal", "published", "adopted", "open", "held"])
+async def test_publication_sweep_read_budget(tmp_path, monkeypatch, stage):
+    from auto_coder.specification_repository import specification_pair_identity
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    workflow = env.workflow
+    plan = workflow.authority.submit(PRODUCT, 7, "budget", pair=PAIR, capture_submission=True)
+    attempt = plan.group_attempt((7,))
+    if stage == "terminal":
+        workflow.work.cancel(PRODUCT, 7, "stop", "Explicit cancellation")
+        assert workflow.work.specification_for_attempt(PAIR, attempt) is None
+    elif stage in {"published", "adopted"}:
+        assert workflow.advance(plan).groups[0].specification_pr == 61
+        if stage == "adopted":
+            await env.engine._reconcile_registered_planning_prs(PRODUCT)
+            await env.engine._advance_registered_specification_merges(PRODUCT)
+            assert workflow.work.work(PRODUCT, 7).adopted is not None
+    elif stage == "held":
+        service = env.candidates(env.github, PAIR)
+        service.register_formal_change(workflow.work, (7,), attempt, {7: workflow.work.work(PRODUCT, 7).generation})
+        service.state.bind_source(specification_pair_identity(PAIR), attempt, (7,), env.product_head)
+        env.github.issues[7].update(state="closed", updated_at="2026-11-04T09:00:00Z")
+        await env.engine._advance_managed_specifications(PRODUCT)
+        assert workflow.plans.closed_revision(plan)
+    assert workflow.plans.active(PRODUCT) == (plan,)
+    assert workflow.plans.unfinished_publications(PRODUCT) == ((plan,) if stage in {"open", "held"} else ())
+    calls = []
+    for client, name in [
+        (env.github, "api_for"),
+        (env.github, "get_issue_dispatch_snapshot_strict"),
+        (env.github, "get_direct_sub_issues_strict"),
+        (env.github, "get_parent_issue_details_strict"),
+        (env.github, "get_blocked_by_strict"),
+        (env.planning, "find_pr_by_head_branch_strict"),
+        (env.planning.api.git, "get_ref"),
+    ]:
+        original = getattr(client, name)
+
+        def counted(*args, endpoint=name, method=original, **kwargs):
+            calls.append(endpoint)
+            return method(*args, **kwargs)
+
+        monkeypatch.setattr(client, name, counted)
+    before = len(env.prompts), env.planning.creations, env.planning.cas_writes, len(env.sends)
+    await env.engine._advance_managed_specifications(PRODUCT)
+    first = list(calls)
+    await AutomationEngine(env.github, env.config)._advance_managed_specifications(PRODUCT)
+    if stage == "open":
+        assert calls == first
+        for endpoint in ("get_issue_dispatch_snapshot_strict", "get_direct_sub_issues_strict", "get_parent_issue_details_strict", "get_blocked_by_strict"):
+            assert calls.count(endpoint) == 8
+        assert len(env.prompts) == env.planning.creations == 1
+        return
+    assert calls == (["find_pr_by_head_branch_strict", "get_ref"] * 2 if stage == "held" else [])
+    assert (len(env.prompts), env.planning.creations, env.planning.cas_writes, len(env.sends)) == before
