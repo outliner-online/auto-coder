@@ -248,6 +248,9 @@ def test_resume_without_regenerating_documents_and_reject_unattributed_content(s
         restarted.reconcile(binding, PAIR, "a" * 40, checkout)
     github.lose_create_response = False
     monkeypatch.setattr(github.api.pulls, "create", original_open)
+    recovered = restarted.reconcile(binding, PAIR, source, checkout, allow_create=False)
+    assert (recovered.pr_number if recovered else None) == (61 if lost_after == "pr" else None)
+    assert github.creations == (1 if lost_after == "pr" else 0)
     result = restarted.reconcile(binding, PAIR, source, checkout)
     assert result.pr_number == 61 and result.state == "confirmed" and result.binding_id == binding.binding_id
     assert github.cas_writes == 0 and github.creations == 1
