@@ -207,7 +207,7 @@ def run_processing(fixture, meter, monkeypatch, budget=100000, prepare=None):
     return result, admissions
 
 
-@pytest.mark.parametrize("reuse,budget,expected_reads,progresses", [(False, 100000, 588, True), (True, 100000, 231, True), (False, 300, 300, False), (True, 300, 231, True)])
+@pytest.mark.parametrize("reuse,budget,expected_reads,progresses", [(False, 100000, 588, True), (True, 100000, 219, True), (False, 300, 300, False), (True, 300, 219, True)])
 def test_ordinary_recovered_review_has_bounded_native_reads(publication_ingress, six_node_family, monkeypatch, reuse, budget, expected_reads, progresses):
     # Disabling only lexical reuse reproduces the old candidate's independent
     # proofs; no ownership or family gate is replaced by a test verdict.
@@ -226,7 +226,7 @@ def test_ordinary_recovered_review_has_bounded_native_reads(publication_ingress,
         assert six_node_family.other[("owner/repo", "pr-identity", "get")] == 6
         assert six_node_family.other[("owner/spec", "git", "get_blob")] == (13 if not reuse else 4)
         sweeps = 24 if not reuse else 9
-        assert six_node_family.adapters == Counter(children=6 * sweeps, parent=6 * sweeps, dependencies=6 * sweeps, issue=6 * sweeps + (12 if not reuse else 15))
+        assert six_node_family.adapters == Counter(children=6 * sweeps, parent=6 * sweeps, dependencies=6 * sweeps, issue=6 * sweeps + (12 if not reuse else 3))
         assert any("checks are still in progress" in action for action in result.actions_taken)
     else:
         assert "rate_limit_cooldown" in str(result.actions_taken)
@@ -234,16 +234,16 @@ def test_ordinary_recovered_review_has_bounded_native_reads(publication_ingress,
 
 
 @pytest.mark.parametrize(
-    "change", ["head", "base_sha", "base_ref", "repository", "head_ref", "owner", "adoption", "job_adoption", "dispatch", "between_phases", "receipt", "family", "stale_family", "truncated", "ambiguous", "authority", "generation", "delivery", "expired", "missing", "supplied_only"]
+    "change", ["head", "base_sha", "base_ref", "repository", "head_ref", "owner", "adoption", "job_adoption", "dispatch", "between_phases", "receipt", "family", "stale_family", "closing_member", "truncated", "ambiguous", "authority", "generation", "delivery", "expired", "missing", "supplied_only"]
 )
 def test_ordinary_recovered_review_rejects_changed_phase_evidence(publication_ingress, six_node_family, monkeypatch, change):
     fixture, meter = publication_ingress, six_node_family
     changed = []
 
     def mutate(request):
-        # Initial native stability uses 48 requests, and four member checks
-        # follow. Change evidence during the independent closing graph scan.
-        if meter.wire.total() != (78 if change == "between_phases" else 53):
+        # The 48 initial reads and 25 independent closing reads form one proof.
+        # Mutate at the first closing read or the next proof’s first read.
+        if meter.wire.total() != (74 if change == "between_phases" else 73 if change == "closing_member" else 49):
             return None
         changed.append(change)
         native = fixture.native
@@ -280,6 +280,8 @@ def test_ordinary_recovered_review_rejects_changed_phase_evidence(publication_in
             native.admitted.children[40] = (41, 42, 43, 44)
             if change == "family":
                 native.admitted.issues[40]["sub_issues_summary"]["total"] = 4
+        elif change == "closing_member":
+            native.admitted.issues[41]["updated_at"] = "2026-12-14T00:00:01Z"
         elif change == "stale_family":
             native.admitted.issues[42]["updated_at"] = "2026-12-14T00:00:01Z"
         elif change == "ambiguous":
@@ -309,6 +311,8 @@ def test_ordinary_recovered_review_rejects_changed_phase_evidence(publication_in
 
     result, admissions = run_processing(fixture, meter, monkeypatch, budget=300, prepare=prepare)
     assert admissions == [], result.actions_taken
+    if change in {"generation", "authority", "delivery"}:
+        assert "validation invalidated" in str(result.actions_taken)
     assert changed == ([] if change in {"missing", "supplied_only"} else [change])
     assert family_phase._phase.get() is None
     assert meter.wire.total() < 300
@@ -319,5 +323,27 @@ def test_ordinary_recovered_review_keeps_retired_jules_fence(publication_ingress
     result, admissions = run_processing(publication_ingress, six_node_family, monkeypatch, budget=300, prepare=lambda: ingress_support.install_retired_jules_binding(publication_ingress))
     assert admissions == []
     assert "retired" in str(result.actions_taken).lower()
-    assert six_node_family.wire.total() == 77
+    assert six_node_family.wire.total() == 73
+    assert family_phase._phase.get() is None
+
+
+@pytest.mark.parametrize("repeat_member_reads,latency,reads,progresses", [(True, 1.1, 77, False), (False, 1.1, 219, True), (False, 1.3, 73, False)])
+def test_recovered_family_deadline(publication_ingress, six_node_family, monkeypatch, repeat_member_reads, latency, reads, progresses):
+    meter = six_node_family
+    if repeat_member_reads:
+        # Reproduce the pre-fix schedule with the ordinary strict member reads.
+        monkeypatch.setattr(family_phase._RecoveredFamilyPhase, "_receipts", family_phase.FamilyRoutingPass._receipts)
+    original = family_phase._RecoveredFamilyPhase.__init__
+
+    def timed(self, *args):
+        original(self, *args)
+        start = self._started
+        self._clock = lambda: start + meter.wire.total() * latency
+
+    monkeypatch.setattr(family_phase._RecoveredFamilyPhase, "__init__", timed)
+    result, admissions = run_processing(publication_ingress, meter, monkeypatch, budget=300)
+    assert admissions == (["ordinary-ci-review-admission"] if progresses else []), result.actions_taken
+    assert meter.wire.total() == reads
+    if not progresses:
+        assert "deadline expired" in str(result.actions_taken)
     assert family_phase._phase.get() is None
