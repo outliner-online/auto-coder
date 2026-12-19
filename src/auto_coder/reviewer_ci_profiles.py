@@ -115,7 +115,8 @@ def _first_checkout(native: dict[str, object], log: str, repository: str, *, all
             if not _time(step["started_at"]) <= _time(step["completed_at"]) <= _time(steps[2]["started_at"]):
                 return None
             step, number = steps[2], 3
-        if step["number"] != number or not re.fullmatch(r"(?:Checkout(?: code| repository)?|Run actions/checkout@[^ ]+)", step["name"], re.I):
+        checkout_name = r"(?:Checkout(?: code| repository)?|Run actions/checkout@[^ ]+)"
+        if step["number"] != number or not re.fullmatch(checkout_name, step["name"], re.I):
             return None
         if step.get("status") != "completed" or step.get("conclusion") != "success":
             return None
@@ -144,6 +145,11 @@ def _first_checkout(native: dict[str, object], log: str, repository: str, *, all
         # Checkout's own subgroups continue after its input block ends. Only
         # the next Run header starts another action, even in the final second.
         following = next(groups, None)
+        # If the next checkout shares this second, its output falls inside
+        # _step_log's window. Require the delimiter even if only one SHA survived.
+        if next_start is not None and next_start <= end and re.fullmatch(checkout_name, successor.get("name", ""), re.I):
+            if not following or not re.fullmatch(r"actions/checkout@[\w.-]+", following[2]) or not end <= _time(following[1]) < end + timedelta(seconds=1):
+                return None
         if following and following[2].startswith("actions/checkout@") and _time(following[1]) < end + timedelta(seconds=1):
             if successor.get("number") != number + 1 or next_start != end or _time(following[1]) < end:
                 return None

@@ -42,7 +42,8 @@ ends at the next runner Run group. The first action header must precede the
 next recorded step start. If both steps start in the same rounded second,
 later groups cannot establish which checkout produced the first visible header.
 A header in the final second needs a known boundary if another step follows.
-A second checkout in that second must agree with the next native step start.
+When the next native checkout starts in that second, its own Run header
+must be present at the shared boundary, even if only one Git result survives.
 Its repository and SHA cannot supply or override the first checkout. Ordinary checkout accepts the
 runner's exact `[command]"C:\Program Files\Git\bin\git.exe" log -1 --format=%H`
 line alongside POSIX Git commands. Both count toward the same limit of one
