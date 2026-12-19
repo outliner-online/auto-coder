@@ -1658,6 +1658,7 @@ def test_muse_copy_needs_no_chmod_and_keeps_original_digest():
         "wrong-repo",
         "zero-duration",
         "missing-boundary",
+        "lost-second-header",
         "win-native",
         "win-old-attempt",
         "win-no-check",
@@ -1743,6 +1744,9 @@ def test_windows_first_checkout(monkeypatch, tmp_path, case):
         if case == "wrong-repo":
             api.log = api.log.replace(repo, "fork/outliner")
         api.log += "".join(f"{later} {line}\n" for line in [group, "##[endgroup]", f"Syncing repository: {repo}", command, head])
+        if case == "lost-second-header":
+            # Only the first header and the second action's output survived.
+            api.log = f"{start} {group}\n{later} Syncing repository: {repo}\n{later} {command}\n{later} {head}\n"
         if case == "zero-duration":
             # Only the second checkout and the subsequent shell group survived.
             steps[1]["started_at"] = end
