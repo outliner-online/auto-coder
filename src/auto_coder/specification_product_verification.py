@@ -7,13 +7,13 @@ import json
 import sqlite3
 import uuid
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .adversarial_validator import AdversarialValidationContext, AdversarialValidationResult, validation_input_identity
 from .automation_config import AutomationConfig
-from .hosted_issue_gate import HostedJob, obligation, select_job
+from .hosted_issue_gate import HostedJob, obligation, require_current, select_job
 from .managed_implementation_contract import ManagedImplementationContract, ManagedImplementationContracts
 from .security_utils import redact_string
 from .specification_finalization import ProductVerification
@@ -142,7 +142,26 @@ class ProductVerificationService:
             raise ValueError("Missing exact hosted product proof")
         return select_job((HostedJob(**json.loads(proof[0])),), target, scope[-1])
 
-    def record_pr(self, contract: ManagedImplementationContract, pr_number: int, context: AdversarialValidationContext, result: AdversarialValidationResult) -> VerificationOutcome:
+    def _retained_job(self, target: ProductRevision, pr: dict, selector: str) -> HostedJob:
+        from .ci_review_evidence import collect_ci_review_evidence
+        from .github_ci_observer import ci_read_phase, has_ci_read_phase, is_current_ci_observation
+        from .util.github_action import _check_github_actions_status
+
+        assert target.pr_number is not None
+        with nullcontext() if has_ci_read_phase() else ci_read_phase("retained-hosted-verification"):
+            status = _check_github_actions_status(target.repository, pr, self.config, self.github)
+            snapshot = status.observation
+            if not status.success or snapshot is None:
+                raise ValueError(f"Hosted verification pending for {selector}")
+            jobs: list[HostedJob] = []
+            collect_ci_review_evidence(self.github, snapshot, target.repository, target.pr_number, target.sha, hosted_jobs=jobs, hosted_selector=selector, hosted_only=True, merge_sha=pr.get("merge_commit_sha"))
+            job = select_job(tuple(jobs), target, selector)
+            require_current(job, list(snapshot.facts), self.github.get_check_runs_for_ref_strict(target.repository, target.sha))
+            if not is_current_ci_observation(snapshot):
+                raise ValueError("Hosted verification observation superseded")
+            return job
+
+    def record_pr(self, contract: ManagedImplementationContract, pr_number: int, context: AdversarialValidationContext, result: AdversarialValidationResult, *, resuming_deferred: bool = False) -> VerificationOutcome:
         identity = ""
         verdict = None
         outcome = VerificationOutcome("pending")
@@ -158,7 +177,13 @@ class ProductVerificationService:
             check_product_navigation(contract, pr)
             check_product_diff(self.github, contract, target, pr)
             if outcome.status == "pass" and (scope := obligation(contract, target)):
-                job = select_job(result.hosted_jobs, target, scope[-1])
+                selector = scope[-1]
+                if resuming_deferred and result.result == "PASS" and not any(f"{j.path}::{j.name}" == selector for j in result.hosted_jobs):
+                    job = self._retained_job(target, dict(pr), selector)
+                    if obligation(contract, target) != scope:
+                        raise ValueError("Hosted publication changed during verification")
+                else:
+                    job = select_job(result.hosted_jobs, target, selector)
                 with closing(self._db()) as db, db:
                     db.execute("INSERT INTO hosted_product_jobs VALUES(?,?,?)", (identity, json.dumps(scope), json.dumps(asdict(job))))
             if product_pr(self.github, contract, pr_number)[0] != target or not self._same(contract, self.contracts.resolve_pr(repo, pr_number, require_managed=True)):

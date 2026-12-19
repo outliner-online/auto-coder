@@ -401,6 +401,7 @@ def collect_ci_review_evidence(
     *,
     hosted_jobs: list[HostedJob] | None = None,
     hosted_selector: str = "",
+    hosted_only: bool = False,
     retrieval_hints: str = "",
     review_logs: ReviewLogs | None = None,
     merge_sha: object = None,
@@ -458,6 +459,11 @@ def collect_ci_review_evidence(
         execution_key = (workflow.execution.workflow_id, workflow.execution.run_id, execution.attempt)
         check_priorities[execution_key] = max(check_priorities.get(execution_key, 0), _retrieval_priority(check.display_name, hints))
     facts = sorted(latest.values(), key=lambda fact: (-check_priorities.get((fact.execution.workflow_id, fact.execution.run_id, fact.execution.attempt), 0), -_retrieval_priority(fact.workflow_path, hints), fact.workflow_path, fact.execution.run_id))
+    if hosted_only:
+        selected_path, _, selected_name = hosted_selector.partition("::")
+        facts = [fact for fact in facts if fact.workflow_path == selected_path]
+        if len(facts) != 1 or not selected_name:
+            return unavailable("Expected one named hosted workflow")
     if not facts:
         return replace(evidence, diagnostic="No native workflow executions in the current CI observation")
     if client is None:
@@ -547,6 +553,10 @@ def collect_ci_review_evidence(
             jobs = [replace(job, disposition="ambiguous", log_source="ambiguous", diagnostic="Incomplete native catalog exceeds job limit") if job.disposition == "omitted" else job for job in run.jobs]
             runs[ri] = replace(run, jobs=tuple(jobs), diagnostic="Native job catalog exceeds job limit")
     positions = [(ri, ji) for ri, run in enumerate(runs) for ji, job in enumerate(run.jobs) if job.disposition == "omitted"]
+    if hosted_only:
+        positions = [(ri, ji) for ri, ji in positions if f"{runs[ri].workflow_path}::{runs[ri].jobs[ji].name}" == hosted_selector]
+        if len(positions) != 1:
+            return unavailable("Expected one named native job")
     positions.sort(key=lambda position: (-_retrieval_priority(runs[position[0]].jobs[position[1]].name, hints), -_retrieval_priority(runs[position[0]].jobs[position[1]].name + " " + runs[position[0]].workflow_path, hints), *position))
     # Hosted verification has its own smaller budget, independent of searchable files.
     slice_bytes = 256 * 1024

@@ -7641,7 +7641,7 @@ def _coordinate_pr_review(
         _record_review_wait(repo_name, pr_number, scope.head_sha, actions, processing_status, str(exc))
         return actions
 
-    def record_managed_review(result: AdversarialValidationResult) -> bool:
+    def record_managed_review(result: AdversarialValidationResult, *, resuming_deferred: bool = False) -> bool:
         if managed is None:
             return True
         try:
@@ -7651,7 +7651,7 @@ def _coordinate_pr_review(
                 raise ValueError("The adopted specification or implementation head/base changed during review")
             if not result.review_input_context_identity or validation_input_identity(current) != result.review_input_context_identity:
                 raise ValueError("The review does not identify the current adopted specification and product revision")
-            observation = verifier.record_pr(managed, pr_number, current, result)
+            observation = verifier.record_pr(managed, pr_number, current, result, resuming_deferred=resuming_deferred)
             if result.allows_auto_merge and observation.status != "pass":
                 raise ValueError(observation.reason or "Product requirements were not verified on the adopted specification and product revision")
             return True
@@ -9294,7 +9294,7 @@ def _coordinate_pr_review(
                                 _record_review_wait(repo_name, pr_number, head_sha, actions, processing_status, f"Native recovery could not be retained: {exc}")
                             return actions
 
-                    if not record_managed_review(val_result):
+                    if not record_managed_review(val_result, resuming_deferred=resuming_deferred):
                         return actions
                     publication = _publish_effective_review(repo_name, pr_number, head_sha, val_result, _approval_authority_for(repo_name, pr_data, head_sha, effective_application, raw_val_result, claimed_review_threads, attempt_repository, attempt.sequence), github_client=github_client)
                     if publication.policy_refusal is True:
