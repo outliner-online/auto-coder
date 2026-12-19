@@ -80,3 +80,21 @@ drive the real scheduler. A stale retained revision is superseded after one fres
 GET, before common dispatch; recovery after a retained second-read failure
 consumes one ordinary evaluation. Later same-resource reads, mutations and
 unknown post-effect failures retain their previous non-automatic dispositions.
+
+A received HTTP 503 on that same initial native resource GET also qualifies as
+unavailable read evidence (#3177). It retains `remote_error`, HTTP 503,
+`http_response_received` and applicable Retry-After metadata. The strict adapter
+preserves that typed response only for the Issue resource; relationship reads
+and other statuses keep their previous policy. The initial caller still proves
+pre-effect scope: a later snapshot or post-effect 503 receives no reevaluation
+authority. Retained reads at either pending refresh share the same existing
+three-attempt budget, retained deadline and governor admission. No old
+intervention pause is cleared. The independent received-response regression is
+`tests/test_received_issue_503_recovery.py`; the existing initial-read matrix
+also runs received 503 controls alongside the no-response cases.
+
+The first snapshot can fail after GitHub returns 503 headers but before the
+body finishes. The controller uses the matching wire receipt and its Retry-After
+even in that case. It makes no immediate second request. A body interruption
+on another status or outside initial admission keeps its original disposition.
+Successful responses and unrelated resource reads need no 503 metadata.

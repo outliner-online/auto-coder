@@ -172,6 +172,12 @@ def is_issue_resource_read(context: GitHubRequestContext, repository: str, numbe
     return context.method == "GET" and context.repository == repository and context.item == str(number) and context.endpoint_template == f"/repos/{repository}/issues/{{id}}"
 
 
+def is_unavailable_issue_read(outcome: GitHubRequestOutcome, repository: str, number: int) -> bool:
+    """Match unavailable native resource evidence; callers must prove pre-effect scope."""
+    unavailable = (outcome.classification is GitHubApiOutcome.TRANSPORT_FAILURE and outcome.status is None) or (outcome.classification is GitHubApiOutcome.REMOTE_ERROR and outcome.status == 503 and outcome.delivery is DeliveryCertainty.HTTP_RESPONSE_RECEIVED)
+    return unavailable and outcome.provenance is RequestProvenance.NETWORK and outcome.context.kind == "read" and is_issue_resource_read(outcome.context, repository, number)
+
+
 AdmissionHook = Callable[[GitHubRequestContext], bool | None]
 ObservationHook = Callable[[GitHubRequestOutcome], None]
 
