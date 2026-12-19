@@ -111,7 +111,7 @@ def pending_work_retry(repository: str, entity: str, stage: str, revision: str) 
     except PendingWorkPersistenceError as exc:
         raise click.ClickException(f"repository={resolution.repository} storage={resolution.destination} unavailable: {exc}") from exc
     if obligation is None:
-        raise click.ClickException(f"No retained obligation found for repository={resolution.repository} entity={entity} stage={stage} revision={revision!r}")
+        raise click.ClickException(f"Selected obligation is missing or not eligible for retry for repository={resolution.repository} entity={entity} stage={stage} revision={revision!r}")
     click.echo(f"Obligation for {obligation.identity.key()} is eligible for retry (reason={obligation.reason.value}, effects={list(obligation.unfinished_effects)}).")
 
 

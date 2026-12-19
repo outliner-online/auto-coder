@@ -839,6 +839,17 @@ the alias, invocation and phase in the mounted detail view. The legacy
 `bash scripts/test.sh tests/test_codex_exec_cloud_routing.py tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`
 to exercise the dispatch and detail-view boundaries.
 
+For #3266 the existing explicit retry path emits `issue.dispatch.local-job`
+with the new job ID, `cloud_predecessor` and `hosted_check_pending`. Only
+the ordinary finalizer reports PR publication. The CLI start, native turn
+and staging ref do not establish hosted verification. Operator text and
+native messages stay out of dashboard facts. Missing hosted proof follows
+the existing ordinary product review wait. The dispatch flag remains a
+historical handoff fact. The merge decision rechecks the durable proof.
+Run `bash scripts/test.sh --ci-tests-only tests/test_specification_product_verification.py::test_hosted_followup_requires_current_native_job`.
+Exercise the dispatch with
+`bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_followup.py tests/test_codex_exec_cloud_push.py::test_issue_test_only_push_reaches_controller_publication tests/test_dashboard_observability.py::test_local_llm_dispatch_reaches_mounted_detail_before_return`.
+
 Managed Git delivery, including the fresh scratch checkout on every edit, stays
 inside the same supervised CLI invocation. The admission-time transport
 choice is stored on the job and does not change the selected backend.
@@ -2464,6 +2475,45 @@ observations, including unavailable reads and scoped reuse. Run that node throug
 no processing origin, outcome mapping, trace schema or dashboard decision changes;
 the existing CI rows still describe diagnostics independently of review and final
 merge authority. No dashboard renderer change is required.
+
+Attempt ZIP collection remains on the same production observation and validation
+metadata path. Its source dispositions distinguish complete logs from skipped,
+missing, ambiguous, over-budget and unavailable sources independently of inline
+preview truncation. Catalog-informed archive/preview ordering adds no observation
+reads, stage schemas, processing outcomes or dashboard decisions. The focused
+`tests/test_ci_review_evidence.py` regressions
+`test_context_hints_reach_late_native_job_after_cataloging_all_runs`,
+`test_byte_boundaries_drop_secret_fragments_before_redaction` and
+`test_over_limit_preview_requires_integrity_and_retains_no_searchable_source`
+cover retrieval priority and bounded preview diagnostics without granting merge
+or Requirement authority. Run these through `bash scripts/test.sh --ci-tests-only`.
+
+Removing the ordinary-review workflow count cap (#3234) retains the same producer
+and validation metadata path: every current observed run/attempt is indexed,
+while existing source and archive budgets remain enforced. Explicit preview
+truncation is independent of source availability, and publication failures or
+resource exhaustion cannot label a packet complete. No processing origin,
+trace schema, dashboard outcome mapping or gate authority changes; no renderer
+change is required. Run
+`tests/test_ci_review_evidence.py::test_every_exact_head_run_reaches_ordinary_reviewer_file`
+and `tests/test_ci_review_evidence.py::test_all_run_replay_negative_and_resource_controls`
+through the same test script to check five and twelve current runs, archive call
+counts, reviewer-visible file integrity and negative controls. The existing
+`ci_job_log_dispositions` field counts source outcomes. Preview shortening
+alone does not report a truncated source. The existing report and trace test
+`tests/test_pr_adversarial_validation_evidence.py::test_unavailable_native_ci_logs_reach_metadata_report_and_real_trace_rows`
+checks the unavailable archive through the production emitter.
+
+The attempt-only streaming transport uses the existing GitHub request dispatcher:
+one native Actions:read GET produces its ordinary governor receipt, while the
+credential-free signed foreign transfer produces no GitHub quota receipt or
+additional observation read. Transfer rejection remains an unavailable-log
+diagnostic in the same validation metadata, without changing the processing
+origin, trace schema, CI gate or dashboard decision. No renderer change is
+required. `tests/test_gh_cache_attempt_logs.py` covers single-send accounting,
+bounded/early-stop failures, credential isolation, redirect rejection, redacted
+diagnostics and the ordinary reviewer file handoff through this production path.
+Run that file through `bash scripts/test.sh --ci-tests-only`.
 
 Canonical-suite evidence reuse consumes the existing `pr.ci-observation`
 decision without changing its trace schema or the production CI gate. Rejected
@@ -4182,6 +4232,14 @@ Rediscovery intentionally preserves those fields; publication receipts remain
 in the local-job effect journal rather than being inferred from the presence
 of a pending-work row.
 
+The existing snapshot reason `indeterminate_local_commit` denotes a waiting
+repair with a scheduled proof check. It is neither a throttle attempt nor
+a publication result. The finalizer emits no new processing origin or
+terminal trace for this wait. Run
+`tests/test_pr_repair_finalizer.py::test_commit_proof_scheduler` for the
+scheduler, receipt and strict-read checks. An accepted authenticated PR
+delivery can advance the existing deadline after local receipt validation.
+This preserves the existing invalidation origin and finalization identity.
 
 ### Accepted closure discussion after a newer ordinary PASS
 

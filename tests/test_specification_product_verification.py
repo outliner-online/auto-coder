@@ -302,3 +302,197 @@ def test_wrong_product_integration_shape_missing_or_stale_evidence_cannot_pass(t
     outcome = env.verifier().record_pr(contract, 31, ctx, result)
     assert outcome.status in {"pending", "failed"} and outcome.reason
     assert env.verifier().current_pass(outcome.verification_id) is None
+
+
+@pytest.mark.parametrize("repair", [0, 1, 2])
+def test_hosted_followup_requires_current_native_job(tmp_path, monkeypatch, repair, repair_controller_identity):
+    from dataclasses import replace
+
+    from auto_coder.hosted_issue_gate import HostedJob
+    from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobStore, PRRepairAdmission
+    from auto_coder.specification_product_merge import ProductMergePolicy
+    from auto_coder.specification_work_state import WorkConflict
+
+    monkeypatch.setattr("auto_coder.local_job_handoff.default_local_job_db_path", lambda: tmp_path / "jobs.db")
+    monkeypatch.setattr("auto_coder.pr_processor._two_tier_gate_inputs", lambda *_: None)
+    env = ProductScenario(tmp_path)
+    path = ".github/workflows/product.yml"
+    name = "Hosted native tests"
+    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, PRODUCT, 17, "retry", "hosted", "implement", cloud_predecessor="f" * 64, cloud_hosted_check=path + "::" + name)
+    original = env.ledger.reserve
+
+    def reserve(**kwargs):
+        kwargs["publication_attempt"] = offer.job_id
+        return original(**kwargs)
+
+    monkeypatch.setattr(env.ledger, "reserve", reserve)
+    contract = env.published({"README.md": "Lasting product documentation.\n", "feature.txt": "initial\n"} if repair else {"README.md": "Lasting product documentation.\n"})
+    ctx, result = env.reviewed(contract)
+    head = ctx.product_head_sha
+    store = LocalJobStore()
+    with store._operation_connection() as db:
+        store._insert(db, offer, "original")
+        db.execute("UPDATE local_jobs SET state='settled',execution_incarnation='exec',work_branch='product-17',adopted_specification_id=?", (contract.adoption.adoption_id,))
+        for key, value in (("commit", head), ("push", head), ("association", "31")):
+            db.execute("INSERT INTO local_job_effects VALUES(?,?,?,?,?,?)", (offer.job_id, "exec", key, "completed", value, 1))
+    from auto_coder.hosted_issue_gate import review_selector
+
+    assert review_selector(contract, PRODUCT, 31, head) == path + "::" + name
+    assert review_selector(contract, PRODUCT, 32, head) == ""
+    assert review_selector(contract, PRODUCT, 31, "a" * 40) == ""
+    from auto_coder.util.gh_cache import PullRequestMergeRoutes
+
+    env.github.pr.update(title="Deliver product work", commits=1)
+    env.github.get_pr_commit_messages_strict = lambda *_: ("Implement retention",)
+    env.github.protected = True
+    policy = ProductMergePolicy(env.verifier())
+
+    def native_success(head):
+        env.github.pr["head"]["sha"] = head
+        env.github.pr["changed_files"] = len(env.github.get_pr_changed_files_strict(PRODUCT, 31))
+        env.github.get_pr_merge_routes_strict = lambda *_: PullRequestMergeRoutes(PRODUCT, 31, head, ((PRODUCT, 17),), False, False)
+        job = HostedJob(PRODUCT, 31, head, "21", path, "100", 1, 42, name, head, 22)
+        required = {"name": "mandatory-check", "head_sha": head, "status": "completed", "conclusion": "success"}
+        check = {"id": 22, "head_sha": head, "status": "completed", "conclusion": "success", "app": {"id": 15368}, "name": name, "details_url": f"https://github.com/{PRODUCT}/actions/runs/100/job/42"}
+        env.github.get_check_runs_for_ref_strict = lambda *_: [required, check]
+        return job, required, check
+
+    original_head = head
+    history = []
+    if repair:
+        from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition, PRRepairTargetObservation
+        from tests.test_pr_repair_finalizer import completed_job
+
+        remote = tmp_path / "origin.git"
+        git(tmp_path, "clone", "--bare", str(env.p), str(remote))
+        git(env.p, "remote", "set-url", "origin", str(remote))
+        ref = contract.binding.head_ref
+        base = ctx.product_base_sha
+        before = store.issue_job_evidence(PRODUCT, 17)
+        wakes = []
+        pushes = tmp_path / "pushes"
+        hook = remote / "hooks/post-receive"
+        hook.write_text(f"#!/bin/sh\ncat >> '{pushes}'\n")
+        hook.chmod(0o755)
+
+        def observe(repo, number):
+            return PRRepairTargetObservation(repo, number, repo, ref, git(remote, "rev-parse", ref), repo, "main", base, True, False, True)
+
+        def wake(repo, number, candidate):
+            wakes.append((repo, number, candidate))
+            return True
+
+        claims = []
+        expected_pushes = []
+        for step in range(1, repair + 1):
+            old_job, _, _ = native_success(head)
+            old_ctx, old_result = env.reviewed(contract)
+            old_result.hosted_jobs = (old_job,)
+            old_id = env.verifier().record_pr(contract, 31, old_ctx, old_result).verification_id
+            assert env.verifier().current_pass(old_id).target.sha == head
+            assert env.verifier().ordinary_verdict(contract, 31, head, base) == "PASS"
+            _, claim, _, _ = completed_job(tmp_path, env.p, head, base, target=31, repo=PRODUCT, ref=ref, adoption=contract.adoption.adoption_id, ledger=store, round_number=step)
+            published = PRRepairJobFinalizer(store, observe, wake).finalize(claim.record.job_id)
+            assert published.disposition == PRRepairPublicationDisposition.PUBLISHED, published
+            history.append(head)
+            claims.append(claim)
+            head = published.candidate_sha
+            expected_pushes.append(f"{history[-1]} {head} refs/heads/{ref}")
+            assert PRRepairJobFinalizer(LocalJobStore(), observe, wake).finalize(claim.record.job_id).candidate_sha == head
+            assert pushes.read_text().splitlines() == expected_pushes
+            assert wakes == [(PRODUCT, 31, sha) for sha in history[1:] + [head]]
+            assert LocalJobStore().issue_job_evidence(PRODUCT, 17) == before
+            assert review_selector(contract, PRODUCT, 31, head) == path + "::" + name
+            git(env.p, "fetch", "origin", ref)
+
+            # Roll back before recording any newer review. The superseded pass
+            # is still the latest retained row and all native checks match it.
+            old = history[-1]
+            git(remote, "update-ref", f"refs/heads/{ref}", old, head)
+            native_success(git(remote, "rev-parse", ref))
+            reads = list(env.github.native_reads)
+            verifier = env.verifier()
+            assert verifier.verification(old_id).status == "pass"
+            assert verifier.current_pass(old_id) is None
+            assert verifier.ordinary_verification_id(contract, 31, old, base) is None
+            assert verifier.ordinary_verdict(contract, 31, old, base) is None
+            assert review_selector(contract, PRODUCT, 31, old) == ""
+            with pytest.raises(WorkConflict, match="No complete current"):
+                policy.capture_approval(PRODUCT, 31, old)
+            assert verifier.record_pr(contract, 31, old_ctx, old_result).status == "pending"
+            assert env.github.native_reads == reads
+            git(remote, "update-ref", f"refs/heads/{ref}", head, old)
+    job, required, check = native_success(head)
+    ctx, result = env.reviewed(contract)
+    env.github.get_check_runs_for_ref_strict = lambda *_: [required]
+    for stale_head in history:
+        result.hosted_jobs = (replace(job, head=stale_head, checkout=stale_head),)
+        assert env.verifier().record_pr(contract, 31, ctx, result).status == "pending"
+    for jobs in ((), (replace(job, name="unrelated"),), (replace(job, checkout="a" * 40),), (replace(job, pr=32),), (replace(job, head="a" * 40),)):
+        result.hosted_jobs = jobs
+        pending = env.verifier().record_pr(contract, 31, ctx, result)
+        assert pending.status == "pending" and "Hosted verification pending" in pending.reason, pending
+        with pytest.raises(WorkConflict, match="No complete current"):
+            policy.capture_approval(PRODUCT, 31, head)
+    result.hosted_jobs = (job,)
+    accepted = env.verifier().record_pr(contract, 31, ctx, result)
+    assert accepted.status == "pass", accepted.reason
+    for rows in (*([dict(check, head_sha=old)] for old in history), [], [dict(check, id=77)], [dict(check, conclusion="failure")], [dict(check, details_url=check["details_url"] + "1")], [dict(check, app={"id": 123})]):
+        env.github.get_check_runs_for_ref_strict = lambda *_: [required, *rows]
+        assert env.verifier().current_pass(accepted.verification_id) is None
+        with pytest.raises(WorkConflict, match="No complete current"):
+            policy.capture_approval(PRODUCT, 31, head)
+    env.github.get_check_runs_for_ref_strict = lambda *_: [required, check]
+    assert env.verifier().current_pass(accepted.verification_id).target.sha == head
+    assert policy.capture_approval(PRODUCT, 31, head) == "implementation:" + contract.binding.binding_id
+    for stale in (replace(job, run="99"), replace(job, attempt=2)):
+        result.hosted_jobs = (stale,)
+        late = env.verifier().record_pr(contract, 31, ctx, result)
+        assert env.verifier().current_pass(late.verification_id) is None
+    if repair:
+        if repair == 2:
+            assert review_selector(contract, PRODUCT, 31, history[1]) == ""
+            with monkeypatch.context() as limited:
+                limited.setattr("auto_coder.hosted_issue_gate._MAX_REPAIR_HISTORY", 1)
+                assert review_selector(contract, PRODUCT, 31, head) == ""
+
+            # A locally consistent last receipt that loops back to the
+            # original head cannot establish a path to the observed target.
+            last = claims[-1].record.job_id
+            with store._operation_connection() as db:
+                db.execute("UPDATE local_job_effects SET evidence=replace(evidence,?,?) WHERE job_id=?", (head, original_head, last))
+            assert review_selector(contract, PRODUCT, 31, head) == ""
+            with store._operation_connection() as db:
+                db.execute("UPDATE local_job_effects SET evidence=replace(evidence,?,?) WHERE job_id=?", (original_head, head, last))
+            assert review_selector(contract, PRODUCT, 31, head) == path + "::" + name
+
+        for claim in claims:
+            for statement, invalid, restore in (
+                ("UPDATE local_jobs SET state=? WHERE job_id=?", "downstream_effects_pending", "settled"),
+                ("UPDATE local_jobs SET adopted_specification_id=? WHERE job_id=?", "foreign", contract.adoption.adoption_id),
+                ("UPDATE local_pr_repair_claims SET head_ref=? WHERE job_id=?", "foreign", ref),
+                ("UPDATE local_pr_repair_claims SET pr_number=? WHERE job_id=?", 32, 31),
+                ("UPDATE local_job_effects SET state=? WHERE name='push' AND job_id=?", "pending", "completed"),
+            ):
+                with store._operation_connection() as db:
+                    db.execute(statement, (invalid, claim.record.job_id))
+                assert review_selector(contract, PRODUCT, 31, head) == ""
+                with store._operation_connection() as db:
+                    db.execute(statement, (restore, claim.record.job_id))
+                assert review_selector(contract, PRODUCT, 31, head) == path + "::" + name
+
+        git(env.p, "switch", "--detach", head)
+        git(env.p, "commit", "--allow-empty", "-m", "Manual descendant")
+        git(env.p, "push", "origin", f"HEAD:refs/heads/{ref}")
+        assert review_selector(contract, PRODUCT, 31, git(remote, "rev-parse", ref)) == ""
+
+        from auto_coder.local_review_repair import LocalReviewRepairStore
+
+        competing = LocalJobOffer(LocalJobKind.PR_CI_FAILURE, PRODUCT, 31, "another", "codex", "repair", adopted_specification_id=contract.adoption.adoption_id)
+        admission = PRRepairAdmission(PRODUCT, ref, original_head, PRODUCT, "main", base, "ci_failure", "checks", "second", ("tests",), True, True, True, True, ci_complete_failure=True)
+        assert store.offer_pr_repair(competing, admission, LocalReviewRepairStore(tmp_path / "review-31.sqlite3"))
+        other = store.claim(competing.job_id, "runner")
+        assert other and other.acquired
+        with store._operation_connection() as db:
+            db.execute("INSERT INTO local_job_effects VALUES(?,?,?,?,?,?)", (competing.job_id, other.record.execution_incarnation, "push", "indeterminate", "", 1))
+        assert review_selector(contract, PRODUCT, 31, head) == ""

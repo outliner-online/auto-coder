@@ -9,8 +9,6 @@ import yaml
 def render(context):
     """Match the production completion prompt without importing the application."""
     prompts = yaml.safe_load((Path(__file__).resolve().parents[3] / "src/auto_coder/prompts.yaml").read_text(encoding="utf-8"))
-    # This completion key has no prepended contract policies or conditionals.
-    # The production-equivalence regression detects changes to that contract.
     values = {
         "repo_name": "owner/repo",
         "pr_number": 42,
@@ -25,7 +23,9 @@ def render(context):
         "changed_files": "src/grid.py, tests/test_grid.py",
         "ci_execution_evidence": context["vars"]["ci_evidence"],
     }
-    rendered = Template(prompts["pr"]["adversarial_validation_gap_completion"]).safe_substitute(values)
+    scope = prompts["policies"]["implementation_review_scope"].rstrip()
+    template = prompts["pr"]["adversarial_validation_gap_completion"]
+    rendered = Template(f"{scope}\n\n{template}").safe_substitute(values)
     header = prompts.get("header")
     if header:
         rendered = f"{header.rstrip()}\n\n{rendered}"

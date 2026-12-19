@@ -153,6 +153,8 @@ class LocalJobOffer:
     implementation_target_branch: str = "main"
     specification_pair_identity: str = ""
     adopted_specification_id: str = ""
+    cloud_predecessor: str = ""
+    cloud_hosted_check: str = ""
 
     @property
     def input_identity(self) -> str:
@@ -171,6 +173,7 @@ class LocalJobOffer:
                 self.specification_repository,
                 self.specification_branch,
                 self.specification_pair_identity,
+                *([self.cloud_predecessor, self.cloud_hosted_check] if self.cloud_predecessor else []),
                 *([self.adopted_specification_id] if self.adopted_specification_id else []),
             ],
             separators=(",", ":"),
@@ -257,6 +260,8 @@ class LocalJobRecord:
     workspace_device: int = 0
     workspace_inode: int = 0
     adopted_specification_id: str = ""
+    cloud_predecessor: str = ""
+    cloud_hosted_check: str = ""
     cloud_edit_transport: str = "patch"
 
 
@@ -377,6 +382,13 @@ class LocalJobStore:
                 if not any(row[1] == "cloud_edit_transport" for row in connection.execute("PRAGMA table_info(local_jobs)")):
                     connection.execute("ALTER TABLE local_jobs ADD COLUMN cloud_edit_transport TEXT NOT NULL DEFAULT 'patch'")
                 connection.commit()
+            for name in ("cloud_predecessor", "cloud_hosted_check"):
+                if name not in columns:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if not any(row[1] == name for row in connection.execute("PRAGMA table_info(local_jobs)")):
+                        connection.execute(f"ALTER TABLE local_jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")  # nosec B608: fixed names
+                    connection.commit()
+            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS cloud_successor ON local_jobs(cloud_predecessor) WHERE cloud_predecessor <> ''")
             if "provider_entered" not in columns:
                 connection.execute("ALTER TABLE local_jobs ADD COLUMN provider_entered INTEGER NOT NULL DEFAULT 0")
             if "runner_owner" not in columns:
@@ -726,6 +738,8 @@ class LocalJobStore:
             adopted_specification_id=str(row["adopted_specification_id"]),
             workspace_device=int(row["workspace_device"]),
             workspace_inode=int(row["workspace_inode"]),
+            cloud_hosted_check=str(row["cloud_hosted_check"]),
+            cloud_predecessor=str(row["cloud_predecessor"]),
             cloud_edit_transport=str(row["cloud_edit_transport"]),
         )
 
@@ -754,8 +768,8 @@ class LocalJobStore:
             "(job_id, kind, repository, target_number, upstream_attempt, upstream_incarnation, "
             "backend_name, input_identity, invocation_input, state, execution_incarnation, "
             "invocation_outcome, result_reference, diagnostic, implementation_execution_id, "
-            "specification_repository, specification_branch, implementation_target_branch, specification_pair_identity, adopted_specification_id, cloud_edit_transport, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "specification_repository, specification_branch, implementation_target_branch, specification_pair_identity, adopted_specification_id, cloud_edit_transport, cloud_predecessor, cloud_hosted_check, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 offer.job_id,
                 offer.kind.value,
@@ -774,6 +788,8 @@ class LocalJobStore:
                 offer.specification_pair_identity,
                 offer.adopted_specification_id,
                 "push" if offer.kind in {LocalJobKind.ISSUE_IMPLEMENTATION, LocalJobKind.PR_REVIEW_CORRECTION, LocalJobKind.PR_CI_FAILURE} else "patch",
+                offer.cloud_predecessor,
+                offer.cloud_hosted_check,
                 now,
                 now,
             ),
@@ -1019,6 +1035,21 @@ class LocalJobStore:
             return self._record(row) if row is not None else None
         except (OSError, sqlite3.Error, ValueError):
             return None
+
+    def repair_push_attempts(self, repository: str, number: int, limit: int) -> dict[str, LocalJobRecord]:
+        """Snapshot attempted publications for one PR, including unresolved and competing pushes."""
+        with self._operation_connection() as connection:
+            rows = connection.execute(
+                """SELECT j.*, c.head_sha FROM local_pr_repair_claims c
+                   JOIN local_jobs j ON j.job_id=c.job_id
+                   JOIN local_job_effects e ON e.job_id=j.job_id AND e.execution_incarnation=j.execution_incarnation
+                   WHERE c.repository=? AND c.pr_number=? AND e.name='push' LIMIT ?""",
+                (repository, number, limit + 1),
+            ).fetchall()
+        attempts = {str(row["head_sha"]): self._record(row) for row in rows}
+        if len(rows) > limit or len(attempts) != len(rows):
+            raise ValueError("Hosted verification pending ambiguous or excessive repair history")
+        return attempts
 
     def get_pr_repair_claim(self, job_id: str) -> Optional[RetainedPRRepairClaim]:
         """Read the exact admitted PR H/B authority; legacy incomplete rows fail closed."""

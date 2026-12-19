@@ -37,6 +37,7 @@ DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 # governor remains the sole authority on when a request may actually be
 # sent, and every resumed attempt still goes through its ordinary admission.
 MIN_LOCAL_RETRY_INTERVAL_SECONDS = 1.0
+LOCAL_PR_REPAIR_FINALIZATION_STAGE = "local-pr-repair-finalization"
 
 
 class ObligationStatus(str, Enum):
@@ -45,6 +46,7 @@ class ObligationStatus(str, Enum):
 
 
 class PendingReason(str, Enum):
+    COMMIT_PROOF = "indeterminate_local_commit"
     THROTTLED = "throttled"
     ADMISSION_DEFERRED = "admission_deferred"
     AUTHENTICATION = "authentication_failure"
@@ -77,7 +79,7 @@ class PendingObligation:
 
     @property
     def automatically_retryable(self) -> bool:
-        return self.reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED}
+        return self.reason in {PendingReason.THROTTLED, PendingReason.ADMISSION_DEFERRED, PendingReason.COMMIT_PROOF}
 
 
 _ACTIVE_PENDING_CLAIM: ContextVar[PendingObligation | None] = ContextVar("active_pending_work_claim", default=None)
@@ -651,12 +653,18 @@ class PendingWorkStore:
             logger.error("Could not mark GitHub pending obligation running {}: {}", identity.key(), exc)
             raise PendingWorkPersistenceError("GitHub pending work could not be updated") from exc
 
-    def mark_waiting(self, identity: WorkIdentity) -> None:
-        """Release a running claim without changing its schedule or effects."""
+    def mark_waiting(self, identity: WorkIdentity, *, commit_fallback: float | None = None) -> None:
+        """Release a claim, optionally extending the schedule for missing commit proof."""
         self._require_owned(identity)
         try:
             with _LOCK, self._connect() as connection:
                 self._require_stored_row_owned(connection, identity)
+                if commit_fallback is not None:
+                    connection.execute(
+                        "UPDATE github_pending_work SET status=?, reason=CASE WHEN not_before > ? THEN reason ELSE ? END, not_before=MAX(not_before, ?), last_error=?, updated_at=? WHERE work_key=? AND status=?",
+                        (ObligationStatus.WAITING.value, commit_fallback, PendingReason.COMMIT_PROOF.value, commit_fallback, PendingReason.COMMIT_PROOF.value, time.time(), identity.key(), ObligationStatus.RUNNING.value),
+                    )
+                    return
                 connection.execute(
                     "UPDATE github_pending_work SET status=?, updated_at=? WHERE work_key=?",
                     (ObligationStatus.WAITING.value, time.time(), identity.key()),
@@ -666,6 +674,23 @@ class PendingWorkStore:
         except Exception as exc:
             logger.error("Could not mark GitHub pending obligation waiting {}: {}", identity.key(), exc)
             raise PendingWorkPersistenceError("GitHub pending work could not be updated") from exc
+
+    def wake_commit_receipt(self, held: PendingObligation) -> bool:
+        """Advance only the observed local wait, preserving concurrent admission changes."""
+        identity = held.identity
+        self._require_owned(identity)
+        if identity.stage != LOCAL_PR_REPAIR_FINALIZATION_STAGE:
+            return False
+        now = time.time()
+        with _LOCK, self._connect() as connection:
+            self._require_stored_row_owned(connection, identity)
+            return (
+                connection.execute(
+                    "UPDATE github_pending_work SET not_before=?, updated_at=? WHERE work_key=? AND status=? AND reason=? AND not_before=? AND not_before>?",
+                    (now, now, identity.key(), ObligationStatus.WAITING.value, PendingReason.COMMIT_PROOF.value, held.not_before, now),
+                ).rowcount
+                == 1
+            )
 
     def manual_retry(self, identity: WorkIdentity, now: float | None = None) -> PendingObligation | None:
         """Explicit operator retry: clear only the selected retry block/count.
@@ -682,10 +707,14 @@ class PendingWorkStore:
             with _LOCK, self._connect() as connection:
                 self._require_stored_row_owned(connection, identity)
                 row = connection.execute(
-                    "SELECT reason,unfinished_effects,last_error FROM github_pending_work WHERE work_key=?",
+                    "SELECT reason,unfinished_effects,last_error,not_before,status FROM github_pending_work WHERE work_key=?",
                     (identity.key(),),
                 ).fetchone()
                 if row is None:
+                    return None
+                # An exact operator retry may advance a local proof wait,
+                # but cannot override HTTP admission or steal a running claim.
+                if identity.stage == LOCAL_PR_REPAIR_FINALIZATION_STAGE and (row[4] == ObligationStatus.RUNNING.value or (row[3] > current_time and row[0] != PendingReason.COMMIT_PROOF.value)):
                     return None
                 connection.execute(
                     "UPDATE github_pending_work SET not_before=?, throttle_attempts=0, status=?, updated_at=? WHERE work_key=?",
@@ -1045,6 +1074,7 @@ class StageOutcome:
     governor_deadline: float | None = None
     blocked_reason: PendingReason | None = None
     blocked_error: str = ""
+    wait_for_commit_proof: bool = False
 
 
 class StageHandler(Protocol):
@@ -1358,5 +1388,7 @@ class PendingWorkScheduler:
             current = self._store.get(identity)
             remaining = current.unfinished_effects if current is not None else ()
             self._store.defer(identity, outcome.error, remaining, governor_deadline=outcome.governor_deadline)
+        elif outcome.wait_for_commit_proof:
+            self._store.mark_waiting(identity, commit_fallback=max(self._clock() + 3600, outcome.governor_deadline or 0.0))
         elif self._store.get(identity) is not None:
             self._store.mark_waiting(identity)

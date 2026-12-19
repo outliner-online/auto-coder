@@ -32,10 +32,12 @@ from .automation_config import AutomationConfig
 from .backend_manager import CLOUD_BACKEND_TYPES, BackendManager, run_llm_prompt
 from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObservation
 from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
+from .ci_review_logs import begin_log_phase, review_log_scope, verify_review_copies
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, require_review_workspace_binding
 from .github_ci_observer import ci_read_phase, end_ci_read_phase, has_ci_read_phase
 from .github_request_governor import GitHubRequestDeferred
+from .hosted_issue_gate import HostedJob, review_selector
 from .invocation_admission import pr_review_designated
 from .issue_context import IssueOracleResolution, get_linked_issues_context, resolve_issue_oracles
 from .logger_config import get_logger
@@ -1180,6 +1182,7 @@ class AdversarialValidationResult:
     native_recovery_opening_token: str = field(default="", repr=False)
     verification_probe: Optional[VerificationProbeRequest] = field(default=None, repr=False)
     verification_execution: Optional[VerificationExecutionMetadata] = None
+    hosted_jobs: tuple[HostedJob, ...] = ()
     ci_review_evidence_history: tuple[CIReviewEvidenceMetadata, ...] = ()
     diagnostic_category: Optional[str] = None
     diagnostic_reason: Optional[str] = None
@@ -1274,6 +1277,7 @@ class AdversarialValidationContext:
     changed_tests: List[str] = field(default_factory=list)
     issue_context: str = ""
     adopted_specification_id: str = ""
+    hosted_selector: str = ""
     product_head_sha: str = ""
     product_base_sha: str = ""
     is_diff_truncated: bool = False
@@ -1582,6 +1586,7 @@ def format_adversarial_review_summary(
         summary=result.summary,
         dynamic_check_requested=result.dynamic_check_requested,
         verification_execution=result.verification_execution,
+        hosted_jobs=result.hosted_jobs,
         ci_review_evidence_history=result.ci_review_evidence_history,
         retry_not_before_epoch=result.retry_not_before_epoch,
         diagnostic_category=result.diagnostic_category,
@@ -2064,6 +2069,7 @@ def build_adversarial_validation_context(
         changed_tests=changed_tests,
         issue_context=issue_context,
         adopted_specification_id=resolution.managed_contract.adoption.adoption_id if resolution.managed_contract else "",
+        hosted_selector=review_selector(resolution.managed_contract, repo_name, pr_number, str((pr_data.get("head") or {}).get("sha") or "")),
         product_head_sha=str((pr_data.get("head") or {}).get("sha") or pr_data.get("head_sha") or ""),
         product_base_sha=str((pr_data.get("base") or {}).get("sha") or pr_data.get("base_sha") or ""),
         is_diff_truncated=is_diff_truncated,
@@ -4873,6 +4879,7 @@ def native_recovery_context_matches(request: NativeRecoveryRequest, context: Adv
     )
 
 
+@review_log_scope()
 def run_adversarial_validation(
     repo_name: str,
     pr_data: Dict[str, Any],
@@ -4919,6 +4926,7 @@ def run_adversarial_validation(
     if native_recovery_continuation is not None and (not isinstance(native_recovery_continuation, NativeRecoveryContinuation) or not isinstance(native_recovery_continuation.request, NativeRecoveryRequest) or not isinstance(native_recovery_continuation.readiness, NativeTestReadiness)):
         return AdversarialValidationResult(result="INCONCLUSIVE", summary="Native recovery requires its exact controller request and live readiness", diagnostic_category="native_recovery_admission_rejected")
 
+    hosted_jobs: list[HostedJob] = []
     ci_review_history: list[CIReviewEvidenceMetadata] = []
 
     latest_execution: Optional[DynamicCheckExecution] = None
@@ -4931,6 +4939,7 @@ def run_adversarial_validation(
     captured_recovery_request: NativeRecoveryRequest | None = None
 
     def retain_evidence(candidate: AdversarialValidationResult) -> AdversarialValidationResult:
+        candidate.hosted_jobs = tuple(hosted_jobs)
         candidate.ci_review_evidence_history = tuple(ci_review_history)
         if latest_verification is not None:
             candidate.verification_execution = latest_verification
@@ -5039,12 +5048,17 @@ def run_adversarial_validation(
     def current_ci_review_evidence(status: Optional["GitHubActionsStatusResult"], phase: str) -> str:
         nonlocal latest_ci_evidence
         observation = status.observation if status else None
+        hosted_jobs.clear()
         evidence = collect_ci_review_evidence(
             github_client,
             observation,
             repo_name,
             pr_number,
             head_sha,
+            hosted_jobs=hosted_jobs,
+            hosted_selector=context.hosted_selector if context.product_head_sha == head_sha and context.repo_name == repo_name and context.pr_number == pr_number and context.adopted_specification_id else "",
+            review_logs=begin_log_phase(backend_type),
+            merge_sha=pr_data.get("merge_commit_sha"),
             retrieval_hints="\n".join([*context.all_changed_files, *context.changed_tests, *(requirement.text for requirement in context.issue_requirements), context.issue_context]),
         )
         summary = ci_review_evidence_metadata(
@@ -5066,8 +5080,8 @@ def run_adversarial_validation(
             payload["provider_facts"] = []
             if isinstance(payload.get("observation"), dict):
                 payload["observation"]["availability"] = "superseded"
-        payload["job_execution_evidence"] = asdict(evidence)
-        latest_ci_evidence = json.dumps(payload, sort_keys=True)
+        payload["job_execution_evidence"] = {"phase": phase, **asdict(evidence)}
+        latest_ci_evidence = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n" + render_prompt("pr.ci_log_search", include_header=False)
         return latest_ci_evidence
 
     def initial_ci_review_evidence() -> str:
@@ -5421,6 +5435,7 @@ def run_adversarial_validation(
         return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Controller CI repeat configuration or durable evidence state unavailable", diagnostic_category="reviewer_ci_evidence_environment_block", diagnostic_reason=type(exc).__name__))
 
     def check_reviewer_response(response: str, recorded_gaps: Optional[Sequence[TestOracleGap]] = None) -> None:
+        verify_review_copies()
         gaps = recorded_gaps if recorded_gaps is not None else lifecycle_session.test_oracle_gaps if lifecycle_session else ()
         _assert_reviewer_workspace(
             backend_manager,

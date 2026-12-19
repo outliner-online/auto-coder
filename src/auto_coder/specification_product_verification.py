@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .adversarial_validator import AdversarialValidationContext, AdversarialValidationResult, validation_input_identity
 from .automation_config import AutomationConfig
+from .hosted_issue_gate import HostedJob, obligation, select_job
 from .managed_implementation_contract import ManagedImplementationContract, ManagedImplementationContracts
 from .security_utils import redact_string
 from .specification_finalization import ProductVerification
@@ -100,6 +101,7 @@ class ProductVerificationService:
             policy TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL)""")
         db.execute("CREATE TABLE IF NOT EXISTS product_review_verdicts(verification_id TEXT PRIMARY KEY, verdict TEXT NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS product_verification_subject ON product_verifications(repo,issue,subject,seq)")
+        db.execute("CREATE TABLE IF NOT EXISTS hosted_product_jobs(verification TEXT PRIMARY KEY, scope TEXT NOT NULL, proof TEXT NOT NULL)")
         return db
 
     @staticmethod
@@ -130,6 +132,16 @@ class ProductVerificationService:
     def _same(a: ManagedImplementationContract, b: ManagedImplementationContract | None) -> bool:
         return b is not None and a.adoption == b.adoption and a.artifact == b.artifact and (a.binding.binding_id if a.binding else None) == (b.binding.binding_id if b.binding else None)
 
+    def _hosted(self, identity: str, contract: ManagedImplementationContract, target: ProductRevision) -> HostedJob | None:
+        scope = obligation(contract, target)
+        if not scope:
+            return None
+        with closing(self._db()) as db:
+            proof = db.execute("SELECT proof FROM hosted_product_jobs WHERE verification=? AND scope=?", (identity, json.dumps(scope))).fetchone()
+        if not proof:
+            raise ValueError("Missing exact hosted product proof")
+        return select_job((HostedJob(**json.loads(proof[0])),), target, scope[-1])
+
     def record_pr(self, contract: ManagedImplementationContract, pr_number: int, context: AdversarialValidationContext, result: AdversarialValidationResult) -> VerificationOutcome:
         identity = ""
         verdict = None
@@ -145,6 +157,10 @@ class ProductVerificationService:
             outcome = _ordinary(contract, target, context, result)
             check_product_navigation(contract, pr)
             check_product_diff(self.github, contract, target, pr)
+            if outcome.status == "pass" and (scope := obligation(contract, target)):
+                job = select_job(result.hosted_jobs, target, scope[-1])
+                with closing(self._db()) as db, db:
+                    db.execute("INSERT INTO hosted_product_jobs VALUES(?,?,?)", (identity, json.dumps(scope), json.dumps(asdict(job))))
             if product_pr(self.github, contract, pr_number)[0] != target or not self._same(contract, self.contracts.resolve_pr(repo, pr_number, require_managed=True)):
                 raise ValueError("Adoption or product revision moved while reading the implementation diff")
             if result.result in {"NEEDS_FIX", "NEEDS_TESTS", "BLOCKED", "INCONCLUSIVE"}:
@@ -164,7 +180,12 @@ class ProductVerificationService:
             if (target.sha, target.base_sha) != (head_sha, base_sha):
                 return None
             row = self._latest(target)
-            return row if row and self._matches_inputs(row, contract, target) else None
+            if not row or not self._matches_inputs(row, contract, target):
+                return None
+            if row["status"] == "pass":
+                # A ref reset can match the cached review after a newer publication.
+                self._hosted(row["id"], contract, target)
+            return row
         except Exception:
             return None
 
@@ -249,7 +270,7 @@ class ProductVerificationService:
         check_product_navigation(contract, pr)
         evidence: list[object] = []
         check_product_pr_gates(self.github, target, pr, evidence=evidence)
-        check_product_ci(self.github, target, evidence=evidence)
+        check_product_ci(self.github, target, evidence=evidence, hosted=self._hosted(verification_id, contract, target))
         return self._gate_digest(evidence)
 
     def current_pass(self, verification_id: str) -> ProductVerification | None:
@@ -280,7 +301,7 @@ class ProductVerificationService:
             rows = tuple(RequirementEvidence(**item) for item in json.loads(row["evidence"]))
             if [(r.requirement_id, r.requirement_text) for r in rows] != [(r.requirement_id, r.text) for r in contract.artifact.manifest.requirements] or _status(rows).status != "pass":
                 return None
-            check_product_ci(self.github, target, evidence=evidence)
+            check_product_ci(self.github, target, evidence=evidence, hosted=self._hosted(verification_id, contract, target))
             refreshed: ManagedImplementationContract | None
             if target.pr_number is None:
                 if product_branch(self.github, contract) != target:
