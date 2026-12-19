@@ -58,7 +58,7 @@ class OrdinaryIssueAdapterComposition:
     """Resolve candidates and invoke the existing provider effect owners."""
 
     _REMOTE_TYPES = {"codex-cloud", "claude-routine"}
-    _LOCAL_TYPES = {"codex", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "opencode"}
+    _LOCAL_TYPES = {"codex", "codex-exec-cloud", "codex-mcp", "antigravity", "qwen", "auggie", "muse", "claude", "aider", "opencode"}
 
     def __init__(self, dispatch_guard: Optional[IssueDispatchGuard] = None) -> None:
         self._dispatch_guard = dispatch_guard or IssueDispatchGuard()
@@ -69,6 +69,7 @@ class OrdinaryIssueAdapterComposition:
         from .cloud_run import CloudRunRepository
         from .exceptions import AutoCoderUsageLimitError, CloudSubmissionNotStartedError
         from .execution_trace import EventKind, Outcome
+        from .issue_provider_deferral import IssueProviderNotStarted
         from .llm_backend_config import get_llm_config
         from .managed_implementation_contract import ManagedContractUnavailable, ManagedImplementationContracts
         from .managed_implementation_handoff import implementation_prompt
@@ -91,7 +92,18 @@ class OrdinaryIssueAdapterComposition:
         implementation_branch = baseline.pair.implementation.target_branch
         llm_config = get_llm_config(repo_name=request.repo_name)
         candidates: List[CandidateHandoff] = []
-        for name in request.candidate_names:
+        followup = request.config.cloud_followup
+        names = request.candidate_names
+        if request.retry_authority and request.retry_authority.request_id.startswith("cloud-followup-") and not followup:
+            raise ValueError("Refusing ordinary replay of Cloud follow-up authority")
+        if followup:
+            if not request.local_job_store or not request.retry_authority or request.retry_authority.request_id != followup.request_id or request.retry_authority.ownership_reference != request.implementation_execution_id:
+                raise ValueError("Missing Cloud follow-up retry ownership")
+            old = followup.stopped(request.local_job_store, request.repo_name, issue_number)
+            if old.owner_generation != request.retry_authority.generation or old.adopted_specification_id != baseline.adoption_id or old.backend_name not in names or llm_config.resolve_backend_type(old.backend_name) != "codex-exec-cloud":
+                raise ValueError("Cloud follow-up contract or backend has changed")
+            names = [old.backend_name]
+        for name in names:
             backend_config = llm_config.get_backend_config(name)
             provider = (backend_config.backend_type if backend_config is not None else None) or name
             candidates.append(CandidateHandoff(name, provider, request.local_job_store is not None and provider.lower() in self._LOCAL_TYPES))
@@ -215,6 +227,8 @@ class OrdinaryIssueAdapterComposition:
                         from .specification_repository import specification_pair_identity
 
                         prompt = implementation_prompt(managed_contract)
+                        if followup:
+                            prompt = followup.render(prompt)
                         accepted = request.local_job_store.offer_issue(
                             LocalJobOffer(
                                 LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -229,6 +243,8 @@ class OrdinaryIssueAdapterComposition:
                                 implementation_branch,
                                 specification_pair_identity(pair),
                                 managed_contract.adoption.adoption_id,
+                                cloud_predecessor=followup.job_id if followup else "",
+                                cloud_hosted_check=followup.hosted_check if followup and followup.hosted_check else "",
                             ),
                             request.identity,
                             self._dispatch_guard,
@@ -243,7 +259,7 @@ class OrdinaryIssueAdapterComposition:
                             "issue.dispatch.local-job",
                             f"issue#{issue_number} local implementation handoff",
                             Outcome.ACCEPTED_HANDOFF,
-                            {"backend_name": candidate.backend_name, "job_id": accepted.job_id, "state": accepted.state.value},
+                            {"backend_name": candidate.backend_name, "job_id": accepted.job_id, "state": accepted.state.value, **({"cloud_predecessor": accepted.cloud_predecessor, "hosted_check_pending": bool(accepted.cloud_hosted_check)} if followup else {})},
                         )
                         return AdapterOutcome(DispatchOutcome.LOCAL_ACCEPTED, accepted.job_id)
                     actions = request.effects.take_local_actions(
@@ -263,6 +279,16 @@ class OrdinaryIssueAdapterComposition:
                     return AdapterOutcome(DispatchOutcome.LOCAL_COMPLETED)
                 else:
                     return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=f"unsupported backend type: {backend_type}")
+            except IssueProviderNotStarted as exc:
+                evidence = exc.evidence
+                if (
+                    backend_type != "codex-cloud"
+                    or active is None
+                    or (evidence.repository, evidence.issue_number, evidence.attempt, evidence.incarnation, evidence.adoption_id) != (request.repo_name, issue_number, request.identity.implementation_attempt_id, active.claim_incarnation, managed_contract.adoption.adoption_id)
+                ):
+                    return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="Unattributable provider read deferral")
+                actions = [f"Deferred implementation for issue #{issue_number}: {exc}"]
+                return AdapterOutcome(DispatchOutcome.DEFERRED, diagnostic=str(exc), read_deferral=evidence)
             except (AutoCoderUsageLimitError, CloudSubmissionNotStartedError, FileNotFoundError, LocalPreparationNotStartedError) as exc:
                 return AdapterOutcome(DispatchOutcome.NOT_STARTED, diagnostic=str(exc))
             except Exception as exc:
@@ -280,4 +306,13 @@ class OrdinaryIssueAdapterComposition:
             return AdapterOutcome(DispatchOutcome.INDETERMINATE, diagnostic="remote adapter returned without durable provider acceptance evidence")
 
         result = self._dispatch_guard.dispatch_candidates(request.identity, candidates, invoke, authorize_new_attempt=request.authorize_new_attempt)
+        if result.read_deferral is not None:
+            evidence = result.read_deferral
+            request.effects.record_dispatch_stage(
+                issue_number,
+                "issue.dispatch.codex-cloud",
+                f"issue#{issue_number} Codex Cloud dispatch",
+                Outcome.DEFERRED,
+                {"backend": "codex-cloud", "reason": "github read deferred before submission", "phase": evidence.phase, "retry_at": evidence.retry_at},
+            )
         return IssueDispatchExecution(result, actions)

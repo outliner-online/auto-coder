@@ -20,7 +20,7 @@ from .git_utils import extract_number_from_branch, get_current_branch
 from .health_monitor import get_health_monitor, start_health_monitoring
 from .llm_backend_config import TASK_ONLY_BACKEND_TYPES, get_llm_config, is_cloud_mode_enabled, set_active_repo_name
 from .logger_config import get_logger, setup_logger
-from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_invocations, redacted_dict
+from .pr_processing_evidence import SCHEMA_VERSION, begin_invocation_observation, observed_independent_review, observed_invocations, redacted_dict
 from .progress_footer import setup_progress_footer_logging
 from .security_utils import redact_data, redact_string
 from .util.gh_cache import GitHubClient, create_controller_client
@@ -148,7 +148,7 @@ async def _run_process_issues_daemon(
 @click.option(
     "--ignore-dependabot-prs/--no-ignore-dependabot-prs",
     default=False,
-    help="Skip non-ready dependency-bot PRs (Dependabot/Renovate/[bot]); still auto-merge when checks pass and PR is mergeable.",
+    help="Skip dependency-bot PRs, including ready updates and new compatibility repairs.",
 )
 @click.option(
     "--auto-merge/--no-auto-merge",
@@ -158,7 +158,7 @@ async def _run_process_issues_daemon(
 @click.option(
     "--auto-merge-dependabot-prs/--no-auto-merge-dependabot-prs",
     default=True,
-    help="Enable auto-merge of Dependabot PRs when checks pass and PR is mergeable (default: enabled)",
+    help="Enable auto-merge of ready Dependabot PRs (default: enabled). Either setting permits automatic compatibility repair on actionable CI failure.",
 )
 @click.option(
     "--force-clean-before-checkout/--no-force-clean-before-checkout",
@@ -177,8 +177,13 @@ async def _run_process_issues_daemon(
     is_flag=True,
     help="Authorize one durable, request-scoped Issue implementation attempt; requires --only and --force and preserves existing safety gates.",
 )
+@click.option("--cloud-followup", nargs=2, metavar="STOPPED_JOB_ID FILE", help="Use an operator follow-up file (- for stdin) on the stopped Cloud Issue thread. Requires --force, --retry and one Issue URL.")
+@click.option("--hosted-check", help="Require .github/workflows/file.yml::Exact job name on the published head.")
 @click.option("--resume", is_flag=True, help="Continue the retained local Issue job and provider session; requires --only and cannot be combined with --retry.")
 @click.option("--review-without-merge", is_flag=True, help="Run ordinary review/repair for one canonical PR URL; requires --only and --no-auto-merge. Never merges.")
+@click.option("--outliner-admitted-head", hidden=True, help="Internal exact-head development supervisor admission.")
+@click.option("--review-after-ci-recovery", help="Outliner review only after same-workflow recovery; failed HEAD:WORKFLOW_ID:RUN:ATTEMPT:PATH baseline. Requires --review-without-merge.")
+@click.option("--review-recovery-receipt", type=click.Path(dir_okay=False, path_type=Path), help="Durable supervisor recovery attempt.json; required with --review-after-ci-recovery.")
 @click.option(
     "--log-level",
     default="INFO",
@@ -214,12 +219,52 @@ def process_issues(
     result_file: Optional[Path],
     retry: bool = False,
     resume: bool = False,
+    cloud_followup: Optional[tuple[str, str]] = None,
+    hosted_check: Optional[str] = None,
     review_without_merge: bool = False,
+    outliner_admitted_head: Optional[str] = None,
+    review_after_ci_recovery: Optional[str] = None,
+    review_recovery_receipt: Optional[Path] = None,
 ) -> None:
     """Process GitHub issues and PRs using AI CLI (codex or gemini)."""
 
     parent_context = click.get_current_context().parent
     operator_force = bool(parent_context and parent_context.params.get("force"))
+    if (review_after_ci_recovery is None) != (review_recovery_receipt is None):
+        raise click.UsageError("--review-after-ci-recovery and --review-recovery-receipt must be supplied together")
+
+    if review_after_ci_recovery is not None:
+        from .development_review_supervisor import recovery_baseline
+
+        try:
+            recovery_baseline(review_after_ci_recovery)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+        if not review_without_merge:
+            raise click.UsageError("--review-after-ci-recovery requires --review-without-merge")
+
+    development_admission = None
+    if outliner_admitted_head is not None:
+        from .development_pr_admission import REPOSITORY, DevelopmentPRAdmission
+
+        match = re.fullmatch(r"https://github\.com/outliner-online/outliner/pull/([1-9][0-9]*)", only_target or "")
+        if (
+            not match
+            or repo != REPOSITORY
+            or not auto_merge
+            or review_without_merge
+            or operator_force
+            or retry
+            or resume
+            or force_clean_before_checkout
+            or enable_webhook
+            or not ignore_dependabot_prs
+            or auto_merge_dependabot_prs
+            or click.get_current_context().meta.get("process_issues_only_count", int(only_target is not None)) != 1
+            or re.fullmatch(r"[0-9a-f]{40}", outliner_admitted_head) is None
+        ):
+            raise click.UsageError("--outliner-admitted-head requires one canonical Outliner PR, auto-merge, disabled webhook and no force/retry/resume")
+        development_admission = DevelopmentPRAdmission(int(match[1]), outliner_admitted_head)
 
     if review_without_merge:
         if operator_force or retry or resume or auto_merge or force_clean_before_checkout:
@@ -234,17 +279,43 @@ def process_issues(
 
     # Get repository name (from parameter, auto-detect, or --only URL)
     repo_name = get_repo_or_detect(repo, fallback_url=only_target)
+    if review_after_ci_recovery is not None and repo_name != "outliner-online/outliner":
+        raise click.UsageError("--review-after-ci-recovery is restricted to Outliner")
     if review_without_merge and (only_target is None or only_target != f"https://github.com/{repo_name}/pull/{only_target.rsplit('/', 1)[-1]}"):
         raise click.UsageError("--review-without-merge target must belong to the selected repository")
     from .deployment_channel import validate_repository_ownership
 
     validate_repository_ownership(repo_name)
+    followup = None
+    if hosted_check is not None and not cloud_followup:
+        raise click.UsageError("--hosted-check requires --cloud-followup")
+    if cloud_followup:
+        from .cloud_issue_followup import CloudFollowup
+
+        if not retry or resume or review_without_merge or click.get_current_context().meta.get("process_issues_only_count", 1) != 1 or not re.fullmatch(rf"https://github\.com/{re.escape(repo_name)}/issues/[1-9][0-9]*", only_target or ""):
+            raise click.UsageError("--cloud-followup requires --force --retry and one matching canonical Issue URL")
+        with click.open_file(cloud_followup[1], encoding="utf-8") as stream:
+            try:
+                followup = CloudFollowup(cloud_followup[0], stream.read().strip(), hosted_check)
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
     set_active_repo_name(repo_name)
 
     config = get_llm_config(repo_name=repo_name)
     configured_cloud_mode = is_cloud_mode_enabled(repo_name=repo_name)
 
     selected_backends = [name for group in config.get_ordinary_priority_groups() for name in group]
+    if followup:
+        from .local_job_handoff import LocalJobStore
+
+        assert only_target
+        try:
+            stopped = followup.stopped(LocalJobStore(), repo_name, int(only_target.rsplit("/", 1)[1]))
+        except (ValueError, RuntimeError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        if stopped.backend_name not in selected_backends or config.resolve_backend_type(stopped.backend_name) != "codex-exec-cloud":
+            raise click.ClickException("Stopped Cloud backend is no longer in the repository's ordinary pool")
+        selected_backends = [stopped.backend_name]
     if not selected_backends and not resume:
         raise click.ClickException("The ordinary backend candidate pool is empty")
     primary_backend = selected_backends[0] if selected_backends else ""
@@ -396,7 +467,11 @@ def process_issues(
     engine_config.SKIP_MAIN_UPDATE_WHEN_CHECKS_FAIL = bool(skip_main_update)
     engine_config.IGNORE_DEPENDABOT_PRS = bool(ignore_dependabot_prs)
     engine_config.AUTO_MERGE = bool(auto_merge)
+    engine_config.cloud_followup = followup
     engine_config.review_without_merge_pr_url = only_target if review_without_merge else None
+    engine_config.development_pr_admission = development_admission
+    engine_config.review_after_ci_recovery = review_after_ci_recovery
+    engine_config.review_recovery_receipt = review_recovery_receipt
     engine_config.AUTO_MERGE_DEPENDABOT_PRS = bool(auto_merge_dependabot_prs)
     engine_config.DISABLE_LABELS = bool(disable_labels)
     engine_config.FORCE_CLEAN_BEFORE_CHECKOUT = bool(force_clean_before_checkout)
@@ -564,6 +639,7 @@ def process_issues(
                         "repair": redacted_dict(result.get("repair_result")),
                         "final_gate": redacted_dict(result.get("final_gate")),
                         "editing_invocations": [redacted_dict(item) for item in observed_invocations()],
+                        "independent_review": redacted_dict(observed_independent_review()),
                     },
                     sort_keys=True,
                 )
@@ -950,7 +1026,7 @@ def fix_to_pass_tests_command(
 @click.option(
     "--ignore-dependabot-prs/--no-ignore-dependabot-prs",
     default=False,
-    help="Skip non-ready dependency-bot PRs (Dependabot/Renovate/[bot]); still auto-merge when checks pass and PR is mergeable.",
+    help="Skip dependency-bot PRs, including ready updates and new compatibility repairs.",
 )
 @click.option(
     "--auto-merge/--no-auto-merge",
@@ -960,7 +1036,7 @@ def fix_to_pass_tests_command(
 @click.option(
     "--auto-merge-dependabot-prs/--no-auto-merge-dependabot-prs",
     default=True,
-    help="Enable auto-merge of Dependabot PRs when checks pass and PR is mergeable (default: enabled)",
+    help="Enable auto-merge of ready Dependabot PRs (default: enabled). Either setting permits automatic compatibility repair on actionable CI failure.",
 )
 @click.option(
     "--force-clean-before-checkout/--no-force-clean-before-checkout",

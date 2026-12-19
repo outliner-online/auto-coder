@@ -106,6 +106,7 @@ class InvocationLaunch:
     runtime_inputs: tuple[Path, ...] = ()
     purpose: InvocationPurpose = InvocationPurpose.PROVIDER
     max_output_bytes: Optional[int] = None
+    stdout_observer: Optional[Callable[[bytes], None]] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -446,7 +447,7 @@ class InvocationProcessSupervisor:
         stdout_chunks = _OutputCapture(request.max_output_bytes)
         stderr_chunks = _OutputCapture(request.max_output_bytes)
         readers = [
-            self._start_reader(process.stdout, stdout_chunks),
+            self._start_reader(process.stdout, stdout_chunks) if request.stdout_observer is None else self._start_reader(process.stdout, stdout_chunks, observer=request.stdout_observer),
             self._start_reader(process.stderr, stderr_chunks),
         ]
         input_writer = self._start_writer(process.stdin, (request.prompt or "").encode("utf-8"))
@@ -538,21 +539,36 @@ class InvocationProcessSupervisor:
             with self._lock:
                 self._retained[request.invocation_id] = (process, group)
         self._set_state(request.invocation_id, writer_state)
+        disconnect_observer = None
         if boundary is not None:
             if outcome is InvocationOutcome.SUCCEEDED and writer_state in (WriterState.POSITIVELY_STOPPED, WriterState.DIRECT_PROCESS_STOPPED):
                 boundary.record_backend_success(request.invocation_id)
                 boundary.record_violation_observation(request.invocation_id)
             else:
-                boundary.record_backend_failure(request.invocation_id, detail or outcome.value)
+                if request.backend_type == "codex-exec-cloud" and request.purpose is InvocationPurpose.PROVIDER and writer_state is WriterState.DIRECT_PROCESS_STOPPED and outcome is InvocationOutcome.FAILED and process.returncode == 1 and not (detail or policy_denials):
+                    from .codex_exec_cloud_progress import CloudStartObserver, cloud_disconnect
+
+                    if isinstance(request.stdout_observer, CloudStartObserver) and request.stdout_observer.allow_recovery:
+                        disconnect_observer = request.stdout_observer
+                if disconnect_observer is None:
+                    boundary.record_backend_failure(request.invocation_id, detail or outcome.value)
         if writer_state in (WriterState.POSITIVELY_STOPPED, WriterState.DIRECT_PROCESS_STOPPED):
             for thread in (*readers, input_writer):
                 if thread is not None:
                     thread.join(timeout=self.settlement_timeout)
+        stdout, stdout_truncated, stdout_complete = stdout_chunks.snapshot()
+        stderr, stderr_truncated, stderr_complete = stderr_chunks.snapshot()
+        if boundary is not None and disconnect_observer is not None:
+            # Keep the failed command result. BackendManager records success
+            # only after the client verifies and imports the original answer.
+            if stdout_complete and stderr_complete and not (stdout_truncated or stderr_truncated) and disconnect_observer.seen and not (disconnect_observer.invalid or disconnect_observer.error or disconnect_observer.buffer.strip()) and cloud_disconnect(stderr):
+                disconnect_observer.settled_disconnect = True
+                boundary.record_violation_observation(request.invocation_id)
+            else:
+                boundary.record_backend_failure(request.invocation_id, outcome.value)
         if direct_mode:
             detail = "\n".join(filter(None, (detail, f"{request.backend_type} direct-process completion policy; descendant termination is unproven")))
         detail = "\n".join(part for part in (detail, *dict.fromkeys(policy_denials)) if part)
-        stdout, stdout_truncated, stdout_complete = stdout_chunks.snapshot()
-        stderr, stderr_truncated, stderr_complete = stderr_chunks.snapshot()
         return SupervisedInvocationResult(
             request.invocation_id,
             outcome,
@@ -596,7 +612,7 @@ class InvocationProcessSupervisor:
         return True
 
     @staticmethod
-    def _start_reader(stream: Optional[IO[bytes]], chunks: _OutputCapture) -> Optional[threading.Thread]:
+    def _start_reader(stream: Optional[IO[bytes]], chunks: _OutputCapture, observer: Optional[Callable[[bytes], None]] = None) -> Optional[threading.Thread]:
         if stream is None:
             return None
 
@@ -604,6 +620,8 @@ class InvocationProcessSupervisor:
             try:
                 while chunk := os.read(stream.fileno(), 65536):
                     chunks.append(chunk)
+                    if observer is not None:
+                        observer(chunk)
                 with chunks.lock:
                     chunks.complete = True
             except OSError:

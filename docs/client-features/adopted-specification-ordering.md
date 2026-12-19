@@ -61,4 +61,13 @@ merge, missing approval, or an unprovable integration leaves a diagnostic and
 keeps managed completion pending. Product settlement and specification cleanup
 consume the confirmed work decision separately.
 
+Missing retained approval on an exact externally merged product PR remains
+pending. Ordinary wakes check local evidence across restart without repeating
+strict reads for unchanged approval absence. A newly retained approval,
+changed work generation, fresh relevant native event or an
+authorized explicit recheck can prompt revalidation; they cannot manufacture
+approval or confirm delivery. A fresh actionable PR must still traverse the
+ordinary independent approval route. See
+[durable invalidations](durable-github-entity-invalidations.md) for wake behavior.
+
 The [terminal specification cleanup](terminal-specification-cleanup.md) records the separate planning PR and its integration after delivery or cancellation.

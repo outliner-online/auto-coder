@@ -6,6 +6,7 @@ approval) consume its immutable output at a separate boundary.
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -155,14 +156,67 @@ def is_current_ci_observation(snapshot: CIObservationSnapshot) -> bool:
         return snapshot.invalidation_epoch == phase.epoch and any(cached is snapshot for cached in phase.cache.values())
 
 
-def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[CheckObservation | WorkflowObservation]:
+def _check_retrieval_executions(runs: list[dict[str, object]], checks: list[dict[str, object]], repository: str, head_sha: str) -> dict[int, WorkflowExecutionIdentity]:
+    """Corroborate first-attempt retrieval ties from the existing complete lists.
+
+    A suite may survive reruns. Without independent attempt evidence a check
+    cannot be assigned to a rerun, even when its suite and run URL still match.
+    This metadata must never populate the check's gate/repair execution identity.
+    """
+    by_suite: dict[int, list[dict[str, object]]] = {}
+    run_counts: dict[int, int] = {}
+    check_counts: dict[int, int] = {}
+    for run in runs:
+        run_id, suite_id = run.get("id"), run.get("check_suite_id")
+        if type(run_id) is int:
+            run_counts[run_id] = run_counts.get(run_id, 0) + 1
+        if type(suite_id) is int and suite_id > 0:
+            by_suite.setdefault(suite_id, []).append(run)
+    for check in checks:
+        check_id = check.get("id")
+        if type(check_id) is int:
+            check_counts[check_id] = check_counts.get(check_id, 0) + 1
+    associated: dict[int, WorkflowExecutionIdentity] = {}
+    for check in checks:
+        check_id, app, suite = check.get("id"), check.get("app"), check.get("check_suite")
+        if type(check_id) is not int or check_id <= 0 or check_counts[check_id] != 1 or check.get("head_sha") != head_sha:
+            continue
+        # GitHub.com's native Actions App ID and slug, not a display name or
+        # an arbitrary App copying an Actions-looking job URL.
+        if not isinstance(app, dict) or type(app.get("id")) is not int or app.get("id") != 15368 or app.get("slug") != "github-actions":
+            continue
+        suite_id = suite.get("id") if isinstance(suite, dict) else None
+        if type(suite_id) is not int or len(by_suite.get(suite_id, [])) != 1:
+            continue
+        run = by_suite[suite_id][0]
+        run_id, workflow_id = run.get("id"), run.get("workflow_id")
+        if type(run_id) is not int or run_id <= 0 or run_counts[run_id] != 1 or type(workflow_id) is not int or workflow_id <= 0:
+            continue
+        native_repo = run.get("repository")
+        if not isinstance(native_repo, dict) or native_repo.get("full_name") != repository or run.get("head_sha") != head_sha:
+            continue
+        if type(run.get("run_attempt")) is not int or run.get("run_attempt") != 1:
+            continue
+        if "run_attempt" in check and (type(check["run_attempt"]) is not int or check["run_attempt"] != 1):
+            continue
+        details = check.get("details_url")
+        if not isinstance(details, str) or re.fullmatch(rf"https://github\.com/{re.escape(repository)}/actions/runs/{run_id}/job/{check_id}", details) is None:
+            continue
+        if "html_url" in check and check["html_url"] != details:
+            continue
+        associated[check_id] = WorkflowExecutionIdentity(str(workflow_id), str(run_id), 1)
+    return associated
+
+
+def read_revision_ci_facts(api: Any, repository: str, head_sha: str, *, retrieval: dict[CheckExecutionIdentity, WorkflowExecutionIdentity] | None = None) -> list[CheckObservation | WorkflowObservation]:
     """Read all native workflow and check facts for one immutable commit, including branch-only work."""
     owner, repo = repository.split("/", 1)
     facts: list[CheckObservation | WorkflowObservation] = []
     # Fetch complete workflow provenance before admitting check-run facts.
     # A diagnostic's associated job check is not an independent gate.
     advisory_run_ids: set[int] = set()
-    deferred_checks: list[dict[str, Any]] = []
+    deferred_checks: list[dict[str, object]] = []
+    native_runs: list[dict[str, object]] = []
     for source, operation, field_name in (
         ("workflows", api.actions.list_workflow_runs_for_repo, "workflow_runs"),  # type: ignore[attr-defined]
         ("checks", api.checks.list_for_ref, "check_runs"),  # type: ignore[attr-defined]
@@ -185,6 +239,8 @@ def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[Che
                 if not isinstance(item, dict) or item.get("head_sha") != head_sha:
                     raise ValueError(f"malformed or mismatched {source} identity")
                 if source == "workflows":
+                    if retrieval is not None:
+                        native_runs.append(item)
                     workflow_path = str(item.get("path") or "").split("@", 1)[0]
                     if is_advisory_ci_run(item):
                         if isinstance(item.get("id"), int):
@@ -196,7 +252,15 @@ def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[Che
                     explicit_targets = item.get("executed_test_targets")
                     successful_targets = tuple(target for target in explicit_targets if isinstance(target, str)) if isinstance(explicit_targets, list) else ()
                     facts.append(
-                        WorkflowObservation(WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or ""), str(item.get("status") or "").lower() == "waiting", workflow_path, successful_targets)
+                        WorkflowObservation(
+                            WorkflowExecutionIdentity(str(workflow_id), str(run_id), attempt),
+                            _conclusion(str(item.get("status") or ""), item.get("conclusion")),
+                            str(item.get("name") or ""),
+                            str(item.get("status") or "").lower() == "waiting",
+                            workflow_path,
+                            successful_targets,
+                            completed_dispatch=item.get("event") == "workflow_dispatch" and item.get("status") == "completed",
+                        )
                     )
                 else:
                     deferred_checks.append(item)
@@ -205,6 +269,7 @@ def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[Che
                     raise ValueError(f"Incomplete native {source} listing")
                 break
             page += 1
+    retrieval_executions = _check_retrieval_executions(native_runs, deferred_checks, repository, head_sha) if retrieval is not None else {}
     for item in deferred_checks:
         if associated_actions_run_id(item, repository) in advisory_run_ids:
             continue
@@ -213,7 +278,10 @@ def read_revision_ci_facts(api: Any, repository: str, head_sha: str) -> list[Che
         app_id = app.get("id") if isinstance(app, dict) else None
         if not check_id or not app_id:
             raise ValueError("check run lacks check/app identity")
-        facts.append(CheckObservation(CheckExecutionIdentity(str(app_id), str(check_id)), _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or "")))
+        identity = CheckExecutionIdentity(str(app_id), str(check_id))
+        if retrieval is not None and type(check_id) is int and check_id in retrieval_executions:
+            retrieval[identity] = retrieval_executions[check_id]
+        facts.append(CheckObservation(identity, _conclusion(str(item.get("status") or ""), item.get("conclusion")), str(item.get("name") or "")))
     return facts
 
 
@@ -235,9 +303,10 @@ def observe_ci(api: Any, authority_key: str, repository: str, pr_number: int, he
         cycle = str(uuid4())
         facts: list[CheckObservation | WorkflowObservation] = []
         try:
-            facts = read_revision_ci_facts(api, repository, head_sha)
+            retrieval: dict[CheckExecutionIdentity, WorkflowExecutionIdentity] = {}
+            facts = read_revision_ci_facts(api, repository, head_sha, retrieval=retrieval)
             availability = ObservationAvailability.KNOWN if facts else ObservationAvailability.KNOWN_EMPTY
-            snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, availability, tuple(facts))
+            snapshot = CIObservationSnapshot(subject, request, cycle, captured_epoch, availability, tuple(facts), retrieval_executions=tuple(retrieval.items()))
         except GitHubRequestError as exc:
             classification = getattr(getattr(exc, "outcome", None), "classification", None)
             availability = ObservationAvailability.THROTTLED if str(getattr(classification, "value", classification)) in {"throttled", "forbidden", "authentication"} else ObservationAvailability.UNAVAILABLE

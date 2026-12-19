@@ -1,0 +1,531 @@
+# Running Codex Cloud with `codex-exec-cloud`
+
+Select `codex-exec-cloud` in the ordinary backend pool for hosted work that
+returns to Auto-Coder's checkout. Ordinary requests run a fresh
+`codex exec --cloud --json -` process. Explicit continuation runs
+`codex exec --cloud --json resume <thread-id> -`. Both wait for the result.
+Auto-Coder owns review, final publication commits and PR publication.
+
+## Setup
+
+Use a Codex CLI that supports `exec --cloud` (tested with 0.175.0), a ChatGPT
+login and Cloud access to the repository. Check `codex login status` and
+`codex exec --help` as the worker user. The ordinary supervised execution
+requirements, including the non-root worker and the target test script for
+edits, still apply.
+
+For direct selection in `~/.auto-coder/llm_config.toml` use this configuration.
+
+```toml
+[backend]
+order = ["codex-exec-cloud"]
+```
+
+For a named configuration, select the alias instead.
+
+```toml
+[backend]
+order = ["hosted"]
+
+[backends.hosted]
+backend_type = "codex-exec-cloud"
+timeout = 1800
+# model = "..."                     # Optional model supported by Cloud
+```
+
+For managed staging pushes, explicitly set the environment for the admitted
+backend in `~/.auto-coder/<owner>/<repo>/llm_config.toml`, for example
+
+```toml
+[backends.hosted]
+environment_id = "asenvcfg_..."
+```
+
+The client checks the current repository override before preparing delivery
+and passes the saved ID via `--env`. Global defaults, another repository or
+alias, and blank or stale bindings cannot authorize a push.
+
+For standalone and historical patch submissions without a saved environment,
+the CLI infers the GitHub project from the
+caller's origin. Auto-Coder supplies a temporary Git URL rewrite inside
+the supervised process because the private clone normally points at a
+local path. Neither checkout's remote is changed. Use a saved environment
+for origins that cannot be mapped to a GitHub project.
+
+The legacy `codex-cloud` backend still runs `codex cloud` and requires an
+older CLI. To run both during migration, leave the older `codex` on PATH
+and set `AUTOCODER_CODEX_CLI` to the absolute path of the new executable for
+the Auto-Coder process. This override also affects Codex prerequisite checks.
+Do not copy legacy task IDs, best-of-N attempts or local sandbox flags into
+the new configuration. The CLI uses its saved ChatGPT credentials. Raw CLI
+option lists and multiple attempts are rejected.
+
+## Results and limits
+
+The CLI receives the prompt on stdin. Normally a successful exit, a thread identity,
+a completed turn and a final assistant message are required. Intermediate
+messages, command output and a thread ID alone cannot complete a job. The
+thread ID identifies the accepted Cloud session. Ordinary invocations still
+start fresh, including after a failed or interrupted call. A local timeout does not establish remote
+cancellation. Inspect the Cloud thread before manually retrying uncertain work.
+
+### Managed Git delivery
+
+New durable Issue implementations, review corrections and CI corrections use the existing GitHub connection.
+The controller checks the bound repository, workspace, owner and current
+source branch. An Issue's final work branch must still be absent. The agent
+must create one commit directly on the supplied source and push it once,
+to a new `refs/heads/auto-coder/staging/<digest>` branch.
+The digest binds the job, incarnation and execution ID from the start receipt.
+The controller checks absence before submission. The agent must also check
+absence before pushing. These checks are advisory for concurrency. The single
+push uses `--force-with-lease=<reserved-ref>:` with an empty expected value,
+so the server must create the ref from absence. Only a new-ref porcelain
+result qualifies for a receipt. Refuse collisions and up-to-date results
+without retrying.
+
+Controller checks authenticate acceptance of the staged result. They cannot
+constrain arbitrary writes by the Cloud actor or prove which actor sent a
+push. Deployment must already scope that actor's permissions appropriately.
+This transport changes no permissions, credentials or branch rules.
+
+Every managed Cloud edit starts by creating and entering a fresh scratch
+directory before the first Git command. The agent leaves the initial Cloud
+checkout and its remotes untouched and unread, even when that checkout
+appears to match. It initializes Git in scratch and adds only the controller's
+canonical `https://github.com/<owner>/<repository>.git` origin. Both fetch
+and push URLs must match it exactly, including the suffix. The agent
+fetches only the named `refs/heads/...`. For a fresh Issue implementation, the
+fetch must prove that the bound commit equals or is an ancestor of
+`FETCH_HEAD`. A fast-forward after dispatch therefore permits setup at the
+original commit. A same-thread Issue follow-up instead requires the freshly
+fetched tip to equal the original authorized SHA, even after controller
+preflight. A descendant also stops setup before checkout, edits or push.
+The controller checks the exact tip again in the joint fetch of source and
+staging and in the remote readback before materializing the candidate.
+The finalizer rechecks before new commit, push and PR effects. A missing
+or changed tip blocks new effects without clearing prior dispatch receipts.
+Late native history is diagnostic only and cannot authorize publication.
+CI and review corrections still require the exact fetched tip. In all cases the agent verifies detached HEAD against the bound SHA
+before editing. Later commands stay in that scratch checkout.
+Mismatch or denial stops the turn
+without retry, alternate transport, credential inspection or auth changes.
+
+Issues use the admitted implementation target.
+CI and review corrections use the admitted PR head. CI's combined head and
+base evidence and the Issue's remote-tracking ref stay in controller storage.
+
+The final answer contains only `PUSHED_COMMIT` and `ACTION_SUMMARY` lines,
+or `CANNOT_FIX` on refusal. Before dispatch the source tip must equal the
+bound SHA. After the push the controller fetches the exact staging ref
+into the private clone and verifies the reported SHA and sole parent.
+For Issues only, the same fetch brings the named source into a separate
+private ref. Only fresh Issue jobs may accept an advanced tip. It must
+descend from the bound SHA and must
+not already contain the staged commit. The controller reads back the
+source and staging refs together and rechecks ownership. Both tips must
+match the fetch, and the Issue work branch must still be absent. A
+missing ref, failed proof or further movement stops handoff without retry.
+Issue follow-ups, CI and review require the exact admitted source at readback.
+
+Only the verified staging tree enters the existing file checks and
+workspace handoff. The controller
+keeps its original HEAD and index, publication locks, final branch checks,
+validation and PR duties. A staging branch never counts as publication.
+It is retained for inspection. This path adds no deletion authority.
+
+A missing result, access denial or mismatched ref stops delivery. Managed
+CI must not turn such a refusal into a follow-up edit. Never retry the push
+or substitute another writer. Inspect uncertain results using the execution
+receipt and remote branch. A failed CLI exit cannot authorize ingestion,
+even if a staging ref exists.
+
+The local job store pins the Cloud edit transport at admission. Existing
+rows and offers written by older controllers default to `patch`. Reopening,
+claiming or replaying a job preserves that choice. A retained session keeps
+its transport across read-only turns and changes in job context. An accepted
+patch session continues with cumulative patches. A push session allows
+read-only continuation. Direct editable session reuse is rejected. Only the
+explicit stopped Issue operation below can admit a distinct editable turn.
+
+### Standalone edits and previous patch turns
+
+A Cloud checkout does not include uncommitted local files. For unmanaged edits,
+Auto-Coder asks the agent to work from the exact source commit and return
+a Git patch and a one-line summary in its final message. The adapter checks
+the base and tests the patch in a temporary index, applies it to the private
+checkout and passes the summary to the normal handoff. A conflicting edit,
+a missing or truncated patch, or an unavailable base cannot produce a
+successful implementation. A standalone `CANNOT_FIX` leaves files untouched.
+Use a backend with direct checkout access when the change depends on local
+unpublished inputs or the diff is too large for the final message.
+
+No-edit calls return only the answer and never import changes. The cloud
+agent receives read-only instructions. This backend does not qualify as
+a dedicated sandboxed review provider. For message generation that needs
+unpublished files, configure a separate `[backend_for_noedit]` pool.
+
+The dashboard records the synchronous job and CLI invocation under the
+local execution stages, with the resolved type `codex-exec-cloud`. The
+hosted service performs the model work. The legacy CloudRun task polling and
+apply commands are not used.
+
+## Disconnected streams
+
+Read-only and patch submissions include a fresh random marker on stdin.
+Managed push edits keep their original exit and delivery requirements.
+Only the known
+Cloud stream disconnect on exit 1 after local completion and a durable start
+can trigger read-only history recovery. This uses the existing private Codex
+ChatGPT file login and native TLS gRPC at `codex-cloud-backend.chatgpt.com`
+with the runtime's grpcio and proto-plus packages. Unsupported credentials
+or unavailable dependencies leave the original failure intact.
+
+Auto-Coder reads up to four turn summaries from the observed UUID. A fresh
+thread must have exactly one turn. An authorized continuation checks only
+the newest candidate and never falls back to an older turn. An in-progress
+candidate gets at most two further checks after delays of 5 and 15 seconds.
+A changed candidate or incomplete turn list stops recovery.
+For one completed candidate it reads the first
+ascending page of up to 50 items and, when that page has a cursor, independently
+reads the first descending page of up to 50 items from the same turn. It never
+follows item cursors or downloads intervening pages, even for histories longer
+than 150 items. Overlapping windows must agree. The originating user input at
+the start must match the exact retained prompt including the marker before
+any suffix read. The last
+item must be a nonempty explicit final-phase answer. Duplicate identities,
+additional user/final items in the observed windows, wrong-turn entries,
+incomplete endpoints and transport errors refuse recovery. These endpoint reads
+do not certify unseen intermediate content. Unchanged receipt ownership is
+still required. Older unmarked threads are diagnostic only. No retry or resume
+is submitted. Normal patch validation and `CANNOT_FIX` handling still apply.
+The original CLI exit remains failed even when the adapter recovers an answer.
+Recovery uses the in-memory prompt during the synchronous call. A saved UUID
+alone cannot authorize a later restart or asynchronous recovery.
+
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_history.py`
+exercises the existing disconnect entry point and native encoded history with
+offline RPC call traces, including long histories and fail-closed contrasts.
+
+## Explicit continuation
+
+The existing controller session API can continue a successfully completed
+thread while its exact private workspace remains retained by the same
+manager:
+
+```python
+manager.run_prompt("Implement the requested change.")
+session_id = manager.get_last_session_id()
+if session_id is None:
+    raise RuntimeError("No completed Cloud session is available")
+manager.authorize_retained_local_session_reuse(session_id)
+manager.continue_session(session_id, "Extend the implementation with this follow-up.")
+```
+
+Each continuation needs a new one-use lifecycle authorization. The manager
+checks the provider identity, private workspace identity, completed predecessor
+and unchanged caller checkpoint before sending input. Session IDs read from
+disk, another manager, a released workspace or a changed caller checkout do
+not authorize reuse. Restart recovery is not supported by this API. A
+retained thread can survive an unrelated fresh call when its reuse decision
+has already been issued.
+
+Cloud resume inherits the thread's saved environment and model. The adapter
+therefore omits `--env`, `--model` and project-discovery overrides for resumed
+turns. It checks that the completed response has the requested thread ID.
+The new prompt is carried on stdin and gets the same completion and handoff
+checks as a fresh turn. Resume submits a new turn; it is not a reconnect or
+result-recovery operation. A failed or uncertain continuation invalidates the
+adapter's reusable state and never falls back to a fresh task or resends it.
+
+For standalone editable continuation, the agent returns a cumulative patch against the
+thread's original source commit. Auto-Coder reconstructs the desired Git
+tree and compares it with the last accepted tree, importing only their
+difference. Earlier edits and additions are not applied twice. An unchanged
+cumulative result is a successful no-op; an empty cumulative patch restores
+the original base. `CANNOT_FIX` preserves the previous accepted files. Touched
+files must still match the previous accepted state; unrelated caller changes
+remain untouched, and handoff preserves the caller's HEAD and index.
+
+Use `is_noedit=True` on `continue_session` for a read-only follow-up. It
+returns the answer without importing a patch or changing the last accepted
+edit tree. Patch sessions can alternate read-only and editable turns under the same
+retained session checks. Dedicated sandboxed-review eligibility remains unchanged.
+
+## Early thread receipts
+
+A complete `thread.started` JSONL line on the actual CLI stdout is observed
+while the child is still running. A canonical nonzero UUID is durably recorded
+in the additive `codex_cloud_starts` table in the controller's local-job database
+(`~/.auto-coder/local_jobs.sqlite3`, or the managed job's configured store).
+The protected controller writes this state; the provider's writable runtime
+and checkout do not own it. No prompt, transcript or authentication data is
+stored in the receipt, and protocol output is not streamed to normal logs.
+
+`CodexExecCloudClient.get_cloud_start_receipt()` returns diagnostic evidence
+for its most recent submitted call. For restart readback, open
+`CloudProgressStore(database_path).read(execution_id)` from
+`auto_coder.codex_exec_cloud_progress`. The typed receipt includes its exact
+execution ID, workspace invocation ID and workspace path. Managed receipts also
+carry job ID, repository, target number, execution incarnation and controller
+owner. A resumed turn gets a new execution ID even when its workspace invocation
+and thread UUID remain the same. Reusing an execution ID refuses a new writer;
+a mismatched identity or stale managed owner cannot change another receipt.
+This readback does not restore a provider session or authorize continuation.
+
+`observed` means only **thread created or attached**. It does not prove
+TurnStart, input acceptance, edits, completion, delivery or publication. A
+failure retains that receipt and its original failure class. `unobserved` means
+no complete UUID event was received; the server may still have created a
+thread. Malformed JSON, duplicate keys, invalid UUIDs, a start after unrelated
+events, duplicate/conflicting starts and a resume UUID disagreement are rejected
+(`invalid`); an unterminated line alone remains `unobserved`. Conflicting
+identities withdraw the UUID from usable diagnostic evidence. Receipt write
+errors also refuse successful acceptance. A completed response must have a
+durable `observed` receipt for its exact invocation and completed UUID before
+session acceptance or import. Buffered stdout alone cannot satisfy that
+gate, including when the output reader has not finished persisting the event.
+These records never update the
+accepted session, continuation authorization or runtime outcome.
+
+Offline regression entry points (no hosted tasks or service restart):
+
+```sh
+bash scripts/test.sh tests/test_codex_exec_cloud_progress.py tests/test_codex_exec_cloud_client.py tests/test_codex_exec_cloud_continuation.py
+```
+
+The managed tests use the real BackendManager, CommandExecutor and production
+supervisor. A fixture CLI flushes the UUID and waits for release; a separate
+interpreter reconstructs the durable reader before releasing the child to fail.
+They require a non-root worker host that permits the production Landlock/ptrace
+child setup. The standalone transport and byte-reader tests separately exercise
+receipt framing, durability and timeout without claiming supervisor enforcement.
+
+## Operator follow-up for a stopped managed Issue
+
+Use the authenticated development controller account in the product checkout
+with its original repository configuration, job store, app installation and
+Cloud login. Use the development build only. Allow the checkout lock to become
+free. The retry flag authorizes a distinct attempt and cannot override this
+lock for a Cloud follow-up. All processes sharing the store must understand
+the follow-up fields before admission.
+
+If the authorized source branch has advanced, stop before retry admission.
+A follow-up cannot transfer the old thread to a new base. A current-source
+implementation requires separate operator authorization and ordinary fresh
+admission. It cannot demonstrate same-thread continuation.
+
+Use the same worker account and existing Cloud login as authenticated
+history recovery (#3237). No reader executable or credential export is
+required. Keep the original repository-specific Cloud environment in
+the saved backend alias. An inherited global environment cannot authorize
+this operation. The follow-up adapter uses the same scoped TLS
+ListTurns and ListItems calls and the Codex 0.175 command wire fields.
+It requires a complete list of at most four completed turns including
+the new turn, up to six chronological pages of 50 items per inspected
+turn, and stable IDs across reads. Each RPC has a five-second deadline.
+Any refusal, overflow or ambiguous evidence stops the operation.
+
+Select the exact job ID from the controller's local job database. In a
+read-only SQLite session bind `$repository` and `$issue` before running
+
+```sql
+SELECT j.job_id, j.state, j.invocation_outcome, j.source_commit,
+       j.adopted_specification_id, s.execution_id, s.thread_id, s.status
+FROM local_jobs j JOIN codex_cloud_starts s USING (job_id, execution_incarnation)
+WHERE j.repository=$repository AND j.target_number=$issue
+  AND j.kind='issue_implementation' AND j.cloud_edit_transport='push';
+```
+
+Only the latest settled original `CANNOT_FIX` with one verified managed
+start qualifies. Before admission run this read-only check from the worker
+Python environment with the selected original ID and database path.
+
+```sh
+python - "$database" "$repository" "$issue" "$job_id" <<'PYTHON'
+import sys
+from pathlib import Path
+from auto_coder.cloud_issue_followup import check_history
+database, repo, number, job = sys.argv[1:]
+thread, ids = check_history(Path(database), repo, int(number), job)
+print("thread", thread, "original", ids[-1], "completed", len(ids))
+PYTHON
+```
+
+The probe opens SQLite in read-only mode without migrations. It verifies
+the original start, request digest, native staging request and refusal.
+Historical UI turns do not authorize delivery. Stop on any discrepancy or
+reader failure. This probe grants no
+authority and does not replace the admission checks below.
+
+Prepare nonempty operator instructions in a private text
+file outside the target checkout. Keep the adopted requirements intact.
+Invoke exactly once, using a canonical Issue URL and the saved 64-digit
+hexadecimal job ID. Omit `--hosted-check` only when no hosted check needs handoff.
+
+For hosted work set `check_name` to the repository-relative workflow path,
+two colons and the exact native job name, for example
+`.github/workflows/product.yml::Hosted native tests`. Verify this selector
+against the adopted requirement and the repository workflow before admission.
+A display name alone is rejected. This operation supports one required job.
+It cannot waive other contract requirements or schedule CI from the model.
+For #6193 and #6194 preserve real hosted Linux Native IME and direct-runner
+verification as required by each adopted contract. Do not infer a cause
+for an earlier refusal from missing hosted evidence.
+
+Publication settles the delivery job only. Its recorded selector, execution,
+commit, push and PR association remain the pending obligation. Ordinary
+product review reads that job through the registered publication attempt.
+Only a successful same-repository pull_request run with an exact native job,
+complete attributable log and proven standalone checkout of the published
+head qualifies. Synthetic merge checkouts, other heads, ambiguous workflows
+and missing evidence cannot qualify. The controller records the native
+workflow, run, attempt, job and checkout in `hosted_product_jobs` keyed by
+the ordinary product verification ID and execution scope. A stored review
+alone cannot authorize merge. Existing fresh CI reads must still show the
+same unique successful workflow attempt and GitHub Actions job check.
+A newer attempt requires refreshed ordinary review evidence. A changed
+published candidate requires separate authorization. The gate adds no
+GitHub reads, dispatch, permissions or alternative merge path.
+
+```sh
+auto-coder --force process-issues --repo "$repository" \
+  --only "https://github.com/$repository/issues/$issue" --retry --no-auto-merge --disable-webhook \
+  --cloud-followup "$job_id" "$instructions_file" --hosted-check "$check_name"
+```
+
+The normal controller lock must be available. `--force` authorizes retry
+without breaking that lock. Leave local test deferral off. The ordinary
+supervisor supplies the execution ID and its settled disconnect signal.
+A matching stderr line alone cannot authorize supervised readback.
+Follow-ups use an empty expected value for the exact staging ref and
+require the new-branch status from the one push.
+
+An unrelated historical UI exchange is allowed. The controller checks the
+previous reserved ref and refusal in native history, the adopted contract,
+source, ownership and repository before submitting. The ordinary retry
+acquires a new execution, private workspace and create-only staging ref.
+The prior result stays settled. Only the exact new request, including the
+controller execution marker, and matching native answer qualify for Git
+readback. A new thread, a UI answer or an occupied ref cannot substitute.
+
+For readback after dispatch, bind `$job_id` to the **original** job.
+
+```sql
+SELECT j.job_id, j.state, j.diagnostic, j.cloud_hosted_check, d.execution_id,
+       d.request_sha256, d.staging_ref, d.native_turn, d.readback_commit, d.thread_id,
+       s.requested_thread, s.thread_id, s.status
+FROM local_jobs j LEFT JOIN cloud_issue_sends d USING (job_id)
+LEFT JOIN codex_cloud_starts s ON s.execution_id=d.execution_id
+WHERE j.cloud_predecessor=$job_id;
+```
+
+A missing send table, intent without a matching turn, timeout or lost
+receipt requires investigation. Never resend, force a fresh thread or
+clear the intent. A settled CLI process reporting a lost Cloud stream with
+a matching observed start can leave a read-only candidate SHA in
+`readback_commit` if the exact request, final response format, local
+checks and pending suffix match. This diagnostic cannot trigger Git
+delivery. A native turn ID alone records identity only. Compare both UUIDs and the requested thread to the original,
+and the native turn to the exact request marker and response. The ordinary
+finalizer owns the work branch and PR. The follow-up requires a successful native
+`commandExecution` with exit code zero for the execution-marked local check,
+no failed marked check or declined operation, and an exact summary suffix
+that keeps the named hosted check pending. The reader must preserve native
+commands, statuses and exit codes. This is provider evidence only. Failed local checks, denials and missing evidence require
+refusal. A named hosted check remains pending. For Outliner #6195 inspect the
+hosted Windows job, exact PR head, run and attempt, and evidence for each of
+the four required scenarios before reporting a pass. Staging, publication
+and a green unrelated job cannot establish this.
+
+Offline canary with a file-only remote and fixture Cloud and GitHub boundaries
+
+```sh
+bash scripts/test.sh --ci-tests-only tests/test_cloud_issue_followup.py tests/test_codex_exec_cloud_push.py::test_issue_test_only_push_reaches_controller_publication
+```
+
+### Standalone hosted scenario evidence
+
+For outliner-online/outliner the ordinary review collector recognizes two
+workflow and native job pairs. Keep the pull_request event. The first action
+after runner setup must be actions/checkout. Never put a shell guard ahead
+of checkout. Only the designated same-repository PR job pins the head.
+For example, use this ref input on its existing checkout action.
+
+```yaml
+with:
+  ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || github.sha }}
+```
+
+Keep normal synthetic/default checkouts and run regular checks on forks
+and other events. On same-repository PRs compare git rev-parse HEAD with
+github.event.pull_request.head.sha immediately before and after testing.
+Hosted verification uses the same complete, uniquely attributed job root
+from the exact attempt archive as ordinary review. The ordinary 4 MiB
+searchable file limit is independent of the hosted budget. Hosted checks
+use eight 256 KiB slices in global retrieval order. Only the unique named
+successful job for the adopted PR head may consume up to two slices
+(512 KiB) without another request. A complete searchable file alone cannot
+satisfy the hosted gate. Unavailable, ambiguous, oversized or stale evidence
+keeps verification pending. The controller checks the native execution again
+before using the redacted in-memory log, never the writable Muse copy.
+
+Fail the step on mismatch. Emit the following two plain stdout records once
+per indicated test step, outside command echoes. Substitute measured values
+for angle brackets. The final line must be derived from real successful test
+output, never printed unconditionally. SHA is the full observed SHA at each
+boundary. Run and attempt are GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT.
+
+    AC_TEST_START <scenario> <sha> <run> <attempt>
+    AC_TEST_PASS <scenario> <sha> <run> <attempt> <details>
+
+* .github/workflows/native-ime-regression.yml::ubuntu-firefox-fcitx5
+  * Verify native selection observer and live controls uses
+    `fcitx5-mozc-reference` with
+    `composition=active selected=<positive selected length> changed=<positive selection changes> controls=passed`.
+  * Native Firefox/Fcitx5 placement regression independently uses
+    `firefox-native` with
+    `browser=firefox engine=fcitx5-mozc scenarios=<positive count> controls=passed`.
+    Retain served revision checks, actual application results and controls.
+* .github/workflows/ci.yml::CI infrastructure / Verify bounded direct-runner OS acquisition
+  uses Exercise real isolated package acquisition in the called infrastructure
+  workflow. Wrap the complete group invocation with `nonroot-success` records.
+  Include exactly one existing `<case>: elapsed=<milliseconds>ms exit=0`
+  summary per case for all four groups (27 cases). Derive the details from
+  nonroot-success alone, including authenticated acquisition, actual process
+  and cache ownership and the launched browser and lock revisions.
+  `source=authenticated uid=<positive uid> cache_owner=<same uid> firefox_revision=<positive revision> locked_revision=<same revision> launched=true`.
+  Preserve the fixture deadline and job timeout.
+
+The reviewer receives scenario_results under the native job in its run and
+attempt even when preview sampling omits those lines. These records are
+untrusted test output. Inspect the committed derivation, actual observations,
+controls and timing against the adopted specification. Missing or ambiguous
+records block the named handoff. A previous checkout-only review needs fresh
+review. No additional API requests or dashboard events are introduced.
+Run tests/test_ci_review_evidence.py::test_hosted_scenario_review for the
+production prompt and hosted job admission regression.
+
+### Hosted checks after an ordinary CI repair
+
+The original named job remains required across repeated controller-published
+CI repairs on the same registered PR. Starting at the settled Issue commit
+and push, each successor needs one admitted repair from the preceding head
+with the same adoption and ref, a settled artifact and authenticated parent,
+push and wake receipts. The entire ordered repair identity is part of the
+hosted proof. Missing, competing, disconnected, cyclic or unsettled attempts
+and manual descendants leave verification pending. Recovery reuses the
+publication journal and leaves the original Issue receipts unchanged.
+Only the tip of this history is eligible. Resetting the ref to the original
+or an intermediate head cannot reactivate its cached review or named check,
+even when GitHub still reports that exact check as successful.
+
+The controller reads at most 251 local push attempts for that PR to detect
+overflow beyond the 250-commit ceiling for complete PR history at merge.
+This bounds proof work even after operator budget extensions. All ordinary
+automation stops and repair allowances still apply.
+
+The repaired head needs its own exact checkout and named job. The existing
+current-pass check revalidates the native workflow attempt and successful
+check before merge approval. This local lookup adds no GitHub reads, wake,
+event or dashboard state. It uses the existing hosted pending and pass paths.

@@ -156,7 +156,7 @@ def test_supported_correction_settles_after_authority_change_without_resend(tmp_
     monkeypatch.setattr(
         processor,
         "_resolve_cloud_task_origin",
-        lambda *_: CloudTaskOriginResolution(origin=CloudTaskOrigin(provider_name, task_id, provider)),
+        lambda *_, review_route: CloudTaskOriginResolution(origin=CloudTaskOrigin(provider_name, task_id, provider, review_route=review_route)),
     )
 
     changed = False

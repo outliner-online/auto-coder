@@ -256,6 +256,11 @@ When encountering Python dependency-related errors (`ImportError`, `ModuleNotFou
 
 ## Issue Objective and Contract Boundary
 
+Issue/specification authors and reviewers, and ordinary adversarial PR reviewers,
+must use the [decision-scoped external-read policy](docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md#5c-bound-external-reads-by-the-decision).
+Check actual calls/pages, early exits, stale/unavailable evidence and independent
+work; preserve final authority checks and existing review classifications.
+
 Use the [repository preflight](docs/prompts/auto-coder-issue-decomposition-preflight-prompt.revised.md). Give each product Issue one fixed Objective in one or two short sentences. Establish the original intent from owner evidence. Preserve the Objective verbatim during review. Clarify an ambiguous purpose with the owner. The product Issue holds context and tracking metadata. Preserve historical Issues, comments and audit records.
 
 Place stable, single-line REQ-NNN entries, concrete acceptance scenarios and repository-grounded first-attempt guidance in `changes/<Issue number>.md` on the registered PR in the configured distinct specification repository. Only the adopted artifact supplies the implementation and review contract. An Objective-only gap belongs on the specification PR. A demonstrated defect against an explicit requirement remains actionable. Resolve conflicting alternatives with the owner. Avoid automated editing of the product Issue body.

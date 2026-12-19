@@ -17,3 +17,8 @@ association invalidates the earlier decision. Linked-Issue bindings and receipts
 are neither erased nor used to override an explicit-local route. Exact-PR binding
 reads are strict, while malformed history for an unrelated non-Codex provider is
 not treated as unavailable Codex publication evidence.
+
+For markerless Dependabot corrections, the controller reads the author login
+from the same authenticated PR response as the routing target and body.
+It requires retained participation and rechecks routing before provider entry.
+Explicit markers and recovered publication proofs need no author lookup.

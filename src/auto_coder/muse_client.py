@@ -224,6 +224,8 @@ class MuseClient(LLMClientBase):
 
     """Run Muse Code while retaining Auto-Coder's ownership of Git state."""
 
+    supports_non_argv_prompt = True
+
     def __init__(self, backend_name: Optional[str] = None, use_noedit_options: bool = False) -> None:
         super().__init__()
         config = get_llm_config()

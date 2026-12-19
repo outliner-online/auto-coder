@@ -359,6 +359,8 @@ class OpenCodeClient(LLMClientBase):
 
     """Run a configured OpenCode provider/model while Auto-Coder keeps Git/GitHub ownership."""
 
+    supports_non_argv_prompt = True
+
     def __init__(self, backend_name: Optional[str] = None, use_noedit_options: bool = False) -> None:
         super().__init__()
         self.use_noedit_options = use_noedit_options

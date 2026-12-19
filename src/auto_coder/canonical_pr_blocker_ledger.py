@@ -1594,6 +1594,18 @@ class CanonicalPRBlockerLedger:
 
         return self.get_snapshot(norm_origin, repository, pr_number, require_retained_state=True)
 
+    def journal_confirms_operation(self, api_origin: str, repository: str, pr_number: int, revision: int, operation_id: str) -> bool:
+        """Check the unique writer of a transition without replaying a write."""
+        key = _make_namespace_key(api_origin, repository, pr_number)
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT operation_id FROM operation_journal WHERE namespace_key = ? AND committed_revision = ? LIMIT 2", (key, revision)).fetchall()
+            return rows == [(operation_id,)]
+        except sqlite3.DatabaseError as exc:
+            raise BlockerLedgerUnavailableError(f"Cannot verify blocker operation: {exc}") from exc
+        finally:
+            conn.close()
+
     def record_transition(
         self,
         api_origin: str,

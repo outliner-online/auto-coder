@@ -11,11 +11,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .github_request_governor import GitHubRequestDeferred
-from .managed_family import FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope
-from .managed_family_admission import FamilyAdmission, managed_family_gate
+from .managed_family import DependencySyncPending, FamilyBlocked, FamilyDeferred, _Issue, _link, _submission_scope
+from .managed_family_admission import FamilyAdmission, FamilyRoutingPass, managed_family_gate, routing_family_gate
 from .managed_specification_workflow import ManagedSpecificationWorkflow
 from .objective_evidence import extract_objective
 from .security_utils import redact_string
+from .specification_candidate_assessment import submitted_text_exceeds_prompt_budget
 from .specification_work_state import WorkStateStore
 
 LIFECYCLE_EVENTS = frozenset({"closed", "reopened"})
@@ -298,10 +299,12 @@ class ManagedIssueIntake:
                 latest[name] = timestamp, event_id, event
         if ambiguous:
             raise FamilyDeferred("The current owner submission timeline is ambiguous")
+        from .managed_readiness_projection import is_controller_readiness_event
+
         for stamp, event_id, event in sorted(latest.values(), key=lambda item: item[:2], reverse=True):
             if submission_barrier is not None and submission_barrier >= stamp:
                 continue
-            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor:
+            if stamp > since and event["event"] == "labeled" and _user(event.get("actor")) == actor and not is_controller_readiness_event(self.work, repo, number, native_id, event, timeline=events):
                 return f"{native_id}:event:{event_id}:{actor}", stamp
         if since < created and not current_labels and not readiness_transition and submission_barrier is None:
             return f"{native_id}:opened:{actor}", created
@@ -368,8 +371,10 @@ class ManagedIssueIntake:
 
     @staticmethod
     def _verify_changed_children(workflow: ManagedSpecificationWorkflow, repository: str, retained: tuple[_Issue, ...], current: tuple[_Issue, ...], submitted_at: datetime) -> None:
-        # The caller has matched the ordered member identities and graph.
-        for original, live in zip(retained[1:], current[1:]):
+        # The caller has matched either the entire graph or the two endpoints of a pending write.
+        originals = {item.number: item for item in retained[1:]}
+        for live in current[1:]:
+            original = originals[live.number]
             if original == live:
                 continue
             events = workflow.github.get_issue_timeline_strict(repository, live.number)
@@ -384,7 +389,9 @@ class ManagedIssueIntake:
                 if _time(event.get("created_at")) >= submitted_at:
                     raise _OwnerSubmissionRequired(f"Member #{live.number} closed or reopened after submission; repeat the owner submission")
 
-    def observe(self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool], *, observation: Mapping[str, object] | None = None, invalidation_revision: int | None = None, fresh_invalidation: bool = False) -> FamilyAdmission:
+    def observe(
+        self, workflow: ManagedSpecificationWorkflow, repository: str, issue: int, allowed: Callable[[dict[str, Any]], bool], *, observation: Mapping[str, object] | None = None, invalidation_revision: int | None = None, fresh_invalidation: bool = False, routing_pass: FamilyRoutingPass | None = None
+    ) -> FamilyAdmission:
         try:
             since = self.activate(repository)
             # Registered work always takes precedence. An unregistered Bot's
@@ -402,7 +409,12 @@ class ManagedIssueIntake:
                 # A management submission may have arrived during the state read.
                 if workflow.plans.for_issue(repository, issue) is None:
                     return FamilyAdmission("blocked", NON_HUMAN_DENIAL)
-            existing = managed_family_gate(workflow.github, repository, issue, work=self.work)
+            if routing_pass is not None:
+                if fresh_invalidation:
+                    routing_pass.invalidate()
+                if observation is not None:
+                    routing_pass.observe_issue(repository, issue, dict(observation))
+            existing = managed_family_gate(workflow.github, repository, issue, work=self.work) if routing_pass is None else routing_family_gate(workflow.github, repository, issue, routing_pass, work=self.work)
             if existing is not None:
                 return existing
             invalidate = getattr(workflow.github, "invalidate_issue_reads_for_adjudication", None)
@@ -433,10 +445,21 @@ class ManagedIssueIntake:
             request = f"native-issue-submission:{digest}"
             # Preserve the exact accepted intent even if the specification pair
             # is temporarily unavailable and a later observation must retry.
-            graph = workflow.authority._stable_issues(repository, issue)
+            family = workflow.authority.observe_submission(repository, issue)
+            graph = family.issues
             retained = self._retained(request, stamp)
             if retained is None:
                 self._pin(request, graph, raw, stamp)
+                # Presentation evidence is optional and cannot grant admission.
+                # Capture only alongside the first authenticated native intent.
+                from .managed_readiness_projection import ManagedReadinessProjection
+
+                try:
+                    ManagedReadinessProjection(workflow.github, workflow.plans).retain_admission(repository, request, event, raw, stamp)
+                except Exception as exc:
+                    from .logger_config import get_logger
+
+                    get_logger(__name__).debug("Optional readiness admission capture failed: {}", redact_string(str(exc)))
                 retained = graph
             if _submission_scope(graph) != _submission_scope(retained):
                 raise _OwnerSubmissionRequired("The retained owner submission no longer matches the live family or fixed Objective")
@@ -447,7 +470,15 @@ class ManagedIssueIntake:
                 if self._event(workflow, repository, fetch(repository, issue, fresh=True), since, allowed) != (event, stamp):
                     raise _OwnerSubmissionRequired("The owner submission changed before admission; retry the current event")
 
-            plan = workflow.authority.submit(repository, issue, request, pair=pair, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
+            if family.changes:
+                workflow.authority.reconcile_submission(repository, retained, pair, request, verify_submission)
+            # Choose the partition before registration. Once a grouped publication is
+            # reserved it cannot be split on retry without replacing the owner's plan.
+            children = retained[1:]
+            groups = None
+            if len(children) > 1 and submitted_text_exceeds_prompt_budget(tuple((item.title or "", item.body) for item in children)):
+                groups = tuple((item.number,) for item in children)
+            plan = workflow.authority.submit(repository, issue, request, pair=pair, groups=groups, capture_submission=True, submission_graph=retained, verify_submission=verify_submission)
             publication = workflow.advance(plan)
             gate = managed_family_gate(workflow.github, repository, issue, work=self.work)
             if gate is None:
@@ -463,6 +494,6 @@ class ManagedIssueIntake:
         except _OwnerSubmissionRequired as exc:
             return FamilyAdmission("deferred", str(exc))
         except FamilyDeferred as exc:
-            return FamilyAdmission("deferred", redact_string(str(exc)), retryable=exc.__cause__ is not None, failure=exc)
+            return FamilyAdmission("deferred", redact_string(str(exc)), retryable=isinstance(exc, DependencySyncPending) or exc.__cause__ is not None, failure=exc)
         except Exception as exc:
             return FamilyAdmission("deferred", redact_string(str(exc) or type(exc).__name__), retryable=True, failure=exc)

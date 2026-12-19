@@ -66,16 +66,18 @@ def test_force_rejected_before_root_lock_override(args):
 
 
 @pytest.fixture
-def cli_review(tmp_path, monkeypatch, mock_github_client):
+def cli_review(tmp_path, monkeypatch, mock_github_client, request):
     """Keep production CLI, candidate lookup/ownership and PR coordinator joined."""
     github = mock_github_client
+    repository = getattr(request, "param", REPO)
+    url = f"https://github.com/{repository}/pull/{NUMBER}"
     data = {
         "number": NUMBER,
         "state": "open",
         "title": "Controlled PR",
         "body": "Fixes #42\n<!-- auto-coder:local-llm -->",
         "labels": [],
-        "head": {"ref": "feature", "sha": HEAD, "repo": {"full_name": REPO}},
+        "head": {"ref": "feature", "sha": HEAD, "repo": {"full_name": repository}},
         "base": {"ref": "main", "sha": "b" * 40},
         "user": {"login": "maintainer"},
         "mergeable": True,
@@ -89,7 +91,8 @@ def cli_review(tmp_path, monkeypatch, mock_github_client):
     github.get_pr_diff.return_value = "diff --git a/a.py b/a.py\n-old\n+new\n"
     github.get_pr_changed_files.return_value = ["a.py"]
     github.get_pr_changed_file_count.return_value = 1
-    ReviewSpecifications(monkeypatch, tmp_path).adopt(REPO, NUMBER, 42, "## Requirements\nREQ-001: Preserve the controlled behavior.")
+    specifications = ReviewSpecifications(monkeypatch, tmp_path)
+    specifications.adopt(repository, NUMBER, 42, "## Requirements\nREQ-001: Preserve the controlled behavior.")
     llm = MagicMock()
     llm.get_ordinary_priority_groups.return_value = [["codex"]]
     llm.resolve_backend_type.return_value = "codex"
@@ -122,7 +125,7 @@ def cli_review(tmp_path, monkeypatch, mock_github_client):
         for name in ("check_backend_prerequisites", "ensure_test_script_or_fail", "setup_progress_footer_logging", "start_health_monitoring"):
             substitute(f"auto_coder.cli_commands_main.{name}", return_value=None)
         substitute("auto_coder.cli_commands_main.build_backend_manager_from_config", side_effect=RuntimeError("Synthetic boundary: no provider"))
-        substitute("auto_coder.cli_commands_main.get_repo_or_detect", return_value=REPO)
+        substitute("auto_coder.cli_commands_main.get_repo_or_detect", return_value=repository)
         substitute("auto_coder.cli_commands_main.get_llm_config", return_value=llm)
         substitute("auto_coder.cli_commands_main.is_cloud_mode_enabled", return_value=False)
         substitute("auto_coder.cli_commands_main.build_models_map", return_value={})
@@ -140,20 +143,26 @@ def cli_review(tmp_path, monkeypatch, mock_github_client):
         ci = substitute("auto_coder.pr_processor._check_github_actions_status", side_effect=authoritative_ci_status(success=True, ids=[1]))
         threads = substitute("auto_coder.pr_processor._get_claimed_review_thread_state", return_value=ClaimedReviewThreadGateState())
         runner = substitute("auto_coder.pr_processor.run_adversarial_validation", side_effect=review)
-        substitute("auto_coder.pr_processor.publish_adversarial_review", return_value=ReviewPublicationResult(True, "APPROVE", ""))
+        publisher = substitute("auto_coder.pr_processor.publish_adversarial_review", return_value=ReviewPublicationResult(True, "APPROVE", ""))
         substitute("auto_coder.pr_processor.isolated_pr_head_worktree", side_effect=lambda *_args, **_kwargs: _simulated_pr_review_worktree(tmp_path / "review", HEAD))
         merge = substitute("auto_coder.pr_processor._merge_pr", side_effect=AssertionError("must not merge"))
 
-        def invoke(enabled=True):
-            args = ["--repo", REPO, "--only", URL, "--no-auto-merge"]
+        def invoke(enabled=True, recovery=None, result_file=None, recovery_receipt=None):
+            args = ["--repo", repository, "--only", url, "--no-auto-merge"]
             if enabled:
                 args.append("--review-without-merge")
+            if recovery:
+                args.extend(["--review-after-ci-recovery", recovery])
+            if recovery_receipt:
+                args.extend(["--review-recovery-receipt", str(recovery_receipt)])
+            if result_file:
+                args.extend(["--result-file", str(result_file)])
             invocation = CliRunner().invoke(process_issues, args)
             assert invocation.exit_code == 0, (invocation.output, invocation.exception)
             summary = completion.call_args.args[1]
             return summary
 
-        yield SimpleNamespace(invoke=invoke, github=github, data=data, runner=runner, merge=merge, threads=threads, ci=ci, engines=engines, engine_setup=engine_setup)
+        yield SimpleNamespace(invoke=invoke, github=github, data=data, specifications=specifications, runner=runner, publisher=publisher, merge=merge, threads=threads, ci=ci, engines=engines, engine_setup=engine_setup)
 
 
 def test_cli_pass_reviews_exact_target_and_never_merges(cli_review):

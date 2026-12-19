@@ -1186,3 +1186,13 @@ def pytest_sessionfinish(session, exitstatus):
     except Exception:
         # Don't fail the test run just because logging failed
         pass
+
+
+@pytest.fixture
+def repair_controller_identity(monkeypatch):
+    from auto_coder.controller_git_identity import ControllerGitIdentity
+
+    def resolve(repository: str) -> ControllerGitIdentity:
+        return ControllerGitIdentity(repository, "repair-controller[bot]", 4321, 987)
+
+    monkeypatch.setattr("auto_coder.pr_repair_finalizer.resolve_controller_git_identity", resolve)

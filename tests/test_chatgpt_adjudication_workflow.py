@@ -7,11 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from auto_coder.cloud_manager import CloudTaskBinding
+from auto_coder.cloud_manager import CloudManager, CloudTaskBinding
 from auto_coder.pr_processor import _apply_review_adjudication_effects
 from auto_coder.review_adjudication import Decision, parse_decision, render_decision
 from auto_coder.review_adjudication_github import AdjudicationContextStore, IssueEvidence, PullRequestBinding, ReviewAdjudicationService, build_issue_contracts, new_context, reconcile_thread, render_context_projection
-from auto_coder.util.gh_cache import GitHubClient, PullRequestRepairMetadata, ReviewThread, ReviewThreadComment
+from auto_coder.util.gh_cache import GitHubClient, PullRequestRepairMetadata, PullRequestRoutingMetadata, ReviewThread, ReviewThreadComment
 from tests.pr_automation_fakes import install_pr_history
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/review_adjudication_workflow.json").read_text(encoding="utf-8"))
@@ -104,6 +104,8 @@ def test_connector_replies_hydrate_and_run_normal_same_head_effects(tmp_path: Pa
         "head": {"ref": "feature", "sha": FIXTURE["head_sha"]},
         "base": {"ref": FIXTURE["base_ref"], "sha": FIXTURE["base_sha"], "repo": {"id": FIXTURE["repository_id"]}},
     }
+    routing = PullRequestRoutingMetadata("https://api.github.com", FIXTURE["repository"], FIXTURE["pr_number"], "open", "", FIXTURE["repository"], "feature", FIXTURE["head_sha"])
+    client.get_pull_request_routing_metadata_strict = MagicMock(return_value=routing)
     client.get_pull_request_metadata_strict = MagicMock(return_value=metadata)
     install_pr_history(client, lambda *_args: metadata["head"]["sha"])
     client.get_pull_request_repair_metadata_strict = MagicMock(return_value=PullRequestRepairMetadata(head_ref="feature", head_sha=FIXTURE["head_sha"], base_ref=FIXTURE["base_ref"]))
@@ -136,13 +138,25 @@ def test_connector_replies_hydrate_and_run_normal_same_head_effects(tmp_path: Pa
     with (
         patch("auto_coder.pr_processor.get_pr_review_allowlist_from_config", return_value=[FIXTURE["root"]["author_id"]]),
         patch("auto_coder.pr_processor.get_review_adjudicator_allowlist_from_config", return_value=[FIXTURE["adjudicator_id"]]),
-        patch("auto_coder.pr_processor.CloudManager.get_binding", return_value=CloudTaskBinding(provider="codex-cloud", task_id="task_fixture")),
         patch("auto_coder.codex_cloud_client.CodexCloudClient.send_followup", return_value=True) as send_followup,
     ):
+        if case["effect"] == "repair":
+            manager = CloudManager(routing.repository)
+            assert manager.ensure_binding(issue["number"], CloudTaskBinding("codex-cloud", "task_historical"))
+            held, retry = _apply_review_adjudication_effects(routing.repository, routing.number, metadata, client)
+            assert retry and any("no provider-owned cloud task association" in action for action in held)
+            send_followup.assert_not_called()
+            assert manager.ensure_binding(routing.number, CloudTaskBinding("codex-cloud", "task_fixture"))
+            client.get_pull_request_routing_metadata_strict.side_effect = RuntimeError("routing unavailable")
+            held, retry = _apply_review_adjudication_effects(routing.repository, routing.number, metadata, client)
+            assert retry and any("routing unavailable" in action for action in held)
+            send_followup.assert_not_called()
+            client.get_pull_request_routing_metadata_strict.side_effect = None
         actions, _ = _apply_review_adjudication_effects(FIXTURE["repository"], FIXTURE["pr_number"], metadata, client)
 
     if case["effect"] == "repair":
         assert send_followup.call_count == 1
+        assert send_followup.call_args.args[0] == "task_fixture"
         assert any("authorized bounded correction" in action for action in actions)
         client.resolve_review_thread.assert_not_called()
     elif case["effect"] == "retire-root-only":

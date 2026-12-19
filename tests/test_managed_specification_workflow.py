@@ -4,13 +4,14 @@ import asyncio
 import base64
 import json
 import subprocess
+import threading
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from click.testing import CliRunner
 
-from auto_coder.automation_config import AutomationConfig, CandidateProcessingResult
+from auto_coder.automation_config import AutomationConfig, Candidate, CandidateProcessingResult
 from auto_coder.automation_engine import AutomationEngine
 from auto_coder.cli_commands_management import management_group
 from auto_coder.execution_trace import EventKind, current_scope, get_trace_collector
@@ -60,6 +61,18 @@ class PlanningRepository(Planning):
     def find_pr_by_head_branch_strict(self, repository, branch):
         assert repository == SPEC
         return next((pr for pr in self.pulls.values() if pr["head"]["ref"] == branch), None)
+
+    def get_pr_reviews_strict(self, repo, number, *, require_complete):
+        assert repo == SPEC and number in self.pulls and require_complete
+        return [{"id": index, "user": {"login": "reviewer[bot]"}, "state": "COMMENTED", "commit_id": head, "body": body} for index, (_repo, n, head, body) in enumerate(self.reviewer.history, 1) if n == number]
+
+    def get_pr_review_threads_strict(self, repo, number):
+        assert repo == SPEC and number in self.pulls
+        return []
+
+    def get_pr_comments_strict(self, repo, number):
+        assert repo == SPEC and number in self.pulls
+        return list(self.conversation)
 
     def get_tree(self, owner, repo, tree):
         return {**super().get_tree(owner, repo, tree), "sha": tree}
@@ -186,14 +199,16 @@ class FamilyScenario:
         return json.dumps(answer)
 
     def merge(self, request):
-        assert request.method == "PUT" and request.url.path == f"/repos/{SPEC}/pulls/61/merge"
-        pr = self.planning.get_pull_request_metadata_strict(SPEC, 61)
+        assert request.method == "PUT"
+        number = int(request.url.path.split("/")[-2])
+        assert request.url.path == f"/repos/{SPEC}/pulls/{number}/merge"
+        pr = self.planning.get_pull_request_metadata_strict(SPEC, number)
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         assert json.loads(request.content) == {"sha": head, "merge_method": "squash"}
         self.sends.append(head)
         result = git(self.s, "commit-tree", git(self.s, "rev-parse", head + "^{tree}"), "-p", base, data="Integrate reviewed family")
         git(self.s, "update-ref", "refs/heads/planned", result, base)
-        self.planning.pulls[61].update(merged=True, state="closed", merge_commit_sha=result)
+        self.planning.pulls[number].update(merged=True, state="closed", merge_commit_sha=result)
         return httpx.Response(200, json={"merged": True, "sha": result}, request=request)
 
     def submit(self, *groups):
@@ -336,8 +351,20 @@ def adopt_standalone(env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initially_full", [False, True], ids=["already-free", "full-then-released"])
-async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monkeypatch, initially_full):
+@pytest.mark.parametrize("label_failure", [False, True, "remove"], ids=["labels-succeed", "add-fails", "remove-fails"])
+async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monkeypatch, initially_full, label_failure):
     env = FamilyScenario(tmp_path, monkeypatch, (17, 19), {19: (17,)})
+    from tests.test_managed_readiness_projection import NativeLabels, dispatch_pending, inline_offload, retry
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_offload)
+    native = NativeLabels(env, monkeypatch)
+    native.fail_add = label_failure is True
+    native.fail_remove = label_failure == "remove"
+    if native.fail_remove:
+        from auto_coder.util.github_request_outcome import GitHubApiOutcome
+        from tests.test_github_pending_work import _error
+
+        native.remove_error = _error(GitHubApiOutcome.SECONDARY_THROTTLED, retry_after=1)
     env.config.ISSUE_ALLOWLIST = [7001]
     engine = env.engine
     slots = ImplementationSlotRepository(PRODUCT, 1 if initially_full else 2, tmp_path / "slots.json")
@@ -369,9 +396,31 @@ async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monk
     monkeypatch.setattr("auto_coder.automation_engine.check_for_updates_and_restart", lambda: None)
     monkeypatch.setattr("auto_coder.managed_issue_intake.ManagedIssueIntake.changed", lambda *_: ())
 
+    # Drive the new specification lane while capacity is still in its original
+    # state. Observe the real adoption before allowing the product loop to run.
+    specification_done = asyncio.Event()
+    advance = engine._advance_managed_specifications
+
+    async def advance_once(repository):
+        await advance(repository)
+        specification_done.set()
+
+    monkeypatch.setattr(engine, "_advance_managed_specifications", advance_once)
+    specification = asyncio.create_task(engine._specification_progression_loop(PRODUCT))
+    try:
+        await asyncio.wait_for(specification_done.wait(), timeout=30)
+        assert work.work(PRODUCT, 17).adopted is not None
+        assert work.work(PRODUCT, 19).adopted is not None
+        assert not attempts
+        assert slots.available_normal_slots() == (0 if initially_full else 2)
+    finally:
+        specification.cancel()
+        await asyncio.gather(specification, return_exceptions=True)
+
     cycles = []
 
     async def end_maintenance_cycle(_delay):
+        await dispatch_pending(env)
         pending = engine.issue_stage_routing.pending(PRODUCT, "implementation")
         cycles.append((len(attempts), tuple(row.target_number for row in pending), work.work(PRODUCT, 17).adopted))
         if initially_full and len(cycles) == 1:
@@ -401,6 +450,125 @@ async def test_producer_dispatches_the_adopted_specification_once(tmp_path, monk
     assert work.implementation_attempt_adoption(PRODUCT, 17, attempt.implementation_attempt_id, execution) == adoption.adoption_id
     generation = managed_family_gate(env.github, PRODUCT, 17).generation
     assert engine.issue_stage_routing.is_implementation_owned(PRODUCT, 17, generation)
+    if label_failure == "remove":
+        assert native.names(17) == {"review-ready", "implementation-ready", "keep-me"}
+        native.fail_remove = False
+        await retry(env)
+        assert native.writes == [("add", 17), ("remove", 17), ("remove", 17)]
+    else:
+        assert native.writes == ([("add", 17)] if label_failure else [("add", 17), ("remove", 17)])
+    assert native.names(17) == ({"review-ready", "keep-me"} if label_failure is True else {"implementation-ready", "keep-me"})
+    if label_failure is not True:
+        from copy import deepcopy
+
+        from auto_coder.webhook_server import process_github_payload
+
+        snapshot = deepcopy(env.github.issues[17])
+        await process_github_payload("issues", {"action": "labeled", "issue": snapshot, "label": {"name": "implementation-ready"}, "sender": native.events[17][1]["actor"]}, engine, PRODUCT, delivery_id="returned-controller-label", authenticated_delivery=True)
+        engine._process_single_candidate_unified(PRODUCT, Candidate("issue", snapshot, 0), env.config, origin="worker")
+        assert len(attempts) == 1 and env.planning.creations == 1
+        assert managed_family_gate(env.github, PRODUCT, 17).generation == generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_lane", ["implementation", "specification"])
+async def test_specification_and_implementation_progress_while_the_other_is_held(tmp_path, monkeypatch, held_lane):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    env.config.ISSUE_ALLOWLIST = [7001]
+    engine = env.engine
+    slots = ImplementationSlotRepository(PRODUCT, 1, tmp_path / "slots.json")
+    engine.implementation_slots = slots
+    work = WorkStateStore()
+    assert env.submit()["groups"][0]["specification_pr"] == 61
+    await engine._reconcile_registered_planning_prs(PRODUCT)
+    await engine._advance_registered_specification_merges(PRODUCT)
+    first = work.work(PRODUCT, 7).adopted
+    assert first is not None
+
+    # Submit a second independent specification against the already adopted base.
+    second = FamilyNative(PAIR, 29)
+    for key in ("issues", "parents", "children", "dependencies"):
+        getattr(env.github, key).update(getattr(second, key))
+    report = env.workflow.submit(PRODUCT, 29, "owner-second", capture_submission=True)
+    assert report.groups[0].specification_pr == 62
+    assert work.work(PRODUCT, 29).adopted is None
+
+    # Reconstruct the engine from durable state; neither lane requires an
+    # in-memory handoff from the process that accepted these specifications.
+    engine = AutomationEngine(env.github, env.config)
+    engine.implementation_slots = slots
+
+    dispatch_entered = threading.Event()
+    review_entered = threading.Event()
+    release = threading.Event()
+    implementation_completed = threading.Event()
+    attempts = []
+    answer = env.answer
+
+    def accept_implementation(repo, candidate, *_args):
+        number = candidate.data["number"]
+        assert number == 7
+        owner = ImplementationOwner("issue", number)
+        execution = slots.current_execution_id(owner)
+        attempt = IssueAttemptIdentity(*repo.split("/"), number, "held-attempt")
+        contract = ManagedImplementationContracts(env.github).resolve_attempt(repo, number, attempt.implementation_attempt_id, incarnation=execution, slots=slots)
+        attempts.append(contract.adoption)
+        assert slots.available_normal_slots() == 0
+        dispatch_entered.set()
+        if held_lane == "implementation":
+            assert release.wait(30)
+        implementation_completed.set()
+        return CandidateProcessingResult(type="issue", number=number, success=True, dispatch_result=DispatchResult(attempt, DispatchOutcome.LOCAL_ACCEPTED))
+
+    def hold_review(prompt):
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        if data["operation"] == "review" and data["members"][0]["issue_number"] == 29:
+            review_entered.set()
+            if held_lane == "specification":
+                assert release.wait(30)
+        return answer(prompt)
+
+    env.answer = hold_review
+    monkeypatch.setattr(engine, "_process_single_candidate_reserved", accept_implementation)
+    monkeypatch.setattr(engine, "_check_and_handle_closed_branch", lambda _: True)
+    monkeypatch.setattr(engine, "_claim_local_job_workspace_reclamation", lambda: False)
+    monkeypatch.setattr("auto_coder.automation_engine.check_for_updates_and_restart", lambda: None)
+    monkeypatch.setattr("auto_coder.managed_issue_intake.ManagedIssueIntake.changed", lambda *_: ())
+
+    async def wait_for_adoption():
+        while work.work(PRODUCT, 29).adopted is None:
+            await asyncio.sleep(0.01)
+
+    tasks = []
+    try:
+        if held_lane == "implementation":
+            tasks.append(asyncio.create_task(engine._producer_loop(PRODUCT)))
+            assert await asyncio.to_thread(dispatch_entered.wait, 10)
+            assert not implementation_completed.is_set()
+            tasks.append(asyncio.create_task(engine._specification_progression_loop(PRODUCT)))
+            await asyncio.wait_for(wait_for_adoption(), timeout=20)
+            assert not implementation_completed.is_set()
+        else:
+            tasks.append(asyncio.create_task(engine._specification_progression_loop(PRODUCT)))
+            assert await asyncio.to_thread(review_entered.wait, 10)
+            assert work.work(PRODUCT, 29).adopted is None
+            tasks.append(asyncio.create_task(engine._producer_loop(PRODUCT)))
+            assert await asyncio.to_thread(implementation_completed.wait, 10)
+            assert work.work(PRODUCT, 29).adopted is None
+            release.set()
+            await asyncio.wait_for(wait_for_adoption(), timeout=20)
+        assert review_entered.is_set()
+        assert attempts == [first]
+        assert work.work(PRODUCT, 7).adopted == first
+        assert slots.available_normal_slots() == 0
+        assert len(env.sends) == 2
+        assert [p["members"][0]["issue_number"] for p in env.prompts if p["operation"] == "review"] == [7, 29]
+    finally:
+        release.set()
+        engine.request_graceful_shutdown("test finished")
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def test_management_pair_deferral_cannot_recapture_under_same_request(tmp_path, monkeypatch):
@@ -430,3 +598,141 @@ def test_management_pair_deferral_cannot_recapture_under_same_request(tmp_path, 
     assert json.loads(replay.output)["plan_id"] == json.loads(fresh.output)["plan_id"]
     assert len(env.prompts) == len(env.planning.pulls) == 1
     assert env.prompts[0]["original_submitted_issues"][0]["title"] == "Fresh title"
+
+
+@pytest.mark.asyncio
+async def test_new_ready_review_merges_after_one_native_family_pass_without_polling_other_prs(tmp_path, monkeypatch):
+    members = (17, 19, 23)
+    env = FamilyScenario(tmp_path, monkeypatch, members, {17: (19, 23)})
+    assert env.submit()["groups"][0]["specification_pr"] == 61
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    # Register another PR after the initial poll so it is outside this turn's work list.
+    other = FamilyNative(PAIR, 29)
+    for key in ("issues", "parents", "children", "dependencies"):
+        getattr(env.github, key).update(getattr(other, key))
+    assert env.workflow.submit(PRODUCT, 29, "other", capture_submission=True).groups[0].specification_pr == 62
+
+    reads = []
+    methods = ("get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict")
+
+    def track(client, name):
+        original = getattr(client, name)
+
+        def read(repo, number, **kwargs):
+            # Exclude pre-publication validation and post-merge adoption.
+            if env.planning.reviewer.history and not env.sends:
+                reads.append((name, number, kwargs.get("fresh")))
+            return original(repo, number, **kwargs)
+
+        monkeypatch.setattr(client, name, read)
+
+    for method in methods:
+        track(env.github, method)
+    track(env.planning, "get_pull_request_metadata_strict")
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+
+    [(repo, number, head, body)] = env.planning.reviewer.history
+    assert (repo, number) == (SPEC, 61) and "Specification candidate review (ready)." in body
+    assert env.sends == [head]
+    integrated = git(env.s, "rev-parse", "planned")
+    work = WorkStateStore()
+    assert all(work.work(PRODUCT, n).adopted.commit == integrated for n in members)
+    assert work.work(PRODUCT, 29).adopted is None
+    assert sorted(row for row in reads if row[0] in methods) == sorted((method, n, True) for method in methods for n in (7, *members))
+    assert [n for method, n, _ in reads if method == "get_pull_request_metadata_strict" and n != 61] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["removed-edge", "closed-member", "unreadable-member", "failed-check", "edited-finding", "new-comment", "superseded"])
+async def test_new_ready_review_cannot_merge_after_change_during_route_read(tmp_path, monkeypatch, change):
+    members = (17, 19, 23)
+    env = FamilyScenario(tmp_path, monkeypatch, members, {17: (19, 23)})
+    assert env.submit()["groups"][0]["specification_pr"] == 61
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    routes = env.planning.get_pr_merge_routes_strict
+    injected = []
+
+    def intervene(repo, number):
+        result = routes(repo, number)
+        if env.planning.reviewer.history:
+            injected.append((repo, number, env.planning.reviewer.history[0][3]))
+            if change == "removed-edge":
+                # Keep every Issue and its updated_at unchanged.
+                env.github.dependencies[17] = (19,)
+            elif change == "closed-member":
+                env.github.issues[19]["state"] = "closed"
+            elif change == "unreadable-member":
+                env.github.offline.add(19)
+            elif change == "edited-finding":
+                repository, pr, head, body = env.planning.reviewer.history[0]
+                env.planning.reviewer.history[0] = (repository, pr, head, body.replace("(ready)", "(blocked)"))
+            elif change == "new-comment":
+                env.planning.conversation.append({"id": 37, "body": "The contract needs clarification."})
+            elif change == "superseded":
+                (current,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+                env.candidates(env.github, PAIR).state.invalidate(current.binding_id)
+            else:
+                env.planning.required_check = "failure"
+        return result
+
+    monkeypatch.setattr(env.planning, "get_pr_merge_routes_strict", intervene)
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    [(repo, number, published_body)] = injected
+    assert (repo, number) == (SPEC, 61) and "Specification candidate review (ready)." in published_body
+    assert not env.sends and git(env.s, "rev-parse", "planned") == env.spec_base
+    work = WorkStateStore()
+    assert all(work.work(PRODUCT, n).adopted is None for n in members)
+
+
+@pytest.mark.asyncio
+async def test_new_ready_decision_survives_native_merge_deferral_without_reviewing_again(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    assert env.submit()["groups"][0]["specification_pr"] == 61
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    env.planning.pulls[61]["mergeable_state"] = "blocked"
+    await env.engine._advance_registered_specification_merges(PRODUCT)
+    assert not env.sends
+    (seen,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+    frozen = WorkStateStore().specification(seen.binding_id)
+    assert frozen.state == "authorized" and frozen.ticket.identity.delivery_id == seen.delivery_id
+    assert WorkStateStore().possible_spec_merge(seen.binding_id) is None
+
+    env.planning.pulls[61]["mergeable_state"] = "clean"
+    restarted = AutomationEngine(env.github, env.config)
+    await restarted._reconcile_registered_planning_prs(PRODUCT)
+    await restarted._advance_registered_specification_merges(PRODUCT)
+    assert [p["operation"] for p in env.prompts] == ["draft", "review"]
+    assert len(env.planning.reviewer.history) == 1
+    assert env.sends == [seen.head_sha]
+    assert WorkStateStore().work(PRODUCT, 7).adopted.commit == git(env.s, "rev-parse", "planned")
+
+
+@pytest.mark.asyncio
+async def test_new_ready_lost_merge_response_is_reconciled_without_a_second_send(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    assert env.submit()["groups"][0]["specification_pr"] == 61
+    await env.engine._reconcile_registered_planning_prs(PRODUCT)
+    (seen,) = env.engine.current_planning_pr_observations(PRODUCT, "specification")
+    read = env.planning.get_pull_request_metadata_strict
+
+    def drop_response(request):
+        env.merge(request)
+
+        def unavailable(*args):
+            raise OSError("Native result temporarily unavailable")
+
+        monkeypatch.setattr(env.planning, "get_pull_request_metadata_strict", unavailable)
+        raise httpx.ReadError("Lost merge response", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(drop_response)) as client:
+        monkeypatch.setattr("auto_coder.util.gh_cache.get_caching_client", lambda: client)
+        await env.engine._advance_registered_specification_merges(PRODUCT)
+        assert env.sends == [seen.head_sha]
+        assert WorkStateStore().possible_spec_merge(seen.binding_id).head_sha == seen.head_sha
+        assert WorkStateStore().work(PRODUCT, 7).adopted is None
+        monkeypatch.setattr(env.planning, "get_pull_request_metadata_strict", read)
+        restarted = AutomationEngine(env.github, env.config)
+        await restarted._reconcile_registered_planning_prs(PRODUCT)
+        await restarted._advance_registered_specification_merges(PRODUCT)
+        assert env.sends == [seen.head_sha]
+        assert WorkStateStore().work(PRODUCT, 7).adopted.commit == git(env.s, "rev-parse", "planned")

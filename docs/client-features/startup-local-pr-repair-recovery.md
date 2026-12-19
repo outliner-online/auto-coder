@@ -20,6 +20,14 @@ being interpreted as an empty repository. The same pending-work controller
 retries that repository scan, and fresh provider polling and ordinary workers
 remain closed until a successful enumeration completes.
 
+Before reconciling implementation slots, startup checks for interrupted CI
+repair releases. A storage failure while listing, verifying or acknowledging a
+release keeps the startup obligation pending. On retry, only the recorded
+execution under its original owner incarnation can be released. If the slot
+write already succeeded, retry can acknowledge it without touching another
+execution. A workspace cleanup failure later in startup is logged separately
+and leaves independent reconciliation free to continue.
+
 Unfinished CI/conflict publication is represented by a stable pending-work
 identity containing the local job and execution incarnation. Repeated runner
 notifications and restart scans only ensure that identity exists: they do not
@@ -39,3 +47,34 @@ Focused coverage for idempotent rediscovery and preserved backpressure lives
 in `tests/test_github_pending_work.py`; runner checkpoint and exact publisher
 coverage remains in `tests/test_local_job_runner.py` and
 `tests/test_pr_repair_finalizer.py`.
+
+## Waiting for commit proof
+
+For an ambiguous commit with no verified candidate, the ordinary finalization
+handler retains the same job and execution under `indeterminate_local_commit`.
+The scheduler sets the next fallback at least one hour after the decision
+and preserves later admission deadlines. A scan, rediscovery or restart cannot advance this deadline.
+An accepted signed pull request webhook with a delivery ID can advance
+the same wait when the journal has a completed commit receipt matching
+the original artifact, execution, current workspace HEAD, parents and tree.
+The webhook supplies no publication authority. Concurrent admission delays
+and running claims remain intact. There is no separate evidence watcher. An operator can request an earlier check with
+the exact pending-work retry after new evidence becomes available.
+
+The finalizer checks the artifact and local recovery evidence before reading
+PR metadata. A consumed intent at the original HEAD needs no PR read. A
+preparation that passes local checks still needs fresh target and guard
+observations, exact attribution and the one-time dispatch transaction.
+Local mismatches stop before any remote lookup. Checking a retained
+binding can require one controller account lookup per fallback. An
+attribution mismatch stops before target metadata or strict history,
+which can itself read metadata twice and page through commits. A validated candidate follows the existing publication checks.
+No timer or retry grants commit or push permission.
+
+For a live check after rollout, compare equal windows of normal development
+logs for an unchanged retained repair. Count strict PR metadata responses
+separately from ordinary repair holds. Compare the bounded reason, next
+deadline and unfinished effects across early wakes and a due interval.
+Exclude other readers where attribution is available and report uncertain
+attribution separately. Do not replay historical work or collect payloads,
+credentials or workspace contents.

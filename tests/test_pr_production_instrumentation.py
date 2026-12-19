@@ -106,9 +106,12 @@ class TestPrAdmissionGateVisible:
         assert (EventKind.EXECUTION_STARTED.value, "pr.execution", None) in kinds
         assert (EventKind.STAGE_RESULT.value, "pr.dependency-bot-admission", Outcome.SKIPPED.value) in kinds
         assert (EventKind.EXECUTION_FINISHED.value, "execution", Outcome.SKIPPED.value) in kinds
-        # No later CI/merge/repair stage was ever reached: a refusal at this
-        # gate must not transiently acquire capacity before releasing it.
-        assert not any(e.stage_id.startswith("pr.ci-") or e.stage_id.startswith("pr.merge-") for e in snapshot.events)
+        # Compatibility-repair admission must inspect current CI before it can
+        # decide that an unmergeable Dependabot PR has no authoritative repair
+        # evidence.  That observation is not a dispatch: the refusal still
+        # reaches neither merge nor repair stages and acquires no capacity.
+        assert any(e.stage_id == "pr.ci-observation" for e in snapshot.events)
+        assert not any(e.stage_id.startswith("pr.merge-") or e.stage_id.startswith("pr.repair-") for e in snapshot.events)
 
 
 class TestPrResumptionSupersededHead:

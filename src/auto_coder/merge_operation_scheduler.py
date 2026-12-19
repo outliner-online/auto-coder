@@ -68,6 +68,7 @@ class MergeOperationScheduler:
     ) -> None:
         self._store = store
         self._poll_interval = poll_interval
+        self._next_closure_scan = 0.0
         self._clock = clock
         self._resume: ResumeCallback | None = None
         self._repository: str | None = None
@@ -163,7 +164,7 @@ class MergeOperationScheduler:
             # spin the loop at zero delay; wait at least one poll interval
             # unless an explicit wake cuts it short.
             return self._poll_interval
-        return min(upcoming - now, max(self._poll_interval, 3600.0))
+        return min(upcoming - now, max(self._poll_interval, self._next_closure_scan - now if self._next_closure_scan else 3600.0))
 
     async def _recover_interrupted(self) -> None:
         if self._repository is None:
@@ -191,6 +192,12 @@ class MergeOperationScheduler:
         except MergeOperationPersistenceError as exc:
             logger.error("Could not read due merge operations: {}", exc)
             return
+        if now >= self._next_closure_scan:
+            self._next_closure_scan = now + RESUME_RETRY_INTERVAL_SECONDS
+            try:
+                due.extend(await asyncio.to_thread(self._store.pending_linked_closures, self._repository))
+            except Exception as exc:
+                logger.error("Could not read pending linked-Issue closures: {}", exc)
         for operation in due:
             if not owns_merge_operation(self._repository, operation.identity):
                 continue

@@ -548,7 +548,7 @@ class BackendManager(LLMBackendManagerBase):
 
     # ---------- Direct Compatibility Methods ----------
     @log_calls  # type: ignore[misc]
-    def _run_llm_cli(self, prompt: str, is_noedit: Optional[bool] = None) -> str:
+    def _run_llm_cli(self, prompt: str, is_noedit: Optional[bool] = None, *, prompt_argv_max_bytes: Optional[int] = None) -> str:
         """Normal execution (circular retry on usage limit with provider rotation)."""
         from .utils import TemporaryEnvironment
 
@@ -558,6 +558,7 @@ class BackendManager(LLMBackendManagerBase):
         # later fresh call.
         self._last_continue_session_resumed = False
         requested_noedit = bool(getattr(self, "_is_noedit", False)) if is_noedit is None else is_noedit
+        prompt_bytes = len(prompt.encode("utf-8")) if prompt_argv_max_bytes is not None else 0
 
         # Check if we need to auto-reset the backend based on saved state
         self.check_and_reset_backend_if_needed()
@@ -606,6 +607,11 @@ class BackendManager(LLMBackendManagerBase):
                 self.switch_to_next_backend()
                 attempts += 1
                 continue
+
+            # Check the actual client on every rotation, before any invocation.
+            # A configured alias says nothing about its payload transport.
+            if prompt_argv_max_bytes is not None and prompt_bytes > prompt_argv_max_bytes and getattr(cli, "supports_non_argv_prompt", False) is not True:
+                raise ValueError(f"Backend '{backend_name}' cannot safely transport the complete {prompt_bytes}-byte prompt above the {prompt_argv_max_bytes}-byte argv budget")
 
             config_backend = getattr(cli, "config_backend", None)
             backend_type = str(getattr(config_backend, "backend_type", "") or backend_name).lower()
@@ -996,6 +1002,10 @@ class BackendManager(LLMBackendManagerBase):
                             else contextlib.nullcontext()
                         )
                         with boundary_ctx as local_boundary, bind_interaction_id(interaction_id):
+                            if backend_type.lower() == "codex-exec-cloud":
+                                from .pr_correction_job import revalidate_recovered_correction_provider_entry
+
+                                revalidate_recovered_correction_provider_entry()
                             supervised_ctx: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
                             if local_boundary is not None and getattr(cli, "supports_supervised_local_turn", False) is True:
                                 supervised_ctx = bind_supervised_command_execution(self._local_supervisor_factory(), local_boundary)
@@ -1764,7 +1774,7 @@ def get_llm_backend_manager(
     )
 
 
-def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None, is_noedit: bool = False) -> str:
+def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None, is_noedit: bool = False, *, prompt_argv_max_bytes: Optional[int] = None) -> str:
     """
     Run a prompt using the global LLM backend manager.
 
@@ -1775,6 +1785,8 @@ def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None
         prompt: The prompt to send to the LLM
         backend_manager: Optional backend manager instance to use
         is_noedit: Whether to run in read-only / no-edit mode
+        prompt_argv_max_bytes: Optional caller budget; above it every attempted
+            client must support payload delivery outside argv.
 
     Returns:
         str: The response from the LLM
@@ -1785,6 +1797,8 @@ def run_llm_prompt(prompt: str, backend_manager: Optional[BackendManager] = None
     manager = backend_manager or LLMBackendManager.get_llm_instance()
     if manager is None:
         raise RuntimeError("LLM backend manager not initialized. " "Call get_llm_backend_manager() with initialization parameters first.")
+    if prompt_argv_max_bytes is not None:
+        return manager._run_llm_cli(prompt, is_noedit=is_noedit, prompt_argv_max_bytes=prompt_argv_max_bytes)  # type: ignore[no-any-return]
     return manager._run_llm_cli(prompt, is_noedit=is_noedit)  # type: ignore[no-any-return]
 
 

@@ -51,13 +51,31 @@ continue blocking admission pending independently authorized lifecycle settlemen
 and a later reevaluation. This change neither polls providers nor guesses that
 stored sessions are stale.
 
-This does not enable breaking-dependency repairs. Current dependency-bot policy
-skips CI fixes and conflict resolution even when both dependency configuration
-flags are false. Enabling compatibility implementation requires a separate policy
-change with durable repair authority; a red check alone does not establish that
-the dependency update introduced the failure. Slotless admission is covered through
-the real engine, CI aggregation and merge-operation path with controlled GitHub
-wire responses in `tests/test_dependabot_slotless_admission.py`.
+An actual `dependabot[bot]` PR with an authoritative current terminal CI failure
+may instead be adopted into ordinary compatibility repair when automatic repair
+is enabled. Adoption is stored before feature-capacity reservation, is scoped to
+the repository and PR, and survives restarts and later heads. Participating PRs
+use ordinary capacity, durable local jobs, exact-head publication, review and
+thread gates; they retain their real bot authorship. An unreadable participation
+store defers routing rather than silently restoring the dependency-only shortcut.
+The initial red CI fact authorizes diagnosis, not an assertion that the dependency
+update caused the failure. Both settings of `AUTO_MERGE_DEPENDABOT_PRS`
+permit this repair. The agent receives the admitted base-to-head diff (bounded
+by the configured PR diff limit) and CI diagnostics. It must retain the update,
+required behavior and checks, migrating versioned patches as necessary.
+A green head arriving before job admission still uses ordinary capacity and
+review gates. Without a linked specification, the controller does not invent
+an adversarial review verdict.
+
+Healthy, never-adopted Dependabot updates remain on the slotless path even when
+ordinary feature capacity is full. `IGNORE_DEPENDABOT_PRS` takes precedence and
+requires no participation storage. Other authors keep their existing policy.
+If the required store cannot open, collection withholds the affected PR and
+common admission defers it for retry. An empty store still permits the green
+slotless route. Participation, capacity waiting, durable-job acceptance and
+publication continue to use their existing structured stages and effect receipts;
+`pr.dependabot-repair-participation` records only durable route adoption, never a
+successful repair or merge.
 
 Codex Cloud pull requests whose authoritative remote head is the shared
 ``work`` branch are rejected at the common merge/review boundary before CI,
@@ -139,3 +157,21 @@ Revert or exhausted commit budget is an external-intervention state, not a
 retryable repair or successful PR effect. Its durable worker evaluation is
 acknowledged with an explicit blocked diagnostic and no timed repair retry.
 See [PR automation intervention stops](pr-automation-intervention-stop.md).
+
+## Ordinary review diagnostic webhooks
+
+A signed GitHub `pull_request_review/submitted` for the controller's own
+ordinary `ERROR` diagnostic does not invalidate the PR. Before submitting
+the native `COMMENT`, the publisher indexes the repository, PR, reviewed
+head, authenticated reviewer App bot login and exact attempt-bearing body
+as a single digest in `~/.auto-coder/review_diagnostic_echo.db`. The POST
+receipt or a matching signed submission binds the native review ID, whichever
+arrives first. Replays use that same ID across worker restarts. The index
+contains no review text and grants no authority to merge or reuse a verdict.
+
+The publisher and webhook receiver must share this state. An unavailable index,
+unsigned route, changed head, different author or review, or missing identity
+evidence leaves normal intake active. Review edits, dismissals, approvals,
+thread events and explicit reevaluation keep their existing behavior.
+A suppressed delivery creates no worker evaluation and leaves any existing
+operational failure deadline intact.

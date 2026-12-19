@@ -957,6 +957,7 @@ class CommandExecutor:
         idle_timeout: Optional[int] = None,
         use_pty: bool = False,
         stdin_text: Optional[str] = None,
+        stdout_observer: Optional[Callable[[bytes], None]] = None,
     ) -> CommandResult:
         """Run a command with consistent error handling.
 
@@ -1005,6 +1006,7 @@ class CommandExecutor:
 
         supervised = _SUPERVISED_COMMAND.get()
         if supervised is not None:
+            from .ci_review_logs import review_runtime_inputs
             from .invocation_process_supervisor import InvocationLaunch, InvocationOutcome, PromptTransport
             from .repository_readiness import RepositoryReadinessError, validate_codex_effective_directory, verify_worker_repository
 
@@ -1039,6 +1041,7 @@ class CommandExecutor:
                 # Keep provider state private; editable Codex may reuse the package cache.
                 uv_cache = _prepare_editable_codex_uv_cache(boundary, launch_env)
                 private_runtime = _prepare_invocation_runtime(supervised, launch_env)
+                review_inputs = review_runtime_inputs(worker_uid, worker_gid)
                 if boundary.backend_type.lower() == "codex" and Path(cmd[0]).name == "codex":
                     validate_codex_effective_directory(cmd[1:], binding.workspace)
                     if not boundary.editable:
@@ -1111,6 +1114,8 @@ class CommandExecutor:
                 cwd=binding.workspace,
                 environment=launch_env,
                 protected_paths=(binding.caller_root, binding.caller_git_dir, binding.caller_common_dir),
+                runtime_inputs=review_inputs,
+                stdout_observer=stdout_observer,
             )
             result = supervised.supervisor.run(request, boundary=boundary)
             if result.writer_complete:
@@ -1164,6 +1169,16 @@ class CommandExecutor:
             )
 
         process_observation = CommandProcessObservation()
+        original_on_stream = on_stream
+        if stdout_observer is not None:
+
+            def observe_stream(name: str, chunk: str) -> None:
+                if name == "stdout":
+                    stdout_observer(chunk.encode("utf-8"))
+                if original_on_stream is not None:
+                    original_on_stream(name, chunk)
+
+            on_stream = observe_stream
         try:
             if should_stream:
                 return_code, stdout, stderr = cls._run_with_streaming(

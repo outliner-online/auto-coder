@@ -670,6 +670,33 @@ class ImplementationSlotRepository:
                 identity = (0, 0)
         return max(0, self.max_implementations - normal_usage), identity
 
+    def matches_retained_issue(self, old: "LocalJobRecord", successor: Optional["LocalJobRecord"] = None) -> bool:
+        """Check the exact lifetime reservation under the writer lock."""
+        with self._state_lock():
+            record = self._read().get(ImplementationOwner("issue", old.target_number).key)
+            return self._matches_retained_issue(record, old, successor)
+
+    def _matches_retained_issue(self, record: Optional[Dict[str, object]], old: "LocalJobRecord", successor: Optional["LocalJobRecord"] = None) -> bool:
+        if not record or self.repo_name != old.repository or not old.owner_incarnation or not old.owner_generation:
+            return False
+        if (record.get("kind"), record.get("number"), record.get("incarnation"), record.get("implementation_generation")) != ("issue", old.target_number, old.owner_incarnation, old.owner_generation):
+            return False
+        # finish_execution establishes the lifetime owner without clearing the
+        # hierarchy marker. Only start_execution may revalidate that hierarchy.
+        if record.get("admission_pending", False) is not False:
+            if record["admission_pending"] is not True or record.get("admission_established") is not True:
+                return False
+            self._parse_stored_hierarchy(record)
+        if record.get("implementation_prs") != [] or record.get("provider_sessions") != [] or record.get("capacity_parked", False) is not False:
+            return False
+        executions = record.get("executions")
+        if successor is None:
+            return executions == [] and record.get("implementation_attempt_id", old.upstream_attempt) == old.upstream_attempt
+        if not isinstance(executions, list) or len(executions) != 1 or not isinstance(executions[0], dict):
+            return False
+        request = "cloud-followup-" + old.job_id
+        return successor.cloud_predecessor == old.job_id and successor.implementation_execution_id == executions[0].get("id") and all(row.get("retry_request_id") == request and row.get("implementation_attempt_id") == successor.upstream_attempt for row in (record, executions[0]))
+
     def start_execution(
         self,
         owner: ImplementationOwner,
@@ -683,6 +710,7 @@ class ImplementationSlotRepository:
         retry_request_id: Optional[str] = None,
         implementation_attempt_id: Optional[str] = None,
         fresh_admission_check: Optional[Callable[[], Optional[str]]] = None,
+        retained_issue: Optional["LocalJobRecord"] = None,
     ) -> Optional[str]:
         """Atomically admit and durably identify one mutating execution.
 
@@ -713,6 +741,9 @@ class ImplementationSlotRepository:
         process_identity = self._current_process_identity()
         with self._state_lock():
             owners = self._read()
+            if retained_issue is not None:
+                if owner != ImplementationOwner("issue", retained_issue.target_number) or retry_request_id != "cloud-followup-" + retained_issue.job_id or generation != retained_issue.owner_generation or not self._matches_retained_issue(owners.get(owner.key), retained_issue):
+                    raise ImplementationSlotUnavailable("Cloud follow-up lost its exact settled Issue reservation")
             admission_hierarchy: Optional[tuple[Optional[int], tuple[int, ...]]] = None
             reclaimed = self._remove_stale_executions(owners)
             if reclaimed:
@@ -974,6 +1005,36 @@ class ImplementationSlotRepository:
                 record["executions"] = remaining
                 self._increment_activity_revision(record)
         return tuple(removed)
+
+    def release_superseded_ci_execution(self, owner: ImplementationOwner, incarnation: str, number: int, execution_id: str, job_id: str, settle: Optional[Callable[[], bool]] = None) -> bool:
+        """Hold the slot stable through SQLite settlement. Replay only the recorded release."""
+        with self._state_lock():
+            owners = self._read()
+            matches = [key for key, value in owners.items() for execution in self._execution_snapshots(value, key) if execution.execution_id == execution_id]
+            if not matches:
+                return settle is None
+            record = owners.get(owner.key)
+            if matches != [owner.key] or record is None or not incarnation or record.get("incarnation") != incarnation:
+                return False
+            if owner.kind == "pr":
+                if owner.number != number:
+                    return False
+            elif owner.kind != "issue" or number not in self._positive_integer_list(record, "implementation_prs", owner.key):
+                return False
+            executions = record["executions"]
+            if not isinstance(executions, list) or len(executions) != 1 or executions[0].get("local_job_id", job_id) != job_id or self._string_list(record, "provider_sessions", owner.key):
+                return False
+            if settle is not None and not settle():
+                return False
+            record["executions"] = []
+            self._increment_activity_revision(record)
+            if record.get("admission_pending", False):
+                record["admission_established"] = True
+            self._write(owners)
+        active = getattr(self._execution_context, "owners", {})
+        if active.get(owner.key) == execution_id:
+            active.pop(owner.key, None)
+        return True
 
     def restore_local_pr_repair_execution(self, job: "LocalJobRecord", owner: ImplementationOwner) -> bool:
         """Reattach a never-started PR job to its existing idle lifecycle owner."""
