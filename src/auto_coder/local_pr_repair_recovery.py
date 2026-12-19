@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from .github_pending_work import PendingObligation, PendingReason, PendingWorkStore, StageOutcome, WorkIdentity
-from .local_job_handoff import LocalJobKind, LocalJobState, LocalJobStore
+from pathlib import Path
+
+from .github_pending_work import LOCAL_PR_REPAIR_FINALIZATION_STAGE, PendingObligation, PendingReason, PendingWorkStore, StageOutcome, WorkIdentity, get_pending_work_store
+from .local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobState, LocalJobStore
 from .pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition
 
-LOCAL_PR_REPAIR_FINALIZATION_STAGE = "local-pr-repair-finalization"
 LOCAL_PR_REPAIR_FINALIZATION_EFFECT = "finalize-local-pr-repair"
 
 
@@ -44,6 +45,8 @@ class LocalPRRepairFinalizationHandler:
         # when available; local lock/store uncertainty remains unfinished.
         if result.retry_error is not None and hasattr(result.retry_error, "outcome"):
             return StageOutcome(error=result.retry_error)  # type: ignore[arg-type]
+        if result.indeterminate_commit:
+            return StageOutcome(wait_for_commit_proof=True)
         return StageOutcome()
 
     def dispatch(self, obligation: PendingObligation) -> StageOutcome:
@@ -64,3 +67,36 @@ def rediscover_pr_repair_finalizations(repository: str, jobs: LocalJobStore, pen
         pending.ensure_reevaluation(identity, (LOCAL_PR_REPAIR_FINALIZATION_EFFECT,))
         identities.append(identity)
     return tuple(identities)
+
+
+def wake_verified_commit(repository: str, number: int, jobs: LocalJobStore) -> bool:
+    """A delivery prompts a local check. Only the journal can supply a candidate."""
+    from .pr_repair_workspace import PRRepairWorkspaceProducer
+
+    job = jobs.unsettled_pr_repair(repository, number)
+    if job is None or not job.workspace_path or job.invocation_outcome is not InvocationOutcome.COMPLETED:
+        return False
+    key = job.job_id, job.execution_incarnation
+    receipt = jobs.get_effect_strict(*key, "commit")
+    if receipt is None or receipt.state != "completed":
+        return False
+    pending = get_pending_work_store(repository)
+    held = pending.get(finalization_identity(repository, *key))
+    if held is None or held.reason is not PendingReason.COMMIT_PROOF:
+        return False
+    artifact = jobs.get_execution_result_artifact(*key)
+    if artifact is None or artifact.artifact_id != job.result_reference:
+        return False
+    evidence = PRRepairJobFinalizer._decode(receipt.evidence)
+    candidate = evidence.get("candidate_sha")
+    if not isinstance(candidate, str) or not candidate or candidate == job.source_commit or evidence.get("artifact_id") != artifact.artifact_id:
+        return False
+    if PRRepairWorkspaceProducer._git(Path(job.workspace_path), "rev-parse", "HEAD") != candidate:
+        return False
+    manifest = PRRepairWorkspaceProducer(jobs).revalidate_result(job, artifact, candidate_sha=candidate).manifest
+    parents = [manifest.head_sha]
+    if job.kind is LocalJobKind.PR_MERGE_CONFLICT:
+        parents.append(manifest.base_sha)
+    if evidence.get("expected_parents") != parents or jobs.get_effect_strict(*key, "commit") != receipt:
+        return False
+    return pending.wake_commit_receipt(held)

@@ -408,6 +408,12 @@ covered by `tests/test_codex_exec_cloud_routing.py`. See the
 [Cloud CLI documentation](codex-exec-cloud.md#early-thread-receipts) for reader
 ownership, conclusions and host prerequisites.
 
+Managed Cloud Issue follow-ups (#3266) use the existing explicit retry,
+local execution and publication stages. The local job event adds the stopped
+job ID and a boolean for pending hosted verification. Neither attachment nor
+PR creation verifies the product. Run the [offline canary](codex-exec-cloud.md#operator-follow-up-for-a-stopped-managed-issue)
+and the mounted local execution regression in the observability inventory.
+
 The [synchronous disconnect check](codex-exec-cloud.md#disconnected-streams)
 keeps the same local execution stage and view. A failed CLI can yield a
 completed adapter result only after the original turn and answer are verified

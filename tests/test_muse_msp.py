@@ -280,6 +280,21 @@ for line in sys.stdin:
             emit({"jsonrpc":"2.0","method":"turn/started","params":{"sessionId":last_session,"turnId":"late-turn","viewCursor":"late-1"}})
             emit({"jsonrpc":"2.0","method":"item/updated","params":{"sessionId":last_session,"viewCursor":"late-2","item":{"itemId":"late-background-task","kind":"toolCall","background":True,"revision":1,"status":"inProgress","turnId":"late-turn","tool":"bash"}}})
     elif method == "turn/start":
+        if os.environ.get("MSP_SEARCH_CI"):
+            import hashlib
+            assert effective_mode == "allowAll" and sys.argv[1:] == ["serve", "--disable-write"]
+            prompt = frame["params"]["input"][0]["text"]
+            assert "OFF_PREVIEW_MSP" not in prompt
+            packet = json.JSONDecoder().raw_decode(prompt.split("Exact-head CI execution evidence carried from production PR processing:", 1)[1].lstrip())[0]
+            job = packet["job_execution_evidence"]["runs"][0]["jobs"][0]
+            path = Path(job["search"]["path"])
+            assert path.is_absolute() and not path.is_symlink() and path.parent.parent == Path("/tmp")
+            assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
+            assert os.access(path, os.W_OK)
+            assert subprocess.check_output(["grep", "-F", "OFF_PREVIEW_MSP", str(path)]) == b"OFF_PREVIEW_MSP [REDACTED]\n"
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == job["search"]["sha256"]
+            assert list(path.parent.iterdir()) == [path]
+            assert "ghp_private" not in prompt and "private-capability" not in prompt
         if os.environ.get("MSP_CHILD_WRITER"):
             subprocess.Popen([sys.executable, "-c", "import os,time; from pathlib import Path; time.sleep(1); Path(os.environ['MSP_CHILD_SENTINEL']).write_text('late write')"])
         if os.environ.get("MSP_ATTEMPT_EFFECTS"):

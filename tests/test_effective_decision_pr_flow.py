@@ -14,6 +14,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional, Sequence
 from unittest.mock import MagicMock, patch
@@ -2613,18 +2614,18 @@ def test_unverified_coverage_does_not_strand_saved_independent_test_correction(f
 @pytest.mark.parametrize(
     "condition,disposition,downloads,run_reads",
     [
-        ("stable", "complete", [100], 2),
-        ("scoped", "complete", [100], 2),
+        ("stable", "complete", [(10, 1)], 2),
+        ("scoped", "complete", [(10, 1)], 2),
         ("pre-fenced", "superseded", [], 0),
         ("observer-unavailable", "partial", [], 0),
         ("deferred", "unavailable", [], 0),
-        ("new-attempt", "superseded", [100], 2),
-        ("fenced", "superseded", [100], 1),
+        ("new-attempt", "superseded", [(10, 1)], 2),
+        ("fenced", "superseded", [(10, 1)], 1),
         ("wrong-head", "partial", [], 2),
-        ("unavailable", "partial", [100], 2),
+        ("unavailable", "partial", [(10, 1)], 2),
     ],
 )
-def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: Env, monkeypatch: pytest.MonkeyPatch, condition: str, disposition: str, downloads: list[int], run_reads: int) -> None:
+def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: Env, monkeypatch: pytest.MonkeyPatch, condition: str, disposition: str, downloads: list[tuple[int, int]], run_reads: int) -> None:
     from auto_coder.execution_trace import get_trace_collector
     from auto_coder.github_ci_observer import ci_read_phase, fence_active_ci_observations, has_ci_read_phase, is_current_ci_observation
     from auto_coder.github_request_governor import GitHubRequestDeferred
@@ -2684,6 +2685,9 @@ def test_public_pr_collects_current_native_ci_before_ordinary_review(flow_env: E
     reviewer_boundaries = []
 
     def at_reviewer():
+        packet = _payload(flow.review_prompts[0])["job_execution_evidence"]
+        paths = [Path(job["search"]["path"]) for run in packet["runs"] for job in run["jobs"] if job["search"]]
+        assert [path.read_text() for path in paths] == ([native.log] if condition in {"stable", "scoped"} else [])
         reviewer_boundaries.append((has_ci_read_phase(), native.downloads.copy(), native.run_reads, len(observations), any(is_current_ci_observation(item) for item in observations)))
 
     caller_scoped = condition in {"scoped", "pre-fenced"}

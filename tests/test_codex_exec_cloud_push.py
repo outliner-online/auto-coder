@@ -1,5 +1,6 @@
 """Managed Cloud transport with real Git objects and offline remote readback."""
 
+import json
 import os
 import re
 import shlex
@@ -438,8 +439,124 @@ def test_issue_producer_supplies_exact_source_to_saved_environment(client, repo,
     _assert_bootstrap(cli.call_args.kwargs["stdin_text"], "refs/heads/" + branch, base, issue=True)
 
 
-@pytest.mark.parametrize("race", [None, "parent", "same_target"])
-def test_issue_test_only_push_reaches_controller_publication(client, repo, tmp_path, monkeypatch, race):  # noqa: F811
+def _admit_followup(client, store, slots, repo, tmp_path, history, competing_pending=False):
+    from auto_coder.automation_config import AutomationConfig
+    from auto_coder.cloud_issue_followup import CloudFollowup, check_history
+    from auto_coder.implementation_slots import ImplementationOwner
+    from auto_coder.issue_dispatch import DispatchOutcome
+    from auto_coder.issue_job_workspace import IssueJobCannotFix, IssueJobSource, IssueJobWorkspaceProducer
+    from auto_coder.issue_processor import _dispatch_issue_candidates
+    from auto_coder.issue_retry_admission import IssueRetryAdmissionService, IssueRetryDisposition, IssueRetryOrigin
+    from auto_coder.issue_stage_routing import IssueStageRoutingStore
+    from auto_coder.local_job_handoff import InvocationOutcome
+    from auto_coder.specification_repository import SpecificationPairStore
+    from tests.test_issue_job_finalizer import _finalizer, admitted_job
+
+    issue = admitted_job("owner/repo", 42)
+    issue.github.get_repository = lambda name: {"id": 1 if name == "owner/repo" else 2, "full_name": name}
+    issue.github.get_repository_branch = lambda *_: {}
+    issue.github.get_issue_comments_strict = lambda *_: []
+    owner = ImplementationOwner("issue", 42)
+    config = AutomationConfig()
+    config.SPECIFICATION_REPOSITORY = "owner/spec"
+    config.SPECIFICATION_TARGET_BRANCH = "planning"
+    routing = IssueStageRoutingStore(tmp_path / ".auto-coder/issue-stage-routing.sqlite3")
+
+    def dispatch(execution, retry=None):
+        SpecificationPairStore().bind(42, retry.attempt_id if retry else "0", issue.pair)
+        result = _dispatch_issue_candidates("owner/repo", {"number": 42}, config, issue.github, ["hosted", "codex"], local_job_store=store, implementation_execution_id=execution, retry_authority=retry)
+        assert result.result.outcome == DispatchOutcome.LOCAL_ACCEPTED, result.actions
+        accepted = store.claim(result.result.provider_reference, runner_owner="fixture-runner")
+        assert accepted.acquired
+        return accepted
+
+    from tests.test_implementation_slots import AuthoritativeHierarchy
+
+    hierarchy = AuthoritativeHierarchy()
+    assert slots.reserve_new(ImplementationOwner("issue", 43))
+    first = dispatch(slots.start_execution(owner, generation="generation", github_client=hierarchy))
+    producer = IssueJobWorkspaceProducer(store, tmp_path / "jobs", slots)
+
+    def refuse(workspace, prompt):
+        assert store.mark_provider_entered(first)
+        job = store.get(first.record.job_id)
+        with isolated_local_llm_worktree(workspace), bind_muse_job_observation(store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", side_effect=_stream_results(_result(THREAD, _message("CANNOT_FIX"), DONE))) as cli:
+            answer = client._run_llm_cli(prompt)
+            assert "resume" not in cli.call_args.args[0]
+            history("original", cli.call_args.kwargs["stdin_text"], answer)
+            return answer
+
+    with pytest.raises(IssueJobCannotFix):
+        producer.execute(first, IssueJobSource("owner/repo", repo, "main", "issue-42-attempt-0"), refuse)
+    artifact = store.persist_result_artifact(first, InvocationOutcome.CANNOT_FIX, "CANNOT_FIX")
+    assert store.record_result(first, artifact.outcome, artifact.artifact_id)
+    assert _finalizer(store, slots, None, None).finalize(first.record.job_id).disposition == "cannot_fix"
+    old = store.get(first.record.job_id)
+    history("ui", "Explain the previous result", "Local runner unavailable")
+    assert check_history(store.path, "owner/repo", 42, old.job_id) == (THREAD_ID, ("ui", "original"))
+    request = CloudFollowup(old.job_id, "Deliver the candidate with local checks.", ".github/workflows/product.yml::Hosted platform tests")
+    retained = slots.snapshot()
+    (row,) = (item for item in retained.owners if item.owner == owner)
+    assert (row.admission_pending, row.admission_established, row.executions, row.implementation_prs, row.provider_sessions) == (True, True, (), (), ())
+    assert (retained.normal_usage, retained.normal_available, row.incarnation) == (2, 0, old.owner_incarnation)
+    if competing_pending:
+        slots.release(owner)
+        active = slots.start_execution(owner, generation="generation", github_client=hierarchy)
+        assert active
+        (pending,) = (entry for entry in slots.snapshot().owners if entry.owner == owner)
+        assert pending.admission_pending is True and pending.admission_established is None
+        assert pending.incarnation != old.owner_incarnation
+        with pytest.raises(ValueError, match="competing lifetime reservation"):
+            request.preflight(store, slots, issue.github, "owner/repo", 42)
+        service = IssueRetryAdmissionService(routing, slots, store)
+        assert service.admit("owner/repo", 42, "generation", request.request_id, IssueRetryOrigin.MANUAL, github_client=hierarchy).disposition == IssueRetryDisposition.DEFERRED
+        assert slots.active_execution_ids(owner) == (active,)
+        assert routing.retry_request(request.request_id) is None
+        assert store.get(old.job_id) == old
+        return
+    request.preflight(store, slots, issue.github, "owner/repo", 42)
+    config.cloud_followup = request
+    service = IssueRetryAdmissionService(routing, slots, store)
+    args = ("owner/repo", 42, "generation", request.request_id, IssueRetryOrigin.MANUAL)
+    admission = service.admit(*args, github_client=hierarchy)
+    assert admission.disposition == IssueRetryDisposition.OWNED, admission
+    assert service.admit(*args, github_client=hierarchy).disposition == IssueRetryDisposition.DEFERRED
+    from auto_coder.execution_trace import get_trace_collector
+
+    collector = get_trace_collector()
+    with collector.start_execution("owner/repo", "issue", 42, "explicit-single-target"):
+        claim = dispatch(admission.authority.ownership_reference, admission.authority)
+    events = collector.get_snapshot(repository="owner/repo", item_type="issue", item_number=42).events
+    event = next(event for event in events if event.stage_id == "issue.dispatch.local-job" and event.facts.get("job_id") == claim.record.job_id)
+    assert event.facts["cloud_predecessor"] == old.job_id
+    assert event.facts["hosted_check_pending"] is True
+    assert request.instruction not in repr(event.facts)
+    assert slots.snapshot().normal_usage == retained.normal_usage
+    assert slots.owner_incarnation(owner) == old.owner_incarnation
+    assert slots.active_execution_ids(owner) == (claim.record.implementation_execution_id,)
+    assert claim.record.cloud_predecessor == old.job_id
+    assert claim.record.job_id != old.job_id
+    from auto_coder.issue_local_job import IssueJobAuthorizationPorts, IssueLocalJobAdapter
+
+    ports = IssueJobAuthorizationPorts(issue.github, "main", lambda _: True, lambda repo, number, snapshot: snapshot, lambda *_: None, lambda *_: None, lambda *_: "generation")
+    adapter = IssueLocalJobAdapter(ports, "owner/repo", store, slots, repo)
+    assert adapter.authorize_provider_entry(claim.record)
+    return claim, old, adapter
+
+
+@pytest.mark.parametrize(
+    "race,followup",
+    [
+        (None, False),
+        ("parent", False),
+        ("same_target", False),
+        (None, True),
+        ("stage_advanced", False),
+        *[(case, True) for case in ("stage_advanced", "stage_missing", "stage_diverged", "stage_readback", "stage_finalizer", "stage_branch", "stage_pr")],
+        *[(case, True) for case in ("fetch_advanced", "pending_intake", "lost_reply", "lost_ui", "uncertain", "ui", "foreign", "stale_attempt", "stale_source", "stale_contract", "occupied", "competing", "missing_checks", "failed", "declined", "absent")],
+    ],
+)
+def test_issue_test_only_push_reaches_controller_publication(client, repo, tmp_path, monkeypatch, race, followup):  # noqa: F811
     """Exercise the rendered commands against a file-only remote, including the final work branch."""
     import hashlib
     import shutil
@@ -450,10 +567,13 @@ def test_issue_test_only_push_reaches_controller_publication(client, repo, tmp_p
     from tests.test_issue_job_finalizer import _finalizer, _pr_snapshot, admitted_job
     from tests.test_issue_job_workspace import claim
 
+    drift = race if race and race.startswith("stage_") else None
+    if drift:
+        race = None
     store = LocalJobStore(tmp_path / "jobs.sqlite3")
-    admitted = claim(store, 42, specification_repository="owner/spec", specification_branch="planning", admitted_issue=admitted_job("owner/repo", 42), backend_name="hosted")
+    admitted = None if followup else claim(store, 42, specification_repository="owner/spec", specification_branch="planning", admitted_issue=admitted_job("owner/repo", 42), backend_name="hosted")
     slots = ImplementationSlotRepository("owner/repo", 2, tmp_path / "slots.json", tmp_path / "retired.json")
-    assert slots.reserve_new(ImplementationOwner("issue", 42))
+    assert followup or slots.reserve_new(ImplementationOwner("issue", 42))
     base = _git(repo, "rev-parse", "HEAD").strip()
     remote = tmp_path / "remote.git"
     _git(tmp_path, "clone", "--bare", str(repo), str(remote))
@@ -493,16 +613,92 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
     path = "tests/test_example.py"
     contents = "def test_example():\n    assert 1 + 1 == 2\n"
 
+    if followup:
+        import sqlite3
+
+        from tests.test_cloud_issue_followup import NativeHistory
+
+        history = NativeHistory(monkeypatch)
+        monkeypatch.setattr("auto_coder.issue_processor.get_current_attempt", lambda *_: 0)
+        monkeypatch.chdir(repo)
+        if race == "pending_intake":
+            assert _admit_followup(client, store, slots, repo, tmp_path, history, True) is None
+            assert not (tmp_path / "pushes").exists()
+            return
+        admitted, old, adapter = _admit_followup(client, store, slots, repo, tmp_path, history)
+        if race == "stale_attempt":
+            adapter._ports.github.get_issue_comments_strict = lambda *_: [{"body": "Auto-Coder Attempt: 2"}]
+        if race == "stale_source":
+            _git(repo, "commit", "--allow-empty", "-m", "advanced base")
+            _git(remote, "fetch", str(repo), "HEAD:refs/heads/main")
+        if race == "stale_contract":
+            with sqlite3.connect(store.path) as db:
+                db.execute("UPDATE local_jobs SET adopted_specification_id='obsolete' WHERE job_id=?", (admitted.record.job_id,))
+        if race == "occupied":
+            from auto_coder.codex_exec_cloud_push import staging_ref
+
+            monkeypatch.setattr("auto_coder.codex_exec_cloud_client.uuid4", lambda: Mock(hex="fixture"))
+            _git(remote, "update-ref", staging_ref(admitted.record, "fixture"), base)
+        if race == "competing":
+            from tests.test_implementation_slots import AuthoritativeHierarchy
+
+            assert slots.start_execution(ImplementationOwner("issue", 42), bypass_active_execution=True, github_client=AuthoritativeHierarchy())
+
+    def move_target():
+        if drift == "stage_missing":
+            _git(remote, "update-ref", "-d", "refs/heads/main", base)
+            return
+        parents = [] if drift == "stage_diverged" else ["-p", base]
+        tree = _git(remote, "rev-parse", "main^{tree}").strip()
+        tip = _git(remote, "commit-tree", tree, *parents, "-m", "unrelated change").strip()
+        _git(remote, "update-ref", "refs/heads/main", tip, base)
+
     def dispatch(*args, **kwargs):
         prompt = kwargs["stdin_text"]
+        if followup:
+            assert args[0][1:] == ["exec", "--cloud", "--json", "resume", THREAD_ID, "-"]
+            assert "Required hosted check still pending: .github/workflows/product.yml::Hosted platform tests" in prompt
+            assert "Deliver the candidate with local checks." in prompt
+            assert "Controller follow-up execution:" in prompt
+            if race in ("lost_reply", "lost_ui"):
+                from dataclasses import replace
+
+                reply = "PUSHED_COMMIT: " + base + "\n" + SUMMARY + " [local checks passed | hosted pending: .github/workflows/product.yml::Hosted platform tests]"
+                history("late", prompt if race == "lost_reply" else "explain", reply, "completed" if race == "lost_reply" else None)
+                return _stream_results(replace(_result(THREAD), success=False, returncode=1, stderr="Cloud stream ended. Reopen the conversation to reconnect."))(*args, **kwargs)
+            if race == "uncertain":
+                raise TimeoutError("dispatch uncertain")
+            if race == "foreign":
+                from tests.test_codex_exec_cloud_client import SECOND_THREAD_ID
+
+                return _stream_results(_result(dict(THREAD, thread_id=SECOND_THREAD_ID), _message("CANNOT_FIX"), DONE))(*args, **kwargs)
+            if race in ("ui", "missing_checks", "failed", "declined", "absent"):
+                reply = "PUSHED_COMMIT: " + base + "\n" + SUMMARY
+                if race != "missing_checks":
+                    reply += " [local checks passed | hosted pending: .github/workflows/product.yml::Hosted platform tests]"
+                history("ui2", "Explain again" if race == "ui" else prompt, reply, None if race in ("absent", "ui") else race if race in ("failed", "declined") else "completed")
+                return _stream_results(_result(THREAD, _message(reply), DONE))(*args, **kwargs)
         assert sentinel not in prompt
         assert sentinel not in repr(args)
         assert sentinel not in repr(kwargs["env_overrides"])
-        setup = _assert_bootstrap(prompt, "refs/heads/main", base, issue=True)
+        setup = _assert_bootstrap(prompt, "refs/heads/main", base, issue=not followup)
         ref = prompt.split("Reserved new ref: ")[1].splitlines()[0]
         push = [line for line in prompt.splitlines() if line.startswith("git push ")]
         assert re.fullmatch(r"refs/heads/auto-coder/staging/[0-9a-f]{64}", ref)
         harness = 'mktemp() { command mktemp -d "$FIXTURE/cloud.XXXXXXXX"; }\n'
+        if race == "fetch_advanced":
+            # Dispatch occurs after the controller verified the original tip.
+            tree = _git(remote, "rev-parse", "main^{tree}").strip()
+            tip = _git(remote, "commit-tree", tree, "-p", base, "-m", "advance").strip()
+            _git(remote, "update-ref", "refs/heads/main", tip, base)
+            result = subprocess.run(["bash", "-c", harness + setup + '\ntouch "$FIXTURE/implemented"'], cwd=repo, timeout=15)
+            (scratch,) = tmp_path.glob("cloud.*")
+            assert _git(scratch, "rev-parse", "FETCH_HEAD").strip() == tip
+            assert result.returncode == 1
+            assert not (tmp_path / "implemented").exists()
+            assert not _git(remote, "for-each-ref", ref)
+            history("followup", prompt, "CANNOT_FIX")
+            return _stream_results(_result(THREAD, _message("CANNOT_FIX"), DONE))(*args, **kwargs)
         subprocess.run(["bash", "-c", harness + setup], cwd=repo, check=True, timeout=15)
         (scratch,) = tmp_path.glob("cloud.*")
         assert (scratch / ".git/HEAD").read_text().strip() == base
@@ -529,18 +725,47 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
         staged = _git(remote, "rev-parse", ref).strip()
         assert (remote / "writes").read_text().splitlines() == [f"{'0' * 40} {staged} {ref}"]
         assert _git(remote, "rev-list", "-1", "--parents", staged).strip() == f"{staged} {base}"
-        return _stream_results(_result(THREAD, _message(f"PUSHED_COMMIT: {staged}\n{SUMMARY}"), DONE))(*args, **kwargs)
+        if drift in {"stage_advanced", "stage_missing", "stage_diverged"}:
+            move_target()
+        if drift == "stage_readback":
+            from auto_coder import codex_exec_cloud_push as delivery
+
+            read = delivery._git
+
+            def fetch_then_move(root, *arguments):
+                value = read(root, *arguments)
+                if arguments[0] == "fetch":
+                    move_target()
+                return value
+
+            monkeypatch.setattr(delivery, "_git", fetch_then_move)
+        answer = f"PUSHED_COMMIT: {staged}\n{SUMMARY}"
+        if followup:
+            answer += " [local checks passed | hosted pending: .github/workflows/product.yml::Hosted platform tests]"
+            history("followup", prompt, answer, "completed")
+            history("ui3", "Explain progress", "Unrelated message")
+        return _stream_results(_result(THREAD, _message(answer), DONE))(*args, **kwargs)
 
     cli = Mock(side_effect=dispatch)
 
     def invoke(workspace, prompt):
         assert store.mark_provider_entered(admitted)
         job = store.get(admitted.record.job_id)
-        with isolated_local_llm_worktree(workspace) as directory, bind_muse_job_observation(store, job, job.runner_owner), patch.object(CommandExecutor, "run_command", cli):
+        with isolated_local_llm_worktree(workspace) as directory, bind_muse_job_observation(store, job, job.runner_owner, authorize_entry=adapter.authorize_provider_entry if followup else None), patch.object(CommandExecutor, "run_command", cli):
             answer = client._run_llm_cli(prompt)
             execution = client.get_cloud_start_receipt().identity.execution_id
             digest = hashlib.sha256(f"{job.job_id}:{job.execution_incarnation}:{execution}".encode()).hexdigest()
             ref = "refs/heads/auto-coder/staging/" + digest
+            if followup:
+                with sqlite3.connect(store.path) as db:
+                    assert db.execute("SELECT job_id,execution_id,thread_id,native_turn,staging_ref FROM cloud_issue_sends").fetchall() == [(job.job_id, execution, THREAD_ID, "followup", ref)]
+                assert store.get(old.job_id) == old
+                with pytest.raises(RuntimeError, match="already resumed"):
+                    client._run_llm_cli(prompt)
+            if race == "fetch_advanced":
+                assert answer == "CANNOT_FIX"
+                assert not (tmp_path / "pushes").exists()
+                return answer
             assert (tmp_path / "pushes").read_text().splitlines() == [f"push --porcelain --no-follow-tags --force-with-lease={ref}: origin HEAD:{ref}"]
             if race:
                 assert answer == "CANNOT_FIX"
@@ -558,11 +783,53 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
     try:
         producer = IssueJobWorkspaceProducer(store, tmp_path / "jobs", slots)
         source = IssueJobSource("owner/repo", repo, "main", "issue-42")
+        if followup and drift in {"stage_advanced", "stage_missing", "stage_diverged", "stage_readback"}:
+            with patch("auto_coder.codex_exec_cloud_client.apply_cloud_edit", side_effect=AssertionError("stale stage reached materialization")) as materialize:
+                with pytest.raises(WorkspaceHandoffError, match="source changed|failed Git fetch|remote refs changed"):
+                    producer.execute(admitted, source, invoke)
+                materialize.assert_not_called()
+            cli.assert_called_once()
+            assert store.get(old.job_id) == old
+            assert not store.get(admitted.record.job_id).result_reference
+            assert not LocalJobStore(store.path).claim(admitted.record.job_id).acquired
+            assert not _git(remote, "for-each-ref", "refs/heads/issue-42")
+            assert len((remote / "writes").read_text().splitlines()) == 1
+            return
+        if followup and race and race != "fetch_advanced":
+            error, pattern = {
+                "lost_reply": (RuntimeError, "Readback only"),
+                "lost_ui": (RuntimeError, "matching native turn"),
+                "uncertain": (TimeoutError, "dispatch uncertain"),
+                "foreign": (LocalContinuationError, "different thread"),
+                "ui": (RuntimeError, "matching native turn"),
+                **{case: (RuntimeError, "successful native local check") for case in ("failed", "declined", "absent")},
+                "missing_checks": (RuntimeError, "local check confirmation"),
+                "stale_contract": (ValueError, "source, contract or execution"),
+                "stale_attempt": (ValueError, "attempt is stale"),
+                "stale_source": (ValueError, "source, contract or execution"),
+                "occupied": (WorkspaceHandoffError, "remote refs changed"),
+                "competing": (LocalContinuationError, "lost Issue authority"),
+            }[race]
+            with pytest.raises(error, match=pattern):
+                producer.execute(admitted, source, invoke)
+            if race in {"lost_reply", "lost_ui", "uncertain", "foreign", "ui", "missing_checks", "failed", "declined", "absent"}:
+                cli.assert_called_once()
+                reopened = LocalJobStore(store.path)
+                assert not reopened.claim(admitted.record.job_id).acquired
+                with sqlite3.connect(store.path) as db:
+                    assert db.execute("SELECT readback_commit FROM cloud_issue_sends").fetchall() == [(base if race == "lost_reply" else None,)]
+                    assert db.execute("SELECT thread_id,native_turn FROM cloud_issue_sends").fetchall() == [(THREAD_ID, "late" if race == "lost_reply" else "ui2" if race in ("missing_checks", "failed", "declined", "absent") else None)]
+            else:
+                cli.assert_not_called()
+            assert store.get(old.job_id) == old
+            assert not store.get(admitted.record.job_id).result_reference
+            assert not (tmp_path / "pushes").exists()
+            return
         if race:
             with pytest.raises(IssueJobCannotFix):
                 producer.execute(admitted, source, invoke)
             cli.assert_called_once()
-            assert _git(remote, "rev-parse", "main").strip() == base
+            assert _git(remote, "rev-parse", "main^" if race == "fetch_advanced" else "main").strip() == base
             assert not _git(remote, "for-each-ref", "refs/heads/issue-42")
             return
         checkpoint = producer.execute(admitted, source, invoke)
@@ -578,10 +845,37 @@ exec "$REAL_GIT" -c "url.$FIXTURE/remote.git.insteadOf=$FIXTURE_URL" "$@"
         assert (record.source_commit, record.work_branch, record.implementation_target_branch) == (base, "issue-42", "main")
         created.append(_pr_snapshot(93, record.work_branch, 42))
 
-    result = _finalizer(store, slots, lambda *_: created[0] if created else None, create).finalize(checkpoint.job_id)
+    def lookup(*_):
+        if drift == "stage_pr":
+            move_target()
+        return created[0] if created else None
+
+    if drift == "stage_finalizer":
+        move_target()
+    if drift == "stage_branch":
+        from auto_coder import issue_job_finalizer
+
+        commit = issue_job_finalizer.git_commit_with_retry
+
+        def commit_then_move(*args, **kwargs):
+            result = commit(*args, **kwargs)
+            move_target()
+            return result
+
+        monkeypatch.setattr(issue_job_finalizer, "git_commit_with_retry", commit_then_move)
+    result = _finalizer(store, slots, lookup, create).finalize(checkpoint.job_id)
+    if drift in {"stage_finalizer", "stage_branch", "stage_pr"}:
+        assert result.disposition == "pending" and "source changed" in result.diagnostic
+        assert not created
+        assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "pr_dispatch") is None
+        assert len((tmp_path / "pushes").read_text().splitlines()) == (2 if drift == "stage_pr" else 1)
+        return
     assert result.disposition == "published", result.diagnostic
     assert len(created) == 1
-    assert _git(remote, "rev-parse", "main").strip() == base
+    if followup:
+        assert store.get(old.job_id) == old
+        assert store.get_effect(checkpoint.job_id, checkpoint.execution_incarnation, "product_verification") is None
+    assert _git(remote, "rev-parse", "main^" if drift else "main").strip() == base
     assert _git(remote, "rev-parse", "issue-42^").strip() == base
     assert _git(remote, "diff", "--name-only", base, "issue-42").splitlines() == [path]
     assert _git(remote, "show", "issue-42:" + path) == contents

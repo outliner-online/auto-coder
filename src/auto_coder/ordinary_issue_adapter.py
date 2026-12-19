@@ -92,7 +92,18 @@ class OrdinaryIssueAdapterComposition:
         implementation_branch = baseline.pair.implementation.target_branch
         llm_config = get_llm_config(repo_name=request.repo_name)
         candidates: List[CandidateHandoff] = []
-        for name in request.candidate_names:
+        followup = request.config.cloud_followup
+        names = request.candidate_names
+        if request.retry_authority and request.retry_authority.request_id.startswith("cloud-followup-") and not followup:
+            raise ValueError("Refusing ordinary replay of Cloud follow-up authority")
+        if followup:
+            if not request.local_job_store or not request.retry_authority or request.retry_authority.request_id != followup.request_id or request.retry_authority.ownership_reference != request.implementation_execution_id:
+                raise ValueError("Missing Cloud follow-up retry ownership")
+            old = followup.stopped(request.local_job_store, request.repo_name, issue_number)
+            if old.owner_generation != request.retry_authority.generation or old.adopted_specification_id != baseline.adoption_id or old.backend_name not in names or llm_config.resolve_backend_type(old.backend_name) != "codex-exec-cloud":
+                raise ValueError("Cloud follow-up contract or backend has changed")
+            names = [old.backend_name]
+        for name in names:
             backend_config = llm_config.get_backend_config(name)
             provider = (backend_config.backend_type if backend_config is not None else None) or name
             candidates.append(CandidateHandoff(name, provider, request.local_job_store is not None and provider.lower() in self._LOCAL_TYPES))
@@ -216,6 +227,8 @@ class OrdinaryIssueAdapterComposition:
                         from .specification_repository import specification_pair_identity
 
                         prompt = implementation_prompt(managed_contract)
+                        if followup:
+                            prompt = followup.render(prompt)
                         accepted = request.local_job_store.offer_issue(
                             LocalJobOffer(
                                 LocalJobKind.ISSUE_IMPLEMENTATION,
@@ -230,6 +243,8 @@ class OrdinaryIssueAdapterComposition:
                                 implementation_branch,
                                 specification_pair_identity(pair),
                                 managed_contract.adoption.adoption_id,
+                                cloud_predecessor=followup.job_id if followup else "",
+                                cloud_hosted_check=followup.hosted_check if followup and followup.hosted_check else "",
                             ),
                             request.identity,
                             self._dispatch_guard,
@@ -244,7 +259,7 @@ class OrdinaryIssueAdapterComposition:
                             "issue.dispatch.local-job",
                             f"issue#{issue_number} local implementation handoff",
                             Outcome.ACCEPTED_HANDOFF,
-                            {"backend_name": candidate.backend_name, "job_id": accepted.job_id, "state": accepted.state.value},
+                            {"backend_name": candidate.backend_name, "job_id": accepted.job_id, "state": accepted.state.value, **({"cloud_predecessor": accepted.cloud_predecessor, "hosted_check_pending": bool(accepted.cloud_hosted_check)} if followup else {})},
                         )
                         return AdapterOutcome(DispatchOutcome.LOCAL_ACCEPTED, accepted.job_id)
                     actions = request.effects.take_local_actions(
