@@ -88,7 +88,7 @@ def response_for(env, head, *, wrong_head=False):
         "documents": {},
         "findings": [],
         "choices": [],
-        "source_evidence": [{"path": "jobs.py", "excerpt": "return job.input"}],
+        "source_evidence": [{"path": "jobs.py", "start_line": 2, "end_line": 2}],
         "family_review": {"plan_id": env.plan.plan_id, "repository": SPEC, "candidate_head": "f" * 40 if wrong_head else head, "children": [17, 19, 23], "selected": [17, 19], "ownership": "validated", "contradictions": "validated", "dependencies": "validated"},
     }
 

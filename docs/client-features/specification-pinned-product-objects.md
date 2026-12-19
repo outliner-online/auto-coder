@@ -79,3 +79,20 @@ Failures occur before a model execution exists, so they must not emit fabricated
 model execution or review success events. No production trace change is needed;
 the existing diagnostic distinguishes source unavailability. This change concerns
 source preparation only and does not change Docker wait budgets.
+
+## Product source citations
+
+Candidate draft, repair and review use `source_evidence`. No-change review uses
+per-requirement `anchors`. Each text citation supplies only a tracked regular
+file `path` and one-based inclusive integers `start_line` and `end_line`.
+The controller checks the pinned Git blob for an in-bounds range containing
+nonblank UTF-8 text. LF separates lines. Candidate evidence alone permits
+`excerpt` markers for a verified empty tree or a matching binary or empty blob.
+
+New no-change records retain the repository, commit, path, range and blob ID.
+To inspect the source later, read the recorded blob with `git cat-file blob <id>`
+in that repository and select the cited lines. Historical evidence strings
+remain readable unchanged. Location checks establish attribution only. Review,
+adoption, coverage, test and CI decisions retain their existing gates. These
+checks feed existing review outcomes without changing trace events or dashboard
+fields.

@@ -140,7 +140,7 @@ class Scenario:
         ObjectiveAnchorStore(PRODUCT).capture_submission(17, self.product.body, SOURCE, title="Retry cancelled jobs")
 
     def expect(self, operation, status, **kwargs):
-        self.responses.append((operation, {"status": status, "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "jobs.py", "excerpt": "return job.input"}], **kwargs}))
+        self.responses.append((operation, {"status": status, "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "jobs.py", "start_line": 2, "end_line": 2}], **kwargs}))
 
     def answer(self, prompt):
         data = json.loads(prompt.split("Exact candidate input:\n")[1])

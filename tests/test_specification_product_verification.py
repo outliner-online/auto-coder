@@ -118,8 +118,8 @@ class ProductScenario(Scenario):
     def evidence(self):
         return {
             "requirements": [
-                {"requirement_id": "REQ-001", "disposition": "verified", "observed_behavior": "The function returns the accepted input unchanged.", "anchors": [{"path": "product.py", "start_line": 3, "end_line": 3, "quote": "    return value"}], "test_target": None},
-                {"requirement_id": "REQ-002", "disposition": "verified", "observed_behavior": "Each accepted input is appended to the record.", "anchors": [{"path": "product.py", "start_line": 2, "end_line": 2, "quote": "    records.append(value)"}], "test_target": None},
+                {"requirement_id": "REQ-001", "disposition": "verified", "observed_behavior": "The function returns the accepted input unchanged.", "anchors": [{"path": "product.py", "start_line": 3, "end_line": 3}], "test_target": None},
+                {"requirement_id": "REQ-002", "disposition": "verified", "observed_behavior": "Each accepted input is appended to the record.", "anchors": [{"path": "product.py", "start_line": 2, "end_line": 2}], "test_target": None},
             ]
         }
 
@@ -162,12 +162,16 @@ def test_no_change_current_pass_uses_real_p_tree_check_and_immutable_s_artifact_
     env = ProductScenario(tmp_path)
     contract = env.contracts().current(PRODUCT, 17)
     original_spec = git(env.s, "rev-parse", "planned")
+    (env.p / "product.py").write_text("stale checkout")
     env.responses = [env.evidence(), env.evidence()]
     monkeypatch.setattr("auto_coder.specification_product_verification.reviewer_policy", lambda: ("two-reviewers", True))
     outcome = env.verifier().verify_no_change(contract, expected_commit=env.target)
     assert outcome.status == "pass", outcome.reason
     assert [r.requirement_id for r in outcome.requirements] == ["REQ-001", "REQ-002"]
-    assert all("Strong review:" in r.evidence and "product.py:" in r.evidence for r in outcome.requirements)
+    blob = git(env.p, "rev-parse", env.target + ":product.py")
+    for row, line in zip(outcome.requirements, (3, 2), strict=True):
+        ref = f"{PRODUCT}@{env.target} product.py:{line}-{line} ({blob})"
+        assert row.evidence == f"{ref}\nStrong review: {ref}"
     assert not env.responses and set(env.github.native_reads) == {env.target}
     proof = env.verifier().current_pass(outcome.verification_id)
     assert proof.specification.commit == original_spec and proof.target.sha == env.target and proof.target.pr_number is None and proof.target.kind == "no_change"
@@ -181,7 +185,7 @@ def test_no_change_current_pass_uses_real_p_tree_check_and_immutable_s_artifact_
     assert stale.status == "pending" and "source commit" in stale.reason
 
 
-@pytest.mark.parametrize("fault", ["missing", "untracked", "wrong-quote", "unavailable-ci", "missing-required", "partial-ci", "failed-check", "wrong-ci-head", "conflict", "failed"])
+@pytest.mark.parametrize("fault", ["missing", "untracked", "wrong-quote", "past-end", "boolean", "reversed", "unavailable-ci", "missing-required", "partial-ci", "failed-check", "wrong-ci-head", "conflict", "failed"])
 def test_no_change_cannot_pass_unverified_requirements_guarantee_conflicts_or_incomplete_ci(tmp_path, fault, monkeypatch):
     env = ProductScenario(tmp_path)
     monkeypatch.setattr("auto_coder.specification_product_verification.reviewer_policy", lambda: ("ordinary", False))
@@ -191,6 +195,12 @@ def test_no_change_cannot_pass_unverified_requirements_guarantee_conflicts_or_in
         response["requirements"].pop()
     elif fault == "untracked":
         first["anchors"][0]["path"] = "changes/17.md"
+    elif fault == "past-end":
+        first["anchors"][0]["end_line"] = 999
+    elif fault == "boolean":
+        first["anchors"][0]["start_line"] = True
+    elif fault == "reversed":
+        first["anchors"][0]["end_line"] = 1
     elif fault == "wrong-quote":
         first["anchors"][0]["quote"] = "    return a different input"
     elif fault == "unavailable-ci":
@@ -302,3 +312,17 @@ def test_wrong_product_integration_shape_missing_or_stale_evidence_cannot_pass(t
     outcome = env.verifier().record_pr(contract, 31, ctx, result)
     assert outcome.status in {"pending", "failed"} and outcome.reason
     assert env.verifier().current_pass(outcome.verification_id) is None
+
+
+def test_historical_quoted_evidence_remains_readable(tmp_path, monkeypatch):
+    env = ProductScenario(tmp_path)
+    monkeypatch.setattr("auto_coder.specification_product_verification.reviewer_policy", lambda: ("ordinary", False))
+    env.responses = [env.evidence()]
+    service = env.verifier()
+    outcome = service.verify_no_change(env.contracts().current(PRODUCT, 17))
+    assert outcome.status == "pass"
+    legacy = f"product.py:3-3 ({git(env.p, 'rev-parse', env.target + ':product.py')})\n    return value"
+    with service._db() as db:
+        db.execute("UPDATE product_verifications SET evidence=json_set(evidence, '$[0].evidence', ?) WHERE id=?", (legacy, outcome.verification_id))
+    assert env.verifier().verification(outcome.verification_id).requirements[0].evidence == legacy
+    assert env.verifier().current_pass(outcome.verification_id).target.sha == env.target
