@@ -36,7 +36,19 @@ unique Git command/output must agree. The controller distinguishes the exact
 head from a synthetic merge using the admitted PR merge SHA or matching PR
 merge ref and Git merge output. Other SHAs stay distinct. Missing or
 ambiguous evidence stays unknown. This identifies one checkout step only.
-Subsequent steps can replace the source.
+The first allowed checkout is identified by native position and unique step
+number, even when another checkout has the same display name. Its evidence
+ends at the next runner Run group. The first action header must precede the
+next recorded step start. If both steps start in the same rounded second,
+later groups cannot establish which checkout produced the first visible header.
+A header in the final second needs a known boundary if another step follows.
+A second checkout in that second must agree with the next native step start.
+Its repository and SHA cannot supply or override the first checkout. Ordinary checkout accepts the
+runner's exact `[command]"C:\Program Files\Git\bin\git.exe" log -1 --format=%H`
+line alongside POSIX Git commands. Both count toward the same limit of one
+command with an immediately following full SHA. Only standalone exact-head
+evidence can enter ordinary hosted job selection. Subsequent steps can replace
+the source.
 Logs remain execution evidence for the reviewer to interpret. They do not
 populate named-test success, mark Requirements VERIFIED, close findings, or
 change CI/merge eligibility.
