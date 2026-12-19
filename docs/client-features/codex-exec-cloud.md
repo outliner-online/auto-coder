@@ -505,3 +505,27 @@ records block the named handoff. A previous checkout-only review needs fresh
 review. No additional API requests or dashboard events are introduced.
 Run tests/test_ci_review_evidence.py::test_hosted_scenario_review for the
 production prompt and hosted job admission regression.
+
+### Hosted checks after an ordinary CI repair
+
+The original named job remains required across repeated controller-published
+CI repairs on the same registered PR. Starting at the settled Issue commit
+and push, each successor needs one admitted repair from the preceding head
+with the same adoption and ref, a settled artifact and authenticated parent,
+push and wake receipts. The entire ordered repair identity is part of the
+hosted proof. Missing, competing, disconnected, cyclic or unsettled attempts
+and manual descendants leave verification pending. Recovery reuses the
+publication journal and leaves the original Issue receipts unchanged.
+Only the tip of this history is eligible. Resetting the ref to the original
+or an intermediate head cannot reactivate its cached review or named check,
+even when GitHub still reports that exact check as successful.
+
+The controller reads at most 251 local push attempts for that PR to detect
+overflow beyond the 250-commit ceiling for complete PR history at merge.
+This bounds proof work even after operator budget extensions. All ordinary
+automation stops and repair allowances still apply.
+
+The repaired head needs its own exact checkout and named job. The existing
+current-pass check revalidates the native workflow attempt and successful
+check before merge approval. This local lookup adds no GitHub reads, wake,
+event or dashboard state. It uses the existing hosted pending and pass paths.
