@@ -140,6 +140,67 @@ def test_six_feature_owners_allow_real_dependabot_merge_without_slot_writes(flow
     assert [request.method for request in flow.requests if request.method != "GET"] == ["POST", "PUT"]
 
 
+@pytest.mark.parametrize("explicit,force", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("case", ["ignored", "ordinary", "unavailable"])
+def test_common_participation_store_construction(flow, explicit, force, case):
+    flow.config.IGNORE_DEPENDABOT_PRS = case == "ignored"
+    if case == "ordinary":
+        flow.pr["user"]["login"] = "human"
+        flow.pr["body"] = "<!-- auto-coder:local-llm -->"
+    # Stop before independent CI retirement, which legitimately needs the job store.
+    with (
+        patch.object(flow.engine, "_get_local_job_store", side_effect=OSError("database offline")) as factory,
+        patch.object(flow.slots, "resolve_owner", side_effect=RuntimeError("owner boundary")) as owner,
+    ):
+        result = flow.run(explicit_only=explicit, force=force)
+    if case == "ordinary":
+        owner.assert_called_once()
+        assert result.error == "owner boundary"
+    else:
+        owner.assert_not_called()
+    if case == "unavailable":
+        factory.assert_called_once_with()
+        assert result.target_outcome is ExplicitTargetOutcome.DEFERRED
+        assert result.target_reason == "Dependabot repair participation is unavailable"
+        assert result.refill_retry_required and result.retry_not_before is not None
+    else:
+        factory.assert_not_called()
+        if case == "ignored":
+            assert result.target_outcome is ExplicitTargetOutcome.SKIPPED
+            assert "IGNORE_DEPENDABOT_PRS" in result.target_reason
+    assert flow.slots.storage_path.read_bytes() == flow.before
+    assert not any(request.method != "GET" for request in flow.requests)
+
+
+@pytest.mark.parametrize("case", ["ignored", "ordinary", "unavailable", "absent"])
+def test_collector_participation_store_construction(flow, case, tmp_path):
+    from auto_coder.github_controller_auth import ControllerIdentity
+    from auto_coder.local_job_handoff import LocalJobStore
+
+    flow.config.IGNORE_DEPENDABOT_PRS = case == "ignored"
+    flow.config.pr_adversarial_validation = flow.config.ENABLE_ADVERSARIAL_VALIDATION = True
+    if case == "ordinary":
+        flow.pr["user"]["login"] = "human"
+        flow.pr["body"] = "<!-- auto-coder:local-llm -->"
+    github = flow.engine.github
+    with (
+        patch.object(github, "get_authenticated_controller_identity", return_value=ControllerIdentity("controller", account_id=101)),
+        patch.object(github, "get_open_prs_json", return_value=[flow.pr]),
+        patch.object(github, "get_open_issues_json", return_value=[]),
+        patch("auto_coder.automation_engine.LabelManager") as label,
+        patch.object(flow.engine, "_get_local_job_store", side_effect=OSError("database offline")) as factory,
+    ):
+        label.return_value.__enter__.return_value = True
+        if case == "absent":
+            factory.side_effect = lambda: LocalJobStore(tmp_path / "empty.sqlite3")
+        candidates = flow.engine._get_candidates(REPOSITORY)
+    assert [candidate.data["number"] for candidate in candidates] == ([NUMBER] if case in {"ordinary", "absent"} else [])
+    if case in {"ignored", "ordinary"}:
+        factory.assert_not_called()
+    else:
+        factory.assert_called_once_with()
+
+
 @pytest.mark.parametrize("author", ["human", "renovate[bot]", "some-dependabot-user", "controller[bot]"])
 def test_other_authors_do_not_inherit_dependabot_publication_or_slotless_authority(flow, author):
     flow.pr["user"]["login"] = author

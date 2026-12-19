@@ -69,8 +69,10 @@ an adversarial review verdict.
 
 Healthy, never-adopted Dependabot updates remain on the slotless path even when
 ordinary feature capacity is full. `IGNORE_DEPENDABOT_PRS` takes precedence and
-does not create a participation record; Renovate and other authors keep their
-existing policy. Participation, capacity waiting, durable-job acceptance and
+requires no participation storage. Other authors keep their existing policy.
+If the required store cannot open, collection withholds the affected PR and
+common admission defers it for retry. An empty store still permits the green
+slotless route. Participation, capacity waiting, durable-job acceptance and
 publication continue to use their existing structured stages and effect receipts;
 `pr.dependabot-repair-participation` records only durable route adoption, never a
 successful repair or merge.
