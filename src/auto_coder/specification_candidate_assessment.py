@@ -19,6 +19,7 @@ from .prompt_loader import render_prompt
 from .requirement_contract import NormativeRequirement, build_normative_issue_manifest
 from .specification_artifact import _artifact_contract_body, canonical_specification_path
 from .specification_candidate_family import CandidateFamilyEvidence
+from .specification_candidate_publication import AmendmentEvidence
 from .specification_product_source import ProductSourceUnavailable, prepare_product_source
 from .util.gh_cache import GitHubClient
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
@@ -338,6 +339,7 @@ def evaluate_candidate(
     findings: tuple[str, ...] = (),
     selection: str | None = None,
     previous_documents: Mapping[int, str] | None = None,
+    amendment: AmendmentEvidence | None = None,
     family: CandidateFamilyEvidence | None = None,
     product_client: GitHubClient | None = None,
     prompt_runner: Callable[[str], str] | None = None,
@@ -377,6 +379,8 @@ def evaluate_candidate(
         "findings": findings,
         "owner_selection": selection,
     }
+    if amendment:
+        data["registered_amendment"] = asdict(amendment)
     if family:
         if family.implementation_repository != implementation_repository or family.specification_repository != specification_repository or set(family.selected) != members:
             raise ValueError("Candidate family input differs from its selected repository and Issue group")

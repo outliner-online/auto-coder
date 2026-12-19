@@ -938,3 +938,259 @@ async def test_publication_sweep_read_budget(tmp_path, monkeypatch, stage):
         return
     assert calls == (["find_pr_by_head_branch_strict", "get_ref"] * 2 if stage == "held" else [])
     assert (len(env.prompts), env.planning.creations, env.planning.cas_writes, len(env.sends)) == before
+
+
+@pytest.mark.parametrize("scenario", ["withdraw", "lost_response", "possible", "concurrent", "permission_denied", "closed", "closure_race", "registration_race"])
+def test_operator_amendment(tmp_path, monkeypatch, scenario):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from auto_coder.cli import main
+    from auto_coder.specification_work_state import FinalTarget, WorkConflict
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    adopt_standalone(env)
+    store = WorkStateStore()
+    before = store.work(PRODUCT, 7)
+    revision = before.adopted
+    submitted = dict(env.github.issues[7])
+    document = tmp_path / "7.md"
+    original = git(env.s, "show", revision.commit + ":changes/7.md")
+    amended = original.replace("value 7", "value 70").replace("equals 7", "equals 70") + "\n"
+    document.write_text(amended)
+
+    def run(*extra):
+        return CliRunner().invoke(main, ["management", "amend-specification", "--repo", PRODUCT, "--issue", "7", "--request-id", "approval", "--expected-commit", revision.commit, "--expected-generation", str(before.generation), "--owner-evidence", "decision-12", "--document", str(document), *extra])
+
+    for option, value, reason in [("--issue", "9", "Expected current"), ("--expected-commit", "0" * 40, "Expected current"), ("--expected-generation", "99", "Stale work"), ("--owner-evidence", " ", "owner evidence")]:
+        denied = run(option, value)
+        assert denied.exit_code == 1 and reason in denied.output, (denied.output, denied.exception)
+        assert store.work(PRODUCT, 7) == before
+    assert "Expected current" in run("--repo", SPEC).output
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY_CONFLICT", "conflicting pair")
+    assert "conflicting pair" in run().output
+    object.__setattr__(env.config, "SPECIFICATION_REPOSITORY_CONFLICT", None)
+    document.write_bytes(subprocess.check_output(["git", "show", revision.commit + ":changes/7.md"], cwd=env.s))
+    assert "unchanged" in run().output
+    document.write_bytes(b"x" * (96 * 1024 + 1))
+    assert "exceeds 96 KiB" in run().output
+    document.write_text(amended)
+    assert store.work(PRODUCT, 7) == before
+    target = FinalTarget("pr", PRODUCT, "main", env.product_head, 33, "implementation")
+    if scenario == "possible":
+        reservation = store.reserve_final(PRODUCT, 7, revision.adoption_id, target, "merge")
+        store.mark_possible("merge", reservation.token, effect_identity="native")
+        assert "unresolved product finalization" in run().output
+        assert env.planning.creations == 1
+        return
+    if scenario in {"closed", "closure_race", "registration_race"}:
+        plan = env.workflow.plans.for_issue(PRODUCT, 7)
+        refs = git(env.s, "show-ref")
+        if scenario == "closed":
+            env.github.issues[7].update(state="closed", updated_at="2026-11-04T09:00:00Z")
+            assert "closed before publication" in run().output
+            assert store.work(PRODUCT, 7) == before
+        elif scenario == "registration_race":
+            register = WorkStateStore.register_intent
+
+            def close_before_registration(state, *args, **kwargs):
+                env.workflow.plans.fence_closed_root(plan, "2026-11-04T09:00:00Z")
+                return register(state, *args, **kwargs)
+
+            monkeypatch.setattr(WorkStateStore, "register_intent", close_before_registration)
+            assert "closed submission cannot register" in run().output
+            assert store.work(PRODUCT, 7) == before
+        else:
+            create = env.planning.create_commit
+
+            def close_after_commit(*args, **kwargs):
+                result = create(*args, **kwargs)
+                env.workflow.plans.fence_closed_root(plan, "2026-11-04T09:00:00Z")
+                return result
+
+            monkeypatch.setattr(env.planning, "create_commit", close_after_commit)
+            assert "current open submission" in run().output
+            assert store.work(PRODUCT, 7).hold
+        assert env.workflow.plans.closed_revision(plan) == "2026-11-04T09:00:00Z"
+        assert git(env.s, "show-ref") == refs
+        assert store.work(PRODUCT, 7).adopted == revision
+        env.github.issues[7].update(state="open")
+        monkeypatch.setattr(env.github, "get_repository", lambda *_: pytest.fail("closed plan read"))
+        monkeypatch.setattr(env.github, "api_for", lambda *a, **kw: pytest.fail("closed plan API"))
+        for request in ("approval", "another"):
+            assert "current open single-member" in run("--request-id", request).output
+        assert env.planning.creations == 1
+        return
+    if scenario == "permission_denied":
+        api_for = env.planning.api_for
+        writes = []
+
+        def deny_write(repository, **options):
+            permissions = options.get("required_permissions", {})
+            if "write" in permissions.values():
+                writes.append((repository, permissions))
+                raise PermissionError("specification write denied")
+            return api_for(repository, **options)
+
+        with monkeypatch.context() as denied_access:
+            denied_access.setattr(env.planning, "api_for", deny_write)
+            denied = run()
+            assert denied.exit_code == 1 and "specification write denied" in denied.output
+            assert writes == [(SPEC, {"contents": "write", "pull_requests": "write"})]
+            failed = store.work(PRODUCT, 7)
+            assert failed.adopted == revision and failed.hold
+            assert store.specification(failed.hold).binding.pr_number is None
+            assert env.planning.creations == 1 and env.github.issues[7] == submitted
+            assert "different inputs" in run("--owner-evidence", "other").output
+            assert len(writes) == 1
+    if scenario == "lost_response":
+        create = env.planning.api.pulls.create
+
+        def lost(*args, **kwargs):
+            create(*args, **kwargs)
+            raise TimeoutError("lost response")
+
+        monkeypatch.setattr(env.planning.api.pulls, "create", lost)
+        assert "lost response" in run().output
+        pending = store.work(PRODUCT, 7).hold
+        assert pending and store.specification(pending).binding.pr_number is None
+        document.write_text(amended + "Changed")
+        assert "different inputs" in run().output
+        document.write_text(amended)
+    if scenario == "concurrent":
+        with ThreadPoolExecutor() as pool:
+            other = pool.submit(env.workflow.amend, PRODUCT, 7, "approval", revision.commit, before.generation, "decision-12", amended)
+            result = run()
+            assert other.result().specification_pr == 62
+    else:
+        result = run()
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.output)["specification_pr"] == 62
+    held = store.work(PRODUCT, 7)
+    assert held.adopted == revision and held.hold
+    assert env.github.issues[7] == submitted
+    if scenario == "permission_denied":
+        assert held.hold == failed.hold
+    assert json.loads(result.output) == {
+        "repository": PRODUCT,
+        "issue": 7,
+        "adopted_commit": revision.commit,
+        "specification_repository": SPEC,
+        "specification_pr": 62,
+        "binding_id": held.hold,
+        "status": "submitted",
+    }
+    assert store.history(PRODUCT, 7) == (revision,)
+    assert git(env.s, "show", env.planning.pulls[62]["head"]["ref"] + ":changes/7.md") == amended.strip()
+    assert json.loads(run().output)["specification_pr"] == 62
+    assert "different inputs" in run("--owner-evidence", "other").output
+    assert "conflicting specification hold" in run("--request-id", "other").output
+    assert env.planning.creations == 2
+    with pytest.raises(WorkConflict):
+        store.cancel(PRODUCT, 7, "cancel", "stop")
+    with pytest.raises(WorkConflict, match="no hold"):
+        store.reserve_final(PRODUCT, 7, revision.adoption_id, target, "merge")
+    assert [p["operation"] for p in env.prompts] == ["draft", "review"]
+    if scenario == "lost_response":
+        assert held.hold == pending
+        asyncio.run(env.engine._reconcile_registered_planning_prs(PRODUCT))
+        asyncio.run(env.engine._advance_registered_specification_merges(PRODUCT))
+        assert [p["operation"] for p in env.prompts] == ["draft", "review", "review"]
+        current = store.work(PRODUCT, 7)
+        assert current.adopted.pr_number == 62 and current.hold is None
+        assert store.history(PRODUCT, 7) == (revision, current.adopted)
+        return
+    assert store.withdraw(held.hold, "withdraw")
+    assert "no longer active" in run().output
+    store.cancel(PRODUCT, 7, "cancel", "stop")
+    assert "Terminal work" in run().output
+
+
+def test_operator_amendment_review_and_repair(tmp_path, monkeypatch):
+    from tests.test_specification_candidates import Scenario
+
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    env.github.issues[7]["body"] += "\nTolerance is 2px. Preserve containment and non-overlap.\n"
+    adopt_standalone(env)
+    assert all("registered_amendment" not in prompt for prompt in env.prompts)
+    store = WorkStateStore()
+    before = store.work(PRODUCT, 7)
+    old = before.adopted
+    original = subprocess.check_output(["git", "show", old.commit + ":changes/7.md"], cwd=env.s).decode()
+    exception = "Only Linux Chrome right-edge release/dwell permits 16px horizontal error. Preserve containment, non-overlap, initial mapping, vertical, Firefox and Windows limits."
+    approved = original.replace("in outcomes.py.", "in outcomes.py. " + exception)
+    receipt = env.workflow.amend(PRODUCT, 7, "request", old.commit, before.generation, "owner approval", approved)
+    binding = store.specification(receipt.binding_id).binding
+    ref = "refs/heads/" + binding.head_ref
+    first = git(env.s, "rev-parse", ref)
+    inputs = []
+
+    def answer(prompt):
+        assert "Only a controller-supplied top-level registered_amendment" in prompt
+        data = json.loads(prompt.split("Exact candidate input:\n")[1])
+        inputs.append(data)
+        response = {"status": "repair", "documents": {}, "findings": ["Remove the exception"], "choices": [], "source_evidence": [{"path": "README.md", "excerpt": "Original contents"}]}
+        if data["operation"] == "repair":
+            response.update(status="written", findings=[], documents={"7": CONTENT})
+        elif len(inputs) > 2:
+            response.update(status="ready", findings=[])
+        return json.dumps(response)
+
+    async def assess():
+        await env.engine._reconcile_registered_planning_prs(PRODUCT)
+        observation = next(row for row in env.engine.current_planning_pr_observations(PRODUCT, "specification") if row.binding_id == receipt.binding_id)
+        service = env.candidates(env.github, PAIR)
+        service.prompt_runner = answer
+        return await service.assess(env.engine, observation)
+
+    denied = asyncio.run(assess())
+    assert denied.status == "blocked" and "Repair would change" in denied.detail
+    assert asyncio.run(assess()).status == "blocked"
+    assert len(inputs) == 2
+    assert git(env.s, "rev-parse", ref) == first
+    editor = SimpleNamespace(spec_root=env.s, spec_ref=ref)
+    changed = Scenario.edit_spec(editor, "changes/7.md", approved.replace("16px", "60px"))
+    denied = asyncio.run(assess())
+    assert denied.status == "blocked" and "Restore the exact" in denied.detail
+    assert [data["operation"] for data in inputs] == ["review", "repair", "review"]
+    assert [data["candidate_head"] for data in inputs] == [first, first, changed]
+    for data in inputs:
+        assert data["original_submitted_issues"] == env.prompts[0]["original_submitted_issues"]
+        assert "Tolerance is 2px" in data["original_submitted_issues"][0]["body"]
+        assert data["registered_amendment"] == {
+            "binding_id": receipt.binding_id,
+            "publication_attempt": binding.publication_attempt,
+            "issue": 7,
+            "adoption_id": old.adoption_id,
+            "adopted_commit": old.commit,
+            "adopted_document": original,
+            "initial_commit": first,
+            "approved_document": approved,
+        }
+    assert store.work(PRODUCT, 7).adopted == old
+    git(env.s, "update-ref", ref, old.commit, changed)
+    Scenario.edit_spec(editor, "changes/7.md", approved)
+    denied = asyncio.run(assess())
+    assert denied.status == "deferred" and "publication evidence" in denied.detail
+    assert len(inputs) == 3
+    assert store.withdraw(receipt.binding_id, "retire")
+    assert asyncio.run(assess()).status == "blocked"
+    assert len(inputs) == 3
+
+
+def test_unregistered_operator_amendment_cannot_issue(tmp_path, monkeypatch):
+    env = FamilyScenario(tmp_path, monkeypatch, (), {})
+    adopt_standalone(env)
+    store = WorkStateStore()
+    before = store.work(PRODUCT, 7)
+    service = env.candidates(env.github, PAIR)
+    document = git(env.s, "show", before.adopted.commit + ":changes/7.md").replace("value 7", "value 70")
+    refs = git(env.s, "show-ref")
+    env.github.reads.clear()
+    result = service.author_registered(store, "unregistered", amendment=document)
+    assert (result.status, result.detail, result.binding) == ("deferred", "Unknown specification work registration", None)
+    with pytest.raises(ValueError, match="Resume with the registered amendment document"):
+        service.author((7,), "operator-amendment-unregistered", amendment=document)
+    assert env.github.reads == []
+    assert env.planning.creations == 1 and env.planning.cas_writes == 0
+    assert git(env.s, "show-ref") == refs
+    assert store.work(PRODUCT, 7) == before and before.hold is None

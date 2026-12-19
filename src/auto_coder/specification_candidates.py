@@ -5,17 +5,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
+import subprocess
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal
 
-from .managed_family import MANAGED_FAMILY_ATTEMPT_PREFIX, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore
+from .managed_family import MANAGED_PUBLICATION_PREFIXES, FamilyBlocked, FamilyDeferred, ManagedFamilyAuthority, ManagedFamilyStore
 from .objective_evidence import ObjectiveAnchorStore, SubmittedIssueText, extract_objective
 from .planning_pr_observer import PlanningPrObservation
 from .specification_candidate_assessment import CandidateAssessment, CandidateInputTooLarge, CandidateIntent, CandidateTransportUnavailable, evaluate_candidate
 from .specification_candidate_checks import CandidateFeedback, candidate_feedback
 from .specification_candidate_family import CandidateFamilyEvidence, family_evidence, selected_original_issues
-from .specification_candidate_publication import CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher
+from .specification_candidate_publication import AMENDMENT_MAX_BYTES, AmendmentEvidence, CandidateIdentityError, CandidateScopeError, SpecificationCandidatePublisher, amendment_evidence
 from .specification_candidate_state import CandidateFamilyReceipt, CandidateIdentity, CandidateStore, CandidateTicket
 from .specification_product_source import ProductSourceUnavailable
 from .specification_repository import ResolvedSpecificationPair, SpecificationPairStore, specification_pair_identity
@@ -24,7 +26,7 @@ from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBinding, 
 
 if TYPE_CHECKING:
     from .automation_engine import AutomationEngine
-    from .specification_work_state import SpecOperation, WorkStateStore
+    from .specification_work_state import AdoptedRevision, SpecOperation, WorkStateStore
 
 
 def _digest(value: object) -> str:
@@ -76,6 +78,7 @@ class _Review:
     invalid_contracts: tuple[str, ...]
     feedback: CandidateFeedback
     ticket: CandidateTicket
+    amendment: AmendmentEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,7 @@ class SpecificationCandidateService:
         self.publisher = SpecificationCandidatePublisher(self.planning)
         self.anchors = ObjectiveAnchorStore(self.repository)
         self.prompt_runner = prompt_runner
+        self._amendment_cache: tuple[tuple[object, ...], AmendmentEvidence] | None = None
         self.family_authority = family_authority or ManagedFamilyAuthority(product_client, store=ManagedFamilyStore(work_store), pairs=self.pairs)
 
     def _work(self, numbers: tuple[int, ...], attempt: str, *, registering: bool = False, before_publication: CandidateFamilyEvidence | None = None, require_open: bool = False) -> _Work:
@@ -123,7 +127,7 @@ class SpecificationCandidateService:
             raise ValueError("Specify sorted, unique positive implementation Issue numbers")
         pair = self.pairs.read(self.repository, numbers[0], attempt)
         if pair is None or pair.implementation.canonical_name != self.repository:
-            if attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX) or self.family_authority.store.for_issue(self.repository, numbers[0]):
+            if attempt.startswith(MANAGED_PUBLICATION_PREFIXES) or self.family_authority.store.for_issue(self.repository, numbers[0]):
                 raise FamilyDeferred("The managed publication has no verifiable implementation/specification pair")
             raise ValueError("The implementation Issue has no recorded repository pair")
         family = family_evidence(self.family_authority, self.repository, numbers, attempt, pair, self.publisher, self.specification_checkout, registering=registering, before_publication=before_publication, require_open=require_open)
@@ -168,7 +172,7 @@ class SpecificationCandidateService:
         return ref["object"]["sha"]
 
     def _draft_inputs(self, numbers: tuple[int, ...], attempt: str) -> _Draft:
-        work = self._work(numbers, attempt, registering=attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX))
+        work = self._work(numbers, attempt, registering=attempt.startswith(MANAGED_PUBLICATION_PREFIXES), require_open=attempt.startswith("operator-amendment-"))
         pair_id = specification_pair_identity(work.pair)
         source = self.state.source(pair_id, attempt)
         if source is None:
@@ -181,6 +185,30 @@ class SpecificationCandidateService:
         target = work.pair.specification
         base_sha = self._branch_sha(self.planning, target.canonical_name, target.target_branch)
         return _Draft(work, sha, base_sha, _digest((work.review_inputs(), sha, base_sha)))
+
+    def validate_amendment(self, revision: AdoptedRevision, attempt: str, document: str) -> None:
+        from .specification_artifact import SpecificationArtifactFailure, SpecificationArtifactReference, read_specification_artifact
+        from .specification_candidate_assessment import _document_findings
+        from .specification_candidate_publication import _checkout_objects
+
+        work = self._work((revision.issue_number,), attempt, registering=True, require_open=True)
+        if work.pair != revision.pair or work.changed_objectives:
+            raise FamilyBlocked("Recorded pair or Objective changed")
+        target = work.pair.specification.canonical_name
+        _checkout_objects(self.specification_checkout, target, revision.commit, github=self.planning)
+        reference = SpecificationArtifactReference(self.repository, revision.specification_repository, revision.issue_number, revision.commit, revision.path)
+        original = read_specification_artifact(self.specification_checkout, target, reference)
+        if isinstance(original, SpecificationArtifactFailure):
+            raise FamilyDeferred(original.detail)
+        if "\x00" in document:
+            raise FamilyBlocked("Binary data in amendment document")
+        if max(len(document.encode()), len(original.text.encode())) > AMENDMENT_MAX_BYTES:
+            raise FamilyBlocked("Amendment document exceeds 96 KiB")
+        if original.text == document:
+            raise FamilyBlocked("Amendment is unchanged")
+        findings = _document_findings(work.intents[0], document, original.text)
+        if findings:
+            raise FamilyBlocked(" ".join(findings))
 
     def register_formal_change(self, state: WorkStateStore, numbers: tuple[int, ...], attempt: str, expected: dict[int, int]) -> SpecOperation:
         """Register an explicit controller/owner change request before publication.
@@ -198,7 +226,7 @@ class SpecificationCandidateService:
             lambda binding_id: self.publisher.reserve(work.pair, work.members, attempt, binding_id=binding_id),
         )
 
-    def author_registered(self, state: WorkStateStore, binding_id: str) -> CandidateResult:
+    def author_registered(self, state: WorkStateStore, binding_id: str, *, amendment: str | None = None) -> CandidateResult:
         """Resume only an explicitly ordered creation intent, using its recorded attempt."""
         operation = state.specification(binding_id)
         if operation is None or operation.binding.implementation_repository != self.repository:
@@ -210,7 +238,7 @@ class SpecificationCandidateService:
         def active_generations() -> dict[int, int]:
             from .specification_work_state import WorkConflict
 
-            if binding.publication_attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX):
+            if binding.publication_attempt.startswith(MANAGED_PUBLICATION_PREFIXES):
                 store = self.family_authority.store
                 record = store.by_attempt(self.repository, binding.publication_attempt)
                 if not record or store.closed_revision(record[0]):
@@ -225,15 +253,20 @@ class SpecificationCandidateService:
             return generations
 
         generations = active_generations()
-        result = self.author(binding.members, binding.publication_attempt, authorize_publication=active_generations)
+        result = self.author(binding.members, binding.publication_attempt, authorize_publication=active_generations, amendment=amendment)
         if result.status == "submitted" and result.binding is not None:
             if result.binding.binding_id != binding_id:
                 raise ValueError("Native specification publication belongs to another registered change")
             state.register(result.binding, operation.pair, generations)
         return result
 
-    def author(self, numbers: tuple[int, ...], attempt: str, *, authorize_publication: Callable[[], object] | None = None) -> CandidateResult:
+    def author(self, numbers: tuple[int, ...], attempt: str, *, authorize_publication: Callable[[], object] | None = None, amendment: str | None = None) -> CandidateResult:
         """Draft against the confirmed intent and pinned P source, then publish in S."""
+        if attempt.startswith("operator-amendment-"):
+            if amendment is None or authorize_publication is None or not attempt.endswith("-" + _digest(amendment)):
+                raise ValueError("Resume with the registered amendment document")
+        elif amendment is not None:
+            raise ValueError("Amendment requires a registered operator request")
         try:
             draft = self._draft_inputs(numbers, attempt)
         except FamilyBlocked as exc:
@@ -253,11 +286,16 @@ class SpecificationCandidateService:
                 return CandidateResult("deferred", "A different specification publication already owns this work")
             if authorize_publication is not None:
                 authorize_publication()
-            recovered = self.publisher.reconcile(binding, work.pair, draft.product_sha, self.specification_checkout, authorize=authorize_publication)
+            recovered = self.publisher.reconcile(binding, work.pair, draft.product_sha, self.specification_checkout, authorize=authorize_publication, expected_documents={numbers[0]: amendment} if amendment is not None else None)
             if recovered:
                 return CandidateResult("submitted", binding=recovered)
         if active.disposition not in {WorkflowBindingDisposition.NOT_FOUND, WorkflowBindingDisposition.RESERVED}:
             return CandidateResult("deferred", active.diagnostic)
+        if amendment is not None:
+            assert authorize_publication is not None
+            authorize_publication()
+            bound = self.publisher.publish(work.pair, work.members, attempt, draft.product_sha, {numbers[0]: amendment}, draft.base_sha, authorize=authorize_publication)
+            return CandidateResult("submitted", binding=bound)
         selected = self.state.draft_choice(pair_id, attempt, draft.digest)
         pending = self.state.pending_draft(pair_id, attempt, draft.digest)
         if selected is None and pending is not None:
@@ -317,6 +355,36 @@ class SpecificationCandidateService:
         draft = self._draft_inputs(numbers, attempt)
         return self.state.choose_draft(request_id, draft.digest, option, owner_source)
 
+    def _amendment(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, base: str, head: str, source: str) -> AmendmentEvidence | None:
+        attempt = binding.publication_attempt
+        if not attempt.startswith("operator-amendment-"):
+            return None
+        if not re.fullmatch(r"operator-amendment-(?:[0-9a-f]{64}-){2}[0-9a-f]{64}", attempt) or len(binding.members) != 1:
+            raise FamilyBlocked("Invalid operator amendment identity")
+        store = self.family_authority.store.work
+        operation = store.specification(binding.binding_id)
+        if not operation or operation.binding != binding or operation.pair != pair or operation.state not in {"registered", "authorized"}:
+            raise FamilyBlocked("Missing or mismatched formal amendment registration")
+        issue = binding.members[0]
+        member = store.work(self.repository, issue)
+        old = member.adopted
+        if member.hold != binding.binding_id or member.terminal or member.reservation or not old or old.pair != pair:
+            raise FamilyBlocked("Amendment no longer holds its adopted baseline")
+        prior = store.specification(old.adoption_id)
+        if not prior or prior.state != "adopted" or prior.pair != pair or prior.result_sha != old.commit or issue not in prior.member_digests:
+            raise FamilyDeferred("Missing prior adoption evidence for amendment")
+        key = (binding, old, prior.member_digests[issue], base, head, source)
+        if self._amendment_cache and self._amendment_cache[0] == key:
+            return self._amendment_cache[1]
+        try:
+            evidence = amendment_evidence(binding, self.specification_checkout, base, head, source, old.adoption_id, old.commit, prior.member_digests[issue])
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            raise FamilyDeferred(f"Cannot prove the registered amendment: {exc}") from exc
+        if not attempt.endswith("-" + _digest(evidence.approved_document)):
+            raise FamilyBlocked("Initial amendment differs from the registered document digest")
+        self._amendment_cache = key, evidence
+        return evidence
+
     def _review(self, engine: AutomationEngine, observation: PlanningPrObservation, *, published: PublishedPass | None = None, require_open: bool = False) -> _Review:
         if observation not in engine.current_planning_pr_observations(self.repository, "specification"):
             raise ValueError("Specification PR occurrence is no longer current")
@@ -343,9 +411,12 @@ class SpecificationCandidateService:
         else:
             snapshot = self.publisher.snapshot(binding, self.specification_checkout, observation.head_sha)
         documents = snapshot.documents
+        amendment = self._amendment(binding, work.pair, snapshot.base_sha, observation.head_sha, pinned[1])
         human_reviews = tuple(item for item in observation.reviews if not self.publisher.is_own_finding(binding, item))
         feedback = candidate_feedback(self.planning, replace(observation, reviews=human_reviews))
         digest = _digest((work.review_inputs(), snapshot.base_sha, snapshot.changed_paths, documents, asdict(feedback)))
+        if amendment:
+            digest = _digest((digest, asdict(amendment)))
         identity = CandidateIdentity(
             binding.binding_id,
             pair_id,
@@ -358,9 +429,14 @@ class SpecificationCandidateService:
             tuple((intent.issue_number, intent.objective, intent.source_identity) for intent in work.intents),
             digest,
             work.family.digest() if work.family else "",
-            _digest(tuple(asdict(source) for source in work.submitted_issues)),
+            self._source_digest(work.submitted_issues, (amendment.publication_attempt, amendment.adoption_id, amendment.adopted_commit) if amendment else None),
         )
-        return _Review(work, binding, observation, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity, predecessor=published.review.ticket if published else None))
+        return _Review(work, binding, observation, documents, snapshot.invalid_contracts, feedback, self.state.observe(identity, predecessor=published.review.ticket if published else None), amendment)
+
+    @staticmethod
+    def _source_digest(sources: tuple[SubmittedIssueText, ...], amendment: tuple[str, str, str] | None) -> str:
+        original = tuple(asdict(source) for source in sources)
+        return _digest((original, amendment)) if amendment else _digest(original)
 
     def confirm_review_sources(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, ticket: CandidateTicket) -> None:
         """Verify the reviewed original Issue and family evidence after native merge."""
@@ -379,7 +455,13 @@ class SpecificationCandidateService:
                     raise FamilyDeferred(f"Reviewed original submitted Issue text is unavailable for {self.repository}#{number}")
                 retained.append(source)
             sources = tuple(retained)
-        if _digest(tuple(asdict(source) for source in sources)) != ticket.identity.submitted_issues_digest:
+        amendment = None
+        if binding.publication_attempt.startswith("operator-amendment-"):
+            member = self.family_authority.store.work.work(self.repository, binding.members[0])
+            if not member.adopted or member.hold != binding.binding_id:
+                raise FamilyDeferred("Missing prior adoption for amendment integration")
+            amendment = (binding.publication_attempt, member.adopted.adoption_id, member.adopted.commit)
+        if self._source_digest(sources, amendment) != ticket.identity.submitted_issues_digest:
             raise FamilyDeferred("The complete original Issue evidence differs from the passing review")
 
     async def _refresh(self, engine: AutomationEngine, binding_id: str, *, published: PublishedPass | None = None, require_open: bool = False) -> _Review:
@@ -401,7 +483,7 @@ class SpecificationCandidateService:
         """Return readiness only with a successful fresh read of the exact reviewed occurrence."""
         try:
             current = await self._refresh(engine, ticket.identity.binding_id, require_open=True)
-            return current.ticket == ticket and self.state.ready(ticket)
+            return current.ticket == ticket and (not current.amendment or current.amendment.matches(current.documents)) and self.state.ready(ticket)
         except (OSError, RuntimeError, ValueError):
             return False
 
@@ -410,7 +492,7 @@ class SpecificationCandidateService:
         return fresh.ticket == ticket and self.state.choose(ticket, option, owner_source)
 
     def _evaluate(self, operation: Literal["review", "repair"], review: _Review, findings: tuple[str, ...], selection: str | None) -> CandidateAssessment:
-        previous = self.publisher.previous_documents(review.binding, self.specification_checkout, review.observation.head_sha)
+        previous = {review.amendment.issue: review.amendment.adopted_document} if review.amendment else self.publisher.previous_documents(review.binding, self.specification_checkout, review.observation.head_sha)
         prior_choices = tuple(
             f"Prior owner selection at specification commit {entry.ticket.identity.head_sha} " f"({entry.choice.source_identity}): {entry.choice.option}. Independently assess the current revision."
             for entry in self.state.history(review.binding.binding_id)
@@ -432,6 +514,7 @@ class SpecificationCandidateService:
             family=review.work.family,
             documents=review.documents,
             previous_documents=previous,
+            amendment=review.amendment,
             findings=(*findings, *dict.fromkeys(prior_choices), *prior_findings),
             selection=selection,
             prompt_runner=self.prompt_runner,
@@ -445,6 +528,8 @@ class SpecificationCandidateService:
         if pending is None:
             return CandidateResult("deferred", "The repair publication payload is unavailable")
         detail, documents = pending
+        if current.amendment and not current.amendment.matches(documents):
+            return CandidateResult("blocked", "Saved repair differs from the authorized amendment")
         bound = await asyncio.to_thread(
             self.publisher.publish,
             current.work.pair,
@@ -480,6 +565,8 @@ class SpecificationCandidateService:
         if fresh.ticket != prior.ticket and (seen.reviews == original.reviews or remaining != original.reviews):
             raise ValueError("Other reviews changed while publishing the passing review")
         expected = replace(prior.ticket.identity, observation_revision=seen.revision, delivery_id=seen.delivery_id)
+        if fresh.amendment and not fresh.amendment.matches(fresh.documents):
+            raise ValueError("Published review differs from the authorized amendment")
         if fresh.binding != prior.binding or fresh.ticket.identity != expected or seen.checks != original.checks or seen.conversation != original.conversation or fresh.invalid_contracts:
             raise ValueError("Candidate inputs changed during findings publication")
         if seen not in engine.current_planning_pr_observations(self.repository, "specification"):
@@ -551,6 +638,8 @@ class SpecificationCandidateService:
             if work.family:
                 family_receipt = work.family.receipt(asdict(result.family_review) if result.family_review else {})
             status, findings = str(result.status), result.findings
+            if status == "ready" and review.amendment and not review.amendment.matches(review.documents):
+                status, findings = "blocked", ("Restore the exact registered amendment before approval",)
             if status == "ready" and review.invalid_contracts:
                 status, findings = "repair", review.invalid_contracts
             if status == "repair":
@@ -558,6 +647,8 @@ class SpecificationCandidateService:
                     repair = await asyncio.to_thread(self._evaluate, "repair", review, findings, selected)
                 except (CandidateInputTooLarge, ProductSourceUnavailable) as exc:
                     return CandidateResult("deferred", str(exc), review.binding, ticket)
+                if repair.status == "written" and review.amendment and not review.amendment.matches(repair.documents):
+                    status, findings = "blocked", ("Repair would change the authorized amendment", *findings)
                 if repair.status == "decision":
                     result = repair
                     status, findings = "decision", result.findings

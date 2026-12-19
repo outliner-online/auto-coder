@@ -21,6 +21,7 @@ from .util.gh_cache import GitHubClient
 from .workflow_pr_binding import WorkflowPrBinding
 
 MANAGED_FAMILY_ATTEMPT_PREFIX = "managed-family:"
+MANAGED_PUBLICATION_PREFIXES = (MANAGED_FAMILY_ATTEMPT_PREFIX, "operator-amendment-")
 
 
 class FamilyBlocked(WorkConflict):
@@ -357,13 +358,14 @@ class ManagedFamilyStore:
     def check_registration(cls, db: sqlite3.Connection, pair: ResolvedSpecificationPair, members: tuple[int, ...], attempt: str, binding: WorkflowPrBinding | None = None) -> None:
         """Order the formal publication claim against the same local family revision as its reviewed inputs."""
         managed_attempt = attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX)
+        managed_publication = attempt.startswith(MANAGED_PUBLICATION_PREFIXES)
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_family_roles'").fetchone():
-            if managed_attempt:
+            if managed_publication:
                 raise FamilyBlocked("The managed specification publication has no family authority")
             return
         repo = pair.implementation.canonical_name.casefold()
         roles = [cls._role(db, repo, n) for n in members]
-        if not any(roles) and not managed_attempt:
+        if not any(roles) and not managed_publication:
             return
         if not all(r and r["active"] for r in roles) or len({r["plan"] for r in roles if r}) != 1:
             raise FamilyBlocked("This publication combines missing, retired or different submitted family members")
@@ -374,10 +376,10 @@ class ManagedFamilyStore:
         if binding is not None and (len(members) > 1 or binding.family_issue is not None or binding.member_family_issues):
             if not plan.tracking or binding.family_issue != plan.root.issue or binding.member_family_issues != tuple((n, plan.root.issue) for n in members):
                 raise FamilyBlocked("The registered specification role identifies another tracking parent")
+        if binding is None and managed_publication and db.execute("SELECT 1 FROM managed_publication_closures WHERE plan=?", (plan.plan_id,)).fetchone():
+            raise FamilyBlocked("The closed submission cannot register new publication work")
         row = db.execute("SELECT * FROM managed_family_groups WHERE repo=? AND attempt=?", (repo, attempt)).fetchone()
         if row:
-            if binding is None and managed_attempt and db.execute("SELECT 1 FROM managed_publication_closures WHERE plan=?", (plan.plan_id,)).fetchone():
-                raise FamilyBlocked("The closed submission cannot register new publication work")
             if row["plan"] != plan.plan_id or tuple(json.loads(row["members"])) != members:
                 raise FamilyBlocked("The publication attempt belongs to another family revision or group")
         elif managed_attempt or not all(WorkStateStore._work(db, repo, n).adopted for n in members):
