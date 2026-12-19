@@ -25,3 +25,10 @@ The existing `pr.repair-delegation` stage reports dispatch/defer/failure through
 its existing fields. No new processing origin, provider route, merge authority,
 or trace schema is introduced. Canonical identity admission happens within that
 repair path and is not a separate executable resumption task.
+
+During failed CI, native thread feedback can still carry a canonical comment
+without a reviewed requirement observation. The renderer checks the current
+managed contract and any supplied manifest revision. Reviewed observation
+scope always requires a matching managed manifest. Cloud intake validates
+the bundle and renders the prompt before reserving delivery, so denial
+leaves earlier uncertain receipts intact and the new comment eligible.

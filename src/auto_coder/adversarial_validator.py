@@ -1874,6 +1874,14 @@ def build_issue_requirement_manifest(resolution: IssueOracleResolution) -> Issue
     return IssueRequirementManifest([IssueRequirement(f"#{artifact.reference.issue_number}/{entry.requirement_id}", entry.text) for entry in artifact.manifest.requirements], "explicit-contract")
 
 
+def managed_requirement_manifest_identity(resolution: IssueOracleResolution) -> str:
+    """Bind a managed repair to the same ordered requirements as ordinary review."""
+    manifest = build_issue_requirement_manifest(resolution)
+    if manifest.error or not manifest.requirements:
+        raise ValueError(manifest.error or "The adopted specification has no requirements")
+    return _requirement_manifest_identity(manifest.requirements, resolution.adopted_identity)
+
+
 def _split_diff_by_file(pr_diff: str) -> List[FileDiffEvidence]:
     """Split a unified Git diff into ordered per-file patches."""
     matches = list(re.finditer(r"^diff --git .*$", pr_diff, re.MULTILINE))

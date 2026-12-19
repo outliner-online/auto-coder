@@ -63,3 +63,11 @@ reload accepted compound-requirement observations through a new provider and
 assert both the rendered prompt and the resulting evidence identities. The
 checks prove controller routing, admission and deterministic evidence handling;
 scripted reviewer responses do not establish general model semantic accuracy.
+
+## Managed correction handoff
+
+On initial dispatch and retained replay, the controller rebuilds the review
+manifest digest from the current adoption and ordered, issue-qualified
+requirement IDs and texts. The adoption ID and publication proof remain
+separate checks. A changed digest leaves the prior observation ineligible
+for correction until current evidence is available.

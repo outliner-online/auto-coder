@@ -1,5 +1,6 @@
 """Stale recovery may deliver only the ordinary producer's canonical generation."""
 
+import json
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from unittest.mock import patch
@@ -46,7 +47,7 @@ class BoundedProvider(FakeProvider):
 
 
 @pytest.fixture
-def canonical_repair(flow_env, refusal_recovery, raw_review_reader, monkeypatch):
+def canonical_repair(flow_env, refusal_recovery, raw_review_reader, monkeypatch, request):
     from auto_coder.util import gh_cache
 
     scenario, _mode, _pr, _stages, _next_checks, _invoke = refusal_recovery
@@ -56,6 +57,14 @@ def canonical_repair(flow_env, refusal_recovery, raw_review_reader, monkeypatch)
     monkeypatch.setattr(gh_cache, "_strict_request", lambda method, url, **kwargs: review_request(method, url, **kwargs) if url.split("?")[0].endswith("/reviews") else scenario.transport.strict_request(method, url, **kwargs))
     monkeypatch.setattr(processor, "_reject_unsafe_codex_cloud_pr", lambda _client, _repo, pr, _config: processor.UnsafeCodexCloudPRResult(authoritative_pr_data=pr))
     flow, script, _raw = _historical_root_with_current_violation(flow_env, monkeypatch, "cloud", "missing")
+    if hasattr(request, "param"):
+        from tests.test_effective_decision_pr_flow import observation_progress_response
+
+        owner = "test-correction" if request.param == "wrong-owner" else "state-update-discard"
+        outcome = "recovery B" if request.param == "boundary" else "Run the state recovery regression through CI."
+        response = observation_progress_response(flow.thread_id, owner, (("B", "VIOLATED", "CI omits the recovery regression.", outcome),))
+        _raw["requirement_observations"] = json.loads(response)["requirement_observations"]
+        flow.model_responses = [json.dumps(_raw)]
     scenario.transport.head = flow.head
     flow.provider = BoundedProvider()
     with patch.object(processor, "_dispatch_effective_correction", side_effect=SimulatedCrash), pytest.raises(SimulatedCrash):
@@ -318,3 +327,27 @@ def test_repair_only_unready_retained_evidence_does_not_list_github(canonical_re
     assert flow.handoffs == 0
     flow.client.get_pr_reviews_strict.assert_not_called()
     flow.client.get_pr_review_threads_strict.assert_not_called()
+
+
+@pytest.mark.parametrize("canonical_repair,case", [(case, case) for case in ("current", "changed", "absent", "wrong-owner", "boundary")], indirect=["canonical_repair"])
+def test_managed_stale_observation(canonical_repair, case):
+    flow, _, stages, invoke = canonical_repair
+    resolution = flow.specifications.resolve(flow.client, REPO, flow.pr_data())
+    assert resolution.managed_contract is not None
+    if case == "changed":
+        flow.change_requirement("Preserve a different outcome.")
+    elif case == "absent":
+        flow.specifications.revisions[REPO, flow.pr] = processor.IssueOracleResolution(error="Missing managed contract", managed_unavailable=True)
+    first = invoke()
+    _reconstruct_flow_stores(flow)
+    invoke()
+    assert flow.model_calls == 1 and len(flow.reviews) == 1
+    assert len(flow.provider.followups) == (1 if case == "current" else 0), first
+    events = [stage[3].value for stage in stages if stage[-1].get("phase") == "stale-blocked-review-intake"]
+    if case == "current":
+        assert events == ["accepted_handoff", "deferred"]
+        assert "Run the state recovery regression through CI." in flow.handoff_text()
+        assert flow.provider.delivered_identities
+    else:
+        assert "accepted_handoff" not in events
+        assert not flow.provider.delivered_identities

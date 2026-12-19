@@ -51,7 +51,7 @@ def render_ordinary_repair(target, pending, bundle, github) -> OrdinaryRenderedR
     else:
         scope = "\n\n".join(f"Thread `{thread.id}`:\n{comment.body}" for thread, comment, _identity in pending)
     details = Template(get_prompt_template("codex_cloud.review_thread_repair_details")).safe_substitute(actionable_feedback=scope)
-    message = build_existing_pr_repair_prompt(target, details, bundle=bundle, github_client=github)
+    message = build_existing_pr_repair_prompt(target, details, bundle=bundle, github_client=github, native_thread_feedback=True)
     return OrdinaryRenderedRepair(scope, message)
 
 

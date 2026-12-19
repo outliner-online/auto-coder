@@ -917,7 +917,7 @@ class Flow:
         def observe(_client: object, _repo: object, pr_data: Any, *_a: object, **_k: object) -> TwoTierGateInputs:
             if not script.observable:
                 raise ConnectionError("authoritative target is unavailable")
-            return TwoTierGateInputs(self.gate_inputs.gate, CONTRACT, POLICY, pr_data["head"]["sha"], pr_data["base"]["sha"])
+            return TwoTierGateInputs(self.gate_inputs.gate, CONTRACT, POLICY, pr_data["head"]["sha"], pr_data["base"]["sha"], resolution=self.specifications.resolve(self.client, REPO, pr_data))
 
         return [
             patch("auto_coder.pr_processor._two_tier_gate_inputs", side_effect=observe),
