@@ -279,3 +279,16 @@ feature does not change processing outcomes, retry origins, stage schemas or
 dashboard decisions. Existing validation prompt capture retains the delivered
 evidence and debug logs identify collection cycle, disposition and request
 count; neither is a new success/merge event.
+
+### Deferred ordinary review
+
+When a matching saved PASS lacks the job named by the managed Issue publication,
+product verification uses the current exact-head CI read phase or opens one
+short phase. Only the named workflow's job catalog and matching attempt archive
+are eligible for collection. The native check must match the successful job,
+attempt and standalone checkout. Missing, ambiguous or superseded proof leaves
+the proposal pending for the existing retry path.
+
+This observation belongs to product verification. It leaves the saved reviewer
+response and receipts unchanged, does not dispatch CI or another review, and
+does not replace final native or independent review checks.

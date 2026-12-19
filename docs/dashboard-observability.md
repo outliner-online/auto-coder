@@ -844,7 +844,11 @@ with the new job ID, `cloud_predecessor` and `hosted_check_pending`. Only
 the ordinary finalizer reports PR publication. The CLI start, native turn
 and staging ref do not establish hosted verification. Operator text and
 native messages stay out of dashboard facts. Missing hosted proof follows
-the existing ordinary product review wait. The dispatch flag remains a
+the existing ordinary product review wait. A deferred PASS can collect the
+missing named job during `validation-result-resumed`. The CI observation uses
+the existing CI stage and the original review attempt remains authoritative.
+Run `bash scripts/test.sh --ci-tests-only tests/test_deferred_pr_validation.py::test_resume_named_hosted`.
+The dispatch flag remains a
 historical handoff fact. The merge decision rechecks the durable proof.
 Run `bash scripts/test.sh --ci-tests-only tests/test_specification_product_verification.py::test_hosted_followup_requires_current_native_job`.
 Exercise the dispatch with

@@ -618,3 +618,116 @@ def test_native_publication_before_process_crash_is_not_posted_again(flow_env: E
     assert DeferredPRValidationStore(REPO).load(flow.pr) is None
     if verdict == "NEEDS_FIX":
         flow.merge.assert_not_called()
+
+
+def test_resume_named_hosted(flow_env, monkeypatch):
+    """Drive the public PR path with an adopted local publication and read-only native API."""
+    from unittest.mock import Mock
+
+    from auto_coder.deferred_pr_validation import DeferredPRValidationStore
+    from auto_coder.local_job_handoff import LocalJobKind, LocalJobOffer, LocalJobStore
+    from auto_coder.specification_work_state import WorkStateStore
+    from auto_coder.util.github_action import _check_github_actions_status
+    from auto_coder.workflow_pr_binding import WorkflowPrBindingRepository, WorkflowPrPurpose
+    from tests.issue_execution_support import adopt_issue
+    from tests.test_ci_review_evidence import NativeCI
+
+    class CountingCI(NativeCI):
+        def __call__(self, path, **kwargs):
+            requests.append(path)
+            return super().__call__(path, **kwargs)
+
+    requests = []
+    api = CountingCI()
+    api.actions.list_workflow_runs_for_repo = Mock(wraps=api.list_workflow_runs_for_repo)
+    api.checks.list_for_ref = Mock(wraps=api.checks.list_for_ref)
+    name = api.jobs[0]["name"]
+    offer = LocalJobOffer(LocalJobKind.ISSUE_IMPLEMENTATION, REPO, 2401, "retry", "hosted", "implement", cloud_predecessor="f" * 64, cloud_hosted_check=api.run["path"] + "::" + name)
+    flow = make_flow(flow_env, monkeypatch, 9444, "local", saved_status=None)
+    initial = flow.specifications.resolve(flow.client, REPO, flow.pr_data()).managed_contract
+    admitted = adopt_issue(REPO, 2401, pair=initial.adoption.pair, document=initial.artifact.text)
+    admitted.provider(offer.job_id)
+    for method in ("api_for", "get_parent_issue_details_strict", "get_direct_sub_issues_strict", "get_blocked_by_strict", "get_issue_dispatch_snapshot_strict"):
+        getattr(flow.client, method).side_effect = getattr(admitted.github, method)
+    ledger = WorkflowPrBindingRepository(REPO)
+    reserved = ledger.reserve(
+        target_branch="main", head_repository=REPO, head_ref="feature-branch", purpose=WorkflowPrPurpose.IMPLEMENTATION, members=(2401,), publication_attempt=offer.job_id, implementation_repository=REPO, specification_repository=admitted.pair.specification.canonical_name, specification_branch="main"
+    )
+    binding = ledger.confirm(reserved.binding.binding_id, flow.pr, repository=REPO, target_branch="main", head_repository=REPO, head_ref="feature-branch").binding
+    WorkStateStore().retain_implementation_binding(binding)
+    resolution = flow.specifications.previous(flow.client, REPO, flow.pr_data())
+    assert resolution.managed_contract, resolution.error
+    flow.specifications.revisions[REPO, flow.pr] = resolution
+    flow._publish_spec_navigation(resolution.managed_contract)
+    save_empty_session(flow_env, flow.pr, flow.head)
+    payload = json.loads(ordinary_response("none", status="ADDRESSED", result="PASS"))
+    payload["thread_dispositions"] = []
+    flow.model_responses = [json.dumps(payload)]
+    contract = flow.specifications.resolve(flow.client, REPO, flow.pr_data()).managed_contract
+    assert contract.binding.publication_attempt == offer.job_id
+    store = LocalJobStore()
+    with store._operation_connection() as db:
+        store._insert(db, offer, "original")
+        db.execute("UPDATE local_jobs SET state='settled',execution_incarnation='exec',work_branch='feature-branch',adopted_specification_id=? WHERE job_id=?", (contract.adoption.adoption_id, offer.job_id))
+        for key, value in (("commit", flow.head), ("push", flow.head), ("association", str(flow.pr))):
+            db.execute("INSERT INTO local_job_effects VALUES(?,?,?,?,?,?)", (offer.job_id, "exec", key, "completed", value, 1))
+    flow.client.get_pull_request_head_sha_strict = HeadEndpoint()
+    api.run.update(head_sha=flow.head, head_repository={"full_name": REPO}, pull_requests=[{"number": flow.pr, "head": {"sha": flow.head}}])
+    stamp = "2026-12-11T02:33:14Z"
+    api.jobs[0].update(head_sha=flow.head, check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/22", steps=[{"name": "Set up job"}, dict(name="Checkout code", number=2, status="completed", conclusion="success", started_at=stamp, completed_at=stamp)])
+    api.log = "".join(f"{stamp} {line}\n" for line in ["##[group]Run actions/checkout@v7", f"Syncing repository: {REPO}", "[command]/usr/bin/git log -1 --format=%H", flow.head])
+    previous = flow.client.api_for.side_effect
+    flow.client.api_for.side_effect = lambda repo, **kw: api if kw.get("subsystem") in {"github-ci-observer", "adversarial-ci-evidence"} else previous(repo, **kw)
+    adapter = flow.client.api_for
+    monkeypatch.setattr(type(flow.client), "api_for", lambda self, *args, **kw: adapter(*args, **kw), raising=False)
+    flow.client.get_check_runs_for_ref_strict.return_value = [dict(id=22, name=name, status="completed", conclusion="success", app={"id": 15368}, head_sha=flow.head, details_url=f"https://github.com/{REPO}/actions/runs/10/job/100")]
+    native_job = api.jobs[0]
+    named_run = dict(api.run)
+    api.run.update(id=11, workflow_id=3, path=".github/workflows/format.yml")
+    api.jobs = [dict(native_job, run_id=11, id=101, name="format", check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/23")]
+    with patch.object(Flow, "_ci_results", return_value=_check_github_actions_status):
+        actions = flow.run(public_origin=True)
+    assert flow.model_calls == 1, actions
+    _assert_no_effects(flow)
+    saved = DeferredPRValidationStore(REPO).load(flow.pr)
+    assert saved and saved.restore_result().result == "PASS", actions
+    flow.env = flow.env.reconstructed()
+    flow.model_responses = []
+    assert [j.name for j in saved.restore_result().hosted_jobs] == ["format"]
+    format_run = api.run
+    api.run = named_run
+    api.actions.list_workflow_runs_for_repo.return_value = {"workflow_runs": [format_run, named_run]}
+    strict_check = flow.client.get_check_runs_for_ref_strict.return_value[0]
+    good_log = api.log
+    downloads = {}
+    for case in ("unavailable", "checkout", "attempt", "duplicate", "wrong-check", "success"):
+        flow.client.get_check_runs_for_ref_strict.return_value = [dict(strict_check, id=77)] if case == "wrong-check" else [strict_check]
+        api.jobs = [native_job]
+        api.log_error = case == "unavailable"
+        api.log = good_log.replace(flow.head, "c" * 40) if case == "checkout" else good_log
+        api.run_override.clear()
+        api.on_download = (lambda: api.run_override.update(run_attempt=2)) if case == "attempt" else (lambda: None)
+        if case == "duplicate":
+            api.jobs.append(dict(native_job, id=102))
+        requests.clear()
+        api.actions.list_workflow_runs_for_repo.reset_mock()
+        api.checks.list_for_ref.reset_mock()
+        flow.client.get_check_runs_for_ref_strict.reset_mock()
+        api.run_reads = 0
+        api.downloads.clear()
+        actions = flow.run(public_origin=True)
+        assert flow.model_calls == 1, actions
+        if case != "success":
+            _assert_no_effects(flow)
+            assert DeferredPRValidationStore(REPO).load(flow.pr) == saved
+            downloads[case] = list(api.downloads)
+    assert [r["event"] for r in flow.reviews] == ["APPROVE"], (actions, requests)
+    assert downloads == {"unavailable": [(10, 1)], "checkout": [(10, 1)], "attempt": [(10, 1)], "duplicate": [], "wrong-check": [(10, 1)]}
+    assert (api.run_reads, api.downloads) == (2, [(10, 1)])
+    run = f"/repos/{REPO}/actions/runs/10"
+    assert requests == [run, run + "/attempts/1/jobs", run + "/attempts/1/logs", run]
+    assert api.actions.list_workflow_runs_for_repo.call_count == api.checks.list_for_ref.call_count == 1
+    flow.client.get_check_runs_for_ref_strict.assert_called_once_with(REPO, flow.head)
+    assert flow.handoffs == 0 and flow.merge.call_count == 0
+    assert [a["id"] for a in _attempts(flow)] == [saved.attempt_id]
+    assert DeferredPRValidationStore(REPO).load(flow.pr) is None
