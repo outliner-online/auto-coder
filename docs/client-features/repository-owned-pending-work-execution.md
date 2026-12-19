@@ -112,6 +112,9 @@ Commands:
   waiting (deadline now, throttle count zero), keeping its reason, last error, and
   unfinished-effect receipts. No match, an ambiguous match, migration-required, or
   unavailable storage exits nonzero without changing anything. It never executes work.
+  For local PR repair finalization, retry may advance an indeterminate commit
+  proof check. A running claim or a future GitHub admission deadline prevents
+  the reset and the command exits nonzero.
 
 Upgrade: stop every legacy controller sharing the old database, run the offline
 migration for each repository that needs it, start the upgraded controllers, inspect with

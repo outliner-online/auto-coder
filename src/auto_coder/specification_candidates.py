@@ -168,7 +168,7 @@ class SpecificationCandidateService:
         return ref["object"]["sha"]
 
     def _draft_inputs(self, numbers: tuple[int, ...], attempt: str) -> _Draft:
-        work = self._work(numbers, attempt)
+        work = self._work(numbers, attempt, registering=attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX))
         pair_id = specification_pair_identity(work.pair)
         source = self.state.source(pair_id, attempt)
         if source is None:
@@ -210,6 +210,12 @@ class SpecificationCandidateService:
         def active_generations() -> dict[int, int]:
             from .specification_work_state import WorkConflict
 
+            if binding.publication_attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX):
+                store = self.family_authority.store
+                record = store.by_attempt(self.repository, binding.publication_attempt)
+                if not record or store.closed_revision(record[0]):
+                    raise WorkConflict("Publication requires a current open submission")
+                store.require_current(record[0])
             generations = {}
             for number in binding.members:
                 member = state.work(self.repository, number)
@@ -247,7 +253,7 @@ class SpecificationCandidateService:
                 return CandidateResult("deferred", "A different specification publication already owns this work")
             if authorize_publication is not None:
                 authorize_publication()
-            recovered = self.publisher.reconcile(binding, work.pair, draft.product_sha, self.specification_checkout)
+            recovered = self.publisher.reconcile(binding, work.pair, draft.product_sha, self.specification_checkout, authorize=authorize_publication)
             if recovered:
                 return CandidateResult("submitted", binding=recovered)
         if active.disposition not in {WorkflowBindingDisposition.NOT_FOUND, WorkflowBindingDisposition.RESERVED}:
@@ -264,6 +270,8 @@ class SpecificationCandidateService:
             options: tuple[str, ...] = (retain, preflight)
             request = self.state.offer_draft_choice(pair_id, attempt, draft.digest, details, options)
             return CandidateResult("decision_required", details, options=options, request_id=request)
+        if authorize_publication is not None:
+            authorize_publication()
         try:
             assessment = evaluate_candidate(
                 operation="draft",
@@ -301,7 +309,7 @@ class SpecificationCandidateService:
             raise ValueError("Draft assessment did not supply reviewed member documents")
         if authorize_publication is not None:
             authorize_publication()
-        bound = self.publisher.publish(work.pair, work.members, attempt, draft.product_sha, assessment.documents, draft.base_sha)
+        bound = self.publisher.publish(work.pair, work.members, attempt, draft.product_sha, assessment.documents, draft.base_sha, authorize=authorize_publication)
         return CandidateResult("submitted", binding=bound)
 
     def choose_draft(self, numbers: tuple[int, ...], attempt: str, request_id: str, option: str, owner_source: str) -> bool:

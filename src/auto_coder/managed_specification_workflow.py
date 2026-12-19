@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .automation_config import AutomationConfig
 from .managed_family import FamilyBlocked, FamilyDeferred, FamilyPlan, ManagedFamilyAuthority, ManagedFamilyStore
 from .managed_family_admission import FamilyAdmission, FamilyRoutingPass
+from .runtime_locks import ensure_lock_directory, file_lock, lock_path
 from .security_utils import redact_string
+from .specification_candidate_family import remote_publication_pending
+from .specification_candidate_publication import SpecificationCandidatePublisher
+from .specification_candidate_state import CandidateStore
 from .specification_merge_runtime import specification_candidates_for_pair
-from .specification_repository import ResolvedSpecificationPair, resolve_configuration_ownership_conflict, resolve_specification_pair
-from .specification_work_state import WorkStateStore
+from .specification_repository import ResolvedSpecificationPair, resolve_configuration_ownership_conflict, resolve_specification_pair, specification_pair_identity, workflow_repository_client
+from .specification_work_state import SpecOperation, WorkStateStore
 from .util.gh_cache import GitHubClient
+from .workflow_pr_binding import WorkflowBindingDisposition, WorkflowPrBindingRepository, WorkflowPrPurpose
 
 if TYPE_CHECKING:
     from .automation_engine import AutomationEngine
@@ -70,6 +77,54 @@ class ManagedSpecificationWorkflow:
         plan = self.authority.submit(repository, root, request_id, pair=self._pair(repository, root), groups=groups, expected_plan_id=expected_plan_id, capture_submission=capture_submission)
         return self.advance(plan)
 
+    def _closed_group(self, plan: FamilyPlan, group: tuple[int, ...], op: SpecOperation | None) -> GroupPublication:
+        reason = "Root closed before specification publication"
+        if op is None:
+            return GroupPublication(group, "closed", reason)
+        binding = op.binding
+        ledger = WorkflowPrBindingRepository(binding.repository)
+        repository = plan.pair.implementation.canonical_name
+        key = binding.binding_id
+        lock = lock_path(binding.repository, ledger.path, "specification-publication", key)
+        ensure_lock_directory(lock)
+        # Never initialize an absent evidence database to infer an empty history.
+        with file_lock(lock), closing(sqlite3.connect(CandidateStore.default_path().as_uri() + "?mode=rw", uri=True)) as evidence, evidence:
+            if not evidence.execute("SELECT 1 FROM source_pins WHERE attempt=?", (binding.publication_attempt,)).fetchone():
+                publisher = SpecificationCandidatePublisher(workflow_repository_client(self.github, binding.repository))
+                if remote_publication_pending(publisher, binding.repository, binding.head_ref):
+                    raise FamilyDeferred("A native publication exists without a matching source pin")
+            # Order the negative observation against any concurrent first source pin.
+            evidence.execute("BEGIN IMMEDIATE")
+            pins = evidence.execute("SELECT pair FROM source_pins WHERE attempt=?", (binding.publication_attempt,)).fetchall()
+            active = ledger.get_active(group[0], WorkflowPrPurpose.SPECIFICATION, implementation_repository=repository)
+            if not pins:
+                # A crash may leave a withdrawn role before the work transaction commits.
+                # Only an existing, matching tombstone may complete that transition.
+                resume = active.disposition == WorkflowBindingDisposition.NOT_FOUND
+                reserved = active.binding == binding and active.disposition == WorkflowBindingDisposition.RESERVED
+                if not (reserved or resume) or op.state != "registered" or evidence.execute("SELECT 1 FROM occurrences WHERE binding=?", (key,)).fetchone():
+                    raise FamilyDeferred("Unresolved specification publication evidence")
+                with self.work._transaction(write=True) as db:
+                    if self.work._get_spec(db, key) != op or self.work._spec_merge(db, key) or any(self.work._work(db, repository, n).adopted for n in group):
+                        raise FamilyDeferred("Specification ownership changed")
+                    self.work._owned(db, op)
+                    retired = ledger.retire(key, prepared_binding=binding, require_unpublished=True, resume_withdrawal=resume)
+                    if retired.disposition != WorkflowBindingDisposition.CONFIRMED:
+                        raise FamilyDeferred("Specification role could not be released")
+                    self.work._release_specification(db, key, "withdrawn", reason)
+                return GroupPublication(group, "withdrawn", reason)
+        if pins != [(specification_pair_identity(plan.pair),)]:
+            raise FamilyDeferred("Conflicting candidate source identity")
+        candidates = specification_candidates_for_pair(self.github, plan.pair)
+        source = candidates.state.source(pins[0][0], binding.publication_attempt)
+        if source and source[0] == group:
+            generations = {n: self.work.work(repository, n).generation for n in group}
+            recovered = candidates.publisher.reconcile(binding, plan.pair, source[1], candidates.specification_checkout, allow_create=False)
+            if recovered:
+                self.work.register(recovered, plan.pair, generations)
+                return GroupPublication(group, "submitted", specification_pr=recovered.pr_number)
+        return GroupPublication(group, "deferred", "Closed root with possible specification publication")
+
     def _group(self, plan: FamilyPlan, group: tuple[int, ...]) -> GroupPublication:
         repository = plan.pair.implementation.canonical_name
         attempt = plan.group_attempt(group)
@@ -81,12 +136,24 @@ class ManagedSpecificationWorkflow:
                 return GroupPublication(group, op.state, op.reason, op.binding.pr_number)
         # Re-read the proposed family before creating or resuming a publication.
         # Prerequisite delivery and cleanup do not participate in specification drafting.
-        self.authority.verify(plan)
+        self.plans.require_current(plan)
+        if self.plans.closed_revision(plan):
+            return self._closed_group(plan, group, op)
+        # Another group can keep this plan eligible after local settlement.
         members = {n: self.work.work(repository, n) for n in group}
         if all(member.terminal is not None and member.terminal.kind == "delivered" for member in members.values()):
             return GroupPublication(group, "delivered")
         if any(member.terminal is not None for member in members.values()):
             raise FamilyBlocked("A terminal member cannot enter a new specification publication")
+        try:
+            self.authority.verify(plan, publishing=True)
+        except FamilyBlocked:
+            if not self.plans.closed_revision(plan):
+                raise
+        if self.plans.closed_revision(plan):
+            return self._closed_group(plan, group, op)
+        if any(self.work.work(repository, n) != member for n, member in members.items()):
+            raise FamilyDeferred("Specification work changed during family verification")
         candidates = specification_candidates_for_pair(self.github, plan.pair)
         if op is None or op.state == "preparing":
             op = candidates.register_formal_change(self.work, group, attempt, {n: member.generation for n, member in members.items()})
@@ -103,6 +170,8 @@ class ManagedSpecificationWorkflow:
                 results.append(GroupPublication(group, "blocked", redact_string(str(exc))))
             except Exception as exc:
                 results.append(GroupPublication(group, "deferred", redact_string(str(exc) or type(exc).__name__)))
+        if self.plans.closed_revision(plan):
+            self.plans.settle_closure(plan)
         return FamilySubmission(plan.plan_id, plan.root.issue, tuple(results))
 
 

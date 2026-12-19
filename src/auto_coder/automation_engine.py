@@ -3574,7 +3574,7 @@ class AutomationEngine:
         from .managed_specification_workflow import ManagedSpecificationWorkflow
 
         workflow = await asyncio.to_thread(ManagedSpecificationWorkflow, self.github, self.config)
-        plans = await asyncio.to_thread(workflow.plans.active, repo_name)
+        plans = await asyncio.to_thread(workflow.plans.unfinished_publications, repo_name)
         for plan in plans:
             if self.is_draining:
                 return

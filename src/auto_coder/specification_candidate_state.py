@@ -84,8 +84,12 @@ class CandidateReview:
 class CandidateStore:
     """Serialize observation, assessment and owner replies across worker restarts."""
 
+    @staticmethod
+    def default_path() -> Path:
+        return Path.home() / ".auto-coder" / "specification-candidates.sqlite3"
+
     def __init__(self, path: Optional[Path] = None) -> None:
-        self.path = path or Path.home() / ".auto-coder" / "specification-candidates.sqlite3"
+        self.path = path or self.default_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""

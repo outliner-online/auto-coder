@@ -82,7 +82,7 @@ def _integrated_contract(plan: FamilyPlan, number: int, pr: int, head: str, comm
     return FamilyContract(number, s, pr, _sha(head), ref.path, artifact.text)
 
 
-def _remote_publication_pending(publisher: SpecificationCandidatePublisher, repository: str, branch: str) -> bool:
+def remote_publication_pending(publisher: SpecificationCandidatePublisher, repository: str, branch: str) -> bool:
     """A lost create response or existing branch is not an undrafted sibling."""
     if publisher.github.find_pr_by_head_branch_strict(repository, branch) is not None:
         return True
@@ -128,7 +128,7 @@ def _sibling_contracts(authority: ManagedFamilyAuthority, plan: FamilyPlan, sele
             raise FamilyDeferred("The sibling specification role is ambiguous or unavailable")
         binding = current.binding
         if current.disposition is WorkflowBindingDisposition.RESERVED and binding.pr_number is None:
-            if _remote_publication_pending(publisher, s, binding.head_ref):
+            if remote_publication_pending(publisher, s, binding.head_ref):
                 unconfirmed.append(n)
             continue
         if current.disposition is not WorkflowBindingDisposition.CONFIRMED or binding.pr_number is None:
@@ -196,7 +196,7 @@ def family_evidence(
             raise FamilyBlocked("No matching pre-publication family observation")
         observed = authority.verify(plan, before_publication=before_publication.observed_issues)
     else:
-        observed = authority.verify(plan)
+        observed = authority.verify(plan, publishing=registering and attempt.startswith(MANAGED_FAMILY_ATTEMPT_PREFIX))
     if require_open and any(item.number in members and item.state != "open" for item in observed):
         raise FamilyBlocked("A selected specification member is no longer open")
     try:

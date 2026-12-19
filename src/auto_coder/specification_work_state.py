@@ -691,9 +691,13 @@ class WorkStateStore:
             if self._spec_merge(db, binding_id):
                 raise WorkConflict("A possibly delivered specification merge must be reconciled before withdrawal")
             self._owned(db, op)
-            db.execute("UPDATE work SET hold=NULL,generation=generation+1 WHERE hold=?", (binding_id,))
-            db.execute("UPDATE specifications SET state=?,reason=? WHERE id=?", (disposition, reason, binding_id))
+            self._release_specification(db, binding_id, disposition, reason)
             return True
+
+    @staticmethod
+    def _release_specification(db: sqlite3.Connection, binding_id: str, disposition: str, reason: str) -> None:
+        db.execute("UPDATE work SET hold=NULL,generation=generation+1 WHERE hold=?", (binding_id,))
+        db.execute("UPDATE specifications SET state=?,reason=? WHERE id=?", (disposition, reason, binding_id))
 
     def final(self, request_id: str) -> FinalReservation | None:
         with self._transaction() as db:

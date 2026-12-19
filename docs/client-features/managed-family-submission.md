@@ -445,3 +445,28 @@ and a real follow-up generation that restores exact adopted eligibility after
 a later valid change. The unchanged control retains two rows/two wakes. Thread
 offloads are explicit deterministic fixtures; no OS handoff or live effects are
 claimed. The existing member-refusal/Objective-drift controls remain required.
+
+## Closure before publication
+
+The sweep selects active plans with nonterminal work in a group that still
+needs publication. It skips groups with a bound PR or a withdrawn, rejected
+or adopted operation. A held closure can resume only an outstanding unbound
+operation. It cannot start an operation for another group.
+
+A fresh, repository-qualified closed root matching the current plan and native
+Issue ID ends that plan's publication authority. The controller records the
+observed revision before checking children, Objectives or dependencies. It
+retains the submission, roles and work history. Closure establishes no delivery
+or cancellation and changes no native Issue or PR.
+
+A registered reservation can be withdrawn only when the matching local role,
+ordered work and candidate history agree, no source was pinned before publication,
+and neither a native candidate branch nor PR is present. Withdrawal releases
+the hold and advances the work generation. Missing evidence or possible effects
+keep the plan held. Recovery can confirm an existing attributable PR without
+creating a new one. Settled closures leave the publication sweep across restarts.
+Product reconciliation still sees the family.
+
+Reopening or replaying the old request does not authorize a draft. Submit the
+open root again with a new request ID and the exact prior plan ID using
+`--expected-plan`. Existing ownership, review and delivery checks still apply.

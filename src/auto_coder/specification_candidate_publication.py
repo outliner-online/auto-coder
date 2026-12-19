@@ -261,6 +261,8 @@ class SpecificationCandidatePublisher:
         source_sha: str,
         documents: Mapping[int, str],
         expected_head: str,
+        *,
+        authorize: Callable[[], object] | None = None,
     ) -> WorkflowPrBinding:
         """Draft at the expected S base or repair at the expected candidate head.
 
@@ -279,9 +281,9 @@ class SpecificationCandidatePublisher:
         lock = lock_path(binding.repository, ledger.path, "specification-publication", binding.binding_id)
         ensure_lock_directory(lock)
         with file_lock(lock):
-            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions)
+            return self._publish_reserved(binding, ledger, spec.repository_id, source_sha, expected_head, additions, authorize)
 
-    def _publish_reserved(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]]) -> WorkflowPrBinding:
+    def _publish_reserved(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, repository_id: int | None, source_sha: str, expected_head: str, additions: list[dict[str, str]], authorize: Callable[[], object] | None) -> WorkflowPrBinding:
         repository = binding.repository
         owner, repo = repository.split("/")
         api = self.github.api_for(repository, required_permissions={"contents": "write", "pull_requests": "write"}, extra_headers={"Cache-Control": "no-cache"})
@@ -299,6 +301,8 @@ class SpecificationCandidatePublisher:
 
         branch = binding.head_ref
         headline, message = _message(binding, source_sha, additions)
+        if authorize:
+            authorize()
         planned = _planned_tree(api, owner, repo, expected_head, additions)
         try:
             ref = api.git.get_ref(owner, repo, "heads/" + branch)
@@ -309,7 +313,11 @@ class SpecificationCandidatePublisher:
                 raise RuntimeError("Candidate branch is missing or the specification base changed") from exc
             # Publish the first complete tree atomically. A branch already
             # present at the base SHA is never adopted as ours by coincidence.
+            if authorize:
+                authorize()
             first = api.git.create_commit(owner, repo, message=headline + "\n\n" + message, tree=planned, parents=[expected_head])
+            if authorize:
+                authorize()
             ref = api.git.create_ref(owner, repo, ref="refs/heads/" + branch, sha=_sha(first["sha"]))
         current = _sha(ref["object"]["sha"])
         if current != expected_head:
@@ -327,17 +335,21 @@ class SpecificationCandidatePublisher:
                 "message": {"headline": headline, "body": message},
                 "fileChanges": {"additions": additions},
             }
+            if authorize:
+                authorize()
             result = self.github.graphql_query(_COMMIT, {"input": commit_input}, repo_name=repository, required_permissions={"contents": "write"})
             current = _sha(result["data"]["createCommitOnBranch"]["commit"]["oid"])
-        return self._confirm_pr(binding, ledger, current, number if existing is not None else None)
+        return self._confirm_pr(binding, ledger, current, number if existing is not None else None, authorize)
 
-    def _confirm_pr(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, current: str, number: int | None) -> WorkflowPrBinding:
+    def _confirm_pr(self, binding: WorkflowPrBinding, ledger: WorkflowPrBindingRepository, current: str, number: int | None, authorize: Callable[[], object] | None) -> WorkflowPrBinding:
         repository, branch = binding.repository, binding.head_ref
         if number is None:
             owner, repo = repository.split("/")
             api = self.github.api_for(repository, required_permissions={"pull_requests": "write"})
             marker = f"<!-- specification-binding:{binding.binding_id} -->"
             issues = ", ".join(f"{binding.implementation_repository}#{number}" for number in binding.members)
+            if authorize:
+                authorize()
             created = api.pulls.create(owner, repo, title=f"Change specification for {issues}", body=f"{marker}\n\nSpecification for {issues}.", head=branch, base=binding.target_branch)
             number = created["number"]
         observed, _ = _native_pr(self.github, binding, number)
@@ -348,7 +360,7 @@ class SpecificationCandidatePublisher:
             raise RuntimeError(confirmed.diagnostic or "Could not confirm the specification PR")
         return confirmed.binding
 
-    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path) -> WorkflowPrBinding | None:
+    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path, *, allow_create: bool = True, authorize: Callable[[], object] | None = None) -> WorkflowPrBinding | None:
         """Resume an attributable original publication without asking a model to recreate its bytes."""
         _sha(source_sha)
         product, spec = pair.implementation, pair.specification
@@ -405,9 +417,11 @@ class SpecificationCandidatePublisher:
             number = existing["number"] if existing is not None else None
             if number is not None:
                 _native_pr(self.github, binding, number)
+            elif not allow_create:
+                return None
             elif head != first:
                 raise RuntimeError("Unpublished specification branch changed after its original commit")
-            return self._confirm_pr(binding, ledger, head, number)
+            return self._confirm_pr(binding, ledger, head, number, authorize)
 
     def previous_documents(self, binding: WorkflowPrBinding, checkout: Path, expected_head: str) -> dict[int, str]:
         """Read first-parent documents verbatim, including contracts needing repair."""

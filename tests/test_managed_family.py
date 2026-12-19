@@ -446,3 +446,19 @@ def test_native_child_added_after_submission_is_fenced_at_explicit_processing_an
         ManagedImplementationContracts(gh).resolve_attempt(PRODUCT, 25, "old", incarnation="old")
     assert authority.store.by_root(PRODUCT, 7) == accepted
     assert not authority.store.work.work(PRODUCT, 25).generation
+
+
+def test_closure_fence_is_bound_to_current_submission(tmp_path):
+    env = FamilyScenario(tmp_path, ())
+    first = env.submit()
+    current = env.submit("revision", expected_plan_id=first.plan_id)
+    store = env.service().store
+    with pytest.raises(FamilyBlocked, match="superseded"):
+        store.fence_closed_root(first, "2026-11-04T00:00:00Z")
+    assert store.unfinished_publications(PRODUCT) == (current,)
+    store.fence_closed_root(current, "2026-11-04T00:00:00Z")
+    store.settle_closure(current)
+    assert env.service().store.unfinished_publications(PRODUCT) == ()
+    assert store.active(PRODUCT) == (current,)
+    with pytest.raises(FamilyBlocked, match="fresh open"):
+        env.submit("stale", expected_plan_id=current.plan_id)
