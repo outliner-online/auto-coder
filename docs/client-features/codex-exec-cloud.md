@@ -460,16 +460,16 @@ with:
 Keep normal synthetic/default checkouts and run regular checks on forks
 and other events. On same-repository PRs compare git rev-parse HEAD with
 github.event.pull_request.head.sha immediately before and after testing.
-The controller needs the complete native job log within the ordinary read
-budget. Ordinary logs retain the 256 KiB processing cap. For the unique
-successful job named by the settled publication and its exact PR head,
-the collector may process up to two slices (512 KiB) of the same downloaded
-plain log. This accommodates a 449,567-byte job without another request.
-The extra bytes consume the existing aggregate allowance (eight 256 KiB
-slices by default). Preview limits and selection order remain unchanged.
-Unavailable, oversized, unselected or budget-exhausted logs leave verification
-pending. No new dashboard state is needed because these cases follow the
-existing pending hosted verification path.
+Hosted verification uses the same complete, uniquely attributed job root
+from the exact attempt archive as ordinary review. The ordinary 4 MiB
+searchable file limit is independent of the hosted budget. Hosted checks
+use eight 256 KiB slices in global retrieval order. Only the unique named
+successful job for the adopted PR head may consume up to two slices
+(512 KiB) without another request. A complete searchable file alone cannot
+satisfy the hosted gate. Unavailable, ambiguous, oversized or stale evidence
+keeps verification pending. The controller checks the native execution again
+before using the redacted in-memory log, never the writable Muse copy.
+
 Fail the step on mismatch. Emit the following two plain stdout records once
 per indicated test step, outside command echoes. Substitute measured values
 for angle brackets. The final line must be derived from real successful test

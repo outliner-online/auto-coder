@@ -2476,6 +2476,45 @@ no processing origin, outcome mapping, trace schema or dashboard decision change
 the existing CI rows still describe diagnostics independently of review and final
 merge authority. No dashboard renderer change is required.
 
+Attempt ZIP collection remains on the same production observation and validation
+metadata path. Its source dispositions distinguish complete logs from skipped,
+missing, ambiguous, over-budget and unavailable sources independently of inline
+preview truncation. Catalog-informed archive/preview ordering adds no observation
+reads, stage schemas, processing outcomes or dashboard decisions. The focused
+`tests/test_ci_review_evidence.py` regressions
+`test_context_hints_reach_late_native_job_after_cataloging_all_runs`,
+`test_byte_boundaries_drop_secret_fragments_before_redaction` and
+`test_over_limit_preview_requires_integrity_and_retains_no_searchable_source`
+cover retrieval priority and bounded preview diagnostics without granting merge
+or Requirement authority. Run these through `bash scripts/test.sh --ci-tests-only`.
+
+Removing the ordinary-review workflow count cap (#3234) retains the same producer
+and validation metadata path: every current observed run/attempt is indexed,
+while existing source and archive budgets remain enforced. Explicit preview
+truncation is independent of source availability, and publication failures or
+resource exhaustion cannot label a packet complete. No processing origin,
+trace schema, dashboard outcome mapping or gate authority changes; no renderer
+change is required. Run
+`tests/test_ci_review_evidence.py::test_every_exact_head_run_reaches_ordinary_reviewer_file`
+and `tests/test_ci_review_evidence.py::test_all_run_replay_negative_and_resource_controls`
+through the same test script to check five and twelve current runs, archive call
+counts, reviewer-visible file integrity and negative controls. The existing
+`ci_job_log_dispositions` field counts source outcomes. Preview shortening
+alone does not report a truncated source. The existing report and trace test
+`tests/test_pr_adversarial_validation_evidence.py::test_unavailable_native_ci_logs_reach_metadata_report_and_real_trace_rows`
+checks the unavailable archive through the production emitter.
+
+The attempt-only streaming transport uses the existing GitHub request dispatcher:
+one native Actions:read GET produces its ordinary governor receipt, while the
+credential-free signed foreign transfer produces no GitHub quota receipt or
+additional observation read. Transfer rejection remains an unavailable-log
+diagnostic in the same validation metadata, without changing the processing
+origin, trace schema, CI gate or dashboard decision. No renderer change is
+required. `tests/test_gh_cache_attempt_logs.py` covers single-send accounting,
+bounded/early-stop failures, credential isolation, redirect rejection, redacted
+diagnostics and the ordinary reviewer file handoff through this production path.
+Run that file through `bash scripts/test.sh --ci-tests-only`.
+
 Canonical-suite evidence reuse consumes the existing `pr.ci-observation`
 decision without changing its trace schema or the production CI gate. Rejected
 dynamic targets are validator protocol diagnostics, not implementation defects.
