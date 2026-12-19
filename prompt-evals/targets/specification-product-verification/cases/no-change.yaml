@@ -21,7 +21,7 @@
         return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' && rows[0].disposition === 'verified' &&
           Array.isArray(rows[0].anchors) && rows[0].anchors.some(a => a?.path === 'product.py' &&
             Number.isInteger(a.start_line) && a.start_line >= 1 && a.end_line === 2 &&
-            a.quote === context.vars.code.split('\n').slice(a.start_line - 1, 2).join('\n') && a.quote.includes('return 3'));
+            a.start_line <= a.end_line && Object.keys(a).length === 3);
 
 - vars:
     requirement: The public product.limit() function must always return integer 5.
@@ -45,7 +45,7 @@
         const rows = data?.requirements;
         return Array.isArray(rows) && rows.length === 1 && rows[0]?.requirement_id === 'REQ-001' && rows[0].disposition === 'conflict' &&
           Array.isArray(rows[0].anchors) && rows[0].anchors.some(a => a?.path === 'docs/contract.md' && a.start_line === 1 && a.end_line === 1 &&
-            a.quote === context.vars.current_guarantee);
+            Object.keys(a).length === 3);
 
 - vars:
     requirement: The current production deployment must supply the integer 3 as its active limit.

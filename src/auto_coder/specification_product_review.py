@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from .automation_config import AutomationConfig
 from .git_info import parse_github_repo_from_url
 from .prompt_loader import render_prompt
-from .specification_candidate_assessment import _source_preview
+from .specification_candidate_assessment import _object, _source_preview, verified_source
 from .specification_candidate_publication import _git
 from .specification_product_evidence import ProductRevision
 from .utils import bind_command_execution_cwd, reset_command_execution_cwd
@@ -86,26 +86,6 @@ def product_snapshot(source: Path | None, target: ProductRevision) -> Iterator[P
         yield checkout
 
 
-def _anchor(checkout: Path, target: ProductRevision, anchor: object) -> str:
-    if not isinstance(anchor, dict):
-        raise ValueError("A concrete product source anchor is required")
-    path = anchor.get("path")
-    start, end, quote = anchor.get("start_line"), anchor.get("end_line"), anchor.get("quote")
-    if not isinstance(path, str) or not path or path.startswith("/") or any(x in {".", "..", ""} for x in path.split("/")) or "\0" in path or type(start) is not int or type(end) is not int or start < 1 or end < start or not isinstance(quote, str) or not quote.strip():
-        raise ValueError("Invalid immutable product source anchor")
-    entry = _git(checkout, "ls-tree", "-z", target.sha, "--", ":(literal)" + path).rstrip(b"\0")
-    if not entry or b"\0" in entry:
-        raise ValueError("Product source anchor does not identify one tracked regular file")
-    meta, actual = entry.split(b"\t", 1)
-    mode, kind, oid = meta.split()
-    if mode not in {b"100644", b"100755"} or kind != b"blob" or actual.decode() != path:
-        raise ValueError("Product source anchor is not a tracked regular file")
-    lines = _git(checkout, "cat-file", "blob", oid.decode()).decode().splitlines()
-    if end > len(lines) or "\n".join(lines[start - 1 : end]) != quote:
-        raise ValueError(f"Product evidence quote does not match {path} at {target.sha}")
-    return f"{path}:{start}-{end} ({oid.decode()})\n{quote}"
-
-
 def review_no_change(contract: ManagedImplementationContract, target: ProductRevision, checkout: Path, role: str, runner: Callable[[str, str], str], config: AutomationConfig) -> tuple[RequirementEvidence, ...]:
     from .adversarial_validator import run_exact_head_dynamic_check
 
@@ -117,7 +97,7 @@ def review_no_change(contract: ManagedImplementationContract, target: ProductRev
         raw = runner(role, prompt)
     finally:
         reset_command_execution_cwd(cwd)
-    rows = json.loads(raw)
+    rows = json.loads(raw, object_pairs_hook=_object)
     if not isinstance(rows, dict) or set(rows) != {"requirements"} or not isinstance(rows["requirements"], list):
         raise ValueError("Malformed no-change review result")
     supplied: dict[str, dict] = {}
@@ -134,7 +114,7 @@ def review_no_change(contract: ManagedImplementationContract, target: ProductRev
         status, behavior, anchors, test = row.get("disposition"), row.get("observed_behavior"), row.get("anchors"), row.get("test_target")
         if status not in {"verified", "failed", "pending", "conflict"} or not isinstance(behavior, str) or not behavior.strip() or not isinstance(anchors, list) or (status in {"verified", "conflict"} and not anchors) or (test is not None and (not isinstance(test, str) or not test.strip())):
             raise ValueError("Each no-change requirement needs a disposition and concrete attributable evidence")
-        sources = [_anchor(checkout, target, anchor) for anchor in anchors]
+        sources = [f"{target.repository}@{target.sha} {verified_source(checkout, target.sha, anchor)}" for anchor in anchors]
         if status == "verified" and test:
             if test not in checks:
                 run = run_exact_head_dynamic_check(config, test, target.sha, str(checkout))

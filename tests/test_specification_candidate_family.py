@@ -92,7 +92,7 @@ class SubmittedGroup(Scenario):
         data = json.loads(prompt.split("Exact candidate input:\n")[1])
         self.prompts.append(data)
         group = data["family"]["selected"]
-        response = {"status": "written", "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "jobs.py", "excerpt": "return job.input"}]}
+        response = {"status": "written", "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "jobs.py", "start_line": 2, "end_line": 2}]}
         if data["operation"] == "draft":
             response["documents"] = {str(n): CONTENT for n in group}
         else:
@@ -373,7 +373,7 @@ async def test_complete_submitted_text_survives_restart_and_is_reviewed_at_each_
         env.prompts.append(data)
         assert data["original_submitted_issues"] == [expected]
         assert data["members"] == [{"issue_number": 17, "objective": "Clean up completed test runs.", "source_identity": expected["source_identity"]}]
-        reply = dict(status="written", documents={}, findings=[], choices=[], source_evidence=[{"path": "jobs.py", "excerpt": "return job.input"}])
+        reply = dict(status="written", documents={}, findings=[], choices=[], source_evidence=[{"path": "jobs.py", "start_line": 2, "end_line": 2}])
         if data["operation"] == "draft":
             reply["documents"] = {"17": content(cleanup)}
         elif data["operation"] == "repair":
@@ -505,7 +505,7 @@ async def test_group_review_compares_each_condition_in_the_shared_semantic_fixtu
         source, sibling = data["original_submitted_issues"]
         assert (source["issue_number"], source["title"], source["body"]) == (17, case["issue_title"], case["issue_body"])
         assert (sibling["issue_number"], sibling["body"]) == (19, env.native.issues[19]["body"])
-        result = dict(status="written", documents={}, findings=[], choices=[], source_evidence=[{"path": "retry.py", "excerpt": "stop_all_workers()"}])
+        result = dict(status="written", documents={}, findings=[], choices=[], source_evidence=[{"path": "retry.py", "start_line": 1, "end_line": 1}])
         if data["operation"] == "review":
             assert "Stop only processes owned by the completed run" in source["body"]
             assert "Keep the required CI guard" in source["body"]

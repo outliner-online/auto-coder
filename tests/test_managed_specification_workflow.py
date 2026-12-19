@@ -171,7 +171,7 @@ class FamilyScenario:
     def answer(self, prompt):
         data = json.loads(prompt.split("Exact candidate input:\n")[1])
         self.prompts.append(data)
-        answer = {"status": "written", "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "README.md", "excerpt": "Original contents"}]}
+        answer = {"status": "written", "documents": {}, "findings": [], "choices": [], "source_evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}]}
         if data["operation"] == "draft":
             answer["documents"] = {
                 str(m["issue_number"]): {
@@ -270,7 +270,7 @@ async def test_submission_through_periodic_review_merge_and_fork_join_handoffs(t
             data = json.loads(prompt.split("Exact verification input:\n")[1])
             assert source in data["product_files"]["outcomes.py"]
             assert [(r["requirement_id"], r["text"]) for r in data["requirements"]] == [("REQ-001", f"Expose OUTCOME_{n} with value {n} in outcomes.py.")]
-            return json.dumps({"requirements": [{"requirement_id": "REQ-001", "disposition": "verified", "observed_behavior": source, "anchors": [{"path": "outcomes.py", "start_line": line, "end_line": line, "quote": source}], "test_target": None}]})
+            return json.dumps({"requirements": [{"requirement_id": "REQ-001", "disposition": "verified", "observed_behavior": source, "anchors": [{"path": "outcomes.py", "start_line": line, "end_line": line}], "test_target": None}]})
 
         verifier = ProductVerificationService(product, contracts, env.p, reviewer=verify)
         proof = verifier.verify_no_change(contracts.current(PRODUCT, n), expected_commit=env.product_head)
