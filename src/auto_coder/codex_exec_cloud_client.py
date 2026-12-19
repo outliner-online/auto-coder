@@ -187,6 +187,16 @@ class CodexExecCloudClient(LLMClientBase):
             selected = scoped.get_backend_config(job.backend_name)
             if not selected or not selected.enabled or selected.environment_repository != job.repository or selected.environment_id != self.environment_id or scoped.resolve_backend_type(job.backend_name) != "codex-exec-cloud":
                 raise ValueError("Managed Cloud push lost its repository-specific environment_id or backend binding")
+        origin = None
+        if managed and managed.job.cloud_predecessor:
+            from .cloud_issue_followup import claim_send, confirm_turn, original_thread, stopped_job
+
+            job = managed.job
+            if noedit or session_id or transport != "push" or job.kind != LocalJobKind.ISSUE_IMPLEMENTATION:
+                raise LocalContinuationError("Cloud follow-up requires a distinct managed Issue push")
+            old = stopped_job(managed.store, job.repository, job.target_number, job.cloud_predecessor, job)
+            origin = original_thread(managed.store, old)
+            session_id = origin.thread
         cmd = shlex.split(os.environ.get("AUTOCODER_CODEX_CLI") or "codex")
         cmd.extend(["exec", "--cloud", "--json"])
         overrides = {}
@@ -220,7 +230,7 @@ class CodexExecCloudClient(LLMClientBase):
         if not noedit and transport == "push":
             assert binding is not None and managed is not None
             delivery = CloudDelivery.prepare(managed, binding, identity.execution_id)
-            check_key = "codex_exec_cloud.issue_source" if managed.job.kind == LocalJobKind.ISSUE_IMPLEMENTATION else "codex_exec_cloud.exact_source"
+            check_key = "codex_exec_cloud.issue_source" if origin is None and managed.job.kind == LocalJobKind.ISSUE_IMPLEMENTATION else "codex_exec_cloud.exact_source"
             source_check = render_prompt(check_key, include_header=False, base=base)
             payload = render_prompt("codex_exec_cloud.push", source_check=source_check, include_header=False, task_prompt=prompt, base=base, repository=identity.repository, source_ref=shlex.quote(delivery.source), ref=delivery.ref)
         else:
@@ -231,6 +241,17 @@ class CodexExecCloudClient(LLMClientBase):
                 base=base,
             )
             payload += f"\n\n[auto-coder-invocation:{uuid4().hex}]"
+        if origin:
+            assert delivery and managed
+            if prompt != managed.job.invocation_input or os.environ.get("AUTO_CODER_DEFER_LOCAL_TESTS") == "1":
+                raise LocalContinuationError("Cloud follow-up requires the admitted prompt and local checks")
+            history = origin.history()
+            if not managed.authorize_entry or not managed.authorize_entry(managed.job):
+                raise LocalContinuationError("Cloud follow-up lost Issue authority")
+            origin.check_source(delivery.binding.caller_root)
+            delivery.verify()
+            payload = render_prompt("codex_exec_cloud.operation", include_header=False, payload=payload, execution=identity.execution_id, pending=managed.job.cloud_hosted_check or "none")
+            claim_send(store, identity, payload, delivery.ref, history)
         observer = CloudStartObserver(store, identity, allow_recovery=delivery is None)
         self._progress = store, identity.execution_id
         result = CommandExecutor.run_command(cmd, stdin_text=payload, stream_output=False, timeout=self.timeout, env_overrides=overrides, stdout_observer=observer)
@@ -241,6 +262,9 @@ class CodexExecCloudClient(LLMClientBase):
         if receipt is None or observer.error:
             receipt = CloudStartReceipt(identity, status="unavailable")
         logger.info("Codex Cloud start observation for execution {}: {}", identity.execution_id, receipt.conclusion())
+        if origin and not result.success and result.direct_process_complete is True and "Cloud stream ended" in result.stderr and receipt.identity == identity and receipt.status == "observed" and receipt.thread_id == session_id and not observer.error and not observer.invalid:
+            assert managed
+            confirm_turn(store, identity, history, payload, None, managed.job.cloud_hosted_check or "none")
         try:
             thread = thread_uuid(receipt.thread_id)
             message = None
@@ -280,6 +304,9 @@ class CodexExecCloudClient(LLMClientBase):
             raise
         if session_id is None and turn.thread_id in self._sessions:
             raise LocalContinuationError("Fresh Codex Cloud thread collides with a retained session")
+        if origin:
+            assert managed
+            confirm_turn(store, identity, history, payload, turn.message, managed.job.cloud_hosted_check or "none")
         answer = turn.message
         accepted_tree = state.tree if state else base
         has_edit_result = state.has_edit_result if state else False

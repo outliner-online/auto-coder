@@ -7695,6 +7695,8 @@ class AutomationEngine:
                                 is_difficult = True
                                 break
 
+                    if config.cloud_followup and (is_difficult or not manual_retry or retry_authority is None or retry_authority.request_id != config.cloud_followup.request_id):
+                        raise ValueError("Cloud follow-up requires the exact ordinary retry authority")
                     if is_difficult:
                         # For difficult issues, bypass Jules and delegate to backend_with_high_score_cloud directly
                         logger.info(f"Issue #{item_number} has 'difficult' label. Delegating to backend_with_high_score_cloud.")
@@ -8479,7 +8481,7 @@ class AutomationEngine:
 
             with ProgressStage("Processing single PR/IS"):
                 # Check if current branch corresponds to a closed PR/Issue
-                if not resume and not self.config.review_without_merge_pr_url and admission is None and not self._check_and_handle_closed_branch(repo_name):
+                if not resume and not self.config.cloud_followup and not self.config.review_without_merge_pr_url and admission is None and not self._check_and_handle_closed_branch(repo_name):
                     # check_and_handle_closed_state will handle branch switching and exit
                     # This line should not be reached, but just in case
                     closed_result: Dict[str, Any] = {
@@ -8538,6 +8540,13 @@ class AutomationEngine:
 
                     if explicit_only:
                         result.target_type = candidate.type if candidate.type in {"issue", "pr"} else None
+
+                    followup = self.config.cloud_followup
+                    if followup:
+                        if not (retry and explicit_only and force and candidate.type == "issue"):
+                            raise ValueError("Cloud follow-up requires an explicit Issue retry")
+                        followup.preflight(self._get_local_job_store(), self._get_implementation_slots(repo_name), self.github, repo_name, number)
+                        retry_request_id = followup.request_id
 
                     if self.config.review_without_merge_pr_url or admission is not None:
                         refusal = self._pending_work_refusal(repo_name)

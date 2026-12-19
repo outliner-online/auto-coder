@@ -13,7 +13,7 @@ import json
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Iterable, Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional
 
 from .local_job_handoff import ContinuationState, LocalJobClaim, LocalJobRecord, LocalJobStore
 
@@ -100,15 +100,16 @@ class MuseJobObservationContext:
     store: LocalJobStore
     job: LocalJobRecord
     executor_token: str
+    authorize_entry: Callable[[LocalJobRecord], bool] | None = None
 
 
 _CURRENT_MUSE_JOB: contextvars.ContextVar[Optional[MuseJobObservationContext]] = contextvars.ContextVar("auto_coder_muse_job_observation", default=None)
 
 
 @contextlib.contextmanager
-def bind_muse_job_observation(store: LocalJobStore, job: LocalJobRecord, executor_token: str):
+def bind_muse_job_observation(store: LocalJobStore, job: LocalJobRecord, executor_token: str, *, authorize_entry: Callable[[LocalJobRecord], bool] | None = None):
     """Bind the accepted durable job whose Muse transport may emit evidence."""
-    token = _CURRENT_MUSE_JOB.set(MuseJobObservationContext(store, job, executor_token))
+    token = _CURRENT_MUSE_JOB.set(MuseJobObservationContext(store, job, executor_token, authorize_entry))
     try:
         yield
     finally:

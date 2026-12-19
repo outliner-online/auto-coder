@@ -94,6 +94,14 @@ class IssueJobFinalizer:
     def _git(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["git", *args], cwd=workspace, capture_output=True, text=True)
 
+    def _followup_source_changed(self, record: LocalJobRecord) -> bool:
+        # Fence new effects only. Already dispatched effects still need reconciliation.
+        if not record.cloud_predecessor:
+            return False
+        target = "refs/heads/" + record.implementation_target_branch
+        tip = self._git(Path(record.workspace_path), "ls-remote", "--refs", "origin", target)
+        return tip.returncode != 0 or tip.stdout.splitlines() != [f"{record.source_commit}\t{target}"]
+
     @staticmethod
     def _claim(record: LocalJobRecord) -> LocalJobClaim:
         # Downstream ownership retains the runner incarnation; it is not a new
@@ -378,6 +386,8 @@ class IssueJobFinalizer:
         if not commit_sha:
             if recovery is not None or recovery_receipt is not None:
                 return IssuePublicationResult(job_id, "pending", diagnostic="Recovery requires the retained completed commit checkpoint")
+            if self._followup_source_changed(record):
+                return IssuePublicationResult(job_id, "pending", diagnostic="Cloud follow-up source changed or unavailable")
             # Publish tracked paths and ordinary untracked source only. Cache
             # output excluded from result verification cannot enter the commit.
             tracked = self._git(workspace, "ls-files", "--cached", "-z")
@@ -395,6 +405,8 @@ class IssueJobFinalizer:
             if status.returncode:
                 return self._pending(claim, "commit", status.stderr or "git status failed")
             if not status.stdout.strip() and head.stdout.strip() == record.source_commit:
+                if record.cloud_hosted_check:
+                    return IssuePublicationResult(job_id, "pending", diagnostic="Hosted verification requires a published candidate")
                 if managed_contract is not None:
                     result = self._managed_no_change(record, authenticated=True)
                     assert result is not None
@@ -473,6 +485,8 @@ class IssueJobFinalizer:
         if remote_sha and remote_sha != commit_sha:
             return self._head_conflict(claim)
         if remote_sha != commit_sha:
+            if self._followup_source_changed(record):
+                return IssuePublicationResult(job_id, "pending", diagnostic="Cloud follow-up source changed or unavailable")
             self._store.record_effect(claim, "push", "pending", commit_sha)
             pushed = git_push(cwd=str(workspace), remote="origin", branch=record.work_branch, commit_message=f"Auto-Coder: Address issue #{record.target_number}", recover_on_failure=False)
             if not pushed.success:
@@ -576,6 +590,8 @@ class IssueJobFinalizer:
         if pr_number is None:
             if prior_pr_effect is not None and prior_pr_effect.state != "failed":
                 return self._pending(claim, "pr", "prior PR creation requires authoritative reconciliation", "indeterminate")
+            if self._followup_source_changed(record):
+                return IssuePublicationResult(job_id, "pending", diagnostic="Cloud follow-up source changed or unavailable")
             if not self._store.record_effect(claim, "pr", "pending", "create requested"):
                 return IssuePublicationResult(job_id, "pending", diagnostic="PR creation checkpoint failed before publisher entry")
             if not self._store.record_effect(claim, "pr_dispatch", "pending", "publisher entered before provider disposition"):

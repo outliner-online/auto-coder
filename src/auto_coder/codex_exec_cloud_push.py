@@ -9,7 +9,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .local_job_handoff import LocalJobKind
+from .local_job_handoff import LocalJobKind, LocalJobRecord
 from .muse_background_observation import MuseJobObservationContext
 from .worktree_utils import LocalWorkspaceBinding, WorkspaceHandoffError
 
@@ -29,6 +29,11 @@ def _origin(root: Path, repository: str) -> str:
     if not re.fullmatch(r"[\w-]+/[\w.-]+", repository, re.ASCII) or repository.split("/")[1] in {".", ".."} or not re.fullmatch(github, url, re.I | re.ASCII) or not re.fullmatch(github, _git(root, "remote", "get-url", "--push", "--all", "origin"), re.I | re.ASCII):
         raise WorkspaceHandoffError("Cloud delivery repository mismatch")
     return url
+
+
+def staging_ref(job: LocalJobRecord, execution_id: str) -> str:
+    token = hashlib.sha256(f"{job.job_id}:{job.execution_incarnation}:{execution_id}".encode()).hexdigest()
+    return "refs/heads/auto-coder/staging/" + token
 
 
 @dataclass(frozen=True)
@@ -63,8 +68,7 @@ class CloudDelivery:
             branch = job.source_ref
         source = "refs/heads/" + branch
         _git(binding.workspace, "check-ref-format", source)
-        token = hashlib.sha256(f"{job.job_id}:{job.execution_incarnation}:{execution_id}".encode()).hexdigest()
-        delivery = cls(managed, binding, _origin(binding.caller_root, job.repository), source, "refs/heads/auto-coder/staging/" + token)
+        delivery = cls(managed, binding, _origin(binding.caller_root, job.repository), source, staging_ref(job, execution_id))
         delivery.verify()
         return delivery
 
@@ -98,6 +102,8 @@ class CloudDelivery:
             # A changed tip after this fetch requires a new proof, so fail closed.
             workspace = self.binding.workspace
             tip = _git(workspace, "rev-parse", "--verify", self._local_ref + "-source")
+            if job.cloud_predecessor and tip != job.source_commit:
+                raise WorkspaceHandoffError("Cloud follow-up source changed during delivery")
             if tip != job.source_commit:
                 _git(workspace, "merge-base", "--is-ancestor", job.source_commit, tip)
                 if _git(workspace, "rev-list", "-1", sha, "--not", tip) != sha:
@@ -108,11 +114,15 @@ class CloudDelivery:
         if len(set(refs)) != len(refs) or sorted(_git(root, "ls-remote", "--refs", self.remote, *refs).splitlines()) != sorted(expected):
             raise WorkspaceHandoffError("Cloud delivery remote refs changed or unavailable")
 
-    def fetch(self, message: str) -> tuple[str, str]:
+    @staticmethod
+    def parse_receipt(message: str) -> tuple[str, str]:
         match = re.fullmatch(r"PUSHED_COMMIT: ([0-9a-f]{40})\n(ACTION_SUMMARY: [^\r\n\x00]{1,500})", message)
         if not match or len(message.splitlines()) != 2:
             raise WorkspaceHandoffError("Invalid Cloud delivery receipt")
-        sha, summary = match.groups()
+        return match[1], match[2]
+
+    def fetch(self, message: str) -> tuple[str, str]:
+        sha, summary = self.parse_receipt(message)
         workspace = self.binding.workspace
         local = self._local_ref
         # The manager clone points at a local path. Never use its origin,

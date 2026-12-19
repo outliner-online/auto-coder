@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from .ci_observation import CIConclusion, WorkflowObservation
 from .github_ci_observer import read_revision_ci_facts
+from .hosted_issue_gate import HostedJob, require_current
 from .specification_candidate_checks import pending_required_checks
 from .util.gh_cache import GitHubClient
 
@@ -152,7 +153,7 @@ def check_product_diff(github: GitHubClient, contract: ManagedImplementationCont
             raise ProductShapeError(f"Product PR embeds the temporary specification in {path}")
 
 
-def check_product_ci(github: GitHubClient, target: ProductRevision, *, evidence: list[object] | None = None) -> None:
+def check_product_ci(github: GitHubClient, target: ProductRevision, *, hosted: HostedJob | None = None, evidence: list[object] | None = None) -> None:
     """Require ordinary exact-revision CI plus all effective native branch requirements."""
     repo, sha = target.repository, target.sha
     api = github.api_for(repo, required_permissions={"actions": "read", "checks": "read"}, extra_headers={"Cache-Control": "no-cache"})
@@ -170,6 +171,8 @@ def check_product_ci(github: GitHubClient, target: ProductRevision, *, evidence:
         if fact.conclusion not in {CIConclusion.SUCCESS, CIConclusion.NEUTRAL, CIConclusion.SKIPPED}:
             raise ValueError(f"An applicable product CI run is {fact.conclusion.value} at {sha}")
     runs = github.get_check_runs_for_ref_strict(repo, sha)
+    if hosted:
+        require_current(hosted, facts, runs)
     if evidence is not None:
         evidence.extend(asdict(fact) for fact in facts)
         evidence.extend(runs)

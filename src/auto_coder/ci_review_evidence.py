@@ -13,8 +13,9 @@ from typing import Any, Callable
 from .ci_observation import CheckObservation, CIObservationSnapshot, ObservationAvailability, WorkflowObservation
 from .ci_review_logs import ReviewLogs, SearchableLog
 from .github_ci_observer import is_current_ci_observation
+from .hosted_issue_gate import HostedJob
 from .logger_config import get_logger
-from .reviewer_ci_profiles import MAX_JOB_LOG_BYTES, ordinary_checkout
+from .reviewer_ci_profiles import MAX_JOB_LOG_BYTES, hosted_scenarios, ordinary_checkout, standalone_checkout
 from .validation_runners import redact_verification_text
 
 logger = get_logger(__name__)
@@ -25,6 +26,7 @@ _GENERIC_HINTS = frozenset({"this", "that", "with", "from", "when", "then", "mus
 @dataclass(frozen=True)
 class CIReviewEvidenceLimits:
     max_jobs_per_run: int = 400
+    max_hosted_slices: int = 8
     max_preview_logs: int = 8
     max_log_bytes: int = MAX_JOB_LOG_BYTES
     max_log_characters: int = 4000
@@ -52,6 +54,7 @@ class CIJobReviewEvidence:
     search: SearchableLog | None = None
     checkout: str = "unknown"
     checkout_sha: str = ""
+    scenario_results: tuple[str, ...] | None = None
     archive_member: str = ""
     preview_truncated: bool = False
 
@@ -199,8 +202,8 @@ def _positive(value: object) -> int:
     return value
 
 
-def _run_matches(payload: object, fact: WorkflowObservation, repository: str, pr_number: int, head: str) -> bool:
-    """Validate execution identity and separately return same-repository checkout eligibility."""
+def _run_matches(payload: object, fact: WorkflowObservation, repository: str, pr_number: int, head: str) -> tuple[bool, bool]:
+    """Validate identity and distinguish ordinary checkout from successful PR evidence."""
     run = _object(payload)
     if type(fact.execution.attempt) is not int or fact.execution.attempt <= 0 or type(run.get("run_attempt")) is not int:
         raise _NativeIdentityMismatch("invalid native attempt")
@@ -208,12 +211,14 @@ def _run_matches(payload: object, fact: WorkflowObservation, repository: str, pr
         raise _NativeIdentityMismatch("native run/head/attempt identity mismatch")
     if _object(run.get("repository")).get("full_name") != repository or str(run.get("path") or "").split("@", 1)[0] != fact.workflow_path:
         raise _NativeIdentityMismatch("native repository/workflow identity mismatch")
+    associations = run.get("pull_requests")
     if run.get("event") in {"pull_request", "pull_request_target"} or run.get("pull_requests"):
-        associations = run.get("pull_requests")
         if not isinstance(associations, list) or not any(isinstance(pr, dict) and type(pr.get("number")) is int and pr.get("number") == pr_number and isinstance(pr.get("head"), dict) and pr["head"].get("sha") == head for pr in associations):
             raise _NativeIdentityMismatch("native PR association mismatch")
     source = run.get("head_repository")
-    return isinstance(source, dict) and source.get("full_name") == repository
+    same_repo = isinstance(source, dict) and source.get("full_name") == repository
+    hosted = same_repo and run.get("event") == "pull_request" and isinstance(associations, list) and len(associations) == 1 and run.get("status") == "completed" and run.get("conclusion") == "success"
+    return same_repo, hosted
 
 
 def _text_excerpt(text: str, budget: int) -> str:
@@ -394,6 +399,8 @@ def collect_ci_review_evidence(
     pr_number: int,
     head_sha: str,
     *,
+    hosted_jobs: list[HostedJob] | None = None,
+    hosted_selector: str = "",
     retrieval_hints: str = "",
     review_logs: ReviewLogs | None = None,
     merge_sha: object = None,
@@ -462,6 +469,8 @@ def collect_ci_review_evidence(
     runs: list[CIRunReviewEvidence] = []
     native_jobs: dict[tuple[int, int], dict[str, object]] = {}
     staged: dict[tuple[int, int], str] = {}
+    eligible: set[int] = set()
+    hosted_logs: dict[tuple[int, int], tuple[int, str]] = {}
     admitted_facts: dict[int, WorkflowObservation] = {}
     for fact in facts:
         run_id, attempt = fact.execution.run_id, fact.execution.attempt
@@ -474,7 +483,7 @@ def collect_ci_review_evidence(
             if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]*", run_id) or type(attempt) is not int or attempt <= 0:
                 raise _NativeIdentityMismatch("invalid run or attempt")
             path = f"/repos/{repository}/actions/runs/{run_id}"
-            same_repo = _run_matches(api(path, verb="GET"), fact, repository, pr_number, head_sha)
+            same_repo, hosted = _run_matches(api(path, verb="GET"), fact, repository, pr_number, head_sha)
             seen: set[int] = set()
             page_size = min(100, limits.max_jobs_per_run)
             for page in range(1, (limits.max_jobs_per_run + page_size - 1) // page_size + 1):
@@ -507,6 +516,8 @@ def collect_ci_review_evidence(
                     break
             assert total is not None
             run_result = replace(run_result, jobs=tuple(jobs), omitted_job_count=total - len(jobs))
+            if hosted:
+                eligible.add(len(runs))
             admitted_facts[len(runs)] = fact
         except _NativeIdentityMismatch as exc:
             return superseded(f"Native execution conflicts with the observation for {run_id}/{attempt}; all collected evidence discarded: {exc}")
@@ -537,6 +548,9 @@ def collect_ci_review_evidence(
             runs[ri] = replace(run, jobs=tuple(jobs), diagnostic="Native job catalog exceeds job limit")
     positions = [(ri, ji) for ri, run in enumerate(runs) for ji, job in enumerate(run.jobs) if job.disposition == "omitted"]
     positions.sort(key=lambda position: (-_retrieval_priority(runs[position[0]].jobs[position[1]].name, hints), -_retrieval_priority(runs[position[0]].jobs[position[1]].name + " " + runs[position[0]].workflow_path, hints), *position))
+    # Hosted verification has its own smaller budget, independent of searchable files.
+    slice_bytes = 256 * 1024
+    hosted_positions = set(positions[: limits.max_hosted_slices])
     previews = set(positions[: limits.max_preview_logs])
     archive_order: dict[int, list[int]] = {}
     for ri, ji in positions:
@@ -596,6 +610,10 @@ def collect_ci_review_evidence(
                         continue
                     log = _decode_log(data, limits)
                     kind, sha = ordinary_checkout(native if native.get("_checkout_eligible") else {}, log, repository, head_sha, merge_sha, pr_number) if not over_budget else ("unknown", "")
+                    if (run_index, job_index) in hosted_positions and run_index in eligible and kind == "standalone_head" and item.conclusion == "success" and name == item.name:
+                        named = hosted_selector == f"{run.workflow_path}::{item.name}"
+                        if member.file_size <= slice_bytes * (2 if named else 1):
+                            hosted_logs[run_index, job_index] = (member.file_size, log)
                     excerpt = ""
                     if (run_index, job_index) in previews and preview_count < limits.max_preview_logs and remaining_characters > 0:
                         size = min(limits.max_log_characters, remaining_characters)
@@ -644,8 +662,10 @@ def collect_ci_review_evidence(
             break
         try:
             # A newly started attempt must not hide behind an older observation.
-            same_repo = _run_matches(api(f"/repos/{repository}/actions/runs/{fact.execution.run_id}", verb="GET"), fact, repository, pr_number, head_sha)
+            same_repo, hosted = _run_matches(api(f"/repos/{repository}/actions/runs/{fact.execution.run_id}", verb="GET"), fact, repository, pr_number, head_sha)
             run_result = runs[run_index]
+            if not hosted:
+                eligible.discard(run_index)
             if not same_repo:
                 run_result = replace(run_result, jobs=tuple(replace(job, checkout="unknown", checkout_sha="") for job in run_result.jobs))
             incomplete = run_result.omitted_job_count or any(job.log_source not in {"complete", "skipped"} or (job.preview_truncated and review_logs is None) for job in run_result.jobs)
@@ -684,6 +704,41 @@ def collect_ci_review_evidence(
         if not current(observation):
             review_logs.clear()
             return superseded("CI observation invalidated during log handoff")
+    # Archives are grouped by attempt. Spend hosted slices in global rank order
+    # only after the final native checks, without reading reviewer-writable files.
+    remaining = limits.max_hosted_slices * slice_bytes
+    pending_jobs: list[HostedJob] = []
+    for index, pos in positions[: limits.max_hosted_slices]:
+        if remaining < slice_bytes:
+            break
+        remaining -= slice_bytes
+        candidate = hosted_logs.get((index, pos))
+        if candidate is None or index not in eligible:
+            continue
+        length, log = candidate
+        run = runs[index]
+        fact = admitted_facts[index]
+        job = run.jobs[pos]
+        if job.log_source != "complete" or run.omitted_job_count or not run.run_attempt or run.workflow_path != fact.workflow_path or sum(f.workflow_path == run.workflow_path for f in facts) != 1:
+            continue
+        native = native_jobs[index, pos]
+        if length > remaining + slice_bytes or job.checkout_sha != head_sha or not standalone_checkout(native, log, repository, head_sha):
+            continue
+        remaining -= max(0, length - slice_bytes)
+        scenarios = hosted_scenarios(repository, run.workflow_path, job.name, native, log, head_sha)
+        if scenarios is not None:
+            jobs = list(run.jobs)
+            jobs[pos] = replace(job, scenario_results=scenarios)
+            runs[index] = replace(run, jobs=tuple(jobs))
+        link = re.fullmatch(rf"https://api[.]github[.]com/repos/{re.escape(repository)}/check-runs/([1-9][0-9]{{0,19}})", str(native.get("check_run_url") or ""))
+        if link and scenarios != () and (native.get("status"), native.get("conclusion"), native.get("name")) == ("completed", "success", job.name) and sum(j.name == job.name for j in run.jobs) == 1:
+            pending_jobs.append(HostedJob(repository, pr_number, head_sha, fact.execution.workflow_id, run.workflow_path, run.run_id, run.run_attempt, job.job_id, job.name, job.checkout_sha, int(link[1])))
+    if hosted_logs and not current(observation):
+        if review_logs is not None:
+            review_logs.clear()
+        return superseded("CI observation invalidated during hosted verification")
+    if hosted_jobs is not None:
+        hosted_jobs.extend(pending_jobs)
     partial = any(run.disposition != "complete" for run in runs)
     collected = replace(evidence, disposition="partial" if partial else "complete", runs=tuple(runs))
     logger.debug("CI review evidence for {}#{} cycle={} disposition={} runs={} log_requests={}", repository, pr_number, observation.cycle_id, collected.disposition, len(runs), len(requested))
