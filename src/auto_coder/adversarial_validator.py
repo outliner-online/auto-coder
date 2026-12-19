@@ -32,7 +32,7 @@ from .automation_config import AutomationConfig
 from .backend_manager import CLOUD_BACKEND_TYPES, BackendManager, run_llm_prompt
 from .ci_observation import CIConclusion, ObservationAvailability, WorkflowObservation
 from .ci_review_evidence import CIReviewEvidenceMetadata, ci_review_evidence_metadata, collect_ci_review_evidence
-from .ci_review_logs import begin_log_phase, review_log_scope
+from .ci_review_logs import begin_log_phase, review_log_scope, verify_review_copies
 from .cli_event_stream import extract_claude_jsonl_result, extract_codex_jsonl_message, extract_muse_jsonl_result
 from .editable_review import ReviewChangesProduced, assert_review_workspace_unchanged, require_review_workspace_binding
 from .github_ci_observer import ci_read_phase, end_ci_read_phase, has_ci_read_phase
@@ -5425,6 +5425,7 @@ def run_adversarial_validation(
         return retain_evidence(AdversarialValidationResult(result="INCONCLUSIVE", summary="Controller CI repeat configuration or durable evidence state unavailable", diagnostic_category="reviewer_ci_evidence_environment_block", diagnostic_reason=type(exc).__name__))
 
     def check_reviewer_response(response: str, recorded_gaps: Optional[Sequence[TestOracleGap]] = None) -> None:
+        verify_review_copies()
         gaps = recorded_gaps if recorded_gaps is not None else lifecycle_session.test_oracle_gaps if lifecycle_session else ()
         _assert_reviewer_workspace(
             backend_manager,

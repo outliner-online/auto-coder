@@ -673,6 +673,14 @@ def collect_ci_review_evidence(
                 jobs[job_index] = replace(item, diagnostic="Local log unavailable; inline evidence only")
                 runs[run_index] = replace(runs[run_index], disposition="partial")
             runs[run_index] = replace(runs[run_index], jobs=tuple(jobs))
+        try:
+            review_logs.finish_publication()
+        except OSError:
+            review_logs.clear()
+            for index, run in enumerate(runs):
+                if any(job.search for job in run.jobs):
+                    jobs = [replace(job, search=None, diagnostic="Local log directory identity unavailable; inline evidence only") if job.search else job for job in run.jobs]
+                    runs[index] = replace(run, disposition="partial", jobs=tuple(jobs))
         if not current(observation):
             review_logs.clear()
             return superseded("CI observation invalidated during log handoff")

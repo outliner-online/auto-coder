@@ -125,7 +125,7 @@ def _context() -> AdversarialValidationContext:
     )
 
 
-def _review(api: NativeCI, tmp_path: Path, *, response: str = RESPONSE, correction: bool = False, context: AdversarialValidationContext | None = None, inspect=None, backend="codex"):
+def _review(api: NativeCI, tmp_path: Path, *, response: str = RESPONSE, correction: bool = False, context: AdversarialValidationContext | None = None, inspect=None, backend="codex", reviewer=None):
     manager = MagicMock()
     manager.get_current_backend_identity.return_value = ("controlled", backend, "test")
     manager._last_session_id = "controlled-session"
@@ -151,14 +151,18 @@ def _review(api: NativeCI, tmp_path: Path, *, response: str = RESPONSE, correcti
             patch("auto_coder.adversarial_validator.CommandExecutor") as executor,
         ):
             executor.run_command.return_value = CommandResult(True, HEAD, "", 0)
-            if inspect:
+            if reviewer is not None:
+                from auto_coder.backend_manager import run_llm_prompt
+
+                prompt.side_effect = run_llm_prompt
+            elif inspect:
                 prompt.side_effect = lambda text, *args, **kwargs: inspect(text, False) or response
             result = run_adversarial_validation(
                 REPOSITORY,
                 PR,
                 config,
                 github_client=api,
-                backend_manager=manager,
+                backend_manager=reviewer or manager,
                 session_registry=ReviewerSessionRegistry(tmp_path / "sessions.json"),
                 ci_status=status,
                 refresh_ci_status=refresh if correction else None,
@@ -1397,3 +1401,106 @@ def test_ambiguous_archive_cannot_bind_a_job_by_ordinal(tmp_path, collision):
     assert [job["job_id"] for job in jobs] == ([100, 101] if collision == "job-names" else [100])
     assert all(job["log_source"] == "ambiguous" and job["search"] is None and job["checkout"] == "unknown" for job in jobs)
     assert api.downloads == [(10, 1)]
+
+
+def test_muse_ordinary_search_through_noedit_msp(tmp_path, monkeypatch, _use_real_commands):
+    from tests.test_gh_cache_attempt_logs import ArchiveStream, _assert_one_governed_send, _transport
+    from tests.test_muse_msp import BackendConfig, LLMBackendConfiguration, _host, _manager, _repository
+
+    repo = _repository(tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("AUTOCODER_MUSE_CLI", str(_host(tmp_path)))
+    monkeypatch.setenv("MSP_LOG", str(tmp_path / "frames.jsonl"))
+    monkeypatch.setenv("MSP_SEARCH_CI", "1")
+    monkeypatch.setenv("MSP_ANSWER", RESPONSE)
+    reviewer = _manager(LLMBackendConfiguration(backends={"muse": BackendConfig(name="muse", backend_type="muse", model="muse-spark-1.3")}))
+    api = NativeCI()
+    body = "routine output\n" * 1000
+    api.log = body + "OFF_PREVIEW_MSP ghp_private\n" + body
+    expected = api.log.replace("ghp_private", "[REDACTED]").encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("0_Environment verification.txt", api.log)
+    stream = ArchiveStream([buf.getvalue()])
+    transport, sent, admitted, observed, eager = _transport(monkeypatch, stream)
+    original = NativeCI.__call__
+    calls = []
+
+    def dispatch(self, path, **kwargs):
+        calls.append(path)
+        return transport(path, **kwargs) if path.endswith("/logs") else original(self, path, **kwargs)
+
+    monkeypatch.setattr(NativeCI, "__call__", dispatch)
+    with patch.object(api, "list_workflow_runs_for_repo", wraps=api.list_workflow_runs_for_repo) as observation:
+        result, prompt, _ = _review(api, tmp_path, reviewer=reviewer)
+    observation.assert_called_once()
+    root = "/repos/owner/repo/actions/runs/10"
+    assert calls == [root, root + "/attempts/1/jobs", root + "/attempts/1/logs", root]
+    _assert_one_governed_send(sent, admitted, observed, eager)
+    assert stream.closed and stream.reads == 1
+    packet = _payload(prompt)["job_execution_evidence"]
+    run = packet["runs"][0]
+    job = run["jobs"][0]
+    assert (run["run_id"], run["run_attempt"], run["associated_head_sha"], job["job_id"]) == ("10", 1, HEAD, 100)
+    assert (packet["disposition"], job["log_source"], job["preview_truncated"]) == ("complete", "complete", True)
+    path = Path(job["search"]["path"])
+    assert job["search"] == {"path": str(path), "sha256": hashlib.sha256(expected).hexdigest(), "redacted_bytes": len(expected)}
+    frames = [json.loads(line)["frame"] for line in (tmp_path / "frames.jsonl").read_text().splitlines()]
+    assert sum(frame.get("method") == "turn/start" for frame in frames) == 1
+    assert result.result == "INCONCLUSIVE"
+    assert not path.parent.exists()
+    assert api.downloads == []  # No fallback to the fixture's ungoverned archive.
+
+
+@pytest.mark.parametrize("change", ["overwrite", "replace", "delete", "symlink"])
+def test_muse_rejects_changed_review_input(tmp_path, change):
+    api = NativeCI()
+    seen = []
+
+    def inspect(prompt, correction):
+        path = Path(_payload(prompt)["job_execution_evidence"]["runs"][0]["jobs"][0]["search"]["path"])
+        seen.append(path)
+        if change == "overwrite":
+            path.write_text("substitution")
+        else:
+            path.unlink()
+            if change == "replace":
+                path.write_text(api.log)
+            elif change == "symlink":
+                path.symlink_to(tmp_path / "missing")
+
+    with patch("auto_coder.reviewer_ci_repeat.ReviewerCIRepeat.request") as request, pytest.raises(PermissionError, match="Muse CI review input changed"):
+        _review(api, tmp_path, backend="muse", inspect=inspect)
+    request.assert_not_called()
+    assert len(seen) == 1 and not seen[0].parent.exists()
+    assert api.downloads == [(10, 1)]
+
+
+def test_muse_unavailable_directory_identity_withholds_paths(tmp_path):
+    api = NativeCI()
+    with patch("auto_coder.ci_review_logs.ReviewLogs.finish_publication", side_effect=PermissionError("private detail")):
+        _, prompt, _ = _review(api, tmp_path, backend="muse")
+    packet = _payload(prompt)["job_execution_evidence"]
+    run = packet["runs"][0]
+    job = run["jobs"][0]
+    assert (run["run_id"], run["run_attempt"], job["job_id"]) == ("10", 1, 100)
+    assert packet["disposition"] == run["disposition"] == "partial"
+    assert job["search"] is None and job["diagnostic"] == "Local log directory identity unavailable; inline evidence only"
+    assert "private detail" not in prompt
+    assert api.downloads == [(10, 1)]
+
+
+def test_muse_copy_needs_no_chmod_and_keeps_original_digest():
+    from auto_coder.ci_review_logs import begin_log_phase, review_log_scope
+
+    data = b"redacted evidence" * 8192
+    with review_log_scope(), patch.object(Path, "chmod", side_effect=AssertionError("unexpected mode enforcement")):
+        logs = begin_log_phase("muse")
+        original = logs.publish(100, data.decode())
+        logs.finish_publication()
+        path = Path(original.path)
+        logs.verify()
+        assert path.read_bytes() == data
+        assert original.sha256 == hashlib.sha256(data).hexdigest()
+        assert original.redacted_bytes == len(data)
+    assert not path.parent.exists()
