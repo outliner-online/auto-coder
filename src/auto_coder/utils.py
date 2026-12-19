@@ -1006,6 +1006,7 @@ class CommandExecutor:
 
         supervised = _SUPERVISED_COMMAND.get()
         if supervised is not None:
+            from .ci_review_logs import review_runtime_inputs
             from .invocation_process_supervisor import InvocationLaunch, InvocationOutcome, PromptTransport
             from .repository_readiness import RepositoryReadinessError, validate_codex_effective_directory, verify_worker_repository
 
@@ -1040,6 +1041,7 @@ class CommandExecutor:
                 # Keep provider state private; editable Codex may reuse the package cache.
                 uv_cache = _prepare_editable_codex_uv_cache(boundary, launch_env)
                 private_runtime = _prepare_invocation_runtime(supervised, launch_env)
+                review_inputs = review_runtime_inputs(worker_uid, worker_gid)
                 if boundary.backend_type.lower() == "codex" and Path(cmd[0]).name == "codex":
                     validate_codex_effective_directory(cmd[1:], binding.workspace)
                     if not boundary.editable:
@@ -1112,6 +1114,7 @@ class CommandExecutor:
                 cwd=binding.workspace,
                 environment=launch_env,
                 protected_paths=(binding.caller_root, binding.caller_git_dir, binding.caller_common_dir),
+                runtime_inputs=review_inputs,
                 stdout_observer=stdout_observer,
             )
             result = supervised.supervisor.run(request, boundary=boundary)
