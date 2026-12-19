@@ -413,3 +413,16 @@ local execution and publication stages. The local job event adds the stopped
 job ID and a boolean for pending hosted verification. Neither attachment nor
 PR creation verifies the product. Run the [offline canary](codex-exec-cloud.md#operator-follow-up-for-a-stopped-managed-issue)
 and the mounted local execution regression in the observability inventory.
+
+The [synchronous disconnect check](codex-exec-cloud.md#disconnected-streams)
+keeps the same local execution stage and view. A failed CLI can yield a
+completed adapter result only after the original turn and answer are verified
+and normal result checks succeed. The supervised patch cases in
+`tests/test_codex_exec_cloud_history.py` check both outcomes and the single
+invocation identity. No extra provider dispatch is represented.
+
+An externally merged product PR awaiting retained approval emits one deferred
+`pr.merge-delivery` result at strict refresh. The generic evidence table retains
+the pending reason. Unchanged local checks add no duplicate results.
+`test_external_merge_passive_reads_are_bounded_across_restart` exercises this
+projection and excludes completed delivery and closed-unmerged retirement.

@@ -2890,6 +2890,16 @@ class AutomationEngine:
             self.local_job_store = LocalJobStore()
         return self.local_job_store
 
+    def _dependabot_participation_store(self, pr: dict, config: AutomationConfig) -> Optional[LocalJobStore]:
+        from .pr_processor import _is_feature_slotless_dependabot_pr
+
+        if config.IGNORE_DEPENDABOT_PRS or not _is_feature_slotless_dependabot_pr(pr):
+            return None
+        try:
+            return self._get_local_job_store()
+        except (OSError, sqlite3.Error) as exc:
+            raise LocalJobStoreUnavailable("Dependabot repair participation is unavailable") from exc
+
     def _issue_job_authorization_ports(self) -> IssueJobAuthorizationPorts:
         """Expose only the policy operations required at provider entry."""
         return IssueJobAuthorizationPorts(
@@ -5022,16 +5032,19 @@ class AutomationEngine:
                     if is_closed:
                         logger.info(f"Worker {worker_id} skipping closed {candidate.type} #{item_number}")
                         if candidate.type == "pr":
+                            key = candidate.approval_wait_key
+                            if invalidation_claim is not None and key and await asyncio.to_thread(self._approval_wait_key, repo_name, int(item_number), previous=key) == key:
+                                await asyncio.to_thread(self.invalidations.defer, invalidation_claim, EXTERNAL_MERGE_APPROVAL_WAIT, time.time() + EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS, key)
+                                deferral_committed = True
+                                if self._invalidation_wake_event is not None:
+                                    self._invalidation_wake_event.set()
+                                continue
                             merge_outcome = await asyncio.to_thread(self._reconcile_closed_product_merge_outcome, repo_name, int(item_number))
                             terminal_nondelivery = invalidation_claim is not None and merge_outcome.closed_without_delivery
                             if not (merge_outcome.permitted_to_finalize or terminal_nondelivery):
                                 if invalidation_claim is not None:
-                                    from .specification_product_merge import ProductMergePendingCause
-
-                                    missing_approval = merge_outcome.pending_cause is ProductMergePendingCause.MISSING_RETAINED_APPROVAL
-                                    reason = EXTERNAL_MERGE_APPROVAL_WAIT if missing_approval else "Awaiting attributable product integration"
-                                    retry_seconds = EXTERNAL_MERGE_APPROVAL_RECHECK_SECONDS if missing_approval else 60
-                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, reason, time.time() + retry_seconds, "pr-merge-reconciliation")
+                                    # Conflicting refresh and policy snapshots cannot establish a passive wait.
+                                    await asyncio.to_thread(self.invalidations.defer, invalidation_claim, "Awaiting attributable product integration", time.time() + 60, "pr-merge-reconciliation")
                                     deferral_committed = True
                                 continue
                             # This state came from the validated HTTP snapshot above.
@@ -5855,11 +5868,22 @@ class AutomationEngine:
         """Delivery receipts in the submitted family determine dependency readiness."""
         return False
 
+    def _approval_wait_key(self, repository: str, number: int, native: Mapping | None = None, *, previous: str = "") -> str | None:
+        from .specification_product_merge import product_merge_policy
+
+        if self.config.review_without_merge_pr_url or self.config.development_pr_admission is not None:
+            return None
+        try:
+            return product_merge_policy(self.github).approval_wait_key(repository, number, native, previous=previous)
+        except Exception:
+            return None
+
     async def _enqueue_pending_invalidations(self, repo_name: str) -> None:
         """Claim durable identities, fetch authoritative state, and queue decisions."""
         if self.is_draining:
             return
         async with self._invalidation_drain_lock:
+            await asyncio.to_thread(self.invalidations.refresh_approval_waits, repo_name, lambda number, key: self._approval_wait_key(repo_name, number, previous=key) == key)
             while not self.is_draining and (claim := await asyncio.to_thread(self.invalidations.claim, repo_name)):
                 # Only stable identity crosses the durable-to-memory boundary.
                 # Authoritative state is fetched after a worker marks this claim
@@ -6094,7 +6118,9 @@ class AutomationEngine:
             _close_empty_pr,
             _dependency_bot_flag_decision,
             _dependency_bot_readiness_decision,
+            _is_automatic_test_fix_enabled,
             _is_dependabot_pr,
+            _is_feature_slotless_dependabot_pr,
             _reject_unsafe_codex_cloud_pr,
             evaluate_retired_jules_ingress,
             is_current_head_adversarial_review_blocked,
@@ -6280,8 +6306,19 @@ class AutomationEngine:
                 else:
                     dependency_bot_decision = dependency_bot_flag_decision
                 if not dependency_bot_decision.allowed:
-                    logger.debug(f"Skipping dependency-bot PR #{pr_number} at collector prefilter: {dependency_bot_decision.reason}")
-                    continue
+                    participating = False
+                    if _is_feature_slotless_dependabot_pr(pr_data) and not self.config.IGNORE_DEPENDABOT_PRS:
+                        try:
+                            participating = self._get_local_job_store().get_dependabot_repair_participation_strict(repo_name, pr_number) is not None
+                        except Exception as exc:
+                            logger.warning(f"Deferring Dependabot PR #{pr_number}: participation is unavailable: {exc}")
+                            continue
+                    repair_candidate = _is_feature_slotless_dependabot_pr(pr_data) and not self.config.IGNORE_DEPENDABOT_PRS and _is_automatic_test_fix_enabled(self.config, repo_name) and not checks.success and not checks.in_progress and checks.error is None
+                    if participating or repair_candidate:
+                        logger.debug(f"Retaining actual Dependabot PR #{pr_number} for serialized compatibility-repair admission")
+                    else:
+                        logger.debug(f"Skipping dependency-bot PR #{pr_number} at collector prefilter: {dependency_bot_decision.reason}")
+                        continue
 
                 # Calculate priority
                 # Enhanced priority logic to distinguish unmergeable PRs
@@ -6307,15 +6344,17 @@ class AutomationEngine:
                     pr_priority = 2  # Unmergeable PRs (elevated from priority 1)
                 elif not checks.success:
                     pr_priority = 1  # Fix-required but mergeable PRs
-                elif self._is_pr_adversarial_validation_enabled(repo_name, self.config) and is_current_head_adversarial_review_blocked(self.github, repo_name, pr_data, self.config):
-                    # Auto-Coder's own adversarial review already found material
-                    # violations at this exact HEAD and has no further normal
-                    # action until the PR author/backend supplies a new commit
-                    # (issue #1731). Deprioritize like any other fix-required PR
-                    # instead of competing at the auto-merge-candidate priority.
-                    pr_priority = 1
                 else:
-                    pr_priority = 2  # Mergeable with successful checks (auto-merge candidate)
+                    pr_priority = 2
+                    if self._is_pr_adversarial_validation_enabled(repo_name, self.config):
+                        try:
+                            store = self._dependabot_participation_store(pr_data, self.config)
+                            if is_current_head_adversarial_review_blocked(self.github, repo_name, pr_data, self.config, store):
+                                # Current-head material violations need a corrective commit (#1731).
+                                pr_priority = 1
+                        except LocalJobStoreUnavailable as exc:
+                            logger.warning(f"Deferring PR #{pr_number}: {exc}")
+                            continue
 
                 candidates.append(
                     Candidate(
@@ -6807,9 +6846,14 @@ class AutomationEngine:
             # implementation reservation, execution, or admission-related PR
             # membership is created, so a startup/webhook-discovered candidate
             # cannot bypass the policy that `_get_candidates()` also applies.
-            from .pr_processor import _is_feature_slotless_dependabot_pr, evaluate_dependency_bot_admission
+            from .pr_processor import DependencyBotAdmissionDecision, _is_feature_slotless_dependabot_pr, evaluate_dependency_bot_admission
 
-            dependency_bot_decision = evaluate_dependency_bot_admission(self.github, repo_name, candidate.data, config)
+            try:
+                participation_store = self._dependabot_participation_store(candidate.data, config)
+            except LocalJobStoreUnavailable as exc:
+                dependency_bot_decision = DependencyBotAdmissionDecision(False, ExplicitTargetOutcome.DEFERRED, str(exc))
+            else:
+                dependency_bot_decision = evaluate_dependency_bot_admission(self.github, repo_name, candidate.data, config, participation_store)
             if not dependency_bot_decision.allowed:
                 logger.info(f"Refusing PR #{item_number} at dependency-bot admission gate: {dependency_bot_decision.reason}")
                 result.target_outcome = dependency_bot_decision.outcome
@@ -6892,7 +6936,16 @@ class AutomationEngine:
             from .pr_processor import _is_feature_slotless_dependabot_pr
 
             if _is_feature_slotless_dependabot_pr(candidate.data):
-                return self._process_slotless_dependabot(repo_name, candidate, config, jules_mode, explicit_only, force, advance_issue_attempt)
+                try:
+                    participation = self._get_local_job_store().get_dependabot_repair_participation_strict(repo_name, item_number)
+                except Exception as exc:
+                    result.outcome = PRProcessingOutcome.DEFERRED
+                    result.target_outcome = ExplicitTargetOutcome.DEFERRED
+                    result.target_reason = str(exc)
+                    result.retry_not_before = time.time() + 60
+                    return result
+                if participation is None:
+                    return self._process_slotless_dependabot(repo_name, candidate, config, jules_mode, explicit_only, force, advance_issue_attempt)
         try:
             owner = slots.resolve_owner(candidate.type, candidate.data, self.github)
         except ImplementationOwnerResolutionError as exc:
@@ -9350,12 +9403,20 @@ class AutomationEngine:
                     # that the ordinary display-oriented serializer omits.
                     pr_data = {**(pr or {}), **(pr_data or {})}
                     self.config.development_pr_admission.require(repo_name, number, pr_data)
-                if not pr_data or not pr_data.get("number"):
+                if pr is None or not pr_data or not pr_data.get("number"):
                     logger.error(f"PR #{number} not found in {repo_name}")
                     return None
+                approval_wait_key = None
                 if propagate_errors:
                     self.open_target_observations.observe(OpenTarget("pr", number, str(pr_data.get("title") or ""), str(pr_data.get("created_at") or "")), str(pr_data.get("state") or ""))
-                    if pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
+                    if pr_data.get("state") == "closed" and pr.get("merged") is True:
+                        approval_wait_key = self._approval_wait_key(repo_name, number, pr)
+                    already_pending = self.invalidations.observe_product_refresh(repo_name, number, approval_wait_key)
+                    if approval_wait_key and not already_pending:
+                        from .specification_product_merge import MISSING_APPROVAL_REASON
+
+                        _record_pr_stage_result(number, "pr.merge-delivery", f"pr#{number} merge delivery", Outcome.DEFERRED, {"status": "pending", "reason": MISSING_APPROVAL_REASON})
+                    elif not approval_wait_key and pr_data.get("state") == "closed" and self._reconcile_closed_product_merge(repo_name, number):
                         self.invalidations.retire_ci_watches(repo_name, number)
                         self._schedule_pr_owner_reclamation(repo_name, pr_data)
                     elif pr_data.get("state") == "open":
@@ -9381,6 +9442,7 @@ class AutomationEngine:
                     priority=0,  # Single processing doesn't need priority
                     branch_name=branch_name,
                     related_issues=related_issues,
+                    approval_wait_key=approval_wait_key,
                 )
             elif target_type == "issue":
                 if propagate_errors:

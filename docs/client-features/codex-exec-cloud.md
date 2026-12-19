@@ -62,7 +62,7 @@ option lists and multiple attempts are rejected.
 
 ## Results and limits
 
-The CLI receives the prompt on stdin. A successful exit, a thread identity,
+The CLI receives the prompt on stdin. Normally a successful exit, a thread identity,
 a completed turn and a final assistant message are required. Intermediate
 messages, command output and a thread ID alone cannot complete a job. The
 thread ID identifies the accepted Cloud session. Ordinary invocations still
@@ -169,6 +169,43 @@ The dashboard records the synchronous job and CLI invocation under the
 local execution stages, with the resolved type `codex-exec-cloud`. The
 hosted service performs the model work. The legacy CloudRun task polling and
 apply commands are not used.
+
+## Disconnected streams
+
+Read-only and patch submissions include a fresh random marker on stdin.
+Managed push edits keep their original exit and delivery requirements.
+Only the known
+Cloud stream disconnect on exit 1 after local completion and a durable start
+can trigger read-only history recovery. This uses the existing private Codex
+ChatGPT file login and native TLS gRPC at `codex-cloud-backend.chatgpt.com`
+with the runtime's grpcio and proto-plus packages. Unsupported credentials
+or unavailable dependencies leave the original failure intact.
+
+Auto-Coder reads up to four turn summaries from the observed UUID. A fresh
+thread must have exactly one turn. An authorized continuation checks only
+the newest candidate and never falls back to an older turn. An in-progress
+candidate gets at most two further checks after delays of 5 and 15 seconds.
+A changed candidate or incomplete turn list stops recovery.
+For one completed candidate it reads the first
+ascending page of up to 50 items and, when that page has a cursor, independently
+reads the first descending page of up to 50 items from the same turn. It never
+follows item cursors or downloads intervening pages, even for histories longer
+than 150 items. Overlapping windows must agree. The originating user input at
+the start must match the exact retained prompt including the marker before
+any suffix read. The last
+item must be a nonempty explicit final-phase answer. Duplicate identities,
+additional user/final items in the observed windows, wrong-turn entries,
+incomplete endpoints and transport errors refuse recovery. These endpoint reads
+do not certify unseen intermediate content. Unchanged receipt ownership is
+still required. Older unmarked threads are diagnostic only. No retry or resume
+is submitted. Normal patch validation and `CANNOT_FIX` handling still apply.
+The original CLI exit remains failed even when the adapter recovers an answer.
+Recovery uses the in-memory prompt during the synchronous call. A saved UUID
+alone cannot authorize a later restart or asynchronous recovery.
+
+`bash scripts/test.sh --ci-tests-only tests/test_codex_exec_cloud_history.py`
+exercises the existing disconnect entry point and native encoded history with
+offline RPC call traces, including long histories and fail-closed contrasts.
 
 ## Explicit continuation
 
@@ -423,16 +460,16 @@ with:
 Keep normal synthetic/default checkouts and run regular checks on forks
 and other events. On same-repository PRs compare git rev-parse HEAD with
 github.event.pull_request.head.sha immediately before and after testing.
-The controller needs the complete native job log within the ordinary read
-budget. Ordinary logs retain the 256 KiB processing cap. For the unique
-successful job named by the settled publication and its exact PR head,
-the collector may process up to two slices (512 KiB) of the same downloaded
-plain log. This accommodates a 449,567-byte job without another request.
-The extra bytes consume the existing aggregate allowance (eight 256 KiB
-slices by default). Preview limits and selection order remain unchanged.
-Unavailable, oversized, unselected or budget-exhausted logs leave verification
-pending. No new dashboard state is needed because these cases follow the
-existing pending hosted verification path.
+Hosted verification uses the same complete, uniquely attributed job root
+from the exact attempt archive as ordinary review. The ordinary 4 MiB
+searchable file limit is independent of the hosted budget. Hosted checks
+use eight 256 KiB slices in global retrieval order. Only the unique named
+successful job for the adopted PR head may consume up to two slices
+(512 KiB) without another request. A complete searchable file alone cannot
+satisfy the hosted gate. Unavailable, ambiguous, oversized or stale evidence
+keeps verification pending. The controller checks the native execution again
+before using the redacted in-memory log, never the writable Muse copy.
+
 Fail the step on mismatch. Emit the following two plain stdout records once
 per indicated test step, outside command echoes. Substitute measured values
 for angle brackets. The final line must be derived from real successful test

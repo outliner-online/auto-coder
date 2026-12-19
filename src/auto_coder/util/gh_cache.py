@@ -34,6 +34,7 @@ from .github_request_outcome import (
     DiagnosticTransport,
     GitHubApiOutcome,
     GitHubMutationAuthorityRetry,
+    GitHubReadCancelled,
     GitHubRequestContext,
     GitHubRequestError,
     GitHubRequestOutcome,
@@ -60,6 +61,125 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 IMPLEMENTATION_READY_LABEL = "implementation-ready"
 _ORIGINAL_HTTPX_GET = httpx.get
+_ATTEMPT_LOG_PATH = re.compile(r"/repos/[^/?#]+/[^/?#]+/actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*/logs")
+
+
+class AttemptArchiveBudgetExceeded(ValueError):
+    """The exact-attempt stream exceeded its byte or elapsed limit."""
+
+
+@contextmanager
+def _attempt_download_diagnostics() -> Iterator[None]:
+    """Redact this transfer's third-party HTTP logs, without changing levels."""
+    owner_thread = threading.get_ident()
+
+    class TransferFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if threading.get_ident() == owner_thread:
+                record.msg = "Attempt archive HTTP transfer (details withheld)"
+                record.args = ()
+                record.exc_info = None
+                record.stack_info = None
+            return True
+
+    names = {"httpx", "httpcore", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy", "httpcore.socks"}
+    names.update(name for name in logging.Logger.manager.loggerDict if name.startswith("httpcore."))
+    sinks = [logging.getLogger(name) for name in names]
+    redactor = TransferFilter()
+    for sink in sinks:
+        sink.addFilter(redactor)
+    try:
+        yield
+    finally:
+        for sink in sinks:
+            sink.removeFilter(redactor)
+
+
+def _download_attempt_archive(url: str, headers: Mapping[str, str], *, max_bytes: int, max_seconds: float, admission_hook: AdmissionHook | None, observation_hook: ObservationHook | None, subsystem: str) -> bytes:
+    """One governed API redirect and one credential-free bounded storage read."""
+    if type(max_bytes) is not int or max_bytes <= 0 or not 0 < max_seconds <= 300:
+        raise ValueError("Invalid attempt archive transfer budget")
+    origin = httpx.URL(url)
+    if origin.scheme != "https" or origin.host != "api.github.com" or origin.port not in (None, 443) or origin.userinfo or origin.query or origin.fragment or not _ATTEMPT_LOG_PATH.fullmatch(origin.path):
+        raise ValueError("Invalid native attempt archive endpoint")
+    deadline = time.monotonic() + max_seconds
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: elapsed limit")
+        return min(30.0, seconds)
+
+    # Match CachedGhApi's operation boundary. The native response hook consumes
+    # this operation's receipt before any foreign response can reach that hook.
+    begin_operation()
+    try:
+        with github_http_client(subsystem=subsystem, follow_redirects=False, timeout=remaining(), admission_hook=admission_hook, observation_hook=observation_hook) as native:
+            response = native.get(url, headers={key.lower(): value for key, value in headers.items()}, follow_redirects=False)
+            try:
+                remaining()
+                if response.status_code != 302:
+                    raise ValueError("Native attempt archive did not supply the expected redirect")
+                location = response.headers.get("location", "")
+                if not location or any(ord(char) <= 32 or ord(char) == 127 for char in location):
+                    raise ValueError("Invalid attempt archive redirect")
+                target = httpx.URL(location)
+                # Only the native Actions results storage hosts are admitted.
+                # No API/repository moves, userinfo, alternate ports or further
+                # redirects can turn this download into another authority read.
+                allowed_host = target.host == "results-receiver.actions.githubusercontent.com" or re.fullmatch(r"productionresultssa[0-9]+\.blob\.core\.windows\.net", target.host) is not None
+                if target.scheme != "https" or target.port not in (None, 443) or target.userinfo or target.fragment or not allowed_host:
+                    raise ValueError("Unexpected attempt archive storage origin")
+            finally:
+                response.close()
+        # A fresh client has no native headers, auth, cookies or redirect state.
+        # DiagnosticTransport excludes this foreign origin from GitHub receipts;
+        # its response hook consequently leaves the body available for streaming.
+        with github_http_client(subsystem=subsystem, follow_redirects=False, timeout=remaining(), admission_hook=admission_hook, observation_hook=observation_hook) as storage:
+            with storage.stream("GET", target, headers={"Accept-Encoding": "identity"}, follow_redirects=False, timeout=remaining()) as archive:
+                remaining()
+                if archive.status_code != 200 or archive.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("Unavailable or encoded attempt archive")
+                length = archive.headers.get("content-length")
+                if length is not None and (not re.fullmatch(r"[0-9]+", length) or len(length) > 20):
+                    raise ValueError("Invalid attempt archive length")
+                if length is not None and int(length) > max_bytes:
+                    raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: declared byte limit")
+                accepted_bytes = min(max_bytes, int(length)) if length is not None else max_bytes
+                if accepted_bytes == 0:
+                    raise ValueError("Empty attempt archive")
+                result = bytearray()
+                chunks = iter(archive.iter_raw())
+                while True:
+                    remaining()
+                    try:
+                        chunk = next(chunks)
+                    except StopIteration:
+                        break
+                    # Do not coalesce many tiny wire chunks before checking the
+                    # deadline: a trickling response must not defer this check.
+                    # Check after every bounded read, before retaining any bytes.
+                    remaining()
+                    if len(chunk) > max_bytes - len(result):
+                        raise AttemptArchiveBudgetExceeded("Attempt archive transfer unavailable or rejected: actual byte limit")
+                    if len(chunk) > accepted_bytes - len(result):
+                        raise ValueError("Attempt archive exceeds transfer byte budget")
+                    if len(result) < 4:
+                        prefix = bytes(result) + chunk[: 4 - len(result)]
+                        if len(prefix) == 4 and prefix != b"PK\x03\x04":
+                            raise ValueError("Malformed attempt archive header")
+                    result.extend(chunk)
+                remaining()
+                if len(result) < 4 or (length is not None and len(result) != int(length)):
+                    raise ValueError("Empty or incomplete attempt archive")
+                return bytes(result)
+    except (AttemptArchiveBudgetExceeded, GitHubReadCancelled, GitHubRequestError):
+        # Retain native governor refusal/throttling semantics and typed receipts.
+        raise
+    except Exception:
+        # Foreign exceptions may embed signed capabilities. Never expose their
+        # text, request, response, or exception chain to diagnostics/history.
+        raise ValueError("Attempt archive transfer unavailable or rejected") from None
 
 
 def _strict_request(method: str, url: str, **kwargs: Any) -> httpx.Response:
@@ -314,6 +434,7 @@ class PullRequestRoutingMetadata:
     head_repository: str
     head_ref: str
     head_sha: str
+    author_login: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -734,7 +855,20 @@ def get_ghapi_client(
     hook_client = get_caching_client(admission_hook, observation_hook, subsystem) if admission_hook is not None or observation_hook is not None else None
 
     class CachedGhApi(GhApi):
-        def __call__(self, path: str, verb: Optional[str] = None, headers: Optional[Dict[str, Any]] = None, route: Optional[Dict[str, Any]] = None, query: Optional[Dict[str, Any]] = None, data=None, timeout=None, decode=True):
+        def __call__(
+            self,
+            path: str,
+            verb: Optional[str] = None,
+            headers: Optional[Dict[str, Any]] = None,
+            route: Optional[Dict[str, Any]] = None,
+            query: Optional[Dict[str, Any]] = None,
+            data=None,
+            timeout=None,
+            decode=True,
+            *,
+            max_response_bytes: int | None = None,
+            max_download_seconds: float = 60.0,
+        ):
             # Use the shared caching client
             client = hook_client or get_caching_client()
             # GhApi passes None when no timeout was specified. In HTTPX that
@@ -774,6 +908,16 @@ def get_ghapi_client(
                     url = f"{self.gh_host}{path}"
                 else:
                     url = path
+
+            # Attempt archives alone bypass eager CachedGhApi body buffering.
+            # Keep native identity/catalog reads and all other routes unchanged.
+            if verb == "GET" and "/attempts/" in url and _ATTEMPT_LOG_PATH.fullmatch(httpx.URL(url).path):
+                if query or data is not None:
+                    raise ValueError("Unexpected attempt archive request arguments")
+                with _attempt_download_diagnostics():
+                    return _download_attempt_archive(url, headers, max_bytes=max_response_bytes if max_response_bytes is not None else 32 * 1024 * 1024, max_seconds=max_download_seconds, admission_hook=effective_admission, observation_hook=effective_observation, subsystem=subsystem)
+            if max_response_bytes is not None:
+                raise ValueError("Transfer budgets are supported only for attempt archives")
 
             # Handle data arg for httpx (json vs content)
             json_data = None
@@ -1665,7 +1809,20 @@ class GitHubClient:
         }
         if not all(isinstance(value, str) for value in values.values()) or not all(values[key] for key in ("state", "head_repository", "head_ref", "head_sha")):
             raise RuntimeError(f"GitHub did not return complete current routing metadata for PR #{pr_number} in {repo_name}")
-        return PullRequestRoutingMetadata(api_origin, repo_name, pr_number, cast(str, values["state"]), cast(str, values["body"]), cast(str, values["head_repository"]), cast(str, values["head_ref"]), cast(str, values["head_sha"]))
+        # Author-based authority requires the same numbered payload as a full strict read.
+        user = payload.get("user") if payload.get("number") == pr_number else None
+        login = user.get("login") if isinstance(user, dict) else None
+        return PullRequestRoutingMetadata(
+            api_origin,
+            repo_name,
+            pr_number,
+            cast(str, values["state"]),
+            cast(str, values["body"]),
+            cast(str, values["head_repository"]),
+            cast(str, values["head_ref"]),
+            cast(str, values["head_sha"]),
+            author_login=login if isinstance(login, str) else None,
+        )
 
     @retry_with_backoff()
     def get_open_prs_json(self, repo_name: str, limit: int = 100) -> List[Dict[str, Any]]:

@@ -71,7 +71,7 @@ def _step_log(text: str, step: dict) -> str:
 
 
 def official_job_log(api: Callable, repository: str, job_id: int) -> str:
-    """Same gh_cache native job-log endpoint used by ci_review_evidence."""
+    """Fetch the official job log for a controller-approved repetition."""
     raw = api(f"/repos/{repository}/actions/jobs/{job_id}/logs", verb="GET")
     if not isinstance(raw, (str, bytes)):
         raise ValueError("Official job log unavailable")
@@ -88,12 +88,87 @@ def actual_checkout(native: dict, text: str) -> str:
     return _checkout_identity(_step_log(text, checkout))
 
 
-def _checkout_identity(output: str) -> str:
+def _checkout_identity(output: str, *, allow_windows: bool = False) -> str:
     lines = output.splitlines()
-    identities = [lines[index + 1] for index, line in enumerate(lines[:-1]) if re.fullmatch(r"\[command\][^\n]*[/ ]git log -1 --format=%H", line) and re.fullmatch(r"[0-9a-f]{40}", lines[index + 1])]
+    identities = []
+    for command, result in zip(lines, lines[1:]):
+        if not re.fullmatch(r"[0-9a-f]{40}", result):
+            continue
+        if re.fullmatch(r"\[command\][^\n]*[/ ]git log -1 --format=%H", command) or (allow_windows and command == r'[command]"C:\Program Files\Git\bin\git.exe" log -1 --format=%H'):
+            identities.append(result)
     if len(identities) != 1:
         raise ValueError("No unique actual checkout from native Checkout code step")
     return identities[0]
+
+
+def _first_checkout(native: dict[str, object], log: str, repository: str, *, allow_container: bool) -> tuple[str, str] | None:
+    """Bind the first action to its own repository, Git result and log segment."""
+    try:
+        steps = native.get("steps")
+        if not isinstance(steps, list) or len(steps) < 2 or steps[0]["name"] != "Set up job":
+            return None
+        step = steps[1]
+        number = 2
+        if allow_container and step["name"] == "Initialize containers":
+            if len(steps) < 3 or steps[0]["number"] != 1 or step["number"] != 2 or _step(native, "Initialize containers").get("conclusion") != "success":
+                return None
+            if not _time(step["started_at"]) <= _time(step["completed_at"]) <= _time(steps[2]["started_at"]):
+                return None
+            step, number = steps[2], 3
+        if step["number"] != number or not re.fullmatch(r"(?:Checkout(?: code| repository)?|Run actions/checkout@[^ ]+)", step["name"], re.I):
+            return None
+        if step.get("status") != "completed" or step.get("conclusion") != "success":
+            return None
+        if sum(other.get("number") == number for other in steps) != 1:
+            return None
+
+        # Locate the first runner action before filtering by rounded timestamps.
+        # A shell step can share the checkout display name and print fake evidence.
+        log = _ANSI.sub("", log)
+        groups = re.finditer(r"(?m)^(\S+) ##\[group\]Run (.*?)\r?$", log)
+        first = next(groups, None)
+        if not first or not re.fullmatch(r"actions/checkout@[\w.-]+", first[2]):
+            return None
+        start, end = _time(step["started_at"]), _time(step["completed_at"])
+        action_start = _time(first[1])
+        if start > end or not start <= action_start < end + timedelta(seconds=1):
+            return None
+        # A later Run group cannot prove that the first header survived.
+        # Require strict ordering even when both steps round to one second.
+        successor = steps[number] if len(steps) > number else {}
+        next_start = _time(successor["started_at"]) if successor.get("started_at") else None
+        if len(steps) > number and next_start is None and action_start >= end:
+            return None
+        if next_start is not None and action_start >= next_start:
+            return None
+        # Checkout's own subgroups continue after its input block ends. Only
+        # the next Run header starts another action, even in the final second.
+        following = next(groups, None)
+        if following and following[2].startswith("actions/checkout@") and _time(following[1]) < end + timedelta(seconds=1):
+            if successor.get("number") != number + 1 or next_start != end or _time(following[1]) < end:
+                return None
+        lines = _step_log(log[first.end() : following.start() if following else None], step)
+        if re.findall(r"^Syncing repository: (.+)$", lines, re.M) != [repository]:
+            return None
+        return _checkout_identity(lines, allow_windows=True), lines
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def ordinary_checkout(native: dict[str, object], log: str, repository: str, head: str, merge_sha: object, pr_number: int) -> tuple[str, str]:
+    """Require the first runner action, before any candidate shell step."""
+    unknown = ("unknown", "")
+    evidence = _first_checkout(native, log, repository, allow_container=True)
+    if evidence is None:
+        return unknown
+    sha, lines = evidence
+    if sha == head:
+        return "standalone_head", sha
+    checkout_ref = re.search(rf"^\[command\][^\n]*[/ ]git checkout .*refs/remotes/pull/{pr_number}/merge$", lines, re.M)
+    merge = re.search(rf"^HEAD is now at ([0-9a-f]{{7,40}}) Merge {head} into [0-9a-f]{{40}}$", lines, re.M)
+    if sha == merge_sha or (checkout_ref and merge and sha.startswith(merge[1])):
+        return "synthetic_merge", sha
+    return "other", sha
 
 
 def _scenario(text: str) -> dict:
@@ -232,18 +307,5 @@ def hosted_scenarios(repository: str, path: str, name: str, native: dict, log: s
 
 def standalone_checkout(native: dict, log: str, repository: str, head: str) -> bool:
     """Only the first native action may establish the checkout."""
-    try:
-        setup, checkout = native["steps"][:2]
-        name = checkout["name"]
-        if setup["name"] != "Set up job" or checkout["number"] != 2 or not re.fullmatch(r"Checkout(?: code| repository)?|Run actions/checkout@[^ ]+", name, re.I):
-            return False
-        if _step(native, name)["conclusion"] != "success":
-            return False
-        lines = _step_log(log, checkout)
-        groups = re.findall(r"^##\[group\]Run (.+)$", lines, re.M)
-        if not groups or not re.fullmatch(r"actions/checkout@[\w.-]+", groups[0]) or any(g.startswith("actions/checkout@") for g in groups[1:]):
-            return False
-        output = lines.split("##[group]Run ", 2)[1]
-        return re.findall(r"^Syncing repository: (.+)$", output, re.M) == [repository] and _checkout_identity(output) == head
-    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-        return False
+    evidence = _first_checkout(native, log, repository, allow_container=False)
+    return evidence is not None and evidence[0] == head

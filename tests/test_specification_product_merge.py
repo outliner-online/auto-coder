@@ -146,7 +146,8 @@ def test_external_native_result_uses_retained_matching_approval_without_controll
     assert not env.operations.get(OP) and not env.sends
 
 
-def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("signal", ["local", "review", "different-head"])
+def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monkeypatch, signal):
     env = Scenario(tmp_path, monkeypatch)
     # Produce real approved open-PR evidence, then model its delayed availability.
     env.policy().capture_approval(PRODUCT, 31, env.head)
@@ -186,7 +187,7 @@ def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monk
     identity = EntityIdentity(PRODUCT, "pr", 31)
     current.invalidations.invalidate(identity, "merged-31")
     consume_invalidations(current, PRODUCT)
-    assert reads == [clock[0]] * 3
+    assert reads == [clock[0]]
     assert current.invalidations.get_deferred(identity).reason == EXTERNAL_MERGE_APPROVAL_WAIT
     assert env.work.work(PRODUCT, 17).terminal is None
     assert settlements == [] and env.sends == []
@@ -195,11 +196,20 @@ def test_durable_consumer_reevaluates_later_attributable_approval(tmp_path, monk
     clock[0] += 10
     current = engine()
     current._schedule_pr_owner_reclamation = lambda *_: None
-    assert current.invalidations.invalidate(identity, "review-observed-31", "pull_request_review", "submitted")
+    if signal == "review":
+        assert current.invalidations.invalidate(identity, "review-observed-31", "pull_request_review", "submitted")
+    elif signal == "different-head":
+        env.github.pr["head"]["sha"] = env.base
     consume_invalidations(current, PRODUCT)
     decision = env.work.work(PRODUCT, 17).terminal
+    if signal == "different-head":
+        assert reads[1:] == [clock[0]] * 5
+        assert decision is None and settlements == [] and env.sends == []
+        assert current.invalidations.get_deferred(identity).retry_not_before == clock[0] + 60
+        return
     assert decision.kind == "delivered" and decision.result_sha == result
-    assert reads[3:] and all(stamp == clock[0] for stamp in reads[3:])
+    # Strict refresh, policy, product identity, merge routes and managed contract.
+    assert reads[1:] == [clock[0]] * 5
     assert current.invalidations.pending_count(PRODUCT) == 0
     assert settlements and all(item == decision for item in settlements)
     assert env.sends == [] and env.operations.get(OP) is None

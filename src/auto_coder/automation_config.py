@@ -812,14 +812,9 @@ class AutomationConfig:
     MAX_ADVERSARIAL_VALIDATION_ATTEMPTS: Optional[int] = None
     max_adversarial_validation_attempts: Optional[int] = None
 
-    # Enable/disable auto-merge for Dependabot PRs
-    # When IGNORE_DEPENDABOT_PRS is False and this is True:
-    # - Only process dependency-bot PRs with passing tests and mergeable state
-    # - These PRs will be auto-merged automatically
-    # - Non-ready PRs are skipped (do nothing)
-    # When this is False:
-    # - Process all dependency-bot PRs, attempting to fix failing ones
-    # Default: True (auto-merge for ready Dependabot PRs enabled)
+    # Gate dependency-only processing on green, mergeable PRs. With either
+    # value, actual Dependabot PRs can enter ordinary compatibility repair
+    # on actionable CI failure when automatic fixes are enabled. Ignore wins.
     AUTO_MERGE_DEPENDABOT_PRS: bool = True
 
     # PR label copying configuration
@@ -960,6 +955,7 @@ class Candidate:
     invalidation_generation: Optional[int] = None
     urgent_admission: bool = False
     implementation_generation: Optional[str] = None
+    approval_wait_key: Optional[str] = None
 
 
 class ExplicitTargetOutcome(str, Enum):

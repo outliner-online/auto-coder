@@ -8,7 +8,7 @@ import pytest
 
 from auto_coder import ci_repair_authority, pr_local_job_runtime, pr_processor
 from auto_coder.github_controller_auth import ControllerIdentity
-from auto_coder.local_job_handoff import LocalJobKind
+from auto_coder.local_job_handoff import DependabotRepairParticipation, LocalJobKind
 from auto_coder.local_job_runner import LocalJobProviderEntryRefused
 from auto_coder.managed_implementation_contract import ManagedImplementationContracts
 
@@ -29,7 +29,33 @@ _PARTIAL_AUTHORS = {
 
 
 @pytest.mark.parametrize(
-    "case", [*_PARTIAL_AUTHORS, "controller", "human", "human_no_origin", "retired", "renovate", "explicit", "explicit_absent", "explicit_blocked", "incomplete", "foreign", "dependabot", "missing", "wrong", "unavailable", "origin", "guard", "head", "base", "closed", "metadata", "generation", "spec"]
+    "case",
+    [
+        *_PARTIAL_AUTHORS,
+        "controller",
+        "human",
+        "human_no_origin",
+        "retired",
+        "renovate",
+        "explicit",
+        "explicit_absent",
+        "explicit_blocked",
+        "incomplete",
+        "foreign",
+        "dependabot",
+        "participating",
+        "missing",
+        "wrong",
+        "unavailable",
+        "origin",
+        "guard",
+        "head",
+        "base",
+        "closed",
+        "metadata",
+        "generation",
+        "spec",
+    ],
 )
 def test_controller_ci_route(tmp_path, monkeypatch, case):
     repo = "owner/repo"
@@ -38,14 +64,16 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
     job = SimpleNamespace(repository=repo, target_number=17, job_id="job", execution_incarnation="run", runner_owner="runner", invocation_input='{"explicit_local_checkout": true}' if case.startswith("explicit") else "{}", adopted_specification_id="spec")
     store = Mock()
     store.get.return_value = job
+    participation = store.get_dependabot_repair_participation_strict
+    participation.return_value = DependabotRepairParticipation(repo, 17, repo, "feature", head, repo, "main", base, "failure") if case == "participating" else None
     store.get_pr_repair_claim.return_value = SimpleNamespace(head_repository=repo, head_ref="feature", head_sha=head, base_repository=repo, base_ref="main", base_identity=base, failed_check_identities=("failure",))
     github = Mock()
     metadata = {
         "state": "closed" if case == "closed" else "open",
         "head": {"repo": {"full_name": repo}, "ref": "feature", "sha": "changed" if case == "head" else head},
         "base": {"repo": {"full_name": repo}, "ref": "main", "sha": "changed" if case == "base" else base},
-        "body": "" if case in {"origin", "explicit", "human_no_origin"} else "<!-- auto-coder:local-llm -->",
-        "user": {"login": {"human": "alice", "human_no_origin": "alice", "retired": "google-labs-jules[bot]", "renovate": "renovate[bot]", "foreign": "other[bot]", "dependabot": "dependabot[bot]"}.get(case, login), "id": 42},
+        "body": "" if case in {"origin", "explicit", "human_no_origin", "participating"} else "<!-- auto-coder:local-llm -->",
+        "user": {"login": {"human": "alice", "human_no_origin": "alice", "retired": "google-labs-jules[bot]", "renovate": "renovate[bot]", "foreign": "other[bot]", "dependabot": "dependabot[bot]", "participating": "dependabot[bot]"}.get(case, login), "id": 42},
     }
     if case in _PARTIAL_AUTHORS or case == "explicit_absent":
         del metadata["user"]
@@ -74,7 +102,7 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
     checkpoint = Mock(return_value=False)
     with pytest.raises(LocalJobProviderEntryRefused) as refusal:
         adapter.invoke_at_provider_entry(job, checkpoint)
-    if case in {"controller", "human", "explicit", "explicit_absent"}:
+    if case in {"controller", "human", "explicit", "explicit_absent", "participating"}:
         assert str(refusal.value) == "provider-entry checkpoint failed"
         checkpoint.assert_called_once_with()
         guard.assert_called_once_with(github, repo, 17)
@@ -87,7 +115,11 @@ def test_controller_ci_route(tmp_path, monkeypatch, case):
             "generation": "selected CI failure generation changed",
         }
         assert str(refusal.value) == expected.get(case, "PR head, base, open state, or local repair route changed")
-    if case in _PARTIAL_AUTHORS or case in {"human", "human_no_origin", "retired", "dependabot", "renovate", "origin", "explicit", "explicit_absent", "explicit_blocked", "generation", "spec", "metadata", "guard", "head", "base", "closed"}:
+    if case in {"dependabot", "participating"}:
+        participation.assert_called_once_with(repo, 17)
+    else:
+        participation.assert_not_called()
+    if case in _PARTIAL_AUTHORS or case in {"participating", "human", "human_no_origin", "retired", "dependabot", "renovate", "origin", "explicit", "explicit_absent", "explicit_blocked", "generation", "spec", "metadata", "guard", "head", "base", "closed"}:
         identity.assert_not_called()
     else:
         identity.assert_called_once_with(repo)

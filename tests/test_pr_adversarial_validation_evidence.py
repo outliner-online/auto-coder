@@ -1072,7 +1072,7 @@ def test_unavailable_native_ci_logs_reach_metadata_report_and_real_trace_rows(tm
     assert record.native_report["test_oracle_gaps"] == []
     assert history and history[0]["observation_availability"] == "known"
     assert history[0]["runs"][0]["jobs"][0]["disposition"] == "unavailable"
-    assert api.downloads == [100]
+    assert api.downloads == [(10, 1)]
     assert payload["ci_review_evidence_history"][0]["runs"][0]["jobs"][0]["disposition"] == "unavailable"
     assert any("ci_job_log_dispositions: unavailable=1" in row["facts"] for row in rows)
     assert len(reports) == 1

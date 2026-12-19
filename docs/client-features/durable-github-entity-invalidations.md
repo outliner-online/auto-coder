@@ -139,13 +139,20 @@ Successful PR-local retirement emits `pr.closed-nondelivery` as `COMPLETED` with
 
 For an exact, authoritatively closed and merged product PR whose only missing
 evidence is the retained complete open-PR approval, the policy returns the typed
-`MISSING_RETAINED_APPROVAL` pending cause. This requires a valid full native
-`merge_commit_sha`; missing, null or malformed revisions retain the ordinary
-60-second pending retry. The ordinary invalidation worker keeps
-the work and its PR watches pending and persists a 300-second passive retry.
-Unchanged background hints and process restart preserve that deadline; the old
-60-second wake performs no strict PR reads. No approval absence is cached as a
-delivery decision. A newly accepted relevant native PR event (including a due CI
+`MISSING_RETAINED_APPROVAL` pending cause. The strict refresh supplies both
+the closed state and the exact native evidence for this wait. The worker
+requires a confirmed implementation binding, the adopted repository pair,
+matching base and head identities, full head and merge revisions, eligible work
+and no ambiguous operation. Incomplete evidence keeps ordinary reconciliation.
+
+The queue retains the PR watches and a visible pending reason. Its existing
+deferral origin stores a versioned comparison key covering those revisions,
+binding, adoption, work generation and operation. On ordinary wakes and restart
+the consumer checks that local evidence and approval absence. Every 300 seconds
+it renews an unchanged wait locally, without another GitHub read or trace result.
+A changed local record, newly retained approval or conflicting strict refresh
+releases the wait for normal verification. The key grants no authority.
+A newly accepted relevant native PR event (including a due CI
 delivery batch) or an authorized management recheck releases only this passive
 wait for its target. Duplicate deliveries and unchanged watch promotions do not.
 An event arriving during reconciliation retains a prompt follow-up generation.

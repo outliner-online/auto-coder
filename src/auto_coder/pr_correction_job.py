@@ -200,6 +200,7 @@ class PRCorrectionJobAdapter:
         if metadata.state != "open" or (metadata.head_sha, metadata.head_ref, metadata.head_repository) != (request.head_sha, request.head_ref, request.head_repository):
             return False
         from .pr_processor import (
+            _LOCAL_REPAIR_MARKERS,
             ReviewRepairRouteDisposition,
             _revalidate_local_review_repair_route,
             _review_feedback_identity,
@@ -214,14 +215,18 @@ class PRCorrectionJobAdapter:
         }
         if request.recovered_origin:
             current_pr.update(state="open", base={"ref": request.base_ref, "sha": request.base_sha, "repo": {"full_name": request.repository}})
-        route = _select_review_repair_route(request.repository, current_pr, self.github_client)
-        route = _revalidate_local_review_repair_route(route, request.repository, current_pr, self.github_client)
+        elif not any(marker in metadata.body for marker in _LOCAL_REPAIR_MARKERS):
+            if not metadata.author_login:
+                return False
+            current_pr["user"] = {"login": metadata.author_login}
+        route = _select_review_repair_route(request.repository, current_pr, self.github_client, self.job_store)
+        route = _revalidate_local_review_repair_route(route, request.repository, current_pr, self.github_client, self.job_store)
         if request.recovered_origin:
             if route.disposition is not ReviewRepairRouteDisposition.RECOVERED_SYNCHRONOUS or (route.recovered_origin, route.backend_name, route.base_ref, route.base_sha) != (request.recovered_origin, job.backend_name, request.base_ref, request.base_sha):
                 return False
         elif route.disposition is not ReviewRepairRouteDisposition.LOCAL_REQUIRED:
             return False
-        if route.evidence is None or route.evidence.head_sha != request.head_sha:
+        if route.evidence != metadata:
             return False
         threads = self.github_client.get_pr_review_threads_strict(request.repository, request.pr_number)  # type: ignore[attr-defined]
         actionable: set[str] = set()
