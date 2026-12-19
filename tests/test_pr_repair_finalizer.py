@@ -10,7 +10,7 @@ import pytest
 from auto_coder.github_pending_work import PendingReason, PendingWorkPersistenceError, PendingWorkScheduler, PendingWorkStore
 from auto_coder.implementation_slots import ImplementationOwner, ImplementationSlotRepository
 from auto_coder.invocation_admission import InvocationAdmissionGate
-from auto_coder.local_job_handoff import InvocationOutcome, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore, PRRepairAdmission
+from auto_coder.local_job_handoff import InvocationOutcome, LocalJobClaim, LocalJobKind, LocalJobOffer, LocalJobState, LocalJobStore, PRRepairAdmission
 from auto_coder.local_job_runner import LocalJobRunner
 from auto_coder.local_pr_repair_recovery import (
     LOCAL_PR_REPAIR_FINALIZATION_EFFECT,
@@ -20,7 +20,7 @@ from auto_coder.local_pr_repair_recovery import (
 )
 from auto_coder.local_review_repair import LocalReviewRepairStore
 from auto_coder.pr_repair_finalizer import PRRepairJobFinalizer, PRRepairPublicationDisposition, PRRepairTargetObservation
-from auto_coder.pr_repair_workspace import PRRepairSource, PRRepairWorkspaceProducer
+from auto_coder.pr_repair_workspace import FileIdentity, PRRepairSource, PRRepairWorkspaceProducer
 
 pytestmark = pytest.mark.usefixtures("repair_controller_identity")
 
@@ -973,3 +973,291 @@ def test_prepared_ci_rechecks_guard_after_second_target(tmp_path, monkeypatch, _
     assert reopened.get_effect_strict(*key, "ci_wake") is None
     assert git(prepared.workspace, "rev-parse", "HEAD") == git(remote, "rev-parse", "feature") == head
     wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["ambiguous", "missing", "contested", "prepared", "candidate", "receipt", "governor", "retry_after", "stale", "attribution", "paused"])
+async def test_commit_proof_scheduler(tmp_path, monkeypatch, scenario, _use_real_commands, _use_real_sleep):
+    """Exercise real preparation, artifact, admission and journals with in-memory Git ports."""
+    import hmac
+
+    import httpx
+    from click.testing import CliRunner
+
+    from auto_coder.cli_commands_pending_work import pending_work_group
+    from auto_coder.controller_git_identity import resolve_controller_git_identity
+    from auto_coder.entity_invalidation import DurableInvalidationQueue, EntityIdentity
+    from auto_coder.github_controller_auth import ControllerIdentity
+    from auto_coder.github_pending_work import get_pending_work_store
+    from auto_coder.github_request_governor import GitHubRequestDeferred
+    from auto_coder.pr_local_job_runtime import build_pr_repair_finalizer
+    from auto_coder.util.gh_cache import GitHubClient
+    from auto_coder.util.github_request_outcome import GitHubApiOutcome, GitHubRequestContext
+    from auto_coder.webhook_server import create_app
+    from tests.test_controller_git_identity import VerifiedProvider
+    from tests.test_github_pending_work import _error
+
+    monkeypatch.setenv("AUTO_CODER_RUNTIME_ROOT", str(tmp_path / "runtime"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    head, base, candidate = "a" * 40, "b" * 40, "c" * 40
+    local = remote = head
+    branch = ""
+
+    def git_port(root, *args, **kwargs):
+        nonlocal branch
+        if args[0] == "init":
+            (Path(args[1]) / ".git").mkdir(parents=True)
+        if args[0] == "switch":
+            branch = args[-2]
+        if args[0] == "rev-parse":
+            if args[1] == "--git-path":
+                return "MERGE_HEAD"
+            if args[1] == "--absolute-git-dir":
+                return str(root / ".git")
+            return base if "pr-base" in args[1] else local
+        if args[0] == "symbolic-ref":
+            return f"refs/heads/{branch}"
+        if args[0] == "remote":
+            return "fixture"
+        if args[0] == "show":
+            return head if args[-1] == candidate else base
+        return "tree" if args[0] == "write-tree" else ""
+
+    monkeypatch.setattr(PRRepairWorkspaceProducer, "_files", staticmethod(lambda root: {"feature.txt": FileIdentity("fixture", 420, False)} if (root / "feature.txt").exists() else {}))
+    for cls in (PRRepairWorkspaceProducer, PRRepairJobFinalizer):
+        monkeypatch.setattr(cls, "_git", staticmethod(git_port))
+    monkeypatch.setattr(PRRepairWorkspaceProducer, "_commit_files", staticmethod(lambda root, sha: {} if sha == head else PRRepairWorkspaceProducer._files(root)))
+    account = 4321
+
+    provider = VerifiedProvider()
+
+    def identity_lookup(client, login):
+        assert login == provider.identity.login and client.token == provider.credential.token
+        reads.append("identity")
+        return ControllerIdentity(login, account_id=account)
+
+    monkeypatch.setattr(GitHubClient, "resolve_github_account_identity", identity_lookup)
+    monkeypatch.setattr("auto_coder.pr_repair_finalizer.resolve_controller_git_identity", lambda repo: resolve_controller_git_identity(repo, provider=provider, home=tmp_path))
+    monkeypatch.setattr("auto_coder.pr_repair_finalizer.assess_local_pr_automation", lambda *args, **kwargs: None)
+    monkeypatch.setattr(__name__ + ".git", git_port)
+    jobs, claim, workspace, artifact = completed_job(tmp_path, tmp_path, head, base)
+    key = claim.record.job_id, claim.record.execution_incarnation
+    assert jobs.mark_downstream_pending(claim, executor_token="runner")
+    claim = LocalJobClaim(jobs.get(key[0]), True)
+    wake = MagicMock(return_value=True)
+    client = MagicMock()
+    reads = []
+
+    def target(repo, number):
+        assert (repo, number) == ("owner/repo", 7)
+        reads.append("metadata")
+        return {
+            "state": "open",
+            "commits": 1,
+            "labels": [{"name": "pending"}] if scenario == "paused" and reads.count("history") == 2 else [],
+            "head": {"repo": {"full_name": repo}, "ref": "feature", "sha": remote},
+            "base": {"repo": {"full_name": repo}, "ref": "main", "sha": base},
+        }
+
+    client.get_pull_request_metadata_strict.side_effect = target
+
+    def history(repo, number):
+        reads.append("history")
+        return GitHubClient.get_pr_automation_history_strict(client, repo, number)
+
+    def page(method, url, **kwargs):
+        assert method == "GET" and url == "https://api.github.com/repos/owner/repo/pulls/7/commits"
+        reads.append("page")
+        response = MagicMock()
+        response.json.return_value = [{"sha": head, "commit": {"message": "feature"}}]
+        return response
+
+    monkeypatch.setattr("auto_coder.util.gh_cache._strict_request", page)
+    client.get_pr_automation_history_strict.side_effect = history
+
+    def commit(*args, **kwargs):
+        nonlocal local
+        reads.append("commit")
+        local = candidate
+        return MagicMock(success=True)
+
+    def push(**kwargs):
+        nonlocal remote
+        reads.append("push")
+        remote = candidate
+        return MagicMock(success=True)
+
+    commits, pushes = MagicMock(side_effect=commit), MagicMock(side_effect=push)
+    monkeypatch.setattr("auto_coder.pr_repair_finalizer.git_commit_with_retry", commits)
+    monkeypatch.setattr("auto_coder.pr_repair_finalizer.git_push", pushes)
+    finalizer = build_pr_repair_finalizer(client, jobs, wake)
+    with patch.object(jobs, "authorize_ci_commit_dispatch", side_effect=RuntimeError("interrupted")):
+        assert finalizer.finalize(key[0]).diagnostic == "interrupted"
+    prepared = jobs.get_effect_strict(*key, "commit")
+    if scenario in {"ambiguous", "candidate", "receipt"}:
+        assert jobs.authorize_ci_commit_dispatch(claim, prepared.evidence, finalizer._evidence(artifact_id=artifact.artifact_id, expected_parents=[head], changed_files=["feature.txt"], head_ref="feature"))
+    if scenario == "attribution":
+        account += 1
+    if scenario == "missing":
+        (workspace.workspace / "feature.txt").unlink()
+    if scenario == "contested":
+        assert jobs.claim_effect_intent_if_absent(claim, "push", "contested").inserted
+    if scenario == "stale":
+        remote = "d" * 40
+    reads.clear()
+    client.reset_mock()
+    client._pr_automation_history_cache = {}
+    invalidations = DurableInvalidationQueue(tmp_path / "invalidations.db")
+    engine = MagicMock(local_job_store=jobs)
+
+    async def invalidate(repo, kind, number, delivery_id, event, action, **kwargs):
+        return invalidations.invalidate(EntityIdentity(repo, kind, number), delivery_id, event, action)
+
+    engine.invalidate_entity.side_effect = invalidate
+    monkeypatch.setattr("auto_coder.webhook_server.evict_github_entity_cache", lambda *_: None)
+
+    for component in ("init_dashboard", "init_dashboard_adjudication", "public_api_enabled"):
+        monkeypatch.setattr(f"auto_coder.webhook_server.{component}", lambda *_: False)
+    app = create_app(engine, "owner/repo", github_secret="fixture")
+
+    async def deliver(delivery):
+        body = b'{"repository":{"full_name":"owner/repo"},"action":"synchronize","pull_request":{"number":7}}'
+        signature = "sha256=" + hmac.digest(b"fixture", body, "sha256").hex()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as http:
+            response = await http.post("/hooks/github", content=body, headers={"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": delivery, "X-Hub-Signature-256": signature})
+        assert response.status_code == 200 and response.json() == {"status": "received"}
+
+    initial = jobs.get(key[0])
+    effects = [jobs.get_effect_strict(*key, name) for name in ("commit", "push", "ci_wake")]
+    pending = get_pending_work_store("owner/repo")
+    (identity,) = rediscover_pr_repair_finalizations("owner/repo", jobs, pending)
+    now = pending.get(identity).not_before + 10
+
+    def retry():
+        return CliRunner().invoke(pending_work_group, ["retry", "--repository", identity.repository, "--stage", identity.stage, "--entity", identity.entity, "--revision", identity.revision])
+
+    async def turn():
+        reopened = LocalJobStore(jobs.path)
+        store = get_pending_work_store("owner/repo")
+        rediscover_pr_repair_finalizations("owner/repo", reopened, store)
+        scheduler = PendingWorkScheduler(store, repository="owner/repo", clock=lambda: now)
+        scheduler.register_handler(LOCAL_PR_REPAIR_FINALIZATION_STAGE, LocalPRRepairFinalizationHandler("owner/repo", reopened, build_pr_repair_finalizer(client, reopened, wake)))
+        scheduler.wake()
+        await asyncio.wait_for(scheduler._dispatch_due(), 2)
+        await asyncio.wait_for(asyncio.gather(*scheduler._tasks), 3)
+
+    if scenario == "retry_after":
+        import time
+
+        before = time.time()
+
+        def throttle(repo, number):
+            reads.append("metadata")
+            raise _error(GitHubApiOutcome.SECONDARY_THROTTLED, retry_after=7500)
+
+        client.get_pull_request_metadata_strict.side_effect = throttle
+        await turn()
+        delayed = pending.get(identity)
+        assert delayed.reason is PendingReason.THROTTLED and delayed.throttle_attempts == 1
+        assert before + 7500 <= delayed.not_before <= time.time() + 7500
+        local = candidate
+        assert jobs.record_effect(claim, "commit", "completed", finalizer._evidence(artifact_id=artifact.artifact_id, expected_parents=[head], candidate_sha=candidate))
+        await deliver("throttled")
+        engine._wake_pending_work.assert_not_called()
+        await turn()
+        assert pending.get(identity) == delayed
+        client.get_pull_request_metadata_strict.assert_called_once_with("owner/repo", 7)
+        assert reads == ["identity", "metadata"]
+        commits.assert_not_called()
+        pushes.assert_not_called()
+        wake.assert_not_called()
+        return
+    if scenario == "governor":
+        context = GitHubRequestContext("operation", "attempt", "test", "https://api.github.com", "GET", "read", "/repos/{owner}/{repo}")
+
+        def defer(repo, number):
+            reads.append("metadata")
+            raise GitHubRequestDeferred(context, "cooldown", retry_at=now + 7200)
+
+        client.get_pull_request_metadata_strict.side_effect = defer
+        await turn()
+        client.get_pull_request_metadata_strict.assert_called_once_with("owner/repo", 7)
+        assert pending.get(identity).not_before == now + 7200
+        refusal = retry()
+        assert refusal.exit_code == 1 and "not eligible" in refusal.output
+        assert pending.get(identity).not_before == now + 7200
+        commits.assert_not_called()
+        pushes.assert_not_called()
+        wake.assert_not_called()
+        client.get_pull_request_metadata_strict.side_effect = target
+        now += 7199
+        await turn()
+        assert reads == ["identity", "metadata"]
+        reads.clear()
+        now += 1
+    if scenario in {"ambiguous", "candidate", "receipt", "missing", "contested", "attribution"}:
+        for interval in (1, 2):
+            await turn()
+            held = pending.get(identity)
+            assert held.not_before == now + 3600
+            assert held.reason is PendingReason.COMMIT_PROOF
+            assert held.last_error == "indeterminate_local_commit"
+            assert held.unfinished_effects == (LOCAL_PR_REPAIR_FINALIZATION_EFFECT,)
+            assert held.throttle_attempts == 0
+            now += 3599
+            for event in range(2):
+                await deliver(f"early-{interval}-{event}")
+                await turn()
+            engine._wake_pending_work.assert_not_called()
+            assert pending.get(identity) == held
+            assert reads == (["identity"] * interval if scenario == "attribution" else [])
+            assert jobs.get(key[0]) == initial
+            assert jobs.get_execution_result_artifact(*key) == artifact
+            assert [jobs.get_effect_strict(*key, name) for name in ("commit", "push", "ci_wake")] == effects
+            commits.assert_not_called()
+            pushes.assert_not_called()
+            wake.assert_not_called()
+            now += 1
+        if scenario not in {"candidate", "receipt"}:
+            return
+        if scenario == "receipt":
+            assert jobs.record_effect(claim, "commit", "completed", finalizer._evidence(artifact_id=artifact.artifact_id, expected_parents=[head], candidate_sha=candidate))
+            await deliver("stale-receipt")
+            engine._wake_pending_work.assert_not_called()
+            assert pending.get(identity) == held
+        local = candidate
+        now -= 1
+        if scenario == "receipt":
+            await deliver("receipt")
+            await deliver("receipt")
+            engine._wake_pending_work.assert_called_once_with()
+        else:
+            accepted = retry()
+            assert accepted.exit_code == 0, accepted.output
+        assert pending.get(identity).not_before <= now
+    await turn()
+    first_guard = ["history", "metadata", "page", "metadata"]
+    preparation = ["identity", "metadata", *first_guard, "metadata", "history", "metadata"]
+    if scenario == "paused":
+        assert reads == preparation
+        assert pending.get(identity).reason is PendingReason.ADMISSION_DEFERRED
+        assert jobs.get_effect_strict(*key, "commit") == prepared
+        commits.assert_not_called()
+        pushes.assert_not_called()
+        wake.assert_not_called()
+        return
+    assert pending.get(identity) is None
+    assert jobs.get(key[0]).state is LocalJobState.SETTLED
+    if scenario == "stale":
+        assert reads == ["identity", "metadata"]
+        commits.assert_not_called()
+        pushes.assert_not_called()
+        wake.assert_not_called()
+        return
+    recovering = scenario in {"candidate", "receipt"}
+    before_push = ["metadata", *first_guard] if recovering else [*preparation, "commit", "history", "metadata"]
+    assert reads == [*before_push, "metadata", "push", "metadata"]
+    assert commits.call_count == int(not recovering)
+    pushes.assert_called_once()
+    wake.assert_called_once_with("owner/repo", 7, candidate)
+    assert rediscover_pr_repair_finalizations("owner/repo", jobs, pending) == ()

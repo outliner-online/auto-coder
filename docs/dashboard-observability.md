@@ -4182,6 +4182,14 @@ Rediscovery intentionally preserves those fields; publication receipts remain
 in the local-job effect journal rather than being inferred from the presence
 of a pending-work row.
 
+The existing snapshot reason `indeterminate_local_commit` denotes a waiting
+repair with a scheduled proof check. It is neither a throttle attempt nor
+a publication result. The finalizer emits no new processing origin or
+terminal trace for this wait. Run
+`tests/test_pr_repair_finalizer.py::test_commit_proof_scheduler` for the
+scheduler, receipt and strict-read checks. An accepted authenticated PR
+delivery can advance the existing deadline after local receipt validation.
+This preserves the existing invalidation origin and finalization identity.
 
 ### Accepted closure discussion after a newer ordinary PASS
 

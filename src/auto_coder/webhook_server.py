@@ -403,6 +403,15 @@ async def process_github_payload(
             accepted = await engine.invalidate_entity(*invalidation_args, dependency_trigger_issue_refs=dependency_trigger_issue_refs)
         if accepted and entity_type in ("issue", "pr"):
             await asyncio.to_thread(evict_github_entity_cache, repo_name, entity_type, number)
+            if authenticated_delivery and delivery_id and entity_type == "pr" and event_type == "pull_request":
+                from .local_pr_repair_recovery import wake_verified_commit
+
+                try:
+                    jobs = getattr(engine, "local_job_store", None)
+                    if jobs is not None and await asyncio.to_thread(wake_verified_commit, repo_name, number, jobs):
+                        engine._wake_pending_work()
+                except Exception as exc:
+                    logger.warning("PR repair receipt check deferred for {}#{} ({})", repo_name, number, type(exc).__name__)
         logger.info(f"{'Accepted' if accepted else 'Ignored duplicate'} invalidation for {entity_type} #{number}")
 
     return objective_receipt
