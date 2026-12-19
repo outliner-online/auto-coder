@@ -155,6 +155,52 @@ def _documents_at(binding: WorkflowPrBinding, checkout: Path, commit: str) -> di
     return documents
 
 
+AMENDMENT_MAX_BYTES = 96 * 1024
+
+
+@dataclass(frozen=True)
+class AmendmentEvidence:
+    binding_id: str
+    publication_attempt: str
+    issue: int
+    adoption_id: str
+    adopted_commit: str
+    adopted_document: str
+    initial_commit: str
+    approved_document: str
+
+    def matches(self, documents: Mapping[int, str]) -> bool:
+        return documents == {self.issue: self.approved_document}
+
+
+def amendment_evidence(binding: WorkflowPrBinding, checkout: Path, base: str, head: str, source: str, adoption_id: str, adopted_commit: str, adopted_digest: str) -> AmendmentEvidence:
+    """Recover only the original canonical publication from already acquired snapshot objects."""
+    (issue,) = binding.members
+    path = canonical_specification_path(issue)
+    commits = _git(checkout, "rev-list", "--first-parent", "--max-count=33", base + ".." + head).decode().splitlines()
+    if not commits or len(commits) > 32:
+        raise ValueError("Cannot identify the initial amendment within 32 commits")
+    first = commits[-1]
+    parents = _git(checkout, "show", "-s", "--format=%P", first).decode().split()
+    if len(parents) != 1:
+        raise ValueError("Ambiguous amendment parent")
+    parent = parents[0]
+    _git(checkout, "merge-base", "--is-ancestor", parent, base)
+    _git(checkout, "merge-base", "--is-ancestor", adopted_commit, parent)
+    _changed_paths(binding, checkout, parent, first)
+    for commit in {parent, first}:
+        if int(_git(checkout, "cat-file", "-s", f"{commit}:{path}")) > AMENDMENT_MAX_BYTES:
+            raise ValueError("Amendment document exceeds 96 KiB")
+    original = _documents_at(binding, checkout, parent)[issue]
+    approved = _documents_at(binding, checkout, first)[issue]
+    if hashlib.sha256(original.encode()).hexdigest() != adopted_digest or approved == original:
+        raise ValueError("Amendment parent differs from the retained adoption or has no change")
+    title, body = _message(binding, source, _additions({issue: approved}))
+    if _git(checkout, "show", "-s", "--format=%B", first).decode().rstrip("\n") != title + "\n\n" + body:
+        raise ValueError("Initial amendment commit lacks the registered publication evidence")
+    return AmendmentEvidence(binding.binding_id, binding.publication_attempt, issue, adoption_id, adopted_commit, original, first, approved)
+
+
 def _additions(documents: Mapping[int, str]) -> list[dict[str, str]]:
     return [{"path": canonical_specification_path(n), "contents": base64.b64encode(documents[n].encode("utf-8")).decode("ascii")} for n in sorted(documents)]
 
@@ -360,7 +406,7 @@ class SpecificationCandidatePublisher:
             raise RuntimeError(confirmed.diagnostic or "Could not confirm the specification PR")
         return confirmed.binding
 
-    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path, *, allow_create: bool = True, authorize: Callable[[], object] | None = None) -> WorkflowPrBinding | None:
+    def reconcile(self, binding: WorkflowPrBinding, pair: ResolvedSpecificationPair, source_sha: str, checkout: Path, *, allow_create: bool = True, authorize: Callable[[], object] | None = None, expected_documents: Mapping[int, str] | None = None) -> WorkflowPrBinding | None:
         """Resume an attributable original publication without asking a model to recreate its bytes."""
         _sha(source_sha)
         product, spec = pair.implementation, pair.specification
@@ -409,6 +455,8 @@ class SpecificationCandidatePublisher:
             _git(checkout, "merge-base", "--is-ancestor", parents[0], target)
             _changed_paths(binding, checkout, parents[0], first)
             docs = _documents_at(binding, checkout, first)
+            if expected_documents is not None and docs != expected_documents:
+                raise RuntimeError("Original specification publication differs from the registered amendment")
             if set(docs) != set(binding.members):
                 raise RuntimeError("Original specification publication is missing a declared member document")
             headline, message = _message(binding, source_sha, _additions(docs))
@@ -456,6 +504,8 @@ class SpecificationCandidatePublisher:
         invalid: dict[int, str] = {}
         for number in binding.members:
             ref = SpecificationArtifactReference(binding.implementation_repository, binding.repository, number, expected_head, canonical_specification_path(number))
+            if binding.publication_attempt.startswith("operator-amendment-") and int(_git(checkout, "cat-file", "-s", f"{expected_head}:{ref.path}")) > AMENDMENT_MAX_BYTES:
+                raise CandidateScopeError("Amendment document exceeds 96 KiB")
             result = read_specification_artifact(checkout, binding.repository, ref)
             if not isinstance(result, SpecificationArtifactSuccess):
                 if result.cause == "invalid_contract":

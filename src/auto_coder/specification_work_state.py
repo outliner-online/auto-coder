@@ -496,6 +496,16 @@ class WorkStateStore:
         ).fetchone()
         return _spec(row) if row else None
 
+    def amendment_request(self, repository: str, request_digest: str) -> SpecOperation | None:
+        """Look up the immutable request prefix in the existing publication ledger."""
+        with self._transaction() as db:
+            row = db.execute(
+                """SELECT * FROM specifications WHERE lower(json_extract(binding_json, '$.implementation_repository'))=?
+                   AND json_extract(binding_json, '$.publication_attempt') GLOB ?""",
+                (repository.casefold(), f"operator-amendment-{request_digest}-*"),
+            ).fetchone()
+            return _spec(row) if row else None
+
     def specification_for_attempt(self, pair: ResolvedSpecificationPair, attempt: str) -> SpecOperation | None:
         """Resume the immutable work registration, including pre-publication and retired roles."""
         with self._transaction() as db:

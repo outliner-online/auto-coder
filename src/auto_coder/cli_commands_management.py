@@ -207,3 +207,34 @@ def management_submit_work(repo: str, issue: int, request_id: str, group_values:
     except Exception as exc:
         raise click.ClickException("Submission unavailable: " + redact_string(str(exc))) from exc
     click.echo(json.dumps(asdict(submission), sort_keys=True))
+
+
+@management_group.command("amend-specification")
+@click.option("--repo", required=True, metavar="OWNER/REPO")
+@click.option("--issue", required=True, type=click.IntRange(min=1))
+@click.option("--request-id", required=True)
+@click.option("--expected-commit", required=True, help="Full adopted specification integration SHA.")
+@click.option("--expected-generation", required=True, type=click.IntRange(min=1))
+@click.option("--owner-evidence", required=True, help="Stable reference to owner approval of this amendment.")
+@click.option("--document", required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Complete amended UTF-8 Markdown specification.")
+def management_amend_specification(repo: str, issue: int, request_id: str, expected_commit: str, expected_generation: int, owner_evidence: str, document: Path) -> None:
+    """Submit one owner-authorized amendment for normal specification review."""
+    import json
+    from dataclasses import asdict
+
+    from .automation_config import AutomationConfig
+    from .managed_specification_workflow import ManagedSpecificationWorkflow
+    from .security_utils import redact_string
+    from .specification_candidate_publication import AMENDMENT_MAX_BYTES
+    from .util.gh_cache import create_controller_client
+
+    try:
+        workflow = ManagedSpecificationWorkflow(create_controller_client(repo), AutomationConfig(repo_name=repo))
+        with document.open("rb") as stream:
+            content = stream.read(AMENDMENT_MAX_BYTES + 1)
+        if len(content) > AMENDMENT_MAX_BYTES:
+            raise ValueError("Amendment document exceeds 96 KiB")
+        result = workflow.amend(repo, issue, request_id, expected_commit, expected_generation, owner_evidence, content.decode("utf-8"))
+    except Exception as exc:
+        raise click.ClickException("Amendment unavailable: " + redact_string(str(exc))) from exc
+    click.echo(json.dumps(asdict(result), sort_keys=True))

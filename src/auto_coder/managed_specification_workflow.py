@@ -42,6 +42,17 @@ class FamilySubmission:
     groups: tuple[GroupPublication, ...]
 
 
+@dataclass(frozen=True)
+class AmendmentReceipt:
+    repository: str
+    issue: int
+    adopted_commit: str
+    specification_repository: str
+    specification_pr: int
+    binding_id: str
+    status: str
+
+
 class ManagedSpecificationWorkflow:
     def __init__(self, github: GitHubClient, config: AutomationConfig, work: WorkStateStore | None = None) -> None:
         self.github = github
@@ -54,6 +65,9 @@ class ManagedSpecificationWorkflow:
         previous = self.plans.by_root(repository, root)
         if previous:
             return previous.pair
+        return self._configured_pair(repository)
+
+    def _configured_pair(self, repository: str) -> ResolvedSpecificationPair:
         conflict = self.config.SPECIFICATION_REPOSITORY_CONFLICT or resolve_configuration_ownership_conflict(self.github, self.config.SPECIFICATION_REPOSITORY_ASSIGNMENTS)
         if conflict:
             raise FamilyDeferred(conflict)
@@ -124,6 +138,50 @@ class ManagedSpecificationWorkflow:
                 self.work.register(recovered, plan.pair, generations)
                 return GroupPublication(group, "submitted", specification_pr=recovered.pr_number)
         return GroupPublication(group, "deferred", "Closed root with possible specification publication")
+
+    def amend(self, repository: str, issue: int, request_id: str, commit: str, generation: int, evidence: str, document: str) -> AmendmentReceipt:
+        """Serialize identical requests through native publication and local attachment."""
+        from .specification_candidates import _digest
+
+        if not request_id.strip() or not evidence.strip() or not document.strip():
+            raise FamilyBlocked("Request ID, owner evidence and amended document are required")
+        key = _digest(request_id)
+        lock = lock_path(repository, self.work.path, "specification-amendment", key)
+        ensure_lock_directory(lock)
+        with file_lock(lock):
+            member = self.work.work(repository, issue)
+            revision = member.adopted
+            if member.terminal or member.reservation:
+                raise FamilyBlocked("Terminal work or unresolved product finalization")
+            if not revision or revision.commit != commit or revision.issue_number != issue or revision.pair.implementation.canonical_name != repository:
+                raise FamilyBlocked("Expected current adopted specification commit for this Issue")
+            plan = self.plans.for_issue(repository, issue)
+            if not plan or plan.pair != revision.pair or (issue,) not in plan.groups or self.plans.closed_revision(plan):
+                raise FamilyBlocked("Amendment requires a current open single-member submission")
+            self.plans.require_current(plan)
+            pair = self._configured_pair(repository)
+            if pair != revision.pair:
+                raise FamilyBlocked("Configured pair differs from adoption")
+            attempt = f"operator-amendment-{key}-{_digest((issue, commit, generation, evidence))}-{_digest(document)}"
+            op = self.work.amendment_request(repository, key)
+            group = (issue,)
+            if op:
+                if op.binding.publication_attempt != attempt or op.pair != pair or op.binding.members != group:
+                    raise FamilyBlocked("Request ID already registered with different inputs")
+                if member.hold != op.binding.binding_id:
+                    raise FamilyBlocked("Amendment is no longer active")
+                if op.binding.pr_number:
+                    return AmendmentReceipt(repository, issue, commit, pair.specification.canonical_name, op.binding.pr_number, op.binding.binding_id, "submitted")
+            elif member.hold or member.generation != generation:
+                raise FamilyBlocked("Stale work generation or conflicting specification hold")
+            candidates = specification_candidates_for_pair(self.github, pair)
+            candidates.validate_amendment(revision, attempt, document)
+            if not op or op.state == "preparing":
+                op = candidates.register_formal_change(self.work, group, attempt, {issue: generation})
+            result = candidates.author_registered(self.work, op.binding.binding_id, amendment=document)
+            if not result.binding or not result.binding.pr_number:
+                raise FamilyDeferred(result.detail or result.status)
+            return AmendmentReceipt(repository, issue, commit, pair.specification.canonical_name, result.binding.pr_number, op.binding.binding_id, result.status)
 
     def _group(self, plan: FamilyPlan, group: tuple[int, ...]) -> GroupPublication:
         repository = plan.pair.implementation.canonical_name

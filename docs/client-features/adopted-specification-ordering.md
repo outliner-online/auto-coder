@@ -71,3 +71,61 @@ ordinary independent approval route. See
 [durable invalidations](durable-github-entity-invalidations.md) for wake behavior.
 
 The [terminal specification cleanup](terminal-specification-cleanup.md) records the separate planning PR and its integration after delivery or cancellation.
+
+## Submit an operator amendment
+
+An authorized local controller operator can amend one open adopted Issue
+whose registered specification group has one member. Use the controller's
+state directory and configured product and specification repositories.
+The command trusts the operator's attestation. Verify owner authorization
+separately and retain the approval reference and input bytes for retries.
+The publication attempt stores digests of the request ID, expected inputs
+including evidence, and document. It does not authenticate an approval URL.
+
+In an isolated development installation, inspect the retained baseline first.
+For the #6180 example, set PRODUCT to the canonical product OWNER/REPO.
+
+```sh
+uv run python -c 'import sys; from auto_coder.specification_work_state import WorkStateStore; print(WorkStateStore().work(sys.argv[1], 6180))' "$PRODUCT"
+```
+
+Check the pair, Issue, generation, absence of terminal, reservation and hold,
+and full adopted integration commit. Verify outliner-spec PR #27, commit
+prefix b77819b4 and changes/6180.md blob prefix ef092498 against native
+evidence. Start with that file and apply only the approved Linux Chrome edge
+exception. Supply complete UTF-8 Markdown preserving the fixed Objective,
+stable REQ IDs, acceptance scenarios, exclusions and implementation guidance.
+The command publishes those exact bytes without model drafting. Running it
+against live credentials and state can create a specification branch and PR.
+
+```sh
+uv run auto-coder management amend-specification \
+  --repo "$PRODUCT" --issue 6180 --request-id "$REQUEST_ID" \
+  --expected-commit "$FULL_ADOPTED_SHA" --expected-generation "$GENERATION" \
+  --owner-evidence "$APPROVAL_REFERENCE" --document ./6180.md
+```
+
+All flags are required. Success returns JSON with repository, issue,
+adopted_commit, specification_repository, specification_pr, binding_id and
+status `submitted`. Check the hold against binding_id. Normal review must
+approve the actual head and integration must establish a new adoption.
+Before changing any product tests for #6205, verify the new adopted document
+and recheck the product PR identity and head (previous prefix cfba882f)
+against that revision. Registration alone never authorizes the change.
+
+Invalid flags exit 2. Operational errors exit 1 with `Amendment unavailable`.
+For stale generation, conflicting pair, hold, terminal work or unresolved
+finalization, inspect the retained state and reconcile the winning operation.
+After uncertain publication repeat every input unchanged, including original
+generation. Active replay returns the same PR. A different payload under
+the same product request ID fails, including after withdrawal. A withdrawn
+request needs fresh authorization, generation and ID. A multi-member group
+cannot be split here. This command does not repair submission plans.
+
+A registered operator amendment requires a current managed submission.
+An existing root closure stops the command locally, even after reopening.
+A fresh closure observed during publication fences that plan. Registration
+checks the closure in the work transaction, and publication checks again
+before native writes. A possible earlier write retains its hold for
+reconciliation. The ordinary closed-plan sweep cannot issue an operator
+amendment. Its existing recovery and withdrawal rules remain in effect.
